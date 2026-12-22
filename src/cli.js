@@ -1112,6 +1112,30 @@ const SWITCH_MODE_LABEL = {
   refuse: 'BLOCKED — this switch would not run as things stand',
 };
 
+// The first line of the plan. `mode` alone does not say why a surface stays: with --only it was left out, and the
+// app's account can be a guess.
+function switchModeLabel(plan, f, surfaces) {
+  const sf = surfaces && surfaces.only ? surfaces : { cli: true, app: true };
+  const cliOn = !!(f.email && f.email === f.activeCliEmail);
+  const cliStays = cliOn
+    ? 'the CLI is already on this account'
+    : (f.activeCliEmail ? 'the CLI stays on ' + f.activeCliEmail : 'the CLI stays logged out') +
+      ' (left out by --only)';
+  if (sf.app && !sf.cli) {
+    if (plan.mode === 'app-only') return 'the desktop app login would move; ' + cliStays;
+    if (plan.mode === 'already-active')
+      return 'already active — the desktop app is on this account; nothing to move there; ' + cliStays;
+  }
+  if (sf.cli && !sf.app && plan.mode === 'in-place')
+    return 'the CLI login would move in place; the desktop app is not touched (left out by --only)';
+  if (plan.mode === 'already-active' && !(sf.cli && sf.app && f.appActiveProfile === f.target && !f.appUnconfirmed))
+    return (
+      'already active — the CLI is on this account; ' +
+      (sf.app && f.appCaptured && f.appUnconfirmed ? 'the desktop app was not checked' : 'nothing to move there')
+    );
+  return SWITCH_MODE_LABEL[plan.mode] || plan.mode;
+}
+
 // Render the plan. The labels are literal ("write:" / "skip:" / "warn:" / "block:") so `--dry-run`
 // output is greppable and testable, and because a plan you have to interpret is a plan you distrust.
 async function dryRunReport(ctx, name, em, opts) {
@@ -1126,7 +1150,7 @@ async function dryRunReport(ctx, name, em, opts) {
       '  ' +
       style.dim('(profile: ' + name + ')'),
   );
-  print('  ' + (SWITCH_MODE_LABEL[plan.mode] || plan.mode));
+  print('  ' + switchModeLabel(plan, f, opts.surfaces));
   if (f.targetState)
     print(
       '  ' +
@@ -1298,7 +1322,6 @@ async function cmdSwitch(ctx, rest) {
   // `keyflip undo` reverts the metadata git repo, never a credential store — so it has to be taken
   // first, and it is what --rollback-on-fail works from.
   let prevCli = null;
-  let prevApp = null;
   try {
     const curEmail = core.currentEmail(ctx);
     if (curEmail)
@@ -1307,11 +1330,6 @@ async function cmdSwitch(ctx, rest) {
       });
   } catch (e) {
     /* best-effort: a rollback simply won't be offered */
-  }
-  try {
-    prevApp = appActiveProfile(ctx);
-  } catch (e) {
-    /* ditto */
   }
 
   if (dryRun)
@@ -1322,6 +1340,15 @@ async function cmdSwitch(ctx, rest) {
       explicitBrowser: explicitBrowser,
       surfaces: surfaces,
     });
+
+  // Which account the app is on, read once for the whole switch (a dry run asks for no Keychain access). Unless it
+  // is confirmed it is a guess: good enough to go and switch, never to say that the app is already there.
+  const appKey = {}; // the Keychain key of this switch, so that one answered dialog is enough
+  const appRead = liveAppLogin(ctx, appKey);
+  const prevApp = appRead.profile;
+  const appIsOn = function (n) {
+    return appRead.confirmed && appRead.profile === n;
+  };
 
   // The browser leg, shared by every branch below (see browserswitch.js).
   async function browserLeg() {
@@ -1398,6 +1425,13 @@ async function cmdSwitch(ctx, rest) {
   // stale-sign-in watch reads only log lines written after it.
   let appReopened = 0;
 
+  // The success line of a move that left the CLI out: which surface moved, and where the CLI still is.
+  function printAppMoved() {
+    const cliNow = core.currentEmail(ctx);
+    const stays = em && cliNow && cliNow.toLowerCase() !== em.toLowerCase() ? ' (the CLI stays on ' + cliNow + ')' : '';
+    print(style.ok('✅') + ' Switched the desktop app to: ' + (em || name) + stays);
+  }
+
   async function switchAppViaAgent() {
     const appRunning = appctl.isDesktopAppRunning(ctx.platform);
     if (appRunning) {
@@ -1415,10 +1449,17 @@ async function cmdSwitch(ctx, rest) {
       print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
     }
     const out = await _desktoprestart.switchViaAgent(ctx, name, {
+      keyMemo: appKey,
       onDeferred: function (why) {
         print('  ↳ ' + why);
       },
     });
+    if (out.alreadyOn) {
+      print("The desktop app is already on '" + (em || name) + "'.");
+      const res = surfaces.browser ? await browserLeg() : null;
+      jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
+      return;
+    }
     if (out.state === 'restarted' || out.state === 'applied') {
       if (out.state === 'restarted') appReopened = Date.now();
       if (out.reason) print('  ' + style.warn('⚠') + ' ' + out.reason);
@@ -1427,7 +1468,7 @@ async function cmdSwitch(ctx, rest) {
           (out.state === 'restarted' ? ' (agent: quit, swap, reopen, verify)' : '') +
           '.',
       );
-      print(style.ok('✅') + ' Switched to: ' + (em || name));
+      printAppMoved();
       await emitSwitched({ cli: false }, { ok: true }, null);
       return;
     }
@@ -1509,7 +1550,7 @@ async function cmdSwitch(ctx, rest) {
     if (!lagApp.ok) {
       return fail("the desktop app's login could not be switched (" + (lagApp.reason || 'failed') + ').');
     }
-    print(style.ok('✅') + ' Switched to: ' + (em || name));
+    printAppMoved();
     await emitSwitched({ cli: false }, lagApp, lagCons);
   }
 
@@ -1523,7 +1564,7 @@ async function cmdSwitch(ctx, rest) {
           name +
           ' --app`.',
       );
-    if (appActiveProfile(ctx) === name) {
+    if (appIsOn(name) && !instanceUserDataDir) {
       print("The desktop app is already on '" + (em || name) + "'.");
       const res = surfaces.browser ? await browserLeg() : null;
       jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
@@ -1546,17 +1587,39 @@ async function cmdSwitch(ctx, rest) {
     // independent login, so a hand sign-in inside the app moves only the app while
     // the CLI still reads as active — that is a real pending switch, not a no-op. Same for the
     // browser: it is checked (and moved) even when the CLI and app need nothing.
-    const appNow = appActiveProfile(ctx);
-    if (appNow === null || appNow === name || !appauth.hasProfile(ctx, name)) {
-      print("'" + em + "' is already active" + (surfaces.browser ? ' (CLI + desktop app).' : '.'));
+    const appNow = appRead.profile;
+    const appSaved = appauth.hasProfile(ctx, name);
+    const unconfirmed = appRead.note;
+    if (!instanceUserDataDir && (appNow === null || appNow === name || !appSaved)) {
+      const both = appIsOn(name);
+      print("'" + em + "' is already active" + (both ? ' (CLI + desktop app).' : ' (CLI).'));
+      // The app could be moved, but nobody knows where it is: that is not "already active".
+      const unknown = !!unconfirmed && appSaved;
+      if (unknown)
+        print(
+          '  ' +
+            style.warn('⚠') +
+            ' the desktop app was left alone: which account it is on is ' +
+            unconfirmed +
+            '. To move it: ' +
+            style.bold('keyflip ' + name + ' --only app'),
+        );
       const res = surfaces.browser ? await browserLeg() : null;
-      jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
+      jsonOut({
+        alreadyActive: { name: name, email: em },
+        desktopApp: unknown ? 'unknown, left alone: ' + unconfirmed : undefined,
+        browser: browserJson(res),
+      });
+      if (unknown && !process.exitCode) process.exitCode = 1;
       return;
     }
     print(
-      '  ↳ the CLI is already on this account, but the desktop app is on ' +
-        (appNow || "another account keyflip hasn't saved") +
-        ' — switching the app login.',
+      instanceUserDataDir
+        ? '  ↳ the CLI is already on this account — switching the login of ' + instanceTarget + '.'
+        : '  ↳ the CLI is already on this account, but the desktop app is on ' +
+            (appNow || "another account keyflip hasn't saved") +
+            (unconfirmed ? ' (' + unconfirmed + ')' : '') +
+            ' — switching the app login.',
     );
     return await switchAppOnly();
   }
@@ -1589,6 +1652,18 @@ async function cmdSwitch(ctx, rest) {
       print("     Log into this account once and run 'keyflip add' to repair it.");
     }
     logmod.log('oauth refresh: ' + r.status);
+  }
+
+  // The success line, by what really moved. A saved account without a login for a surface moves nothing there.
+  function printMoved(did, appl, tail) {
+    const app = !!(appl && appl.ok);
+    if (!did.cli && !app) {
+      print(style.warn('⚠') + ' Neither the CLI nor the desktop app was switched to: ' + (em || name) + '.');
+      return;
+    }
+    if (!did.cli) return printAppMoved();
+    const what = appl && !app && appauth.hasProfile(ctx, name) ? 'the CLI ' : '';
+    print(style.ok('✅') + ' Switched ' + what + 'to: ' + (em || name) + (tail || ''));
   }
 
   async function emitSwitched(did, appl, cons) {
@@ -1715,10 +1790,19 @@ async function cmdSwitch(ctx, rest) {
     // for --rollback-on-fail.
     let vb = null;
     let cliNow = null;
+    const cliMoved = !!(did && did.cli);
+    let cliElsewhere = false;
     if (!noVerify) {
       try {
+        cliNow = core.currentEmail(ctx) || null;
+      } catch (e) {
+        cliNow = null;
+      }
+      cliElsewhere = !!(em && cliNow && cliNow.toLowerCase() !== em.toLowerCase());
+      try {
         const r = await verifymod.verifyAccount(ctx, name, {
-          liveAccount: name, // the machine is supposed to BE on this account now
+          // The live CLI login is this account's when the CLI moved (or was on it already), not when it was left alone.
+          liveAccount: cliMoved || !cliElsewhere ? name : null,
           currentEmail: function (c) {
             return core.currentEmail(c);
           },
@@ -1728,20 +1812,16 @@ async function cmdSwitch(ctx, rest) {
       } catch (e) {
         vb = null; // a broken verifier must never fail a switch that already worked
       }
-      try {
-        cliNow = core.currentEmail(ctx) || null;
-      } catch (e) {
-        cliNow = null;
-      }
     }
-    const cliMismatch = !!(em && cliNow && cliNow.toLowerCase() !== em.toLowerCase());
+    // Only a CLI login this switch wrote can have failed to land.
+    const cliMismatch = cliMoved && cliElsewhere;
     if (!JSON_MODE && vb) {
       if (vb.state === 'ok' && !cliMismatch)
         print(
           '  ' +
             style.ok('✓') +
             ' ' +
-            style.dim('verified: ' + vb.headline + (cliNow ? ' — the CLI reads as ' + cliNow : '')),
+            style.dim('verified: ' + vb.headline + (cliNow && !cliElsewhere ? ' — the CLI reads as ' + cliNow : '')),
         );
       else {
         print(
@@ -1800,8 +1880,12 @@ async function cmdSwitch(ctx, rest) {
       if (!rolledBack.cli && !rolledBack.app) print('  ' + style.err('✗') + ' nothing could be restored.');
       else print('  ' + style.dim('the switch was reverted as far as keyflip can — see the lines above.'));
     } else if (rollbackOnFail && dec.reason) print('  ' + style.warn('⚠') + ' not rolled back: ' + dec.reason + '.');
+    // Nothing moved at all (no saved login for any surface): that is not a switch, whatever was tried.
+    const browserMoved = !!(browserRes && (browserRes.synced || []).concat(browserRes.already || []).length);
+    const landed = !!((did && did.cli) || (appl && appl.ok) || browserMoved);
+    if (!landed && !process.exitCode) process.exitCode = 1;
     jsonOut({
-      switched: { name: name, email: em || null },
+      switched: landed ? { name: name, email: em || null } : null,
       cliSwitched: !!(did && did.cli),
       appSwitched: !!(appl && appl.ok),
       appSignedIn: relogin === null ? undefined : relogin,
@@ -1817,6 +1901,7 @@ async function cmdSwitch(ctx, rest) {
     });
     // Opt-in switch notification — a no-op unless the user configured notify for the 'switch'
     // event (and a sink). Guarded + secret-stripped inside send(); never block a switch on it.
+    if (!landed) return;
     try {
       await _notify.send(ctx, 'switch', { to: name, cli: !!(did && did.cli), app: !!(appl && appl.ok) });
     } catch (e) {
@@ -1831,14 +1916,8 @@ async function cmdSwitch(ctx, rest) {
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — nothing to swap for the CLI.");
-    print(
-      style.ok('✅') +
-        ' Switched ' +
-        (onlyCli ? 'the CLI ' : '') +
-        'to: ' +
-        (em || name) +
-        (running && !onlyCli ? '. Restart Claude to apply.' : '.'),
-    );
+    if (onlyCli) print(style.ok('✅') + ' Switched the CLI to: ' + (em || name) + '.');
+    else printMoved(did, null, '. Restart Claude to apply.');
     // #8: the running desktop app can rewrite the shared login and silently undo an
     // in-place CLI swap. Warn (and point to --restart) when it's on a different account.
     const tug = desktopTugRisk(ctx, name);
@@ -1894,7 +1973,7 @@ async function cmdSwitch(ctx, rest) {
     }
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
-    if (!did.cli) print("  ↳ CLI login for this profile isn't captured — switched the desktop app only.");
+    if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
     preserveOutgoingAppLogin(ctx);
     const appl = switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     const cons = consolidateAndReport(ctx);
@@ -1902,7 +1981,7 @@ async function cmdSwitch(ctx, rest) {
     appctl.openClaude(ctx.platform);
     appReopened = Date.now();
     wakeAfterReopen(ctx, gq);
-    print(style.ok('✅') + ' Switched to: ' + (em || name));
+    printMoved(did, appl);
     await emitSwitched(did, appl, cons);
     return;
   }
@@ -1911,7 +1990,7 @@ async function cmdSwitch(ctx, rest) {
     if (autoYes) {
       await refreshIfNeeded();
       const did = core.performSwitch(ctx, name);
-      print(style.ok('✅') + ' Switched to: ' + (em || name) + '. Restart Claude Code to apply.');
+      printMoved(did, null, '. Restart Claude Code to apply.');
       await emitSwitched(did, null, null);
       return;
     }
@@ -1922,11 +2001,11 @@ async function cmdSwitch(ctx, rest) {
   // Not running: just swap.
   await refreshIfNeeded();
   const did = core.performSwitch(ctx, name);
-  if (!did.cli) print("  ↳ CLI login for this profile isn't captured — switched the desktop app only.");
+  if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
   preserveOutgoingAppLogin(ctx);
   const appl = switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
   const cons = consolidateAndReport(ctx);
-  print(style.ok('✅') + ' Switched to: ' + (em || name) + (manage ? '' : '. Restart Claude Code to apply.'));
+  printMoved(did, appl, manage ? '' : '. Restart Claude Code to apply.');
   await emitSwitched(did, appl, cons);
 }
 
@@ -2334,7 +2413,7 @@ async function cmdFailover(ctx, rest) {
             ? 'unknown (keychain skipped)'
             : bsSt.chrome.signedIn
               ? emailDomainLabel(bsSt.chrome.account, bsSt.chrome.email)
-              : 'not signed in') + ' — not rotated; not on the gateway (cannot use it)'
+              : bsSt.chrome.label) + ' — not rotated; not on the gateway (cannot use it)'
         : 'not rotated; not on the gateway (cannot use it)';
     const surfaces = {
       cli: cliSurf,
@@ -3626,6 +3705,9 @@ async function cmdNotify(ctx, rest) {
       '  desktop: ' +
         (cfg.desktop ? 'on' + (ctx.platform === 'darwin' ? '' : style.dim(' (macOS only — inactive here)')) : 'off'),
     );
+    const app = notify.appStatus(ctx);
+    if (app && app.used && !app.installed)
+      print(style.warn('⚠ ') + 'the notification app is missing, no banner is shown. Build it: ' + app.fix);
     print(
       '  command: ' +
         (cfg.command
@@ -17641,13 +17723,15 @@ async function cmdStatus(ctx, rest) {
   let appName = null,
     appEmail = null,
     appLabel = null,
+    appNote = '', // why the app's account is only a guess ('' = its login was read, or it has none)
     appDet = null;
   if (ctx.appDataDir) {
     // --read-keychain is the person's consent for every surface this command looks at.
     const appCtx = rest.indexOf('--read-keychain') !== -1 ? Object.assign({}, ctx, { allowKeychainPrompt: true }) : ctx;
     appDet = appauth.detectAppAccount(appCtx);
-    if (appDet && appDet.org)
-      appName = (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
+    const login = appauth.loginOf(appCtx, appDet);
+    appName = login.profile || null;
+    appNote = appauth.unconfirmedNote(appCtx, login);
     appEmail = appName ? profiles.email(ctx.configDir, appName) || null : null;
     appLabel =
       appEmail ||
@@ -17714,6 +17798,8 @@ async function cmdStatus(ctx, rest) {
       : appLabel
         ? { name: null, email: (appDet && appDet.email) || null, org: (appDet && appDet.org) || null, saved: false }
         : null,
+    // Why `app` is only a guess (no Keychain access, ...); absent when the app's login was read.
+    appUnconfirmed: appNote || undefined,
     appStaleRelogin:
       staleSt && staleSt.stale
         ? {
@@ -17744,7 +17830,11 @@ async function cmdStatus(ctx, rest) {
         (ctx.appDataDir
           ? '   ·   Desktop app: ' +
             (appLabel || 'unknown') +
-            (!appLabel && appDet && appDetectHint(appDet.reason) ? '  (' + appDetectHint(appDet.reason) + ')' : '') +
+            (appNote
+              ? '  ' + style.dim('(' + appNote + ')')
+              : !appLabel && appDet && appDetectHint(appDet.reason)
+                ? '  (' + appDetectHint(appDet.reason) + ')'
+                : '') +
             (staleSt && staleSt.stale
               ? '\n     ' +
                 style.warn(
@@ -17918,29 +18008,17 @@ function sameAccountEmail(a, b) {
   return appauth.sameAccountEmail(a, b);
 }
 
-// The saved profile the desktop app's OWN login currently matches.
-// A confirmed email decides (case-insensitive). On a shared organization the
-// org id alone must not select a profile that carries a different email —
-// that would refresh the wrong person's capture — and several profiles on one
-// org are not guessed when the email cannot be read.
-// Returns the profile name, '' when this login was never saved, or null when
-// the only honest answer is "do nothing" (a different person's profile, or a
-// tie). Callers that write must treat null and '' as "leave the files alone".
-// null from appActiveProfile still also means "can't tell" (no app login).
-function profileForOrg(ctx, org, email) {
-  return appauth.profileForOrg(ctx, org, email);
+// The saved profile the desktop app's OWN login currently matches, and whether that was read or is only a guess
+// (appauth.loginOf). Asks for the Keychain when it has to: only for a switch a person started. `note` says in words
+// why it is not confirmed. Callers that write must treat profile null and '' as "leave the files alone".
+function liveAppLogin(ctx, keyMemo) {
+  const asked = Object.assign({}, ctx, { allowKeychainPrompt: true, safeStorageMemo: keyMemo });
+  const login = _switchfacts.appLogin(asked);
+  return Object.assign({ note: appauth.unconfirmedNote(asked, login) }, login);
 }
 
 function appActiveProfile(ctx) {
-  if (!ctx.appDataDir) return null;
-  let det = null;
-  try {
-    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
-  } catch (e) {
-    return null;
-  }
-  if (!det || !det.org) return null;
-  return profileForOrg(ctx, det.org, det.email);
+  return liveAppLogin(ctx).profile;
 }
 
 // Before a switch overwrites the app's login, keep the account we are LEAVING
@@ -19391,7 +19469,7 @@ async function cmdBrowser(ctx, rest) {
     const rows = (bsSt && bsSt.browsers) || [];
     rows.forEach(function (row) {
       if (!row.signedIn) {
-        print('  ' + row.name + ': ' + style.dim('not signed in'));
+        print('  ' + row.name + ': ' + style.dim(row.label));
         return;
       }
       const lbl = row.account ? emailDomainLabel(row.account, row.email) : 'signed in';
@@ -19452,11 +19530,7 @@ async function cmdBrowser(ctx, rest) {
           id: row.id,
           name: row.name,
           signedIn: row.signedIn,
-          label: row.signedIn
-            ? row.account
-              ? emailDomainLabel(row.account, row.email)
-              : 'signed in'
-            : 'not signed in',
+          label: row.signedIn ? (row.account ? emailDomainLabel(row.account, row.email) : 'signed in') : row.label,
           account: row.account,
           verified: row.verified,
           rotated: false,
@@ -22519,7 +22593,7 @@ async function cmdUninstall(ctx, rest) {
       }
     });
     if (failed.length) print(style.warn('⚠️ could not remove (delete manually): ' + failed.join(', ')));
-    else print('  ✓ removed keyflip program files' + (ctx.platform === 'darwin' ? ' and launcher app' : '') + '.');
+    else print('  ✓ removed keyflip program files' + (ctx.platform === 'darwin' ? ' and apps' : '') + '.');
     if (plan.pathNote) print('  • ' + plan.pathNote);
   }
 
@@ -22534,12 +22608,13 @@ async function cmdList(ctx, rest) {
   // One detection pass → the saved profile the app is on (by org), plus a fallback
   // label so an UNSAVED signed-in account still shows an email/org, not "unknown".
   let appActive = null,
-    appDet = null;
+    appDet = null,
+    appNote = ''; // why the app's account is only a guess ('' = its login was read, or it has none)
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org)
-      appActive =
-        (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
+    const login = appauth.loginOf(ctx, appDet);
+    appActive = login.profile || null;
+    appNote = appauth.unconfirmedNote(ctx, login);
   }
   const appFallbackLabel = appActive
     ? null
@@ -22585,6 +22660,10 @@ async function cmdList(ctx, rest) {
   const browserOrgs = {}; // org uuid -> [browser names]
   const browserSaved = {}; // account -> true when a saved browser session exists
   let browsersPresent = 0;
+  const browsersUnread = {}; // why -> [browser names] whose account was not read: never reported as signed out
+  const unreadBrowser = function (b, why) {
+    (browsersUnread[why] = browsersUnread[why] || []).push(b.name);
+  };
   if (_browser.supported(ctx.platform)) {
     try {
       const browser = _browser;
@@ -22596,11 +22675,15 @@ async function cmdList(ctx, rest) {
           if (browser.loadSession(ctx.configDir, n, b)) browserSaved[n] = true;
         });
         if (ctx.platform !== 'darwin' || process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1') {
-          const ck = browser.readClaudeCookies(b, {});
+          const ck = browser.readClaudeCookies(b, {
+            onUnread: function () {
+              unreadBrowser(b, 'the cookies could not be read');
+            },
+          });
           if (_browserswitch.signedIn(ck) && ck && ck.org) {
             (browserOrgs[ck.org] = browserOrgs[ck.org] || []).push(b.name);
-          }
-        }
+          } else if (_browserswitch.signedIn(ck)) unreadBrowser(b, 'signed in, but the account could not be read');
+        } else unreadBrowser(b, 'needs Keychain access, run `keyflip browser status`');
       });
     } catch (e) {
       /* best-effort */
@@ -22655,6 +22738,9 @@ async function cmdList(ctx, rest) {
       }),
       activeCli: core.currentEmail(ctx) || null,
       activeApp: appActive ? profiles.email(ctx.configDir, appActive) || appActive : null,
+      // Why activeApp / browserSignedIn are not a reading (no Keychain access, ...); null = they were read.
+      activeAppUnconfirmed: appNote || null,
+      browsersUnread: Object.keys(browsersUnread).length ? [].concat(...Object.values(browsersUnread)) : null,
       appSessionLive: liveApp ? !!liveApp.signedIn && !(staleSt && staleSt.stale) : null,
       appSessionExpires: liveApp && liveApp.expiresAt ? liveApp.expiresAt : null,
       appStaleRelogin:
@@ -22683,7 +22769,7 @@ async function cmdList(ctx, rest) {
       });
       const now = [];
       if (e.active) now.push('CLI');
-      if (e.name === appActive) now.push('app');
+      if (e.name === appActive) now.push(appNote ? 'app (not confirmed)' : 'app');
       if (web) now.push('browser');
       let usageCol = '';
       if (infos) {
@@ -22719,6 +22805,7 @@ async function cmdList(ctx, rest) {
       (ctx.appDataDir
         ? '   ·   desktop app: ' +
           (appActive ? profiles.email(ctx.configDir, appActive) || appActive : appFallbackLabel || 'unknown') +
+          (appNote ? '   ' + style.dim('(' + appNote + ')') : '') +
           (staleSt && staleSt.stale
             ? '   ' +
               style.warn(
@@ -22743,8 +22830,11 @@ async function cmdList(ctx, rest) {
   );
   if (browsersPresent > 0) {
     const orgs = Object.keys(browserOrgs);
+    const unread = Object.keys(browsersUnread).map(function (why) {
+      return 'not checked (' + browsersUnread[why].join(', ') + '): ' + why;
+    });
     if (!orgs.length) {
-      print('Browser (Claude extension): ' + style.dim('signed out of claude.ai'));
+      print('Browser (Claude extension): ' + style.dim(unread.join('; ') || 'signed out of claude.ai'));
     } else {
       const orgLabel = function (o) {
         let lbl = o.slice(0, 8) + '…';
@@ -22772,7 +22862,8 @@ async function cmdList(ctx, rest) {
               style.warn(
                 '⚠ differs from the active account — the extension may not connect (fix: keyflip browser logout)',
               )
-            : ''),
+            : '') +
+          (unread.length ? '   ' + style.dim(unread.join('; ')) : ''),
       );
     }
   }

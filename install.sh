@@ -30,7 +30,10 @@ TARBALL_URL="https://github.com/$REPO_OWNER/$REPO_NAME/archive/refs/heads/$REPO_
 INSTALL_DIR="${KEYFLIP_DIR:-$HOME/.local/share/keyflip}"
 BIN_DIR="${KEYFLIP_BIN_DIR:-$HOME/.local/bin}"
 APP_DIR="${KEYFLIP_APP_DIR:-$HOME/Applications}"
-APP_NAME="Keyflip"
+# The menu launcher. "Keyflip.app" is the signed notification app (scripts/build-keyflip-app.sh):
+# never delete or build over it here, macOS ties the notification permission to it.
+APP_NAME="Keyflip Menu"
+NOTIFY_APP="$HOME/Applications/Keyflip.app"
 
 info(){ printf '%s\n' "$*"; }
 die(){ printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -71,6 +74,8 @@ if [ "$LINK" -eq 1 ]; then
 elif [ "$HAVE_CHECKOUT" -eq 1 ]; then
   mkdir -p "$INSTALL_DIR"
   cp -R "$SELF_DIR/bin" "$SELF_DIR/src" "$SELF_DIR/package.json" "$INSTALL_DIR/"
+  mkdir -p "$INSTALL_DIR/scripts"
+  cp "$SELF_DIR/scripts/build-keyflip-app.sh" "$INSTALL_DIR/scripts/"
   info "  • source -> local checkout"
 else
   mkdir -p "$INSTALL_DIR"
@@ -138,8 +143,22 @@ AS
   rm -rf "$APP_DIR/$APP_NAME.app"
   if osacompile -o "$APP_DIR/$APP_NAME.app" "$TMP_AS" >/dev/null 2>&1; then
     info "  • App  -> $APP_DIR/$APP_NAME.app"
+    # The launcher used to be called Keyflip.app. Only that AppleScript applet goes, never the notification app.
+    OLD_MACOS="$APP_DIR/Keyflip.app/Contents/MacOS"
+    if [ -e "$OLD_MACOS/applet" ] && [ ! -e "$OLD_MACOS/Keyflip" ]; then
+      rm -rf "$APP_DIR/Keyflip.app"
+      info "  • App  -> removed the old launcher $APP_DIR/Keyflip.app"
+    fi
   fi
   rm -f "$TMP_AS"
+fi
+if [ "$OS" = "Darwin" ]; then
+  if [ -x "$NOTIFY_APP/Contents/MacOS/Keyflip" ]; then
+    info "  • Notification app -> kept $NOTIFY_APP"
+  else
+    info "  • Notification app -> not built. For desktop notifications run:"
+    info "      bash \"$INSTALL_DIR/scripts/build-keyflip-app.sh\""
+  fi
 fi
 
 info ""

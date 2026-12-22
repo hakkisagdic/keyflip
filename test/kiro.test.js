@@ -10,6 +10,7 @@ import os from 'os';
 import path from 'path';
 import * as kiro from '../src/kiro.js';
 import * as config from '../src/config.js';
+import * as toolswitch from '../src/toolswitch.js';
 
 function makeCtx() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-kiro-'));
@@ -721,4 +722,188 @@ test('import takes no half capture: a part that could not be read leaves the acc
     assert.match(r.skipped[0].reason, c.reason);
     assert.ok(!fs.existsSync(kiro.accountDir(ctx, 'legacy')));
   }
+});
+
+// ---- FAB-3513: a saved login that kiro-cli refuses after the switch ----
+
+// a and b saved, a in place; `kiro-cli user whoami` answers by `mode` while b's login is in place.
+function refusing(mode) {
+  const ctx = makeCtx();
+  const state = fakeState();
+  const a = fixture('a@example.com');
+  const b = fixture('b@example.com');
+  seedLive(ctx, state, b);
+  kiro.captureAccount(ctx, depsFor(state));
+  seedLive(ctx, state, a);
+  kiro.captureAccount(ctx, depsFor(state));
+  const w = { mode: mode };
+  const run = function (cmd, args, input) {
+    const isB = String(state.kv[kiro.CLI_TOKEN_SVC]).includes('AT-b@');
+    if (cmd !== '/fake/kiro-cli' || !isB || !w.mode) return state.run(cmd, args, input);
+    return w.mode(state.kv);
+  };
+  const deps = (extra) => depsFor(state, Object.assign({ run: run }, extra));
+  const bToken = () => fs.readFileSync(path.join(kiro.accountDir(ctx, 'b'), 'cli-token.json'), 'utf8');
+  return { ctx, state, a, b, w, deps, bToken };
+}
+// What kiro-cli does with a login the sign-in service turned down: it deletes the item and says the same words that it
+// also says when it is offline.
+const NOT_IN = { code: 1, stdout: 'Not logged in\n', stderr: '' };
+const dropped = (svc) => (kv) => (delete kv[svc], NOT_IN);
+const T0 = Date.parse('2026-10-19T12:00:00.000Z');
+const HOUR = 3600 * 1000;
+
+test('FAB-3513: a switch to a login kiro-cli refuses puts the previous one back, says so and holds the dead one', function () {
+  for (const [name, mode] of [
+    ['the token was removed', dropped(kiro.CLI_TOKEN_SVC)],
+    ['the registration ran out', dropped(kiro.CLI_REG_SVC)],
+    ['the answer names the refusal', () => ({ code: 1, stdout: '', stderr: 'error: InvalidGrantException' })],
+  ]) {
+    const t = refusing(mode);
+    assert.throws(
+      () => kiro.switchAccount(t.ctx, 'b', t.deps()),
+      function (e) {
+        assert.strictEqual(e.code, 'KIRO_LOGIN_REFUSED', name + ': ' + e.message);
+        assert.match(
+          e.message,
+          /^the saved Kiro login of b was refused \(.*new sign-in.*\)\. The previous login \(a\) is back\./,
+        );
+        assert.match(e.message, /sign in as b@example\.com with `kiro-cli user login`, then `keyflip kiro capture b`/);
+        assert.match(e.message, /does not switch to it by itself for 24 hours/);
+        assert.ok(!/AT-|RT-|CS-/.test(e.message));
+        assert.deepStrictEqual([e.refused, e.rolledBack], [true, true]);
+        return true;
+      },
+      name,
+    );
+    // the whole login of before is in place again, the IDE's too, and no saved login was lost
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken, name);
+    assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.a.cliReg, name);
+    assert.strictEqual(fs.readFileSync(kiro.ideTokenPath(t.ctx), 'utf8'), t.a.ideToken, name);
+    assert.strictEqual(t.bToken(), t.b.cliToken, name);
+    assert.strictEqual(kiro.loadBundle(t.ctx, 'a').cli.token, t.a.cliToken, name);
+
+    const lf = kiro.loginFailed(t.ctx, 'b', T0 + HOUR);
+    assert.strictEqual(lf.at, '2026-10-19T12:00:00.000Z', name);
+    assert.strictEqual(kiro.loginFailed(t.ctx, 'a', T0 + HOUR), null, name);
+    assert.strictEqual(kiro.loginFailed(t.ctx, 'b', T0 + 24 * HOUR), null, name + ': the hold ends after a day');
+    const hold = fs.readFileSync(path.join(kiro.accountDir(t.ctx, 'b'), 'login-failed.json'), 'utf8');
+    assert.ok(!/AT-|RT-|CS-/.test(hold), 'no secret in the hold file');
+  }
+});
+
+test('FAB-3513: no answer about a Kiro login is no refusal: the switch stays, not verified, and nothing is held', function () {
+  for (const [name, mode] of [
+    ['"Not logged in" with the login still there (kiro-cli says it offline too)', () => NOT_IN],
+    ['out of time', () => ({ code: 1, stdout: '', stderr: '', timedOut: true })],
+    ['network fault', () => ({ code: 1, stdout: '', stderr: 'dispatch failure: 401 connection refused' })],
+    ['kiro-cli is not there', () => ({ code: 1, stdout: '', stderr: '', error: { code: 'ENOENT' } })],
+    ['ended by a signal', (kv) => (delete kv[kiro.CLI_REG_SVC], { code: 137, stdout: '', stderr: 'unauthorized' })],
+    ['signed in, no e-mail shown', () => ({ code: 0, stdout: 'Logged in with Builder ID\n', stderr: '' })],
+    [
+      'renewed, then an error',
+      function (kv) {
+        kv[kiro.CLI_TOKEN_SVC] = renewed(kv[kiro.CLI_TOKEN_SVC], { access_token: 'AT-new' });
+        return { code: 1, stdout: '', stderr: 'unauthorized' };
+      },
+    ],
+  ]) {
+    const t = refusing(mode);
+    const r = kiro.switchAccount(t.ctx, 'b', t.deps());
+    assert.deepStrictEqual([r.target, r.verified], ['b', false], name);
+    assert.strictEqual(kiro.loginFailed(t.ctx, 'b', T0 + 1), null, name);
+    assert.strictEqual(t.bToken(), t.b.cliToken, name);
+  }
+});
+
+test('FAB-3513: a hold on a Kiro login ends with a capture, a new login or a switch that works; the copy of a switch keeps it', function () {
+  const held = function () {
+    const t = refusing(dropped(kiro.CLI_TOKEN_SVC));
+    assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), { code: 'KIRO_LOGIN_REFUSED' });
+    assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1));
+    t.w.mode = null;
+    return t;
+  };
+  let t = held();
+  seedLive(t.ctx, t.state, t.b);
+  kiro.captureAccount(t.ctx, t.deps({ surfaces: ['ide'] }));
+  assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1), 'an IDE-only capture says nothing about the CLI login');
+  kiro.captureAccount(t.ctx, t.deps());
+  assert.strictEqual(kiro.loginFailed(t.ctx, 'b', T0 + 1), null, 'a capture, also of the same bytes');
+
+  t = held();
+  t.b.cliToken = renewed(t.b.cliToken, { access_token: 'AT-b@example.com-2' });
+  seedLive(t.ctx, t.state, t.b);
+  kiro.switchAccount(t.ctx, 'a', t.deps());
+  assert.strictEqual(t.bToken(), t.b.cliToken, 'the new login was saved on the way out');
+  assert.strictEqual(kiro.loginFailed(t.ctx, 'b', T0 + 1), null, 'a new login');
+
+  t = held();
+  assert.strictEqual(kiro.switchAccount(t.ctx, 'b', t.deps()).verified, true);
+  assert.strictEqual(kiro.loginFailed(t.ctx, 'b', T0 + 1), null, 'it answered');
+
+  t = held();
+  kiro.switchAccount(t.ctx, 'b', t.deps({ noVerify: true }));
+  kiro.switchAccount(t.ctx, 'a', t.deps());
+  assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1), 'the unchanged copy of a switch is no new login');
+});
+
+test('FAB-3513: a refused Kiro login whose way back fails says so, never "is back", and is held all the same', function () {
+  const t = refusing(dropped(kiro.CLI_TOKEN_SVC));
+  t.state.setFail((svc, value) => value === t.a.cliToken);
+  assert.throws(
+    () => kiro.switchAccount(t.ctx, 'b', t.deps()),
+    (e) =>
+      /was refused .* Rollback was incomplete: CLI: .* The previous login is saved as a\./.test(e.message) &&
+      !/is back/.test(e.message) &&
+      e.rolledBack === false,
+  );
+  assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1));
+  assert.strictEqual(kiro.loadBundle(t.ctx, 'a').cli.token, t.a.cliToken);
+});
+
+test('FAB-3513: a dead login in place, which kiro-cli deletes when asked, does not stop the switch and is not lost', function () {
+  for (const svc of [kiro.CLI_TOKEN_SVC, kiro.CLI_REG_SVC]) {
+    const t = refusing(dropped(svc));
+    seedLive(t.ctx, t.state, t.b); // b is in place and dead
+    const r = kiro.switchAccount(t.ctx, 'a', t.deps());
+    assert.deepStrictEqual([r.target, r.verified], ['a', true], svc);
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken, svc);
+    assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.a.cliReg, svc);
+    assert.strictEqual(t.bToken(), t.b.cliToken, svc + ': the login of before is still saved');
+    assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1), svc + ': no automatic switch goes back to it');
+    assert.strictEqual(kiro.loginFailed(t.ctx, 'a', T0 + 1), null, svc);
+  }
+  // Both are dead: the switch fails, and what was there is there again.
+  const t = refusing((kv) => (delete kv[kiro.CLI_TOKEN_SVC], NOT_IN));
+  seedLive(t.ctx, t.state, t.b);
+  const all = t.deps({
+    run: (cmd, args, input) => (cmd === '/fake/kiro-cli' ? t.w.mode(t.state.kv) : t.state.run(cmd, args, input)),
+  });
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', all), { code: 'KIRO_LOGIN_REFUSED' });
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+});
+
+test('FAB-3513: the automatic switch leaves a refused Kiro login alone and takes the next account', async function () {
+  const t = refusing(dropped(kiro.CLI_TOKEN_SVC));
+  const c = fixture('c@example.com');
+  seedLive(t.ctx, t.state, c);
+  kiro.captureAccount(t.ctx, t.deps());
+  seedLive(t.ctx, t.state, t.a);
+  const pass = function (nowMs) {
+    const deps = t.deps();
+    delete deps.now; // the hold goes by the clock of the pass
+    const rows = [
+      { tool: 'kiro', pool: 'monthly', used: 100, ageSeconds: 60, resetsAt: new Date(nowMs + 48 * HOUR).toISOString() },
+    ];
+    return toolswitch.tick(t.ctx, { tools: ['kiro'], nowMs, rows, allowKeychainPrompt: true, kiro: deps });
+  };
+  const [r1] = await pass(T0);
+  assert.strictEqual(r1.state, 'error', r1.reason);
+  assert.match(r1.reason, /^the saved Kiro login of b was refused .* The previous login \(a\) is back\./);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken);
+  assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1));
+  const [r2] = await pass(T0 + 10 * 60 * 1000);
+  assert.deepStrictEqual([r2.state, r2.from, r2.to], ['switched', 'a', 'c'], r2.reason);
+  assert.strictEqual(t.state.calls.filter((x) => x.args[0] === '-i' && x.input.includes('AT-b@')).length, 1);
 });

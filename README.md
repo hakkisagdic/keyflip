@@ -58,7 +58,7 @@ Claude (web and the desktop app) now offers **passkey (WebAuthn) sign-in**. What
 
 ## Install
 
-**macOS / Linux — one line** (no npm, no sudo; fetches the sources and, on macOS, builds a launcher app):
+**macOS / Linux — one line** (no npm, no sudo; fetches the sources and, on macOS, builds a launcher app, `~/Applications/Keyflip Menu.app`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hakkisagdic/keyflip/main/install.sh | bash
@@ -109,7 +109,7 @@ Allow”** prompt — approve it.
 
 ## Everyday use
 
-Run `keyflip` (or, on macOS/Windows, open the **“Keyflip”** launcher) and pick an account by number:
+Run `keyflip` (or open the launcher: **“Keyflip Menu”** on macOS, **“Keyflip”** on Windows) and pick an account by number:
 
 ```
         Keyflip (keyflip)
@@ -594,7 +594,11 @@ already git-ignored `surfaces/`), and `meta.json` holds no secrets. The CLI valu
 never travels through argv: keyflip replaces the item with `security`, the way
 `kiro-cli` does, and gives the value on stdin (`docs/KEYCHAIN.md`). The login in
 place is replaced only when a saved copy holds it. A switch reads both surfaces back
-byte-for-byte; a positive `whoami` mismatch rolls the write back. Quit Kiro first
+byte-for-byte; a positive `whoami` mismatch rolls the write back. So does a saved CLI
+login that `kiro-cli` refuses: the previous login comes back, the command says so, and
+automatic switching leaves the refused one alone for 24 hours or until you capture it
+again (`keyflip health` lists it). No answer (offline) is no refusal: the switch stays,
+marked as not verified. `--no-verify` skips the question. Quit Kiro first
 — a running `Kiro`/`kiro_cli_desktop` holds the session and may rewrite it on
 exit, so the command refuses without `--force`.
 
@@ -2400,7 +2404,7 @@ npm global) and removes the right things; it never touches your live Claude logi
 checkout. The shell script still works too:
 
 ```bash
-./uninstall.sh               # macOS/Linux: remove CLI + app, keep saved profiles
+./uninstall.sh               # macOS/Linux: remove CLI + apps, keep saved profiles
 ./uninstall.sh --purge       # also delete saved profiles
 npm uninstall -g keyflip     # if installed via npm (any OS)
 ```

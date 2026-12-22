@@ -761,3 +761,46 @@ test('health marks an agy capture whose login failed after a switch as needs-hum
   assert.deepStrictEqual(pick(throws), pick(plain));
   assert.notStrictEqual(pick(plain).status, 'needs-human');
 });
+
+test('FAB-3513: health marks a saved Kiro CLI login that was refused after a switch as needs-human, the IDE login not', async function () {
+  const ctx = clockCtx({ appDataDir: undefined });
+  const later = new Date(NOW + 30 * 86400000).toISOString();
+  const accounts = () => [
+    { name: 'dead', email: 'dead@example.com', cli: { expiresAt: later }, ide: { expiresAt: later } },
+    { name: 'fine', email: 'fine@example.com', cli: { expiresAt: later }, ide: null },
+  ];
+  const asked = [];
+  const collect = (failed) =>
+    loginhealth.collect(ctx, quietProbes({ kiroAccounts: accounts, kiroLoginFailed: failed }));
+  const pick = (h, p, a) => h.rows.find((x) => x.provider === p && x.account === a);
+  const held = await collect(function (c, name, ms) {
+    asked.push(name);
+    assert.strictEqual(ms, NOW);
+    return name === 'dead' ? { at: '2026-01-01T12:00:00.000Z', reason: 'x' } : null;
+  });
+  const r = pick(held, 'kiro-cli', 'dead');
+  assert.deepStrictEqual([r.status, r.needsHumanWithin72h, r.renewal], ['needs-human', true, 'human']);
+  assert.match(r.reason, /was refused after a switch at 2026-01-01T12:00:00.000Z; .* 24 hours or until it is captured/);
+  assert.strictEqual(r.next, 'sign in to Kiro CLI as dead@example.com, then: keyflip kiro capture dead');
+  assert.ok(held.notices.some((n) => n.key === 'kiro-cli/dead/cli' && n.fix === r.next));
+  assert.deepStrictEqual(asked, ['dead', 'fine'], 'asked for the CLI login only');
+  const throws = await collect(function () {
+    throw new Error('disk');
+  });
+  for (const h of [throws, await collect(undefined)])
+    assert.notStrictEqual(pick(h, 'kiro-cli', 'dead').status, 'needs-human');
+  assert.notStrictEqual(pick(held, 'kiro-ide', 'dead').status, 'needs-human');
+  assert.notStrictEqual(pick(held, 'kiro-cli', 'fine').status, 'needs-human');
+
+  // the real probe reads the hold file next to the saved login
+  const dir = path.join(ctx.configDir, 'surfaces', 'kiro', 'dead');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ name: 'dead', cli: { expiresAt: later } }));
+  fs.writeFileSync(path.join(dir, 'cli-token.json'), '{"access_token":"FAKE-token"}');
+  const kiro = await import('../src/kiro.js');
+  assert.strictEqual(kiro.markLoginFailed(ctx, 'dead', NOW - 1000), true);
+  const probes = quietProbes();
+  ['noDefaults', 'kiroAccounts'].forEach((k) => delete probes[k]);
+  const real = await loginhealth.collect(ctx, probes);
+  assert.match(pick(real, 'kiro-cli', 'dead').reason, /was refused after a switch/);
+});

@@ -107,6 +107,10 @@ keyflip doctor               # yapılandırma + giriş + uç nokta erişilebilir
   claude.ai'nin artık kabul etmediği bir yakalama sağlıklı görünmek yerine rapor edilir.
   `list` uygulamanın yanına `(signed out on disk…)` yazar, `list --json` ise
   `appSessionLive` / `appSessionExpires` alanlarını taşır.
+- Mac'te `list` ve `status` hiçbir zaman Keychain penceresi açmaz. Okuyamadıklarını söylerler:
+  uygulamanın hesabı `(not confirmed: …)` diye işaretlenir (`list --json`'da `activeAppUnconfirmed`,
+  `status --json`'da `appUnconfirmed`), tarayıcı ise `not checked` yazar (`browsersUnread`; onun
+  `browserSignedIn` alanı `false` kalır). Bunları `keyflip status --read-keychain` ve `keyflip browser status` okur.
 - `usageStatus` sabitleri: `ok`, `expired` (hesabı yeniden `add`'le), `throttled`
   (**bilinmiyor**, rate-limit kanıtı değil), `error`, `no-creds`/`no-token`.
 

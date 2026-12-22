@@ -416,7 +416,7 @@ test(
       });
       const out = r.stdout + r.stderr;
       assert.notStrictEqual(r.status, 0, 'unverified switch must exit non-zero: ' + out);
-      assert.doesNotMatch(out, /Switched to/, 'must not print success line: ' + out);
+      assert.doesNotMatch(out, /Switched .*to/, 'must not print success line: ' + out);
       assert.match(out, /could not be identified/, 'must explain why: ' + out);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });

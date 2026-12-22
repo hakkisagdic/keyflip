@@ -86,11 +86,15 @@ async function realAdapter(ctx, tool, opts) {
         return a ? a.name : null;
       },
       busy: () => kiro.running(ctx, kiroDeps),
-      switchTo: (slug) => {
+      // a saved login that was refused after a switch is held back (24 h, or until captured again)
+      usable: (slug, nowMs) => !kiro.loginFailed(ctx, slug, nowMs),
+      switchTo: (slug, from, nowMs) => {
         if (!hasKeychainConsent(ctx, opts)) {
           throw new Error('kiro switch requires explicit Keychain consent on macOS');
         }
-        return kiro.switchAccount(ctx, slug, kiroDeps);
+        // a refused login goes back and is held by the switch itself, by the clock of this pass
+        const clock = typeof nowMs === 'number' ? { now: () => new Date(nowMs).toISOString() } : {};
+        return kiro.switchAccount(ctx, slug, Object.assign(clock, kiroDeps));
       },
     };
   }

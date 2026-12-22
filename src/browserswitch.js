@@ -531,17 +531,33 @@ function status(ctx, opts) {
       return skippedBrowserRow(b);
     }
     let ck = null;
+    let unread = false; // no key, no readable jar: not the same as a jar without a login
     try {
-      ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
+      ck = br.readClaudeCookies(b, {
+        unprotect: opts.dpapi || (ctx && ctx.dpapi),
+        run: opts.run,
+        onUnread: function () {
+          unread = true;
+        },
+      });
     } catch {
       ck = null;
+      unread = true;
     }
     cookiesByRow.push(ck);
-    const isSigned = signedIn(ck);
+    const isSigned = unread ? null : signedIn(ck);
     const org = isSigned && ck && ck.org ? ck.org : null;
     const acct = isSigned && org ? orgOwner(ctx.configDir, org) || null : null;
     const email = acct ? profiles.email(ctx.configDir, acct) || null : null;
-    const label = acct ? email || acct : isSigned ? (org ? org.slice(0, 8) + '…' : 'signed in') : 'not signed in';
+    const label = acct
+      ? email || acct
+      : isSigned
+        ? org
+          ? org.slice(0, 8) + '…'
+          : 'signed in'
+        : unread
+          ? 'unknown (could not be read)'
+          : 'not signed in';
     return {
       id: b.id,
       name: b.name,

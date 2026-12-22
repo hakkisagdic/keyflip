@@ -255,7 +255,7 @@ test('switch: a login that cannot be read back is never called rolled back, and 
     (e) =>
       !/were rolled back/.test(e.message) && /Rollback was incomplete/.test(e.message) && /saved as b/.test(e.message),
   );
-  assert.strictEqual(t.b.calls.filter((k) => k === 'read').length, 3, 'token, registration, one read-back');
+  assert.strictEqual(t.b.calls.filter((k) => k === 'read').length, 5, 'token and registration twice, one read-back');
   assert.ok(kirohold.blocked(t.ctx));
   const led = fs
     .readdirSync(t.ctx.configDir, { recursive: true })

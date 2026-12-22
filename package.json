@@ -23,7 +23,8 @@
   "files": [
     "bin/",
     "src/",
-    "skills/"
+    "skills/",
+    "scripts/build-keyflip-app.sh"
   ],
   "keywords": [
     "claude",

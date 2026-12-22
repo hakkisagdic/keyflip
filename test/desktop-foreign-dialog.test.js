@@ -244,7 +244,7 @@ test('(c) switchViaAgent with foreign-dialog stops cleanly and sends zero UI act
     });
     assert.strictEqual(r1.state, 'quit-failed');
     assert.match(r1.reason, /geçiş yapılmadı, sebep: Preview penceresi/);
-    assert.doesNotMatch(r1.reason, /Switched to/i);
+    assert.doesNotMatch(r1.reason, /Switched .*to/i);
     assert.deepStrictEqual(uiCalls1, [], 'ui stub must not be called when quit already reported foreign-dialog');
     assert.deepStrictEqual(events1, [], 'neither apply nor open may run');
   } finally {
@@ -342,7 +342,7 @@ test(
       });
       const out = r.stdout + r.stderr;
       assert.notStrictEqual(r.status, 0, out);
-      assert.doesNotMatch(out, /Switched to/, out);
+      assert.doesNotMatch(out, /Switched .*to/, out);
       assert.match(out, /geçiş yapılmadı, sebep: Preview penceresi/, out);
     } finally {
       fs.rmSync(home, { recursive: true, force: true });

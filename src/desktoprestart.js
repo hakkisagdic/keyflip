@@ -578,18 +578,6 @@ function resumePending(ctx, opts) {
 const SEVERAL = 'several-accounts';
 const NOT_SAVED = 'not-saved';
 
-// Can the app's cookie jar hold a claude.ai login? A jar that cannot be read counts as yes.
-function mayHoldLogin(ctx) {
-  const jar = _appauth.cookiesPath(ctx);
-  if (!jar || !fs.existsSync(jar)) return false;
-  try {
-    fs.accessSync(jar, fs.constants.R_OK);
-  } catch {
-    return true;
-  }
-  return _appauth.jarHasSession(jar);
-}
-
 // The login a switch is about to replace. Only a full read names its account: with det.reason set, det.org is
 // the allowlist's guess and can be another account's. opts.allowKeychainPrompt (a switch a person started in the
 // foreground) lets a read that lacks the Keychain key ask for it; opts.keyMemo keeps that key for the operation.
@@ -611,7 +599,7 @@ function outgoingLogin(ctx, opts) {
     const owner = _appauth.ownerOfLogin(ctx, det);
     return owner === null ? { known: false, why: SEVERAL } : { known: true, profile: owner || null };
   }
-  if (!mayHoldLogin(ctx)) return { known: true, profile: null };
+  if (!_appauth.mayHoldLogin(ctx)) return { known: true, profile: null };
   return { known: false, why: (det && det.reason) || 'unreadable' };
 }
 
@@ -619,7 +607,7 @@ function outgoingLogin(ctx, opts) {
 // may leave a login keyflip has not saved; a background switch never takes the only copy of one away.
 function stopFor(ctx, out, opts) {
   if (!out.known) return out.why;
-  return !out.profile && opts.allowKeychainPrompt !== true && mayHoldLogin(ctx) ? NOT_SAVED : null;
+  return !out.profile && opts.allowKeychainPrompt !== true && _appauth.mayHoldLogin(ctx) ? NOT_SAVED : null;
 }
 
 // Why a switch did not happen, and what the person can do about it.
@@ -678,7 +666,7 @@ const KINDS = {
         kept = { reason: (e && e.code) || 'error' };
       }
       // Without a session cookie there is no login to lose. A rollback has saved it already.
-      if (!(kept && kept.ok) && !opts.rollback && mayHoldLogin(ctx))
+      if (!(kept && kept.ok) && !opts.rollback && _appauth.mayHoldLogin(ctx))
         return {
           ok: false,
           outgoingUnsaved: true,
@@ -1049,7 +1037,7 @@ function cacheLiveRead(ctx, det) {
     else if (profile === '') writeDesktopAccountUnknown(ctx);
     return profile;
   }
-  if (ctx.appDataDir && fs.existsSync(ctx.appDataDir) && !mayHoldLogin(ctx)) writeDesktopAccountUnknown(ctx);
+  if (ctx.appDataDir && fs.existsSync(ctx.appDataDir) && !_appauth.mayHoldLogin(ctx)) writeDesktopAccountUnknown(ctx);
   return null;
 }
 // The saved profile the desktop app is signed into right now (may read the app's token cache), or null when a
@@ -1276,6 +1264,9 @@ function triggerOf(action) {
 
 function mapAgentOutcome(out, rec) {
   if (!out || out.result === 'none') return { state: 'none' };
+  // The flow read the login first and found the app on the target: nothing was quit or swapped.
+  if (out.result === 'completed' && /^already on /.test(String(out.reason || '')))
+    return { state: 'restarted', alreadyOn: true };
   if (out.result === 'completed') return { state: 'restarted' };
   if (out.result === 'unverified') return { state: 'unverified', reason: out.reason };
   if (out.result === 'open-failed') return { state: 'open-failed', reason: out.reason };

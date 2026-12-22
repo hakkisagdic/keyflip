@@ -9,11 +9,11 @@
 //
 // Secrets live in 0600 files under <configDir>/surfaces/antigravity/<slug>/
 // (already git-ignored by the state repo); meta.json is secret-free.
-import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { run as defaultRun } from './exec.js';
 import { atomicWrite, writeJsonStable } from './fsutil.js';
+import * as loginhold from './loginhold.js';
 
 const KEYCHAIN_SERVICE = 'gemini';
 const KEYCHAIN_ACCOUNT = 'antigravity';
@@ -227,57 +227,24 @@ async function liveSlug(ctx, opts) {
 }
 
 // A saved login that gave no agy reading right after a switch is held back for 24 hours, or until its token.json
-// changes (a new capture or a save-back), so the background loops do not write a dead login into the live slot
-// on every check. The hold file sits next to the token (0600) and holds only a sha256 of it, never the token.
-const LOGIN_FAILED_HOLD_MS = 24 * 3600 * 1000;
+// changes (a new capture or a save-back): see loginhold.js.
+const LOGIN_FAILED_HOLD_MS = loginhold.HOLD_MS;
+const LOGIN_FAILED_REASON = 'no agy reading after the switch';
 
 function loginFailedPath(ctx, slug) {
-  return path.join(captureDir(ctx, slug), 'login-failed.json');
-}
-
-function tokenHash(token) {
-  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+  return path.join(captureDir(ctx, slug), loginhold.HOLD_FILE);
 }
 
 // Mark a capture's saved login as failed. True when the hold was written; false when there is no saved token.
 // A write error throws: the caller decides how to report it.
 function markLoginFailed(ctx, slug, nowMs) {
-  const at = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
-  let token;
-  try {
-    token = fs.readFileSync(tokenPathOf(ctx, slug), 'utf8').trim();
-  } catch (e) {
-    if (e && /** @type {any} */ (e).code === 'EBADSLUG') throw e;
-    return false;
-  }
-  if (!token) return false;
-  atomicWrite(
-    loginFailedPath(ctx, slug),
-    JSON.stringify({
-      at: new Date(at).toISOString(),
-      reason: 'no agy reading after the switch',
-      tokenSha256: tokenHash(token),
-    }) + '\n',
-    0o600,
-  );
-  return true;
+  return loginhold.mark(loginFailedPath(ctx, slug), tokenPathOf(ctx, slug), nowMs, LOGIN_FAILED_REASON);
 }
 
-// The live hold of a capture ({ at, reason }), or null: no hold, an expired one, a token that changed since, a
-// corrupt file, a missing token or an invalid name. Never throws.
+// The live hold of a capture ({ at, reason }), or null, also for an invalid name. Never throws.
 function loginFailed(ctx, slug, nowMs) {
-  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
   try {
-    const raw = JSON.parse(fs.readFileSync(loginFailedPath(ctx, slug), 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    if (typeof raw.at !== 'string' || typeof raw.tokenSha256 !== 'string') return null;
-    const token = fs.readFileSync(tokenPathOf(ctx, slug), 'utf8').trim();
-    if (!token || tokenHash(token) !== raw.tokenSha256) return null;
-    const atMs = Date.parse(raw.at);
-    if (!Number.isFinite(atMs)) return null;
-    const age = now - atMs;
-    if (age < 0 || age >= LOGIN_FAILED_HOLD_MS) return null;
-    return { at: raw.at, reason: typeof raw.reason === 'string' ? raw.reason : 'no agy reading after the switch' };
+    return loginhold.read(loginFailedPath(ctx, slug), tokenPathOf(ctx, slug), nowMs, LOGIN_FAILED_REASON);
   } catch (e) {
     return null;
   }

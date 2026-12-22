@@ -44,7 +44,11 @@ function installerArtifacts(opts) {
   const binDir = opts.binDir || process.env.KEYFLIP_BIN_DIR || path.join(home, '.local', 'bin');
   const appDir = opts.appDir || process.env.KEYFLIP_APP_DIR || path.join(home, 'Applications');
   const items = [{ path: path.join(binDir, 'keyflip'), label: 'CLI symlink', dir: false }];
-  if (platform === 'darwin') items.push({ path: path.join(appDir, 'Keyflip.app'), label: 'launcher app', dir: true });
+  if (platform === 'darwin') {
+    items.push({ path: path.join(appDir, 'Keyflip Menu.app'), label: 'launcher app', dir: true });
+    // The signed notification app, or the launcher of an older install, which had this name.
+    items.push({ path: path.join(appDir, 'Keyflip.app'), label: 'notification app', dir: true });
+  }
   items.push({ path: shareDir, label: 'program files', dir: true, self: true });
   return items;
 }

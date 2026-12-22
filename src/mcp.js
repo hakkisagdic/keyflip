@@ -759,6 +759,8 @@ const TOOLS = [
           claudeRunning: f.appRunning,
           activeCliProfile: f.activeCliProfile,
           appActiveProfile: f.appActiveProfile,
+          // Without Keychain access the profile above is a guess; this says why (null = it was read).
+          appUnconfirmed: f.appUnconfirmed,
         },
       };
     },
@@ -3361,11 +3363,16 @@ const TOOLS = [
             keychainSkipped: true,
           };
         }
-        const ck = browser.readClaudeCookies(b, {});
+        let unread = false;
+        const ck = browser.readClaudeCookies(b, {
+          onUnread: function () {
+            unread = true;
+          },
+        });
         return {
           id: b.id,
           name: b.name,
-          signedIn: !!ck,
+          signedIn: unread ? null : !!ck, // null = could not be read
           org: (ck && ck.org) || null,
           matchesActive: !!(ck && ck.org && activeOrg && ck.org === activeOrg),
         };

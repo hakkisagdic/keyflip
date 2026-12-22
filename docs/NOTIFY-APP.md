@@ -13,6 +13,20 @@ Keyflip sends macOS desktop notifications through a small signed background app 
   - Tests can inject a stub executable via `KEYFLIP_NOTIFY_APP` without triggering macOS LaunchServices or real notification banners.
   - When a user clicks a delivered banner, macOS LaunchServices launches `dev.keyflip.notify` with no arguments (click-handler mode), `UNUserNotificationCenterDelegate` handles the response, validates `userInfo["open"]`, opens the URL with `NSWorkspace.shared.open`, and exits.
 
+## `Keyflip.app` and `Keyflip Menu.app`
+
+Two apps live in `~/Applications`:
+
+| App | Made by | What it does when you open it |
+| --- | --- | --- |
+| `Keyflip.app` | `scripts/build-keyflip-app.sh` | The notification app. Opened by hand it shows nothing and quits after 10 seconds; it is there to show banners and to open their links. |
+| `Keyflip Menu.app` | `install.sh` | The launcher. It opens `keyflip menu` in Terminal. |
+
+- `install.sh` (also with `--link`, and when `keyflip upgrade` runs it) never deletes, replaces or rebuilds the notification app: it says whether the app is there and, if not, prints the build command. Bundle identifier, signature and notification permission stay as they were.
+- Older versions of `install.sh` put the launcher at `~/Applications/Keyflip.app` and deleted the notification app on every run. Such a launcher (`Contents/MacOS/applet`) is removed by the next `install.sh` run, once the new launcher is built, or by `scripts/build-keyflip-app.sh`.
+- `./uninstall.sh` and `keyflip uninstall` (for an `install.sh` layout) remove both apps.
+- When the app is missing, `keyflip notify send` names the build command. `keyflip doctor` and `keyflip notify` do too, if desktop banners are on or the app has answered a send before.
+
 ## CLI Usage
 
 ```sh
@@ -52,5 +66,7 @@ bash scripts/build-keyflip-app.sh --dry-run
 bash scripts/build-keyflip-app.sh
 ```
 
+- The app is compiled first and only then put in place, so a failed build leaves the installed app as it was.
+- `Keyflip.app/Contents/MacOS/Keyflip --self-test --title T --body B [--open URL] [--group GROUP]` prints, as JSON, the request these arguments would post: `identifier`, the delivered banners it `replaces`, `thread`, `title`, `body`, and `clickOpens` (what a click opens, empty for nothing). It shows no banner and asks for no permission.
 - Uses `swiftc` and `codesign --force --sign - --identifier dev.keyflip.notify` (no full Xcode IDE required; Xcode Command Line Tools are sufficient).
 - Override the target bundle or executable path for testing with `KEYFLIP_NOTIFY_APP=/path/to/Keyflip.app` (or `KEYFLIP_APP_OUT` for `scripts/build-keyflip-app.sh --out`).
