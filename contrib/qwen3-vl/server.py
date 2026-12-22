@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import socketserver
 import struct
 import sys
 import threading
@@ -681,6 +682,12 @@ class QwenHTTPServer(ThreadingHTTPServer):
         self.runtime = runtime
         self.log_fn = log_fn
         super().__init__(server_address, handler_cls)
+
+    # HTTPServer.server_bind also looks up a host name for the address. Nothing here uses the
+    # name, and the lookup can hold the start for many seconds (seen on macOS).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class QwenRequestHandler(BaseHTTPRequestHandler):
