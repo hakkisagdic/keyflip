@@ -205,7 +205,7 @@ keyflip provider off         # back to the OAuth subscription
 keyflip provider list        # which providers exist / which is active
 keyflip speedtest relay      # pick the fastest of a provider's candidate endpoints
 keyflip test relay           # one real request → auth ok? (auth/network/4xx/5xx)
-keyflip gateway use relay     # route the DESKTOP APP through a provider (restart app)
+keyflip desktop gateway-experimental relay   # experimental: the DESKTOP APP through a provider (restart app)
 keyflip gateway off | status
 ```
 - Switching a provider does **not** change the OAuth account; `provider off` restores it.

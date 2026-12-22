@@ -7,13 +7,22 @@ import fs from 'fs';
 import path from 'path';
 import * as secretpaths from './secretpaths.js';
 import * as backuprotate from './backuprotate.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const DEFAULT_KEEP = 3;
 // Dirs never backed up: the shared SECRET set (creds/app/browser-sessions/pre-sync-backups)
 // plus backup's own volatile/self-referential dirs.
 // 'archive' = archived chat transcripts (gzip). They are neither metadata nor secret-free, so a
 // backup must not duplicate them; vcs.js ignores the same path, so git and backup stay in sync.
-const SKIP = secretpaths.SECRET_DIRS.concat(['backups', 'logs', 'runner', 'ledger', 'skill-backups', 'archive']);
+const SKIP = secretpaths.SECRET_DIRS.concat([
+  'backups',
+  'logs',
+  'runner',
+  'ledger',
+  'skill-backups',
+  'archive',
+  'calls',
+]);
 // Never copy a secret-shaped FILE (shared source of truth — *.cred/*.cookies/*.key/*.token/
 // *.pem/*.sql, .credentials.json, mcp-registry.json, stray *credentials.json) or a volatile
 // cache/lock, wherever it sits.
@@ -34,7 +43,28 @@ function stamp(ctx) {
   return String(ctx.now()).replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', 'T');
 }
 
-function copyInto(srcDir, destDir) {
+// Copy over a file that may be read-only (its owner can still change that): the old mode comes back after.
+function copyOver(src, dest) {
+  try {
+    fs.copyFileSync(src, dest);
+  } catch (e) {
+    if (!e || (e.code !== 'EACCES' && e.code !== 'EPERM')) throw e;
+    let mode;
+    try {
+      mode = fs.statSync(dest).mode & 0o777;
+      fs.chmodSync(dest, mode | 0o200);
+    } catch {
+      throw e;
+    }
+    try {
+      fs.copyFileSync(src, dest);
+    } finally {
+      fs.chmodSync(dest, mode);
+    }
+  }
+}
+
+function copyInto(srcDir, destDir, skipDirs) {
   let entries = [];
   try {
     entries = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -44,12 +74,12 @@ function copyInto(srcDir, destDir) {
   let n = 0;
   entries.forEach(function (ent) {
     if (ent.isDirectory()) {
-      if (SKIP.indexOf(ent.name) !== -1) return;
+      if (SKIP.indexOf(ent.name) !== -1 || (skipDirs && skipDirs.indexOf(ent.name) !== -1)) return;
       n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name));
     } else if (ent.isFile()) {
       if (skipFile(ent.name)) return;
       fs.mkdirSync(destDir, { recursive: true });
-      fs.copyFileSync(path.join(srcDir, ent.name), path.join(destDir, ent.name));
+      copyOver(path.join(srcDir, ent.name), path.join(destDir, ent.name));
       n++;
     }
   });
@@ -94,6 +124,7 @@ function list(ctx) {
   try {
     entries = fs.readdirSync(backupsDir(ctx));
   } catch (e) {
+    if (!isMissing(e)) throw unreadable('the backups', backupsDir(ctx), e);
     return [];
   }
   return entries
@@ -138,7 +169,10 @@ function restore(ctx, nameOrIndex) {
   create(ctx, { suffix: 'pre-restore', keep: Infinity }); // safety net that never prunes the target
   if (!fs.existsSync(target.path)) throw new Error('the backup being restored disappeared — aborting');
   // copy the backup's files back over configDir (additive; never touches creds)
-  const restored = copyInto(target.path, ctx.configDir);
+  // The change history (.git) already holds every version since; the backup's older copy comes back only
+  // where there is none.
+  const hasHistory = fs.existsSync(path.join(ctx.configDir, '.git'));
+  const restored = copyInto(target.path, ctx.configDir, hasHistory ? ['.git'] : []);
   if (before > 0 && restored === 0) throw new Error('restore copied 0 files (backup unreadable) — nothing changed');
   return { name: target.name, files: restored };
 }

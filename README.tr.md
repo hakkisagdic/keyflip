@@ -391,8 +391,8 @@ keyflip doctor                  # sağlık kontrolü: git-e-sır + orphan + vers
 - Geçiş yalnızca keyflip'in yönettiği anahtarlara dokunur; kendi `settings.json`'un
   (hooks, plugins, model override'ları) korunur; `provider off` tam olarak
   enjekte edileni geri alır.
-- `keyflip gateway use <provider>` aynısını Claude **masaüstü uygulaması** için
-  yapar (uygulamayı yeniden başlat).
+- Deneysel ve desteksiz: `keyflip desktop gateway-experimental <provider>` aynısını Claude
+  **masaüstü uygulaması** için yapar (uygulamayı yeniden başlat); `keyflip gateway off` geri alır.
 
 ### Aylık API kredisi (`api`)
 
@@ -726,7 +726,7 @@ onları ayırmaz. Cursor tanımlı ama doğrulama makinesinde denenmedi.
 - *"`<Araç>.app` /Applications/… konumunda bulunamadı"* — keyflip uygulamayı indirmez, kopyalar.
   Temel uygulamayı kurun ya da kurulu bir aracı seçin.
 - *Kopya açılışta oturumsuz görünüyor* — `create` uygulamayı kopyalar, girişi değil. Hesabın kayıtlı
-  uygulama oturumunu **o kopyaya** geri yükleyin: `keyflip switch <hesap> --instance claude/<slug>`
+  uygulama oturumunu **o kopyaya** geri yükleyin: `keyflip <hesap> --instance claude/<slug>`
   (`keyflip <hesap> --instance …` kısayolu da geçerli). Düz `keyflip switch` yalnızca temel uygulamaya dokunur.
 - *`harden` çalışan kopyayı reddediyor* — önce kapatın (`keyflip instance kill claude/<slug>`). Çalışan
   uygulama `config.json`'ı belleğinde tutar ve çıkışta üzerine yazar; altına yazmak sessizce geri alınırdı.
@@ -1835,6 +1835,7 @@ keyflip run orphans-at-risk --tool claude-desktop   # salt okunur: o uygulama ka
 keyflip run service --check             # runner hizmette mi? değilse çıkış kodu 1
 keyflip state --json                    # şu an ne oluyor (hesaplar, işler, kritik, bekleyen geçiş)
 keyflip ledger query --since 2h --kind switch
+keyflip ledger calls --days 30          # her komut ve MCP aracı kaç kez kullanıldı, yalnız adıyla
 ```
 
 - `--owner` `<araç>:<oturum-ya-da-ad>` biçimindedir; araç claude,

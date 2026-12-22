@@ -13,6 +13,7 @@ import * as profiles from './profiles.js';
 import * as slowlog from './slowlog.js';
 import { readLoopStats, fmtLoopStats } from './runnerloopstats.js';
 import * as mcprun from './mcprun.js';
+import * as callcount from './callcount.js';
 
 const RUN_USAGE = [
   'usage: keyflip run [start] --owner <tool>:<session-or-name> [--critical-lock <path>] [--critical] [--light]',
@@ -61,6 +62,8 @@ const LEDGER_USAGE = [
   '                      [--account A] [--job ID] [--limit N] [--json]',
   '  The append-only record of what keyflip did (jobs, switch steps, captures, renewals, autoswitch',
   '  ticks). --kind takes a kind (job.start) or a family (job, switch). Read-only.',
+  '       keyflip ledger calls [--days 30] [--json]',
+  '  How often each command and MCP tool was called, by name only (kept for ' + callcount.KEEP_DAYS + ' days).',
 ].join('\n');
 
 // `keyflip run …` is a runner call when it names an owner or a runner subcommand before `--`. A saved
@@ -994,11 +997,43 @@ async function runCli(ctx, rest, io, deps) {
   }
 }
 
+function ledgerCallsCli(ctx, args, io) {
+  let p;
+  try {
+    p = parseArgs(args, ['days']);
+  } catch (e) {
+    return io.fail(e.message + '\n' + LEDGER_USAGE);
+  }
+  const days = p.flags.days === undefined ? 30 : Number(p.flags.days);
+  if (p.pos.length || !Number.isInteger(days) || days < 1 || days > callcount.KEEP_DAYS)
+    return io.fail('usage: keyflip ledger calls [--days 1..' + callcount.KEEP_DAYS + '] [--json]');
+  let r;
+  try {
+    r = callcount.totals(ctx, { days: days });
+  } catch (e) {
+    return io.fail(e.message);
+  }
+  if (io.JSON_MODE) return io.jsonOut(r);
+  if (p.flags.json) {
+    process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: 1 }, r)) + '\n');
+    return;
+  }
+  if (!r.calls.length) return io.print('no calls counted since ' + r.since);
+  io.print('calls since ' + (r.countingSince > r.since ? r.countingSince + ' (counting began)' : r.since));
+  r.calls.forEach(function (c) {
+    io.print(
+      [String(c.calls).padStart(7), c.via, c.name, 'last ' + c.last].join('  ') +
+        (c.failed ? '  failed ' + c.failed : ''),
+    );
+  });
+}
+
 async function ledgerCli(ctx, rest, io) {
   if (rest.indexOf('--help') !== -1 || rest.indexOf('-h') !== -1) {
     io.print(LEDGER_USAGE);
     return;
   }
+  if (rest[0] === 'calls') return ledgerCallsCli(ctx, rest.slice(1), io);
   const args = rest[0] === 'query' ? rest.slice(1) : rest;
   let p;
   try {

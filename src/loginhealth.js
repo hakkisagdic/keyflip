@@ -25,6 +25,7 @@ import * as profiles from './profiles.js';
 import * as history from './history.js';
 import * as toolusage from './toolusage.js';
 import { hasKeychainConsent } from './keychainconsent.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -1300,6 +1301,18 @@ function readState(ctx) {
   return readJson(healthPath(ctx));
 }
 
+// Why the snapshot that is there cannot be used, or null when it can or when there is none.
+function stateFault(ctx) {
+  try {
+    JSON.parse(fs.readFileSync(healthPath(ctx), 'utf8'));
+    return null;
+  } catch (e) {
+    if (isMissing(e)) return null;
+    if (e instanceof SyntaxError) return 'the login snapshot is damaged: ' + healthPath(ctx);
+    return unreadable('the login snapshot', healthPath(ctx), e).message;
+  }
+}
+
 export {
   PROVIDERS,
   HUMAN_WINDOW_MS,
@@ -1313,6 +1326,7 @@ export {
   markRenewed,
   recaptureApp,
   readState,
+  stateFault,
   healthPath,
   noticesPath,
   settle,
