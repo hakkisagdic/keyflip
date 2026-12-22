@@ -11489,7 +11489,7 @@ function convExternalText(r) {
       (p.worstFile ? ', lowest in ' + p.worstFile.file : '') +
       ')'
     : '';
-  const left =
+  const changed =
     r.changed && r.changed.sources
       ? '\n' +
         style.dim(
@@ -11500,6 +11500,18 @@ function convExternalText(r) {
             ' chunks) changed since the export and were left out; `--embed-raw` embeds them here',
         )
       : '';
+  const forgotten =
+    r.forgotten && r.forgotten.sources
+      ? '\n' +
+        style.dim(
+          '  ' +
+            r.forgotten.sources +
+            ' conversation(s) (' +
+            r.forgotten.chunks +
+            ' chunks) forgotten since the export were left out',
+        )
+      : '';
+  const left = changed + forgotten;
   if (!r.ok) return style.warn('Import refused: ') + r.error + (p && r.error.indexOf('parity') === -1 ? stats : '');
   if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats + left;
   return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats + left;

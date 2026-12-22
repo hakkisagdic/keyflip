@@ -11249,6 +11249,8 @@ function exportEmbedInput(ctx, opts) {
   }
   const st = externalRawState(ctx, space);
   if (!st.meta) throw new Error('no raw layer yet: `keyflip conv index` fills it first');
+  // A forget that was stopped half way leaves its rows in the raw layer: their text must not go into the package.
+  const forgotten = forgottenKeysOf(ctx);
   const out = path.resolve(String(opts.out));
   if (fs.existsSync(out) && fs.readdirSync(out).length > 0) throw new Error('--out directory is not empty');
   if (st.pending.size > 0) {
@@ -11344,6 +11346,7 @@ function exportEmbedInput(ctx, opts) {
   try {
     for (const id of Object.keys(st.meta.sources)) {
       if (produced >= limit) break;
+      if (isForgotten(id, forgotten)) continue;
       if (shard && !sourceInShard(id, shard)) continue;
       const s = st.meta.sources[id];
       const n = s && s.chunks ? s.chunks : 0;
@@ -11661,11 +11664,21 @@ async function importVectors(ctx, opts) {
 
   // The final chunk offset marks where each source's vectors reach. The same read checks that the index still
   // holds the text that was exported: a source rebuilt or re-scrubbed since then is left out, its vectors are stale.
+  // So is a conversation forgotten since then whose rows are still here (a forget that was stopped half way).
+  const forgotten = forgottenKeysOf(ctx);
   const changed = new Set();
   let changedChunks = 0;
+  let forgottenSources = 0;
+  let forgottenChunks = 0;
   for (const [source, t] of next) {
     const s = st.meta.sources[source];
     const need = t.count - t.base;
+    if (isForgotten(source, forgotten)) {
+      forgottenSources++;
+      forgottenChunks += need;
+      next.delete(source);
+      continue;
+    }
     let aligned = true;
     let sum = '';
     const seen = walkRawChunks(
@@ -11690,10 +11703,13 @@ async function importVectors(ctx, opts) {
       continue;
     }
   }
-  report.chunks = totalRows - changedChunks;
+  report.chunks = totalRows - changedChunks - forgottenChunks;
   report.sources = next.size;
   report.changed = { sources: changed.size, chunks: changedChunks };
-  if (!next.size) return fail('every conversation in the package changed since the export; nothing was written');
+  report.forgotten = { sources: forgottenSources, chunks: forgottenChunks };
+  if (!next.size) {
+    return fail('every conversation in the package changed or was forgotten since the export; nothing was written');
+  }
 
   // parity gate: the same masked text, embedded by the raw space's own endpoint, against the imported vector.
   // Every chunk file gets at least 4 sampled rows (its first and last included), so a file whose rows are shifted
@@ -11829,7 +11845,13 @@ async function importVectors(ctx, opts) {
       if (!fresh.meta || fresh.isLegacy !== st.isLegacy || fresh.pending.size > 0) {
         return fail('the raw layer changed while the parity gate ran; nothing was written, run the import again');
       }
+      const forgottenNow = forgottenKeysOf(ctx);
       for (const [source, t] of next) {
+        if (isForgotten(source, forgottenNow)) {
+          return fail(
+            'a conversation in the package was forgotten while the parity gate ran; nothing was written, run the import again',
+          );
+        }
         if (!fresh.meta.sources[source] || externalSourceSnap(fresh, source) !== t.snap) {
           return fail(
             'the raw vectors of ' +
@@ -11862,7 +11884,7 @@ async function importVectors(ctx, opts) {
         const perSource = new Map();
         lines.forEach((l, i) => {
           const { source } = parseExternalChunkId(l.id);
-          if (changed.has(source)) return;
+          if (!next.has(source)) return; // changed or forgotten since the export
           if (!perSource.has(source)) perSource.set(source, []);
           perSource.get(source).push(i);
         });
