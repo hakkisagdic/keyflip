@@ -5,7 +5,7 @@ that holds the newest `main`:
 
 | Check | What it says |
 |---|---|
-| `inis-test` | the whole test workflow passed (`.github/workflows/ci.yml`, last job) |
+| `inis-test` | the whole test workflow passed (`.github/workflows/ci.yml`, last job), and the new commits hold no secret (gitleaks) |
 | `inis-okuma` | the change is not on hold, and a risky one was read by someone other than its writer |
 
 Two settings make this a guarantee, and both are set outside this folder: a ruleset on `main` that requires the two
