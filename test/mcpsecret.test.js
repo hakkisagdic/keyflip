@@ -1,9 +1,11 @@
 // What counts as a secret written out in an MCP server's definition, and what does not (FAB-1904).
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { secretIn } from '../src/mcpsecret.js';
+import { randomBase64Url, randomAlnum } from './fake-secret.js';
 
 const V = 'FAKE-plain';
 const cmd = (...args) => ({ command: 'srv', args: args });
@@ -44,4 +46,68 @@ test('references, switches, files and names that only mention a secret are not o
     cmd('--key', './server.pem', '--tls-key', path.resolve(here), '--token', '--verbose'),
     cmd('-y', '@example/token-server@1.2.3', 'git+ssh://git@github.com/a/b', 'api_key'),
   ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+const IN_PATH = 'the long random part in the path of a URL';
+
+test('a long random part in the path of a URL is a secret', function () {
+  // Random text can look like words by chance; at these lengths that does not happen in practice.
+  [randomBase64Url(96), randomAlnum(80), crypto.randomBytes(40).toString('hex')].forEach(function (key) {
+    [
+      url('https://mcp.example.com/api/mcp/s/' + key + '/mcp'),
+      url('https://mcp.example.com/' + key),
+      url('https://mcp.example.com/fc-' + key + '/v2/mcp?page=2'),
+      url('https://mcp.example.com/%73/' + key + '#top'),
+      cmd('mcp-remote', 'https://mcp.example.com/s/' + key + '/sse'),
+      cmd('-c', 'exec mcp-remote "https://mcp.example.com/s/' + key + '/sse"'),
+    ].forEach((def) => assert.strictEqual(secretIn(def), IN_PATH, JSON.stringify(def)));
+  });
+  assert.strictEqual(secretIn(url('https://mcp.example.com/v3/a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d/mcp')), IN_PATH);
+  assert.strictEqual(secretIn(url('https://${H}/s/${KEY}/mcp')), null);
+});
+
+test('ordinary URL paths are not secrets', function () {
+  const commit = '8f57f09a1b2c3d4e5f60718293a4b5c6d7e8f901';
+  [
+    'https://registry.npmjs.org/@modelcontextprotocol/server-filesystem/-/server-filesystem-2025.12.18.tgz',
+    'https://files.example.com/mcp-1.2.3-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl',
+    'https://h.example/2026/12/21/20261221T101500Z-nightly-build.tar.gz',
+    'https://h.example/v1beta2/projects/my-long-project-name-2/locations/europe-west4/publishers',
+    'https://h.example/AbstractSingletonProxyFactoryBean/getUserAccountSettingsByIdentifier',
+    'https://h.example/models/claude-3-5-sonnet-20241022/Qwen2.5-VL-7B-Instruct-GGUF-Q4_K_M',
+    'https://h.example/rust-1.83.0-aarch64-apple-darwin23.4.0/x86_64-unknown-linux-gnu',
+    'https://h.example/a%20long%20folder%20name%20with%20spaces/%C3%A7al%C4%B1%C5%9Fma',
+    'https://github.com/example/server/archive/' + commit + '.tar.gz',
+    'git+https://github.com/example/server.git@' + commit,
+    'https://git.example.com/a/b.git@' + commit,
+    'https://git.example.com/a/b/-/blob/' + commit + '/server.py',
+    'https://h.example/api/linearRampToValueAtTime/getElementsByTagNameNS',
+    'https://h.example/v2/server/blobs/sha256:' + commit + commit.slice(0, 24),
+    'file:///nix/store/' + commit + '-server/bin',
+  ].forEach((u) => assert.strictEqual(secretIn(cmd(u)), null, u));
+});
+
+test('a user without a password, a pair of references and a command that reads the secret are not one', function () {
+  [
+    cmd('postgresql://postgres@localhost/db'),
+    cmd('--dsn=postgresql://postgres@localhost/db', 'ssh://deploy@h.example/x'),
+    cmd('--header', 'Authorization: Basic ${U}:${P}'),
+    cmd('--header', 'Authorization:Basic ${U}:${P}', '--auth', '${U}:${P}'),
+    cmd('-c', 'curl -H "Authorization: Basic ${U}:${P}" https://h.example/'),
+    cmd('-c', 'TOKEN=$(cat /run/secrets/token) exec srv --port 80'),
+    cmd('-c', 'TOKEN="$(security find-generic-password -s srv -w)" srv'),
+    cmd('-c', 'export API_KEY=`cat ~/.srv/key`; srv'),
+    cmd('-c', 'srv --token $(cat /run/secrets/token)'),
+    cmd('TOKEN=$(cat /run/secrets/token)', '--api-key', '$(pass show srv)'),
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+  [
+    [cmd('https://' + V + '@h.example/a'), 'the user name or password in a URL'],
+    [cmd('git+https://' + V + '@h.example/a'), 'the user name or password in a URL'],
+    [cmd('redis://' + randomAlnum(80) + '@h.example/0'), 'the user name or password in a URL'],
+    [cmd('--header', 'Authorization: Basic ${U}:' + V), "the value of 'Authorization'"],
+    [cmd('-c', 'TOKEN=$(echo ' + V + ') srv'), "the value of 'TOKEN'"],
+    [cmd('-c', 'TOKEN=$(cat /run/x)' + V + ' srv'), "the value of 'TOKEN'"],
+    [cmd('-c', 'TOKEN=$(cat /run/x) srv --password ' + V), 'the argument --password'],
+    [cmd('-c', 'TOKEN=$(srv login --password ' + V + ')'), 'the argument --password'],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
 });

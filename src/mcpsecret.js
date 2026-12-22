@@ -13,6 +13,7 @@ import { scanText } from './secretscan.js';
 // ${NAME}, ${NAME:-} and Cursor's ${env:NAME}; also $NAME in capitals. A default (${NAME:-x}) is a value.
 const REF = /\$\{(?:env:)?[A-Za-z_]\w*(?::-)?\}|\$[A-Z_][A-Z0-9_]*/g;
 const ONLY_REF = new RegExp('^(?:' + REF.source + ')$');
+const ONLY_REFS = new RegExp('^(?:(?:' + REF.source + ')[:@/.,_-]?)+$'); // `${USER}:${PASS}`
 const SCHEME = /^(?:bearer|basic|token)\s+/i;
 
 const SECRET_WORD =
@@ -35,10 +36,29 @@ function isSecretName(name) {
 
 const unquote = (v) => v.trim().replace(/^["']|["']$/g, '');
 
+// `$(cat file)` or `…` with backticks at the start of a shell value -> { inner, rest }, else null. A command line
+// that was split at its spaces has only the first word of it.
+function substitution(v) {
+  const open = /^(?:\$\(|`)/.exec(v);
+  if (!open) return null;
+  let depth = 1;
+  let end = open[0].length;
+  for (; end < v.length; end++) {
+    if (open[0] === '`' ? v[end] === '`' : v[end] === ')') depth--;
+    else if (open[0] !== '`' && v[end] === '(') depth++;
+    if (!depth) break;
+  }
+  return { inner: v.slice(open[0].length, end), rest: v.slice(end + 1) };
+}
+
 /** Is this, the value of something with a secret's name, a secret written out? */
 function isLiteral(raw) {
   const v = unquote(String(raw)).replace(SCHEME, '').trim();
-  if (!v || ONLY_REF.test(v) || PLAIN.test(v)) return false;
+  if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return false;
+  const sub = substitution(v);
+  // The value comes from a command, unless that only prints what stands here or more text is glued to it.
+  if (sub)
+    return (/^\s*(?:echo|printf)\b/.test(sub.inner) && sub.inner.search(REF) === -1) || /^[^\s"';&|)]/.test(sub.rest);
   // `--key ./server.pem`: the name of a file. An absolute one must exist: base64 can start with a slash too.
   return !(/^(?:~|\.{1,2})[\\/]/.test(v) || (path.isAbsolute(v) && fs.existsSync(v)));
 }
@@ -51,7 +71,34 @@ function decode(s) {
   }
 }
 
-function inUserInfo(authority) {
+// Does this look like the output of a random generator? In random letters and digits about every second step goes
+// from a digit to a letter, back, or from lower case to upper; in words, camelCase, versions, dates and platform
+// names it is rarely more than one in five. A UUID and a hex digest are random whatever their digits are.
+const RANDOM_MIN = 20;
+const UUID_OR_HEX = /(?<![0-9a-z])(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32,})(?![0-9a-z])/i;
+function looksRandom(text) {
+  if (UUID_OR_HEX.test(text)) return true;
+  return [text].concat(text.split(/[^A-Za-z0-9]+/)).some(function (part) {
+    const size = part.replace(/[^A-Za-z0-9]+/g, '').length;
+    if (size < RANDOM_MIN) return false;
+    const steps = part.match(/[0-9](?=[A-Za-z])|[A-Za-z](?=[0-9])|[a-z](?=[A-Z])/g) || [];
+    return steps.length / size > 0.23;
+  });
+}
+
+// A commit or a content digest in a URL pins what is fetched; it is as long and random as a key, and public.
+const DIGEST = /(?:@|\bsha(?:1|256)[:-])(?:[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-z])/gi;
+const CODE_HOST = /(?:^|[.@])(?:github|githubusercontent|gitlab|bitbucket|codeberg|jsdelivr)\.[a-z]+(?::\d+)?$/i;
+const COMMIT = /(?<![0-9a-z])[0-9a-f]{40}(?![0-9a-z])/gi;
+const GIT_PATH = /\/(?:commit|blob|tree|raw|archive|tarball)\/[0-9a-f]{40}(?![0-9a-z])/gi;
+
+function inPath(authority, where) {
+  let p = where.replace(REF, '').replace(DIGEST, '').replace(GIT_PATH, '');
+  if (CODE_HOST.test(authority)) p = p.replace(COMMIT, '');
+  return p.split('/').some((segment) => looksRandom(decode(segment)));
+}
+
+function inUserInfo(authority, scheme) {
   const at = authority.lastIndexOf('@');
   if (at === -1) return false;
   const info = authority.slice(0, at);
@@ -59,15 +106,19 @@ function inUserInfo(authority) {
   const user = decode(colon === -1 ? info : info.slice(0, colon));
   const pass = colon === -1 ? '' : decode(info.slice(colon + 1));
   if (pass) return !ONLY_REF.test(pass); // a key can also be the user name: https://<key>:x@host
-  return !!user && user !== 'git' && !ONLY_REF.test(user);
+  if (!user || user === 'git' || ONLY_REF.test(user)) return false;
+  // Over HTTP a name alone is usually a token; `postgresql://postgres@localhost/db` only says who connects.
+  return /^(?:[a-z0-9.-]+\+)?https?$/i.test(scheme) || looksRandom(user);
 }
 
 function inUrls(text) {
-  for (const m of text.matchAll(/[a-z][a-z0-9+.-]{0,30}:\/\/([^\s"'<>/?#]*)([^\s"'<>]*)/gi)) {
-    if (inUserInfo(m[1])) return 'the user name or password in a URL';
-    const from = m[2].search(/[?#]/);
+  for (const m of text.matchAll(/([a-z][a-z0-9+.-]{0,30}):\/\/([^\s"'<>/?#]*)([^\s"'<>]*)/gi)) {
+    if (inUserInfo(m[2], m[1])) return 'the user name or password in a URL';
+    const from = m[3].search(/[?#]/);
+    if (m[1].toLowerCase() !== 'file' && inPath(m[2], from === -1 ? m[3] : m[3].slice(0, from)))
+      return 'the long random part in the path of a URL';
     if (from === -1) continue;
-    for (const pair of m[2].slice(from + 1).split(/[?&#;]/)) {
+    for (const pair of m[3].slice(from + 1).split(/[?&#;]/)) {
       const eq = pair.indexOf('=');
       const name = decode(eq === -1 ? '' : pair.slice(0, eq));
       if ((isSecretName(name) || name.toLowerCase() === 'code') && isLiteral(decode(pair.slice(eq + 1))))
@@ -84,7 +135,10 @@ function inText(text, depth) {
   const url = inUrls(text);
   if (url) return url;
   const named = NAMED.exec(text);
-  if (named && isSecretName(named[1])) return isLiteral(named[2]) ? place(named[1]) : null;
+  if (named && isSecretName(named[1])) {
+    if (isLiteral(named[2])) return place(named[1]);
+    if (!substitution(unquote(named[2]))) return null; // else a command line goes on after `TOKEN=$(cat file)`
+  }
   const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1) : null;
   if (inner) return inner;
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
