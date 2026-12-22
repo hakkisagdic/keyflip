@@ -21628,7 +21628,7 @@ async function cmdState(ctx, rest) {
     print(style.err('❌ ') + line);
   });
   if (!st) {
-    print(out.note);
+    if (!snapshotFault) print(out.note); // else it is one of the lines above
     print('Live view: keyflip health');
     return;
   }

@@ -88,6 +88,7 @@ const mcpTools = [
       try {
         timing.step('records');
         let records;
+        const missing = [];
         const jobs = runner.list(
           ctx,
           {
@@ -100,6 +101,7 @@ const mcpTools = [
           },
           {
             slowlog: timing,
+            onUnreadable: (message) => missing.push(message),
             onRecords: (rows) => {
               records = rows;
             },
@@ -107,7 +109,7 @@ const mcpTools = [
         );
         const state = runner.runnerState(ctx, { fast: true, records });
         timing.step('output');
-        return { runner: state, jobs };
+        return missing.length ? { runner: state, jobs, unreadable: missing } : { runner: state, jobs };
       } finally {
         timing.finish();
       }

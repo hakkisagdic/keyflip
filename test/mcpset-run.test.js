@@ -389,7 +389,7 @@ test('codex: what its overrides cannot express is refused by name', function (t)
   fs.mkdirSync(ctx.codexHome);
   const toml = path.join(ctx.codexHome, 'config.toml');
   const plan = function (def, env) {
-    mcpreg.remove(ctx, 'srv');
+    if (mcpreg.list(ctx).length) mcpreg.remove(ctx, 'srv');
     mcpreg.add(ctx, 'srv', def);
     mcpset.define(ctx, 's', ['srv']);
     return mcprun.plan(ctx, 's', ['codex', 'exec'], { env: env || {}, cwd: ctx.home });

@@ -738,10 +738,15 @@ function notInHand(cli) {
 // The IDE login an account has before one that is only believed to be the same person's takes its place: one copy,
 // next to it.
 function keepEarlierIde(ctx, slug) {
-  for (const part of ['token', 'registration']) {
-    const text = readText(path.join(accountDir(ctx, slug), 'ide-' + part + '.json'));
-    if (text) atomicWrite(path.join(accountDir(ctx, slug), 'ide-' + part + '.earlier.json'), text, 0o600);
-  }
+  const parts = ['token', 'registration'].map((part) => ({
+    text: readText(path.join(accountDir(ctx, slug), 'ide-' + part + '.json')),
+    dest: path.join(accountDir(ctx, slug), 'ide-' + part + '.earlier.json'),
+  }));
+  if (!parts.some((p) => p.text)) return; // nothing takes the place of the copy that is there
+  parts.forEach(function (p) {
+    if (p.text) atomicWrite(p.dest, p.text, 0o600);
+    else fs.rmSync(p.dest, { force: true }); // the other half of an older login is no partner for this one
+  });
 }
 
 // The one condition for replacing a live login: the saved copy holds it word for word. Asked of the files on the
@@ -906,6 +911,16 @@ function nameForLive(ctx, liveCli, liveIde) {
     }
   }
   return null;
+}
+
+// The saved account of the CLI login in place: by its e-mail, else by the login itself. A copy that says another e-mail
+// is not taken for it.
+function ownerOfCli(ctx, email, liveCli) {
+  const named = email ? nameForEmail(ctx, email) : null;
+  if (named) return named;
+  const slug = nameForLive(ctx, liveCli, null);
+  const saved = slug ? listAccounts(ctx).filter((a) => a.name === slug)[0] : null;
+  return slug && !(email && saved && saved.email) ? slug : null;
 }
 
 function loadBundle(ctx, slug) {
@@ -1225,9 +1240,7 @@ function switchAccount(ctx, target, opts) {
     }
   };
   if (liveCli.present || liveIde.present) {
-    const cliOwner = liveCli.present
-      ? (liveWho ? nameForEmail(ctx, liveWho) : nameForLive(ctx, liveCli, null)) || undefined
-      : undefined;
+    const cliOwner = (liveCli.present && ownerOfCli(ctx, liveWho, liveCli)) || undefined;
     // An IDE login that is known goes to its own account, one that is not to the CLI's: most often both are one
     // person. That is a guess, so it is made only when the IDE login is replaced, and what that account had stays.
     const ideApart = liveIde.present && (!liveCli.present || (!!ideOwner && ideOwner !== cliOwner));

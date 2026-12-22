@@ -343,8 +343,8 @@ function updateJob(ctx, id, fn) {
   }
 }
 
-// opts.strict: a folder that is there and cannot be read throws instead of reading as "no jobs"; so does one
-// where no record at all could be read.
+// strict: a folder that is there and cannot be read throws instead of reading as "no jobs". So does a single record,
+// unless strict is a function: that one is told what is missing, and the records that could be read are returned.
 function readJobsDir(dir, slowlog, strict) {
   let files;
   try {
@@ -354,16 +354,24 @@ function readJobsDir(dir, slowlog, strict) {
     return [];
   }
   const out = [];
-  let fault = null;
+  const faults = [];
   files.forEach(function (f) {
     const m = /^(j-[0-9a-f-]+)\.json$/.exec(f);
     if (!m || !ID_RE.test(m[1])) return;
     const r = readJobFile(path.join(dir, f), m[1]);
     if (r) out.push(r);
-    else if (strict && !fault) fault = readFaultOf(path.join(dir, f));
+    else if (strict) {
+      const e = readFaultOf(path.join(dir, f));
+      if (e) faults.push({ file: path.join(dir, f), e: e });
+    }
     if (slowlog) slowlog.step('records');
   });
-  if (fault && !out.length) throw unreadable('the job records', dir, fault);
+  if (faults.length) {
+    const what = faults.length === 1 ? 'a job record' : faults.length + ' job records, the first of them,';
+    const err = unreadable(what, faults[0].file, faults[0].e);
+    if (typeof strict !== 'function') throw err;
+    strict(err.message);
+  }
   return out;
 }
 
@@ -2553,6 +2561,8 @@ function status(ctx, id, deps) {
   return withCritical(rec, deps);
 }
 
+// Throws when a record is there and cannot be read: who asks before closing an app must not take it for "nothing
+// runs". deps.onUnreadable(message) gets that instead, and the other jobs are returned.
 function list(ctx, filter, deps) {
   filter = filter || {};
   deps = Object.assign({}, deps, { fast: filter.fast === true });
@@ -2560,7 +2570,7 @@ function list(ctx, filter, deps) {
     all: filter.all === true,
     archive: filter.archive === true,
     slowlog: deps.slowlog,
-    strict: true,
+    strict: deps.onUnreadable || true,
   });
   if (typeof deps.onRecords === 'function') deps.onRecords(records);
   if (deps.slowlog) deps.slowlog.step('process checks');

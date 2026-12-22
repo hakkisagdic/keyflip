@@ -11,6 +11,9 @@ import { makeCtx, tmpdir } from './helpers.js';
 import * as ledger from '../src/ledger.js';
 import * as auditview from '../src/auditview.js';
 import * as backup from '../src/backup.js';
+import * as clisurfaces from '../src/clisurfaces.js';
+import * as codex from '../src/codex.js';
+import * as commandcode from '../src/commandcode.js';
 import * as callcount from '../src/callcount.js';
 import * as kfstate from '../src/kfstate.js';
 import * as loginhealth from '../src/loginhealth.js';
@@ -179,6 +182,56 @@ test(
   },
 );
 
+test(
+  'runner: one record that cannot be read is named beside the others, and stops who must know them all',
+  locked,
+  async () => {
+    const home = tmpdir();
+    const ctx = makeCtx({ home: home });
+    const jobs = path.join(runner.runnerDir(ctx), 'jobs');
+    fs.mkdirSync(jobs, { recursive: true });
+    const ids = ['j-20260101-000001-aaaaaa', 'j-20260101-000002-bbbbbb'];
+    const made = ids.filter(function (id) {
+      fs.writeFileSync(
+        path.join(jobs, id + '.json'),
+        JSON.stringify({ id: id, tool: 'claude', state: 'done', cmd: [] }),
+      );
+      return runner.list(ctx, {}).some((j) => j.id === id);
+    });
+    assert.deepStrictEqual(made, ids, 'both are job records');
+    const bad = path.join(jobs, ids[1] + '.json');
+    closed(bad, () => assert.throws(() => runner.list(ctx, {}), NOT_READ));
+    const r = await closed(bad, () => call(ctx, 'keyflip_run_list'));
+    assert.ok(!r.isError);
+    const j = JSON.parse(r.content[0].text);
+    assert.deepStrictEqual(
+      j.jobs.map((x) => x.id),
+      [ids[0]],
+    );
+    assert.match(j.unreadable[0], NOT_READ);
+    const c = closed(bad, () => cli(home, ['run', 'list', '--json']));
+    assert.strictEqual(c.code, 1);
+    assert.match(JSON.parse(c.out).unreadable[0], NOT_READ);
+    const st = await closed(bad, () => kfstate.state(ctx));
+    assert.match(st.unreadable[0], NOT_READ);
+  },
+);
+
+test('login backups: none is an empty list, a folder that cannot be read is an error', locked, () => {
+  const ctx = makeCtx();
+  const kinds = [
+    [() => codex.listBackups(ctx), path.join(ctx.configDir, 'backups')],
+    [() => commandcode.listBackups(ctx), path.join(commandcode.surfaceRoot(ctx), '.backups')],
+    [() => clisurfaces.listBackups(ctx, 'grok'), clisurfaces.backupsDir(ctx, 'grok')],
+  ];
+  kinds.forEach(function ([list, dir]) {
+    assert.deepStrictEqual(list(), []);
+    fs.mkdirSync(dir, { recursive: true });
+    assert.deepStrictEqual(list(), []);
+    closed(dir, () => assert.throws(list, NOT_READ));
+  });
+});
+
 test('state: the parts that cannot be read are named and the command ends with 1', locked, async () => {
   const home = tmpdir();
   const ctx = makeCtx({ home: home });
@@ -191,6 +244,8 @@ test('state: the parts that cannot be read are named and the command ends with 1
   const j = JSON.parse(c.out);
   assert.match(j.note, NOT_READ);
   assert.strictEqual(j.unreadable.length, 1);
+  const text = closed(snap, () => cli(home, ['state'])).out;
+  assert.strictEqual(text.split('could not be read').length - 1, 1, 'said once');
   fs.writeFileSync(snap, '{"at":');
   assert.match((await kfstate.state(ctx)).unreadable[0], /damaged/);
 });

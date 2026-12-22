@@ -2722,6 +2722,25 @@ test('without an e-mail a shared workspace is no match: the person or the very s
   assert.strictEqual(own.sent, 'FAKE-REFRESH-LIVE');
   assert.strictEqual(own.stale, 'live refresh token changed');
 
+  // nobody known on either side, but the very same token: one login
+  const same = await go(
+    bare(null, { refresh: 'FAKE-REFRESH-SAME', lastRefresh: newer }),
+    bare(null, { refresh: 'FAKE-REFRESH-SAME' }),
+  );
+  assert.strictEqual(same.sent, 'FAKE-REFRESH-SAME');
+  assert.strictEqual(same.stale, 'live last_refresh is newer');
+
+  // a saved API key is never "the renewed copy" of a login, whatever else its file still holds
+  const key = Object.assign(authFor('bob@example.com', { refresh: 'FAKE-REFRESH-KEY', lastRefresh: newer }), {
+    auth_mode: 'apikey',
+  });
+  const c2 = setup();
+  writeLive(c2, authFor('bob@example.com', { refresh: 'FAKE-REFRESH-BOB' }));
+  writeCapture(c2, 'key', key);
+  const sent = [];
+  await refreshLive(c2, { force: true, running: [], fetch: rotatingFetch('bob@example.com', 'FAKE-NEXT', sent) });
+  assert.deepStrictEqual(sent, ['FAKE-REFRESH-BOB']);
+
   // refreshLive() does not put a colleague's newer saved login in place either
   const ctx = setup();
   writeLive(ctx, bare('user-ann', { refresh: 'FAKE-REFRESH-ANN' }));

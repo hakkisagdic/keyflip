@@ -503,3 +503,54 @@ test('align(): cookies on the account already, the extension on another one: it 
   assert.strictEqual(whose(w, LOCAL), 'alpha');
   assert.deepStrictEqual((await align(w, 'alpha')).extensions, [], 'and then there is nothing to say');
 });
+
+test('a restore cut before its first rename takes nothing from the profile, also not a sign-in made since', async function () {
+  for (const since of [true, false]) {
+    const w = twoSaved({ jar: null });
+    for (const rel of [LOCAL, IDB]) fs.rmSync(path.join(w.profile, rel), { recursive: true });
+    fs.writeFileSync(
+      ownerFile(w),
+      JSON.stringify({
+        account: null,
+        restoring: { from: { known: true, account: 'alpha' }, absent: [LOCAL, SYNC, IDB, BLOB], stores: [LOCAL, SYNC] },
+      }),
+    );
+    put(w, LOCAL + '.keyflip-new', 'beta');
+    put(w, SYNC + '.keyflip-new', 'beta');
+    if (since) put(w, LOCAL, 'new-sign-in'); // the browser was opened in between
+    fs.rmSync(browser.extensionSnapshotPath(w.ctx.configDir, 'beta', 'chrome'), { recursive: true });
+    const r = await align(w, 'beta');
+    assert.deepStrictEqual(r.extensions, since ? [{ browser: 'Chrome', extension: 'no-snapshot' }] : []);
+    assert.strictEqual(whose(w, LOCAL), since ? 'new-sign-in' : null);
+    assert.deepStrictEqual(leftovers(w), []);
+    assert.deepStrictEqual(browser.extensionOwner(w.ctx.configDir, w.b), {
+      known: true,
+      account: since ? null : 'alpha',
+    });
+  }
+});
+
+test('switchExtension(): a cut restore is undone also when the account has nothing saved', function () {
+  const w = twoSaved();
+  fs.rmSync(browser.extensionSnapshotPath(w.ctx.configDir, 'beta', 'chrome'), { recursive: true });
+  fs.writeFileSync(
+    ownerFile(w),
+    JSON.stringify({
+      account: null,
+      restoring: { from: { known: true, account: 'alpha' }, absent: [], stores: [LOCAL] },
+    }),
+  );
+  fs.renameSync(path.join(w.profile, LOCAL), path.join(w.profile, LOCAL + '.keyflip-bak'));
+  const r = browser.switchExtension(w.ctx.configDir, 'beta', w.b, { run: w.run });
+  assert.deepStrictEqual(r, { extension: 'no-snapshot' });
+  assert.strictEqual(whose(w, LOCAL), 'alpha');
+});
+
+test('browser sync (execute) moves the extension also when only the cookies are on the account already', async function () {
+  const w = twoSaved({ jar: 'beta' });
+  w.target = 'beta';
+  const p = bp.plan(w.ctx, 'beta', { browser: w.br, run: w.run });
+  const r = await bp.execute(w.ctx, 'beta', p, { browser: w.br, run: w.run, sleep: async () => {}, verifyWaitMs: 0 });
+  assert.strictEqual(r.extensions[0].extension, 'restored');
+  assert.strictEqual(whose(w, LOCAL), 'beta');
+});

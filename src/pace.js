@@ -1143,7 +1143,7 @@ async function pace(ctx, deps) {
 async function defaultJobs(ctx) {
   try {
     const runner = await import('./runner.js');
-    return runner.list(ctx, { running: true });
+    return runner.list(ctx, { running: true }, { onUnreadable: () => {} });
   } catch {
     return [];
   }
@@ -1229,7 +1229,7 @@ async function jobsSnapshot(ctx) {
   const mtimeMs = dirMtimeMs(dir);
   let jobs;
   try {
-    jobs = runner.list(ctx, { running: true });
+    jobs = runner.list(ctx, { running: true }, { onUnreadable: () => {} });
   } catch {
     jobs = [];
   }

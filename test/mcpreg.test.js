@@ -189,6 +189,16 @@ test('remove() unhooks every surface it was projected into', function () {
   assert.strictEqual(mcpreg.list(ctx).length, 0);
 });
 
+test('remove() of a name that is not registered says so and changes nothing', function () {
+  const ctx = makeCtx();
+  mcpreg.add(ctx, 'kept', { command: 'node', args: ['s.js'] });
+  for (const name of ['nope', 'toString']) assert.throws(() => mcpreg.remove(ctx, name), /nothing was removed/);
+  assert.deepStrictEqual(
+    mcpreg.list(ctx).map((r) => r.name),
+    ['kept'],
+  );
+});
+
 test('importLive() reads mcpServers and opencode’s mcp shape into one registry', function () {
   const ctx = makeCtx();
   write(path.join(ctx.home, '.cursor', 'mcp.json'), {

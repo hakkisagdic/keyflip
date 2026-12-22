@@ -101,7 +101,13 @@ async function state(ctx, deps) {
       return [];
     }
   };
-  const jobs = orSay(() => runner.list(ctx, { running: true }, deps.proc));
+  const jobs = orSay(() =>
+    runner.list(
+      ctx,
+      { running: true },
+      Object.assign({ onUnreadable: (message) => unreadable.push(message) }, deps.proc),
+    ),
+  );
   const recent = orSay(() => ledger.query(ctx, { limit: 20 }));
   const snapshotFault = deps.loginHealth ? null : safe(() => _loginhealth.stateFault(ctx));
   if (snapshotFault) unreadable.push(snapshotFault);

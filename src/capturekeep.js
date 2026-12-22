@@ -19,6 +19,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as backuprotate from './backuprotate.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
@@ -161,20 +162,34 @@ function listStamps(ctx, account, surface) {
       })
       .sort();
   } catch (e) {
+    if (!isMissing(e)) throw unreadable('the login backups', surfaceDir(ctx, account, surface), e);
     return [];
   }
 }
 
+// Does this set hold a login? A run that was cut leaves an empty folder, or one with the mark alone. -> its files, null
+// when it cannot be read.
+function filesOfSet(dir) {
+  try {
+    return fs.readdirSync(dir).sort();
+  } catch {
+    return null;
+  }
+}
+const isEmptySet = (files) => !!files && files.every((f) => f === UNCONFIRMED);
+
 function prune(ctx, account, surface, keep, opts) {
-  const entries = backuprotate.collectEntries(surfaceDir(ctx, account, surface), function (_name, dirent) {
-    return dirent.isDirectory();
+  const base = surfaceDir(ctx, account, surface);
+  const entries = backuprotate.collectEntries(base, function (name, dirent) {
+    // An empty set takes no place from a real one.
+    return dirent.isDirectory() && !isEmptySet(filesOfSet(path.join(base, name)));
   });
   const rotateOpts = Object.assign({}, opts || {});
   if (keep !== undefined) rotateOpts.keep = keep;
   return backuprotate.rotate(ctx, entries, rotateOpts);
 }
 
-// Newest first: [{ stamp, dir, files: [names] }]. Never returns a content.
+// Newest first: [{ stamp, dir, files: [names], unreadable? }]. Never returns a content.
 function list(ctx, account, surface) {
   const surfaces = surface ? [surface] : SURFACES;
   const out = [];
@@ -183,13 +198,10 @@ function list(ctx, account, surface) {
       .reverse()
       .forEach(function (stamp) {
         const dir = path.join(surfaceDir(ctx, account, s), stamp);
-        let files = [];
-        try {
-          files = fs.readdirSync(dir).sort();
-        } catch (e) {
-          files = [];
-        }
-        out.push({ surface: s, stamp: stamp, dir: dir, files: files });
+        const files = filesOfSet(dir);
+        if (isEmptySet(files)) return;
+        const row = { surface: s, stamp: stamp, dir: dir, files: files || [] };
+        out.push(files ? row : Object.assign(row, { unreadable: true }));
       });
   });
   return out;
@@ -202,7 +214,7 @@ function pick(ctx, account, surface, from) {
   if (!from)
     return (
       all.find(function (b) {
-        return b.files.indexOf(UNCONFIRMED) === -1;
+        return !b.unreadable && b.files.indexOf(UNCONFIRMED) === -1;
       }) || null
     );
   const want = stampOf(String(from));

@@ -572,7 +572,7 @@ function extensionSnapshotInfo(configDir, name, b) {
 //   no file          → nothing known yet (first use: the cookies' account is taken)
 //   { account: X }   → X
 //   { account: null} → known to be uncertain; only an explicit capture settles it. So is a file that cannot be read.
-//   { account: null, restoring: { from, absent } } → a restore is under way, or was cut: see undoCutRestore
+//   { account: null, restoring: { from, absent, stores } } → a restore is under way, or was cut: see undoCutRestore
 function extensionOwnerPath(configDir, browserId) {
   return path.join(configDir, 'browser-sessions', browserId + '.ext-owner.json');
 }
@@ -609,30 +609,50 @@ function putOwnerBack(configDir, b, before) {
 // other account's in their place. The mark still says so, and the profile gets its own state back: it may be the only
 // copy of that sign-in. When the mark names an account the restore had finished and only its leftovers are cleared.
 // Throws when a folder cannot be moved; nothing is deleted before what replaces it is known to be there.
-function cutRestore(b, extId) {
+function cutRestore(configDir, b, extId) {
   const root = profileDirOf(b);
-  return !!root && extensionStoreCandidates(extId).some((rel) => isDir(path.join(root, rel) + '.keyflip-bak'));
+  if (!root) return false;
+  const mark = readOwnerMark(configDir, b);
+  return (
+    !!(mark && mark.restoring) ||
+    extensionStoreCandidates(extId).some(function (rel) {
+      return isDir(path.join(root, rel) + '.keyflip-bak') || isDir(path.join(root, rel) + '.keyflip-new');
+    })
+  );
 }
 function undoCutRestore(configDir, b, extId) {
   const root = profileDirOf(b);
   if (!root) return;
   const all = extensionStoreCandidates(extId).map((rel) => ({ rel: rel, live: path.join(root, rel) }));
-  all.forEach((s) => rmTree(s.live + '.keyflip-new'));
   const mark = readOwnerMark(configDir, b);
   const cut = mark && !mark.account ? mark.restoring || {} : null;
   const absent = cut && Array.isArray(cut.absent) ? cut.absent : [];
-  all.forEach(function (s) {
-    const bak = s.live + '.keyflip-bak';
-    if (isDir(bak)) {
-      // A named mark is written after the last rename: what is left is the account that was replaced, also where the
-      // new one has no such store.
-      if (mark && mark.account) return rmTree(bak);
-      if (!cut && isDir(s.live)) return rmTree(bak);
-      fs.rmSync(s.live, { recursive: true, force: true });
-      fs.renameSync(bak, s.live);
-    } else if (absent.indexOf(s.rel) !== -1) fs.rmSync(s.live, { recursive: true, force: true });
-  });
-  if (mark && mark.restoring) putOwnerBack(configDir, b, mark.restoring.from);
+  const coming = cut && Array.isArray(cut.stores) ? cut.stores : null;
+  // Cut before its first rename: nothing in the profile is the restore's. A store that was absent then and is there now
+  // is the browser's own since, perhaps a new sign-in, and nobody knows whose.
+  const untouched =
+    !!coming &&
+    coming.every((rel) => isDir(path.join(root, rel) + '.keyflip-new')) &&
+    !all.some((s) => isDir(s.live + '.keyflip-bak'));
+  const since = untouched && absent.some((rel) => isDir(path.join(root, rel)));
+  if (!untouched)
+    all.forEach(function (s) {
+      const bak = s.live + '.keyflip-bak';
+      if (isDir(bak)) {
+        // A named mark is written after the last rename: what is left is the account that was replaced, also where the
+        // new one has no such store.
+        if (mark && mark.account) return rmTree(bak);
+        if (!cut && isDir(s.live)) return rmTree(bak);
+        fs.rmSync(s.live, { recursive: true, force: true });
+        fs.renameSync(bak, s.live);
+      } else if (absent.indexOf(s.rel) !== -1) fs.rmSync(s.live, { recursive: true, force: true });
+    });
+  if (mark && mark.restoring) {
+    if (since) setExtensionOwner(configDir, b, null);
+    else putOwnerBack(configDir, b, mark.restoring.from);
+  }
+  // Last: until the mark is settled they say how far the restore had come.
+  all.forEach((s) => rmTree(s.live + '.keyflip-new'));
 }
 
 function storeError(rel, e) {
@@ -647,7 +667,7 @@ function storeError(rel, e) {
 function snapshotExtension(configDir, name, b, opts) {
   opts = opts || {};
   let stores = extensionStorePaths(b, opts.extId);
-  if (!stores.length && !cutRestore(b, opts.extId)) return { ok: false, reason: 'no-extension-state' };
+  if (!stores.length && !cutRestore(configDir, b, opts.extId)) return { ok: false, reason: 'no-extension-state' };
   if (isRunning(b, opts.run)) return { ok: false, reason: 'browser-running' };
   // An explicit capture takes the profile as it is now: the user says whose it is.
   if (opts.auto || opts.aside) {
@@ -735,7 +755,7 @@ function restoreExtension(configDir, name, b, opts) {
     });
     // A crash from here on leaves a state nobody may save as an account's; the next run undoes it.
     const absent = all.filter((rel) => !isDir(live(rel)));
-    setExtensionOwner(configDir, b, null, { from: before, absent: absent });
+    setExtensionOwner(configDir, b, null, { from: before, absent: absent, stores: stores });
     all.forEach(function (rel) {
       at = rel;
       if (isDir(live(rel))) {
@@ -786,7 +806,7 @@ const ASIDE = '.replaced';
 // Returns { saved: name|null, aside: path|null, reason? }, or null when the profile has no such extension.
 function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
   opts = opts || {};
-  if (!extensionStorePaths(b, opts.extId).length && !cutRestore(b, opts.extId)) return null;
+  if (!extensionStorePaths(b, opts.extId).length && !cutRestore(configDir, b, opts.extId)) return null;
   if (isRunning(b, opts.run)) return { saved: null, aside: null, reason: 'browser-running' };
   // Also when nothing is saved below: the browser must not open on a half-restored profile.
   try {
@@ -809,6 +829,13 @@ function switchExtension(configDir, name, b, opts) {
   const r = restoreExtension(configDir, name, b, opts);
   if (r.ok) return { extension: 'restored' };
   if (r.reason !== 'no-snapshot') return { extension: 'failed', detail: r.detail || r.reason };
+  if (cutRestore(configDir, b, opts && opts.extId) && !isRunning(b, opts && opts.run)) {
+    try {
+      undoCutRestore(configDir, b, opts && opts.extId);
+    } catch (e) {
+      return { extension: 'failed', detail: storeError('the state a cut restore left', e) };
+    }
+  }
   if (!extensionStorePaths(b, opts && opts.extId).length) return null;
   // The cookies move on, the extension stays: from now on it is not simply "the cookies' account".
   if (!extensionOwner(configDir, b).known) {
