@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { pidAlive } from './pid.js';
+import { ownerState } from './lockowner.js';
 
 // A guard is held only for a re-read and a remove (microseconds). One whose owner died is reclaimed at
 // once; one held this long by a live pid is presumed stuck (pid reused), like the lock's own staleMs.
@@ -77,7 +78,8 @@ function judge(p, raw, staleMs) {
     return { stale: true, info: null }; // non-empty and not JSON: never a whole file we wrote
   }
   if (!info || typeof info !== 'object') return { stale: true, info: null };
-  const dead = !info.pid || !pidAlive(info.pid);
+  // Its number may belong to another program by now, or to a program that has ended: neither holds the lock.
+  const dead = !info.pid || ownerState(info.pid, info.at) === 'dead';
   const ancient = Date.now() - (info.at || 0) > staleMs;
   return { stale: dead || ancient, info: info };
 }

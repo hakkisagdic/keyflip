@@ -205,7 +205,7 @@ keyflip provider off         # OAuth aboneliğine geri dön
 keyflip provider list        # hangi sağlayıcılar var / hangisi aktif
 keyflip speedtest relay      # sağlayıcının aday uç noktalarından en hızlısını seç
 keyflip test relay           # bir gerçek istek → auth ok mu? (auth/ağ/4xx/5xx)
-keyflip gateway use relay     # MASAÜSTÜ uygulamasını bir sağlayıcı üstünden yönlendir (uygulamayı yeniden başlat)
+keyflip desktop gateway-experimental relay   # deneysel: MASAÜSTÜ uygulaması bir sağlayıcı üstünden (uygulamayı yeniden başlat)
 keyflip gateway off | status
 ```
 - Sağlayıcı değiştirmek OAuth hesabını **değiştirmez**; `provider off` geri getirir.

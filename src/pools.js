@@ -38,6 +38,7 @@ import * as _poolnotes from './poolnotes.js';
 import * as _compute from './compute.js';
 import * as _kirokeys from './kirokeys.js';
 import { atomicWrite, sortKeys } from './fsutil.js';
+import { causeOf, isMissing } from './readfault.js';
 
 // under its own folder: a *.json file next to the account files would be read as a saved account
 const RECORDS_FILE = path.join('pools', 'records.json');
@@ -593,22 +594,27 @@ async function gatewayCap(ctx, deps) {
 }
 
 function readJsonlSpend(dir, sinceMinMs) {
-  // Every usage.jsonl* file (the current one and the monthly rotations) -> [{ts(ms), adapter, usd}], null without a log
+  // Every usage.jsonl* file (the current one and the monthly rotations) -> { rows: [{ts(ms), adapter, usd}] }, or
+  // { rows: null, reason } without a log, and when one that counts cannot be read: a part of the spend is no total.
   const out = [];
+  const no = (reason) => ({ rows: null, reason: reason });
+  const refused = (e) => no('the keysmith usage log could not be read (' + causeOf(e) + ')');
   let files = [];
   try {
     files = fs.readdirSync(dir).filter((f) => /^usage\.jsonl(\.\d{4}-\d{2})?$/.test(f));
-  } catch {
-    return null;
+  } catch (e) {
+    return isMissing(e) ? no(NO_LOG) : refused(e);
   }
-  if (!files.length) return null; // no log at all is not a log without requests
+  if (!files.length) return no(NO_LOG); // no log at all is not a log without requests
+  let fault = null;
   files.forEach(function (f) {
     let text = '';
     try {
       const full = path.join(dir, f);
       if (fs.statSync(full).mtimeMs < sinceMinMs) return;
       text = fs.readFileSync(full, 'utf8');
-    } catch {
+    } catch (e) {
+      if (!isMissing(e)) fault = fault || e;
       return;
     }
     text.split('\n').forEach(function (line) {
@@ -623,7 +629,7 @@ function readJsonlSpend(dir, sinceMinMs) {
       }
     });
   });
-  return out;
+  return fault ? refused(fault) : { rows: out, reason: null };
 }
 
 // Sources switched off in keysmith's own config (adapters is a map by id, or a list with ids).
@@ -663,7 +669,7 @@ async function readKeysmith(ctx, nowMs, deps) {
   });
   const closed = keysmithClosed(ctx, deps);
   const earliest = Math.min.apply(null, caps.map((c) => c.since).concat([monthStart, nowMs - WEEK_MS]));
-  const log = readJsonlSpend(keysmithDir(ctx, deps), earliest);
+  const { rows: log, reason: noLog } = readJsonlSpend(keysmithDir(ctx, deps), earliest);
   const rows = log || [];
   const out = [];
   const gw = await gatewayCap(ctx, deps);
@@ -687,7 +693,7 @@ async function readKeysmith(ctx, nowMs, deps) {
           total: numOr(c.usd, null),
           expiresAt: c.until,
           state: ended ? 'ended' : undefined,
-          reason: [ended, log || fromGateway ? '' : NO_LOG].filter(Boolean).join('; '),
+          reason: [ended, log || fromGateway ? '' : noLog].filter(Boolean).join('; '),
           asOf: lastTs ? new Date(lastTs).toISOString() : new Date(nowMs).toISOString(),
           staleAfterS: 365 * 86400,
           note:
@@ -708,7 +714,7 @@ async function readKeysmith(ctx, nowMs, deps) {
       unit: 'req',
       state: 'unknown',
     };
-    return out.concat([makePool(Object.assign(row, { reason: NO_LOG }), nowMs)]);
+    return out.concat([makePool(Object.assign(row, { reason: noLog }), nowMs)]);
   }
   const covered = caps.map((c) => c.adapter);
   [

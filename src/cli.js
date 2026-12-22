@@ -181,6 +181,7 @@ import * as _checkpoint from './checkpoint.js';
 import * as _handoffmod from './handoff.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convrerank from './convrerank.js';
 import * as _convquery from './convquery.js';
 import * as _convforget from './convforget.js';
 import { embedUrlFailureText } from './embedlink.js';
@@ -203,6 +204,7 @@ import * as _commands from './commands.js';
 import * as _desktopsurface from './desktopsurface.js';
 import * as _exceptions from './exceptions.js';
 import * as _runnercli from './runnercli.js';
+import * as _callcount from './callcount.js';
 import * as _kfstate from './kfstate.js';
 import { fmtLoopStats } from './runnerloopstats.js';
 import * as _switchgate from './switchgate.js';
@@ -309,7 +311,7 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
+  pools: new Set(['usable', 'pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
   mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import', 'set']),
@@ -461,7 +463,7 @@ const VCS_SUBCOMMANDS = {
     'uninstall',
     'service',
   ]),
-  ledger: new Set(['query']),
+  ledger: new Set(['query', 'calls']),
   migrate: new Set(['export', 'import', 'manifest', 'doctor', 'push', 'pull']),
   transfer: new Set(['serve', 'push', 'pull', 'relay']),
 };
@@ -709,7 +711,8 @@ function usage() {
   print('                                 add <name> --url <url> [--transport http|sse] [--headers-helper <cmd>]:');
   print('                                 a remote server; enable <name> --local|--project [--dir D]: one project');
   print('  keyflip mcpreg set [<set> <server...> | list | show <set> | remove <set>]   named MCP sets for run --mcp');
-  print('  keyflip gateway use <provider> | off   route the Claude DESKTOP app through a provider gateway');
+  print('  keyflip gateway status | off   is the Claude DESKTOP app on a provider gateway; take it back off');
+  print('                                 (experimental: keyflip desktop gateway-experimental <provider>)');
   print('  keyflip sync [push|pull|test] --url <webdav> --passphrase-file <f> [--allow-partial]');
   print('                                 encrypted cross-device sync');
   print('  keyflip migrate manifest | doctor [--json]   what an export would carry (names, present/missing, lengths)');
@@ -869,6 +872,7 @@ function usage() {
   print('                                 refresh daemon, the runner, the agent loop and the usage readers; its');
   print('                                 own model comes from keysmith/Ollama/a Claude API key, never a subscription');
   print('  keyflip ledger [--since 2h] [--tool T] [--kind K] [--owner X] [--account A]   query what keyflip did');
+  print('  keyflip ledger calls [--days 30]       how often each command and MCP tool was used');
   print('  keyflip renew --long-lived <acct>      one click for a one-year CLI token (no more sign-ins)');
   print('  keyflip restore-capture <acct> --surface app|cli|browser [--from <date>] | --list');
   print('                                 put back a saved login from its dated backup (last 5 kept)');
@@ -3591,18 +3595,17 @@ function cmdAuditLog(ctx, rest) {
   const grep = gi !== -1 ? rest[gi + 1] : null;
   const si = rest.indexOf('--since');
   const since = si !== -1 ? rest[si + 1] : null;
-  const entries = auditview.tail(ctx, { limit: limit, grep: grep, since: since });
+  const seen = auditview.view(ctx, { limit: limit, grep: grep, since: since });
+  const entries = seen.entries;
   if (JSON_MODE) {
-    jsonOut({ log: auditview.path(ctx), entries: entries });
+    jsonOut({ log: auditview.path(ctx), entries: entries, truncated: seen.truncated });
     return;
   }
-  if (!entries.length) {
-    print('(no matching log entries — ' + auditview.path(ctx) + ')');
-    return;
-  }
+  if (!entries.length) print('(no matching log entries — ' + auditview.path(ctx) + ')');
   entries.forEach(function (e) {
     print(e.ts + '  ' + e.msg);
   });
+  if (seen.truncated) print(style.dim('(the log is longer than what was read; older entries may match too)'));
 }
 
 // Notifications / webhooks on key events (quota / switch / fleet-reply / job-lost).
@@ -10847,7 +10850,7 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--rerank] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
   '                                     a query that starts with a dash, or holds the name of an option, goes after a bare --: conv search -- --raw layer',
   '                                     --mine keeps only what you typed: no answers, tool output, reminders or agent messages',
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
@@ -10859,6 +10862,8 @@ const CONV_USAGE = [
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-images [--only-hashes FILE] [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (or listed hashes only; loopback endpoint only; default duty 25%)',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--limit N] [--no-gitleaks]  write the masked, clean, not yet embedded raw chunks as files for an external embedding run (nothing is uploaded)',
+  '       keyflip conv index --import-vectors DIR --layer raw [--parity-sample N] [--min-cos X] [--dry-run]  check external vectors (same model, float16/32) against a local re-embed sample, then write them to the raw space',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--gitleaks-findings] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
   '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
@@ -10919,6 +10924,9 @@ const CONV_VALUE_FLAGS = [
   '--dedupe-chunks',
   '--duty',
   '--max-chunks',
+  '--import-vectors',
+  '--parity-sample',
+  '--min-cos',
   '--layer',
   '--sample',
   '--embed-url',
@@ -11059,6 +11067,8 @@ function convPrintHits(query, r, limit) {
     const pairs = Object.keys(r.fuzzy).map((q) => q + ' -> ' + r.fuzzy[q].join(', '));
     print(style.dim('fuzzy: ' + pairs.join('; ')));
   }
+  const orderLine = _convrerank.line(r.rerank);
+  if (orderLine) print(style.dim(orderLine));
   r.hits.forEach(function (h, i) {
     const appLabel = (h.app || '?') + (h.surface === 'subagent' ? ' (subagent)' : '');
     print(
@@ -11183,6 +11193,58 @@ async function convBuild(ctx, rest, embedDefault) {
   });
   report.ms = Date.now() - t0;
   return report;
+}
+// FAB-4805: the text of `conv index --export-embed-input` and `--import-vectors`.
+function convExternalText(r) {
+  if (r.out) {
+    const lines = [
+      style.ok('Exported ') + r.count + ' masked raw chunk(s) in ' + r.files.length + ' file(s) to ' + r.out,
+      style.dim('  model ' + r.model + ' · gitleaks ' + (r.gitleaks ? 'on' : 'off')),
+    ];
+    const refused = Object.keys(r.refused || {});
+    if (refused.length) lines.push(style.dim('  refused: ' + refused.map((k) => k + ' ' + r.refused[k]).join(', ')));
+    const dropped = Object.keys(r.gitleaksDropped || {});
+    if (dropped.length)
+      lines.push(style.dim('  gitleaks dropped: ' + dropped.map((k) => k + ' ' + r.gitleaksDropped[k]).join(', ')));
+    return lines.join('\n');
+  }
+  const p = r.parity;
+  const stats = p
+    ? ' (parity: ' +
+      p.n +
+      ' sampled, median ' +
+      p.median.toFixed(5) +
+      ', min ' +
+      p.min.toFixed(5) +
+      (p.worstFile ? ', lowest in ' + p.worstFile.file : '') +
+      ')'
+    : '';
+  const changed =
+    r.changed && r.changed.sources
+      ? '\n' +
+        style.dim(
+          '  ' +
+            r.changed.sources +
+            ' conversation(s) (' +
+            r.changed.chunks +
+            ' chunks) changed since the export and were left out; `--embed-raw` embeds them here',
+        )
+      : '';
+  const forgotten =
+    r.forgotten && r.forgotten.sources
+      ? '\n' +
+        style.dim(
+          '  ' +
+            r.forgotten.sources +
+            ' conversation(s) (' +
+            r.forgotten.chunks +
+            ' chunks) forgotten since the export were left out',
+        )
+      : '';
+  const left = changed + forgotten;
+  if (!r.ok) return style.warn('Import refused: ') + r.error + (p && r.error.indexOf('parity') === -1 ? stats : '');
+  if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats + left;
+  return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats + left;
 }
 
 function convWatchLockWaitMinutes(value) {
@@ -12571,6 +12633,60 @@ async function cmdConv(ctx, rest) {
         return;
       }
     }
+    if (args.indexOf('--export-embed-input') !== -1 || args.indexOf('--import-vectors') !== -1) {
+      const layers = flagVals(args, '--layer');
+      const layer = layers.length ? layers[layers.length - 1] : null;
+      let r;
+      try {
+        if (args.indexOf('--export-embed-input') !== -1) {
+          const outs = flagVals(args, '--out');
+          const shards = flagVals(args, '--shard');
+          const limit = convInt(args, '--limit', null, 1, 1000000000);
+          if (!limit.ok) throw new Error(limit.error);
+          r = _convindex.exportEmbedInput(ctx, {
+            layer: layer,
+            out: outs.length ? outs[outs.length - 1] : null,
+            shard: shards.length ? shards[shards.length - 1] : null,
+            limit: limit.value,
+            gitleaks: args.indexOf('--no-gitleaks') === -1,
+            // progress goes to stderr so --json on stdout stays one document
+            onProgress: (p) =>
+              process.stderr.write(
+                style.dim(
+                  new Date().toISOString() +
+                    ' conv index --export-embed-input: ' +
+                    p.produced +
+                    ' chunk(s) masked, ' +
+                    p.count +
+                    ' written in ' +
+                    p.files +
+                    ' file(s)',
+                ) + '\n',
+              ),
+          });
+        } else {
+          const dirs = flagVals(args, '--import-vectors');
+          const sample = convInt(args, '--parity-sample', null, 1, 100000);
+          if (!sample.ok) throw new Error(sample.error);
+          const mins = flagVals(args, '--min-cos');
+          const minCos = mins.length ? Number(mins[mins.length - 1]) : null;
+          if (minCos !== null && !(minCos > 0 && minCos <= 1)) throw new Error('--min-cos must be a number in (0, 1]');
+          r = await _convindex.importVectors(ctx, {
+            layer: layer,
+            dir: dirs[dirs.length - 1],
+            paritySample: sample.value,
+            minCos: minCos,
+            dryRun: args.indexOf('--dry-run') !== -1,
+          });
+        }
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) jsonOut(r);
+      else print(convExternalText(r));
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
     if (args.indexOf('--embed-images') !== -1) {
       let r;
       try {
@@ -13040,7 +13156,7 @@ async function cmdConv(ctx, rest) {
       if (other) return fail('--mine keeps only what you typed, and ' + other + ' searches something else: drop one.');
     }
     if (sub === 'search' && args.indexOf('--images') !== -1) {
-      const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact'].filter(function (flag) {
+      const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact', '--rerank'].filter(function (flag) {
         return args.indexOf(flag) !== -1;
       });
       if (badMode.length)
@@ -13122,7 +13238,10 @@ async function cmdConv(ctx, rest) {
     };
     let r;
     try {
-      r = await _convindex.search(ctx, query, qopts);
+      r =
+        sub === 'context' || args.indexOf('--rerank') !== -1
+          ? await _convrerank.search(ctx, query, qopts, sub === 'search')
+          : await _convindex.search(ctx, query, qopts);
     } catch (e) {
       return fail('search failed: ' + ((e && e.message) || String(e)));
     }
@@ -13159,6 +13278,7 @@ async function cmdConv(ctx, rest) {
         budget: budget.value,
         expand: expand.value,
         stats: packStats,
+        orderLine: _convrerank.line(r.rerank),
       });
       if (JSON_MODE) {
         return jsonOut({
@@ -13171,6 +13291,7 @@ async function cmdConv(ctx, rest) {
           scan: r.scan || null,
           vectors: r.vectors || 0,
           ms: r.ms || null,
+          ...(r.rerank ? { rerank: r.rerank } : {}),
         });
       }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
@@ -13190,6 +13311,7 @@ async function cmdConv(ctx, rest) {
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(qopts.mine ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
       });
     if (r.mineUnread)
@@ -17520,15 +17642,11 @@ async function cmdStatus(ctx, rest) {
     appLabel = null,
     appDet = null;
   if (ctx.appDataDir) {
-    appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org && !appDet.reason) appName = appauth.ownerOfLogin(ctx, appDet) || null;
-    else if (appDet && appDet.org) {
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (appName) return;
-        const m = profiles.read(ctx.configDir, n);
-        if (m && m.oauthAccount && m.oauthAccount.organizationUuid === appDet.org) appName = n;
-      });
-    }
+    // --read-keychain is the person's consent for every surface this command looks at.
+    const appCtx = rest.indexOf('--read-keychain') !== -1 ? Object.assign({}, ctx, { allowKeychainPrompt: true }) : ctx;
+    appDet = appauth.detectAppAccount(appCtx);
+    if (appDet && appDet.org)
+      appName = (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
     appEmail = appName ? profiles.email(ctx.configDir, appName) || null : null;
     appLabel =
       appEmail ||
@@ -18929,7 +19047,8 @@ function printExtensionLines(name, em, rows) {
         print(
           '    ' +
             style.dim(
-              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).',
+              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).' +
+                (r.aside ? ' A copy is in ' + r.aside + '.' : ''),
             ),
         );
     } else if (r.extension === 'no-snapshot') {
@@ -18943,6 +19062,14 @@ function printExtensionLines(name, em, rows) {
           ', quit the browser, then `keyflip browser capture ' +
           name +
           '`.',
+      );
+    } else if (r.extension === 'other-account') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': the Claude extension is on another account. Quit the browser and run the switch again to move it too.',
       );
     } else {
       print(
@@ -21490,6 +21617,8 @@ async function cmdState(ctx, rest) {
   const now = await _kfstate.state(ctx);
   delete now.loginHealth;
   const st = _loginhealth.readState(ctx);
+  const snapshotFault = st ? null : _loginhealth.stateFault(ctx);
+  if (now.unreadable.length) process.exitCode = 1;
   const out = st
     ? {
         at: st.at || null,
@@ -21504,7 +21633,9 @@ async function cmdState(ctx, rest) {
         notices: [],
         renewals: {},
         rows: [],
-        note: 'no snapshot yet: the refresh daemon writes one every 15 minutes (keyflip refresh --daemon-start)',
+        note:
+          snapshotFault ||
+          'no snapshot yet: the refresh daemon writes one every 15 minutes (keyflip refresh --daemon-start)',
       };
   // The login-health fields stay at the top level where they always were; the runner/ledger view is added.
   Object.assign(out, now);
@@ -21514,8 +21645,11 @@ async function cmdState(ctx, rest) {
     return;
   }
   printNowState(now);
+  now.unreadable.forEach(function (line) {
+    print(style.err('❌ ') + line);
+  });
   if (!st) {
-    print(out.note);
+    if (!snapshotFault) print(out.note); // else it is one of the lines above
     print('Live view: keyflip health');
     return;
   }
@@ -22382,14 +22516,9 @@ async function cmdList(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org && !appDet.reason) appActive = appauth.ownerOfLogin(ctx, appDet) || null;
-    else if (appDet && appDet.org) {
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (appActive) return;
-        const m = profiles.read(ctx.configDir, n);
-        if (m && m.oauthAccount && m.oauthAccount.organizationUuid === appDet.org) appActive = n;
-      });
-    }
+    if (appDet && appDet.org)
+      appActive =
+        (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
   }
   const appFallbackLabel = appActive
     ? null
@@ -22678,7 +22807,7 @@ async function cmdVersion(ctx, rest) {
 function cmdHistory(ctx, rest) {
   const vcs = _vcs;
   const n = parseInt(rest[0], 10) || 20;
-  const hist = vcs.log(ctx, n);
+  const hist = vcs.readLog(ctx, n);
   if (JSON_MODE) {
     jsonOut({ history: hist });
     return;
@@ -22902,11 +23031,18 @@ async function main(argv, injectedCtx) {
       /* never blocks startup */
     }
   }
+  // Which command it was, by its catalog name: `keyflip <account>` counts as `switch`, never by the account.
+  // A --dry-run promises to write nothing, so it is not counted.
+  const entry = _commands.get(cmd);
+  const named = entry ? entry.name : cmd !== undefined && core.resolveProfile(ctx, cmd) ? 'switch' : null;
+  const counted = helpOnly || ownArgs(rest).indexOf('--dry-run') !== -1 ? null : named;
+  if (counted) _callcount.called(ctx, 'cli', counted);
   try {
     await dispatch(ctx, cmd, rest);
   } catch (e) {
     fail(e && e.message ? e.message : String(e));
   }
+  if (counted && process.exitCode) _callcount.failed(ctx, 'cli', counted);
   // Passive update notice — after the command; never for --json/menu/upgrade/clean.
   // Skip the passive update fetch for machine/interactive/long-lived commands: it
   // would corrupt the MCP stdio stream, delay `run`/`mcp` exit on a slow network,
@@ -22999,6 +23135,15 @@ async function dispatch(ctx, cmd, rest) {
       case 'next':
         return withLock(ctx, function () {
           return cmdNext(ctx, rest);
+        });
+      case 'switch':
+        // The spelled-out form of `keyflip <account>`. Only an account goes here, never another command's name.
+        if (!core.resolveProfile(ctx, rest[0]))
+          return fail(
+            rest[0] ? "no such account: '" + rest[0] + "' (see: keyflip list)" : 'usage: keyflip switch <account>',
+          );
+        return withLock(ctx, function () {
+          return cmdSwitch(ctx, rest);
         });
       case 'remove':
         return withLock(ctx, async function () {

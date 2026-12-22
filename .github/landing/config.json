@@ -1,0 +1,62 @@
+{
+  "_": "Which changes land unread. Only the paths listed here do (harmless_paths, unread_paths, test_paths); every other path needs a reader other than the writer. risky_paths and risky_content ask for a reader on a listed path too. When unsure, do not list a path; README.md explains the rest.",
+  "default_branch": "main",
+  "authors": [
+    "hakkisagdic",
+    "warp-factories[bot]"
+  ],
+  "risk_label": "risk-var",
+  "hold_label": "inis-beklet",
+  "most_files": 150,
+  "harmless_paths": [
+    "^docs/(?!(.*/)?(AGENTS|CLAUDE|SKILL)\\.md$).*\\.(md|txt|png|jpe?g|webp|gif|pdf)$",
+    "^(README(\\.tr)?|CHANGELOG|CREDITS|TODO|roadmap)\\.md$",
+    "^LICENSE$",
+    "^website/README\\.md$"
+  ],
+  "unread_paths": [],
+  "test_paths": [
+    "^test/[^/]+\\.test\\.m?js$"
+  ],
+  "risky_paths": {
+    "payment and licences": "^issuer/|licen[sc]e|stripe|payment|billing|budget|credit|pricing",
+    "credentials": "auth|login|account|cred|token|vault|secret|passw|crypt|keychain|keyfile|apikey|keygen|longtoken|(^|/)stores?(/|\\.)|identity|profiles?\\.|cookie|browser|spawnguard|(^|/)(claude|codex|kiro|cursor|antigravity|qoder|chatgpt|opencode)\\.",
+    "personal data": "pii|redact|mask|scrub|leak|profanity|conv(accounts|bits|ersations|export|image|index|mask|raw|scrub|verify|writes)|transcript|threads|chat|share|transfer|migrate|backup|archive|retention|(^|/)mem(dir|ory)",
+    "network and execution": "proxy|relay|router|desktopgw|mcp|lan(fleet|transfer)|keyflipd|daemon|server|panel|webhook|exec|runner|hook|uninstall|install|update|launch|service|menubar|sync",
+    "landing and release": "^\\.|^scripts/|^bin/|(^|/)package(-lock)?\\.json$|tsconfig|eslint\\.config|astro\\.config|^test/(run|helpers|final-)",
+    "agent instructions": "^skills/|^plugin/|agents\\.md$|claude\\.md$"
+  },
+  "risky_content": "password|passwd|passphrase|secret|credential|(access|refresh|session|api|auth|id|csrf|oauth)[_-]?token|api[_-]?key|private[_-]?key|bearer|authoriz|cookie|child_process|subprocess|os\\.system|shell\\s*[:=]\\s*true|\\beval\\(|\\bexec\\(|rejectunauthorized|verify\\s*=\\s*false|stripe|payment|0\\.0\\.0\\.0|\\bskip|xfail|\\.only\\(|\\.todo\\(|url\\(|@import|display\\s*:\\s*none",
+  "examples": {
+    "risky": [
+      "issuer/server.js",
+      "src/vault.js",
+      "src/stores/keychain.js",
+      "src/convmask.js",
+      "src/proxy.js",
+      "src/license.js",
+      "src/budget.js",
+      "install.sh",
+      "install.ps1",
+      "uninstall.sh",
+      ".github/workflows/publish.yml",
+      "package.json",
+      "test/run.js",
+      "test/setup.js",
+      "test/helpers.js",
+      "scripts/build-keyflip-app.sh",
+      "menubar/keyflip.2m.sh",
+      "src/kfagent/guard.js",
+      "src/refresh.js",
+      "src/bm25.js",
+      "src/qr.js",
+      "src/style.js"
+    ],
+    "harmless": [
+      "docs/security.md",
+      "README.md",
+      "README.tr.md",
+      "CHANGELOG.md"
+    ]
+  }
+}

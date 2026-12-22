@@ -73,7 +73,7 @@ irm https://raw.githubusercontent.com/hakkisagdic/keyflip/main/install.ps1 | iex
 **Via npm (any OS):**
 
 ```bash
-npm install --global @hakkisagdic/keyflip          # from the npm registry
+npm install --global keyflip                       # from the npm registry
 # or straight from git (no registry needed):
 npm install --global git+https://github.com/hakkisagdic/keyflip.git
 ```
@@ -416,8 +416,8 @@ keyflip doctor                  # health check: secrets-in-git + orphans + versi
 - Switching only touches the keys keyflip manages; your own `settings.json`
   (hooks, plugins, model overrides, other env) is preserved, and `provider off`
   removes _exactly_ what was injected.
-- `keyflip gateway use <provider>` does the same for the Claude **desktop app**
-  (restart the app to apply); `keyflip gateway off` restores it.
+- Experimental and unsupported: `keyflip desktop gateway-experimental <provider>` does the same for
+  the Claude **desktop app** (restart the app to apply); `keyflip gateway off` restores it.
 
 ### The monthly API credit (`api`)
 
@@ -1834,6 +1834,7 @@ keyflip run orphans-at-risk --tool claude-desktop   # read-only: what dies if th
 keyflip run service --check             # is the runner serving? exit 1 when it is not
 keyflip state --json                    # what is going on now (accounts, jobs, critical, pending switch)
 keyflip ledger query --since 2h --kind switch
+keyflip ledger calls --days 30          # how often each command and MCP tool was used, by name only
 ```
 
 - `--owner` is `<tool>:<session-or-name>`, tool one of claude, claude-desktop,
@@ -2268,7 +2269,7 @@ test machine.
 
 - _“No instance found for claude/work”_ — create it first; the slug is the account name, so `yahoo@gmail.com` and `yahoo` are different slugs. `keyflip instance list` prints the exact `tool/slug` pairs.
 - _“`<Tool>.app` not found at `/Applications/…`”_ — keyflip clones the app, it does not download it. Install the base app or choose a tool that is installed.
-- _The clone opens signed out_ — `create` copies the app, not a login. Restore the account's saved app session **into that clone**: `keyflip switch <account> --instance claude/<slug>` (the `keyflip <account> --instance …` shorthand works too). A plain `keyflip switch` only touches the base app.
+- _The clone opens signed out_ — `create` copies the app, not a login. Restore the account's saved app session **into that clone**: `keyflip <account> --instance claude/<slug>`. A plain `keyflip <account>` only touches the base app.
 - _`harden` refuses while the clone is running_ — quit it first (`keyflip instance kill claude/<slug>`). A running app owns `config.json` and rewrites it on exit, so writing underneath it would silently revert.
 - _Launching one instance closes the others_ — deliberate; two live copies would make macOS route deep links to the wrong one.
 - _`du` reports hundreds of MB per clone_ — expected on APFS: untouched blocks are shared physically. Judge real cost with a before/after `df`.
@@ -2339,7 +2340,7 @@ You don't need to own every OS. Two layers:
    npm test
    ```
 
-2. **GitHub Actions matrix** (`.github/workflows/ci.yml`) runs the suite on **`ubuntu-latest` + `macos-latest` + `windows-latest`** across **Node 20 / 22** — real different OSes and versions, on every push. That is the "simulate different versions" part, for free.
+2. **GitHub Actions** (`.github/workflows/ci.yml`) runs the suite on **`ubuntu-latest` + `macos-latest`** with **Node 22** for every pull request and on `main`: two real operating systems, for free. Windows is not in it.
 
 Add more Node versions or OS images by editing the `matrix` in the workflow.
 

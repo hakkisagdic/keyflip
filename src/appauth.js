@@ -128,7 +128,8 @@ function decryptBlob(b64, password) {
 // May this call learn which account the app is on without asking the person at the Mac? A background pass has
 // no consent to open the Keychain window, so there the answer is no and nothing it does can be checked.
 function canReadSafeStorage(ctx) {
-  if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword') && ctx.safeStoragePassword) return true;
+  // Set on the context, even to null, it is the whole answer (see getSafeStoragePassword).
+  if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) return !!ctx.safeStoragePassword;
   if (process.env.KEYFLIP_SAFE_STORAGE_PW) return true;
   return hasKeychainConsent(ctx);
 }
@@ -927,10 +928,21 @@ function ownerOfLogin(ctx, det) {
     if (det.org && oa.organizationUuid === det.org)
       inOrg.push({ name: n, id: oa.accountUuid || '', email: m.email || '' });
   });
-  const same = inOrg.find(function (p) {
+  const same = inOrg.filter(function (p) {
     return p.id && ids.indexOf(p.id) !== -1;
   });
-  if (same) return same.name;
+  if (same.length) {
+    // Two different accounts of one organization in the token: nothing says which one the app is on. Two profiles of
+    // one account are the same person: the one that carries the token's e-mail, else the first.
+    const oneId = same.every(function (p) {
+      return p.id === same[0].id;
+    });
+    if (!oneId) return null;
+    const named = same.find(function (p) {
+      return det.emailSource === 'token' && det.email && p.email && sameAccountEmail(p.email, det.email);
+    });
+    return (named || same[0]).name;
+  }
   const noIds = inOrg.every(function (p) {
     return !p.id;
   });
@@ -948,20 +960,26 @@ function ownerOfLogin(ctx, det) {
   return left.length === 1 && inOrg.length === 1 ? left[0].name : null;
 }
 
+// The only saved profile of an organization: '' = none is saved, null = several are, so the organization alone names
+// nobody.
+function soleProfileOfOrg(ctx, org) {
+  const hits = profiles.list(ctx.configDir).filter(function (n) {
+    const m = profiles.read(ctx.configDir, n);
+    return !!(org && m && m.oauthAccount && m.oauthAccount.organizationUuid === org);
+  });
+  if (!hits.length) return '';
+  return hits.length === 1 ? hits[0] : null;
+}
+
 // Which saved profile is the desktop app CURRENTLY signed into? A login that was read says whose it
-// is (ownerOfLogin); one that was not is matched by the org of the app's list only. Never by token or
+// is (ownerOfLogin); one that was not is matched by the org of the app's list only, when one profile has it. Never by token or
 // cookie values, which rotate. Returns the profile name, or null. (Decrypts the token cache; may prompt
 // the Keychain once — so call sparingly, not on every render.)
 function activeProfileName(ctx) {
   const det = detectAppAccount(ctx);
   if (!det || !det.org) return null;
   if (!det.reason) return ownerOfLogin(ctx, det) || null;
-  const names = profiles.list(ctx.configDir);
-  for (let i = 0; i < names.length; i++) {
-    const m = profiles.read(ctx.configDir, names[i]);
-    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === det.org) return names[i];
-  }
-  return null;
+  return soleProfileOfOrg(ctx, det.org) || null;
 }
 
 // Read-only decrypt of the desktop app's live config token cache (oauth:tokenCacheV2, then
@@ -998,6 +1016,7 @@ export {
   sameAccountEmail,
   profileForOrg,
   ownerOfLogin,
+  soleProfileOfOrg,
   snapshotToProfile,
   applyFromProfile,
   signOutApp,

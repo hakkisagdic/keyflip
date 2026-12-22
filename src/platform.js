@@ -328,11 +328,9 @@ function normButtonTitle(s) {
 
 function matchQuitButton(buttons) {
   if (!Array.isArray(buttons)) return null;
-  const wanted = QUIT_BUTTON_TITLES.map(function (t) {
-    return t.toLowerCase();
-  });
+  const wanted = QUIT_BUTTON_TITLES.map(normButtonTitle);
   for (let i = 0; i < buttons.length; i++) {
-    if (wanted.indexOf(String(buttons[i]).trim().toLowerCase()) !== -1) return String(buttons[i]);
+    if (wanted.indexOf(normButtonTitle(buttons[i])) !== -1) return String(buttons[i]);
   }
   return null;
 }
@@ -571,6 +569,8 @@ async function quitClaude(p, opts) {
       const r = runOsa(INSPECT_SCRIPT);
       if (r === null) break;
       dialogInspected = true;
+      // Every look replaces the one before. One that failed says nothing about what is on the screen now.
+      inspectedAfterPress = false;
       const problem = r.code !== 0 ? permissionProblem(r) : null;
       if (problem) {
         return {

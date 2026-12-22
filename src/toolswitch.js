@@ -207,6 +207,13 @@ async function realAdapter(ctx, tool, opts) {
   return null;
 }
 
+// When a spent window ends. A reading without a time, or with one that is no date, counts for six hours.
+const UNKNOWN_RESET_MS = 6 * 3600 * 1000;
+function restUntil(row, nowMs) {
+  const at = row && row.resetsAt ? Date.parse(row.resetsAt) : NaN;
+  return Number.isFinite(at) ? at : nowMs + UNKNOWN_RESET_MS;
+}
+
 // A spent reading for the tool: the quota rows (quotatable.js shape) with used >= 100, fresh, not yet reset.
 function spentRow(rows, tool, nowMs, only) {
   return (
@@ -271,7 +278,7 @@ async function tick(ctx, opts) {
       },
       { nowMs },
     );
-    st.keychainNotice[tool] = { until: spent.resetsAt ? Date.parse(spent.resetsAt) : nowMs + 6 * 3600 * 1000 };
+    st.keychainNotice[tool] = { until: restUntil(spent, nowMs) };
   };
   for (const tool of tools) {
     const res = { tool: tool, state: 'ok', from: null, to: null, reason: '' };
@@ -301,7 +308,7 @@ async function tick(ctx, opts) {
             { kind: 'limit.switch', tool: 'copilot', surface: 'agent', result: 'route-around', reason: res.reason },
             { nowMs },
           );
-          st.copilotRoute = { until: spentC.resetsAt ? Date.parse(spentC.resetsAt) : nowMs + 6 * 3600 * 1000 };
+          st.copilotRoute = { until: restUntil(spentC, nowMs) };
         }
         continue;
       }
@@ -315,8 +322,22 @@ async function tick(ctx, opts) {
       res.from = from;
       // Antigravity holds several accounts and every saved one has its own rows: only the ACTIVE account's
       // Gemini pool says whether to move (the Claude and GPT pool alone never does).
-      const only = tool === 'antigravity' ? (r) => r.account === from && r.pool === 'gemini' : null;
+      const only = tool === 'antigravity' ? (r) => (!from || r.account === from) && r.pool === 'gemini' : null;
       const spent = spentRow(rows, tool, nowMs, only);
+      if (spent && !from && only) {
+        // Which account is active is not known: only when every saved one is spent is the active one spent too.
+        // A saved one without a reading may be the active one, so it counts as not spent.
+        const accounts = new Set(ad.accounts().map((a) => a.slug));
+        (rows || []).forEach((r) => r && r.tool === tool && only(r) && accounts.add(r.account));
+        const allSpent = Array.from(accounts).every((a) =>
+          spentRow(rows, tool, nowMs, (r) => only(r) && r.account === a),
+        );
+        if (!allSpent) {
+          res.state = 'no-reading';
+          res.reason = 'which account is active is not known, and not every saved one is spent';
+          continue;
+        }
+      }
       if (!spent) {
         const any = (rows || []).some((r) => r && r.tool === tool && (!only || only(r)) && typeof r.used === 'number');
         res.state = any ? 'ok' : 'no-reading';
@@ -334,7 +355,7 @@ async function tick(ctx, opts) {
         continue;
       }
       const rest = (st.resting[tool] = st.resting[tool] || {});
-      rest[from] = spent.resetsAt ? Date.parse(spent.resetsAt) : nowMs + 6 * 3600 * 1000;
+      rest[from] = restUntil(spent, nowMs);
       Object.keys(rest).forEach(function (k) {
         if (rest[k] <= nowMs) delete rest[k];
       });
@@ -351,14 +372,14 @@ async function tick(ctx, opts) {
         continue;
       }
       res.to = to;
+      if (noConsent) {
+        skipForConsent(res, spent);
+        continue;
+      }
       if (opts.dryRun) {
         res.state = 'planned';
         res.reason =
           'would move ' + tool + ' from ' + from + ' to ' + to + ' (' + spent.pool + ' ' + spent.used + '% used)';
-        continue;
-      }
-      if (noConsent) {
-        skipForConsent(res, spent);
         continue;
       }
       const busy = await ad.busy();

@@ -16,7 +16,6 @@ import { run as _run } from './exec.js';
 import { atomicWrite } from './fsutil.js';
 import * as _appctl from './platform.js';
 import * as _appauth from './appauth.js';
-import * as _sessionage from './sessionage.js';
 import * as _notify from './notify.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _config from './config.js';
@@ -1011,15 +1010,25 @@ function readDesktopAccountCache(ctx) {
     return null;
   }
 }
+// Cache what a live read proved and return whose login it is (see ownerOfLogin: '' = not saved, null = not named). A
+// full read of a login keyflip has not saved, and an app that holds no login, end the account cached before: it is
+// written as unknown. A partial read (det.reason) of an app that may be signed in only guesses the org, and a login
+// that several saved accounts could own names none: they prove nothing and the cache stays.
+function cacheLiveRead(ctx, det) {
+  if (det && det.org && !det.reason) {
+    const profile = _appauth.ownerOfLogin(ctx, det);
+    if (profile) writeDesktopAccountCache(ctx, profile);
+    else if (profile === '') writeDesktopAccountUnknown(ctx);
+    return profile;
+  }
+  if (ctx.appDataDir && fs.existsSync(ctx.appDataDir) && !mayHoldLogin(ctx)) writeDesktopAccountUnknown(ctx);
+  return null;
+}
 // The saved profile the desktop app is signed into right now (may read the app's token cache), or null when a
-// full read did not name it: a partial read (det.reason) only guesses the org.
+// full read did not name it. Cached: see cacheLiveRead.
 function desktopAccountNow(ctx) {
   try {
-    const det = _appauth.detectAppAccount(ctx);
-    if (!det || !det.org || det.reason) return null;
-    const profile = _appauth.ownerOfLogin(ctx, det) || null;
-    if (profile) writeDesktopAccountCache(ctx, profile);
-    return profile;
+    return cacheLiveRead(ctx, _appauth.detectAppAccount(ctx)) || null;
   } catch (e) {
     return null;
   }
@@ -1057,11 +1066,9 @@ function notifyAutoOff(ctx, notify, nowMs, opts) {
 function detectDesktopLive(ctx) {
   try {
     const det = _appauth.detectAppAccount(ctx);
-    if (det && det.org && !det.reason) {
-      const owner = _appauth.ownerOfLogin(ctx, det);
-      if (owner) writeDesktopAccountCache(ctx, owner);
+    const owner = cacheLiveRead(ctx, det);
+    if (det && det.org && !det.reason)
       return { org: det.org, profile: owner || null, source: 'live', fallback: owner === null, exact: true };
-    }
   } catch {
     /* fall through to allowlist fallback */
   }
@@ -1413,6 +1420,10 @@ async function processPendingAgent(ctx, deps) {
         }
       }
       clearPending(ctx);
+      const accountMoved = rec.actions.some(function (act) {
+        return act.kind === 'account';
+      });
+      if (accountMoved) writeDesktopAccountUnknown(ctx, deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined);
       _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
       return { state: 'applied' };
     }

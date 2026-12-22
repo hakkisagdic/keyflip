@@ -1143,7 +1143,7 @@ async function pace(ctx, deps) {
 async function defaultJobs(ctx) {
   try {
     const runner = await import('./runner.js');
-    return runner.list(ctx, { running: true });
+    return runner.list(ctx, { running: true }, { onUnreadable: () => {} });
   } catch {
     return [];
   }
@@ -1178,9 +1178,11 @@ async function defaultDesktop(ctx) {
         } else if (
           (raw.unknown === undefined || raw.unknown === false) &&
           typeof raw.account === 'string' &&
-          saved.has(raw.account.trim())
+          raw.account.trim()
         ) {
-          c1 = { account: raw.account.trim(), unknown: false, at: at };
+          // An account that is no longer saved makes the app's account unknown; an older reading does not replace it.
+          const name = raw.account.trim();
+          c1 = saved.has(name) ? { account: name, unknown: false, at: at } : { account: null, unknown: true, at: at };
         }
       }
     }
@@ -1229,7 +1231,7 @@ async function jobsSnapshot(ctx) {
   const mtimeMs = dirMtimeMs(dir);
   let jobs;
   try {
-    jobs = runner.list(ctx, { running: true });
+    jobs = runner.list(ctx, { running: true }, { onUnreadable: () => {} });
   } catch {
     jobs = [];
   }

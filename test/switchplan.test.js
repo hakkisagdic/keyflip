@@ -343,6 +343,8 @@ test('holdForTurn never holds a spent or unread account, and never past its boun
   assert.strictEqual(ask({ used: null }).hold, false);
   assert.strictEqual(ask({ since: NOW - 120000 }).hold, false);
   assert.strictEqual(ask({ maxWaitMs: 0 }).hold, false);
+  assert.strictEqual(ask({ since: undefined }).hold, false, 'a wait nobody can measure ends');
+  assert.strictEqual(ask({ since: NaN }).hold, false);
 });
 
 test('a manual switch is only warned about a turn on a warm cache', function () {
@@ -350,4 +352,11 @@ test('a manual switch is only warned about a turn on a warm cache', function () 
   assert.strictEqual(p.mode, 'plain');
   assert.match(p.warns.join(' '), /switching now makes it write that context again on gmail/);
   assert.doesNotMatch(plan.build(facts(), { nowMs: NOW }).warns.join(' '), /warm prompt cache/);
+  // The turns run on the CLI login: they are named only when that one moves.
+  const warns = (over, surfaces) =>
+    plan.build(facts(Object.assign({ turns: [turn()] }, over)), { nowMs: NOW, surfaces: surfaces }).warns.join(' ');
+  assert.match(warns({}, { cli: true, app: false, browser: false, only: true }), /warm prompt cache/);
+  assert.doesNotMatch(warns({}, { cli: false, app: true, browser: false, only: true }), /warm prompt cache/);
+  assert.doesNotMatch(warns({}, { cli: false, app: false, browser: true, only: true }), /warm prompt cache/);
+  assert.doesNotMatch(warns({ activeCliEmail: 'me@gmail.com', activeCliProfile: 'gmail' }), /warm prompt cache/);
 });

@@ -65,6 +65,8 @@ for (const [key, value] of Object.entries(process.env)) {
 }
 const env = Object.assign({}, baseEnv, {
   KEYFLIP_TEST_OFFLINE: '1',
+  // Call counts are a file per command: tests that compare a home before and after must not see them.
+  KEYFLIP_CALLCOUNT: 'off',
   KEYFLIP_SPAWN_LOG: logFile,
   PATH: shimDir + path.delimiter + (process.env.PATH || ''),
 });

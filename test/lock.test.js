@@ -7,9 +7,11 @@ import { fileURLToPath } from 'url';
 import * as lock from '../src/lock.js';
 import * as profiles from '../src/profiles.js';
 import { pidAlive } from '../src/pid.js';
+import { processStartMs } from '../src/lockowner.js';
 import { tmpdir, makeCtx, homeEnv } from './helpers.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
+const canTell = processStartMs(process.ppid) !== null; // not on Windows
 
 test('acquire creates the lock and release removes it', async function () {
   const dir = tmpdir();
@@ -203,3 +205,23 @@ test('keyflip run <account> with the general lock held exits 75 and starts nothi
   assert.ok(!fs.existsSync(marker), 'claude binary was never started');
   assert.ok(!fs.existsSync(path.join(ctx.configDir, 'sessions', 'alice')), 'session dir was never created');
 });
+
+test(
+  'a lock whose process number belongs to another program now is taken at once',
+  { skip: !canTell },
+  async function () {
+    const dir = tmpdir();
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    try {
+      const written = { pid: child.pid, at: Date.now() - 60000, token: 'x' };
+      fs.writeFileSync(path.join(dir, '.lock'), JSON.stringify(written));
+      const l = await lock.acquire(dir, { timeoutMs: 500 }); // five minutes old would be stale by age, one is not
+      l.release();
+      fs.writeFileSync(path.join(dir, '.lock'), JSON.stringify(Object.assign(written, { at: Date.now() })));
+      await assert.rejects(lock.acquire(dir, { timeoutMs: 200 }), { code: 'ELOCKED' });
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise((r) => child.once('close', r));
+    }
+  },
+);

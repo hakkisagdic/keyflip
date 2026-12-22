@@ -560,6 +560,30 @@ SCHEMA['conv.imageEmbedModel'] = {
   default: 'Qwen/Qwen3-VL-Embedding-8B',
   help: 'Image embedding model id for `conv index --embed-images` (the vector space is keyed by it and the vector size).',
 };
+SCHEMA['conv.rerankUrl'] = {
+  type: 'string',
+  default: '',
+  help: 'Reranker endpoint for `conv context` and `conv search --rerank`, such as http://127.0.0.1:11435/api/rerank of contrib/qwen3-vl/server.py (empty = off). Must be loopback; chunk text is never sent off this machine.',
+};
+SCHEMA['conv.rerankModel'] = {
+  type: 'string',
+  default: '',
+  help: 'Model id sent to conv.rerankUrl (empty = the model the server loaded).',
+};
+SCHEMA['conv.rerankCandidates'] = {
+  type: 'int',
+  default: 50,
+  min: 5,
+  max: 200,
+  help: 'How many search hits the reranker reads before the best of them are shown (5..200).',
+};
+SCHEMA['conv.rerankTimeoutMs'] = {
+  type: 'int',
+  default: 20000,
+  min: 1000,
+  max: 120000,
+  help: 'How long one rerank request may take, in milliseconds. After that the search order is kept.',
+};
 SCHEMA['conv.queryInstruction'] = {
   type: 'string',
   default: '',

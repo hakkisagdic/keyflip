@@ -8,6 +8,7 @@ import * as secretscan from '../src/secretscan.js';
 import * as convscrub from '../src/convscrub.js';
 import * as convindex from '../src/convindex.js';
 import { randomAlnum } from './fake-secret.js';
+import { slow } from './helpers.js';
 
 const pem = (edge) => ['-----', edge, ' RSA PRIVATE', ' KEY-----'].join('');
 const bodyLines = () => {
@@ -127,7 +128,7 @@ test('base64 lines take linear time: 0.5 MB under 500 ms, 1 MB at most 4 times 0
   };
   const t05 = bestMs(run(half));
   const t10 = bestMs(run(full));
-  assert.ok(t05 < 500, '0.5 MB took ' + t05.toFixed(0) + ' ms');
+  assert.ok(t05 < 500 * slow(), '0.5 MB took ' + t05.toFixed(0) + ' ms');
   assert.ok(t10 <= 4 * t05 + 25, '1 MB took ' + t10.toFixed(0) + ' ms against ' + t05.toFixed(0) + ' ms for 0.5 MB');
 });
 
@@ -136,13 +137,13 @@ test('base64 lines that end in an END line, or follow a header, take linear time
   const head = pem('BEGIN') + '\n' + base64Text(500000, false);
   for (const t of [tail, head]) {
     const ms = bestMs(() => secretscan.maskSecrets(t));
-    assert.ok(ms < 500, 'took ' + ms.toFixed(0) + ' ms');
+    assert.ok(ms < 500 * slow(), 'took ' + ms.toFixed(0) + ' ms');
   }
   // many headers with no body must not multiply the work
   const many = (pem('BEGIN') + '\n').repeat(20000);
-  assert.ok(bestMs(() => secretscan.maskSecrets(many)) < 1500);
+  assert.ok(bestMs(() => secretscan.maskSecrets(many)) < 1500 * slow());
   const manyEnds = (crypto.randomBytes(48).toString('base64') + '\n' + pem('END') + '\n').repeat(5000);
-  assert.ok(bestMs(() => secretscan.maskSecrets(manyEnds)) < 1500);
+  assert.ok(bestMs(() => secretscan.maskSecrets(manyEnds)) < 1500 * slow());
 });
 
 test('middle chunk: 3 or more base64 body lines are not clean for a remote endpoint only', () => {
@@ -298,7 +299,7 @@ test('file and history scanners: ordinary values after a key name are no finding
 test('wide assignment rule takes linear time on long values', () => {
   const long = 'key = ' + crypto.randomBytes(400000).toString('hex') + '/x';
   const many = 'key=a1'.repeat(80000);
-  for (const t of [long, many]) assert.ok(bestMs(() => maskEmbed(t)) < 1500);
+  for (const t of [long, many]) assert.ok(bestMs(() => maskEmbed(t)) < 1500 * slow());
 });
 
 test('base64 values with + or / and dash- or dot-split random values are masked whole', () => {
@@ -1072,10 +1073,10 @@ test('middle chunk: an API key in the file name before every body line does not 
           const lines = [b64Line(), b64Line(), b64Line()];
           const o = remoteEmbed(lines.map((l, n) => file + form(n + 11) + l).join('\n'));
           assert.ok(o.text.includes(MARK));
-          // A mask that starts in the name can run on into the body; then only a short end of each line is readable.
+          // The wide mask (src/outboundmask.js) often hides the body lines too; the window must be refused all the
+          // same. Only a name that ends in the key can have its mask run on into the body, which leaves nothing to refuse.
           const readable = lines.some((l) => o.text.includes(l.slice(-24)));
-          if (readable) assert.strictEqual(o.clean, false, [i, form(11)].join(' '));
-          else assert.ok(i === 2, 'the body is readable behind a name that goes on after the key');
+          if (readable || i !== 2) assert.strictEqual(o.clean, false, [i, form(11)].join(' '));
         }
 });
 

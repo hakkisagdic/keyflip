@@ -422,6 +422,11 @@ function listPublic(ctx, surfaceRows) {
 
 function remove(ctx, name) {
   const reg = readReg(ctx);
+  if (!Object.prototype.hasOwnProperty.call(reg, name)) {
+    throw new Error(
+      'no MCP server named "' + name + '" is registered, nothing was removed (see `keyflip mcpreg list`)',
+    );
+  }
   delete reg[name];
   writeReg(ctx, reg);
   // also unhook from every surface this machine has

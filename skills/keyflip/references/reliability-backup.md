@@ -151,8 +151,8 @@
   (repo-scoped) are NOT projected — say so instead of writing their files by hand.
   `mcpreg set <set> <server...>` names a set; `run --mcp <set>`, a runner job or `run-job --mcp <set>` starts
   one agent with only those servers.
-- `keyflip gateway use <provider>` — route the Claude **desktop app** through a
-  provider gateway (restart the app to apply).
+- `keyflip desktop gateway-experimental <provider>` — experimental: route the Claude
+  **desktop app** through a provider gateway (restart the app to apply); `keyflip gateway off` undoes it.
 
 **These all have MCP tools too** (2026-07 parity pass) — an agent can do everything the CLI can:
 `keyflip_gateway_status` / `keyflip_gateway_use` / `keyflip_gateway_off`; `keyflip_mcpreg_list` /

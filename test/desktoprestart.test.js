@@ -9,6 +9,7 @@ import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as dr from '../src/desktoprestart.js';
+import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as failover from '../src/failover.js';
 import * as _mcp from '../src/mcp.js';
@@ -59,9 +60,11 @@ test('nothing pending -> nothing happens', async function () {
 test('a CLOSED app is switched in place: no quit, no open, no restart', async function () {
   const ctx = makeCtx();
   const a = app({ running: false });
+  dr.writeDesktopAccountCache(ctx, 'yahoo');
   dr.request(ctx, { kind: 'account', target: 'gmail' });
   const r = await dr.processPending(ctx, a.deps);
   assert.strictEqual(r.state, 'applied');
+  assert.strictEqual((dr.readDesktopAccountCache(ctx) || {}).account || null, null, 'the old answer is forgotten');
   assert.deepStrictEqual(a.log, ['apply:account:gmail:closed']);
   assert.strictEqual(dr.readPending(ctx), null);
 });
@@ -1438,4 +1441,15 @@ test('FAB-5036: unreadable process list does not hold an open flow', async funct
   } finally {
     if (saved !== undefined) process.env.KEYFLIP_TEST_CLAUDE = saved;
   }
+});
+
+test('a CLOSED app switched by the agent path forgets which account the app was on, too', async function () {
+  const ctx = makeCtx();
+  config.set(ctx, 'desktop.agent', true);
+  const a = app({ running: false });
+  dr.writeDesktopAccountCache(ctx, 'yahoo');
+  dr.request(ctx, { kind: 'account', target: 'gmail' });
+  const r = await dr.processPending(ctx, a.deps);
+  assert.strictEqual(r.state, 'applied');
+  assert.strictEqual((dr.readDesktopAccountCache(ctx) || {}).account || null, null);
 });

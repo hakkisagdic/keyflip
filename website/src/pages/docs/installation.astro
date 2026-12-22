@@ -12,7 +12,7 @@ import CodeBlock from '../../components/CodeBlock.astro';
 
       <h2 class="text-2xl font-bold text-surface-900 dark:text-surface-50 mb-4">Requirements</h2>
       <ul class="list-disc pl-6 text-surface-700 dark:text-surface-300 space-y-2 mb-8">
-        <li><strong>Node.js 18 or later</strong> (Claude Code already needs Node)</li>
+        <li><strong>Node.js 20 or later</strong> (Claude Code already needs Node)</li>
         <li>The Claude app or Claude Code, logged in to the account(s) you want to save</li>
         <li>macOS, Linux, or Windows</li>
       </ul>
@@ -26,7 +26,7 @@ import CodeBlock from '../../components/CodeBlock.astro';
       <CodeBlock code='irm https://raw.githubusercontent.com/hakkisagdic/keyflip/main/install.ps1 | iex' title="PowerShell" />
 
       <h2 class="text-2xl font-bold text-surface-900 dark:text-surface-50 mb-4 mt-8">Via npm (any OS)</h2>
-      <CodeBlock code={`npm install --global @hakkisagdic/keyflip
+      <CodeBlock code={`npm install --global keyflip
 
 # or straight from git (no registry needed):
 npm install --global git+https://github.com/hakkisagdic/keyflip.git`} title="npm" />
