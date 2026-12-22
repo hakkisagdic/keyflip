@@ -9,7 +9,7 @@
 // (deps), so tests run with fakes: no app is opened, quit or cloned.
 import * as _instances from './instances.js';
 import * as _appauth from './appauth.js';
-import * as _appctl from './platform.js';
+import * as _claudequit from './claudequit.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _config from './config.js';
 import * as _log from './log.js';
@@ -201,7 +201,11 @@ async function closeOldWhenIdle(ctx, opts, deps) {
   }
   const pids = mainPids();
   if (!pids || !pids.length) return { closed: true, reason: 'the main app was not running.' };
-  const quit = deps.quit || _appctl.quitClaude;
+  const quit =
+    deps.quit ||
+    function (_platform, quitOpts) {
+      return _claudequit.quitClaude(ctx, quitOpts);
+    };
   // The main app is addressed by its bundle PATH and its own pids, never by the name "Claude": two
   // processes carry that name now, and the new window must survive.
   const q = await quit(ctx.platform, {

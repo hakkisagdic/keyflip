@@ -1,6 +1,6 @@
-// quitClaude on macOS: it sends the quit request, and when the app stays open it reads Claude's own
-// dialogs through System Events and presses ONLY the quit confirmation of Claude's own window. Every
-// osascript call goes through an injected runner and a fake process list; no real app is touched.
+// quitClaude on macOS: it sends the quit request, and when the app stays open it has Keyflip.app read Claude's own
+// dialogs and press ONLY the quit confirmation of Claude's own window. Every call goes through an injected
+// runner, a stand-in Keyflip.app (claude-app-stub.js) and a fake process list; no real app is touched.
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -8,46 +8,38 @@ import os from 'os';
 import path from 'path';
 import * as appctl from '../src/platform.js';
 import { slow } from './helpers.js';
+import { APP_BIN, BUNDLE, row, viaApp } from './claude-app-stub.js';
 
-const BUNDLE = 'com.anthropic.claudefordesktop';
-const row = (proc, bundle, win, kind, fields, buttons, pid) =>
-  [proc, bundle, String(pid || 4242), String(win), kind, String(fields), buttons.join('||')].join('\t') + '\n';
-const osaScript = (args) => args.filter((_a, i) => args[i - 1] === '-e').join('\n');
+const quit = (opts) => appctl.quitClaude('darwin', Object.assign({ appBin: APP_BIN }, opts));
 
-// A fake macOS: `up` is whether Claude runs; `dialogs` is what System Events lists; a press makes the
-// app quit. `denied` makes System Events answer with the accessibility error.
+// A fake macOS: `up` is whether Claude runs; `dialogs` is what is on the screen; a press makes the
+// app quit. `denied`: Keyflip.app has no Accessibility permission.
 function fakeMac(opts) {
   opts = opts || {};
   const calls = [];
   const state = { up: opts.up !== false, presses: [], inspects: 0, quits: 0 };
-  const run = function (cmd, args) {
-    calls.push([cmd].concat(args));
-    assert.strictEqual(cmd, 'osascript', 'only osascript is ever run');
-    const script = args.filter((a, i) => args[i - 1] === '-e').join('\n');
-    if (/to quit/.test(script)) {
+  const run = viaApp(function (call) {
+    calls.push(call);
+    assert.strictEqual(call.cmd, 'open', 'only Keyflip.app is ever started');
+    if (call.op === 'quit') {
       state.quits++;
       if (opts.quitClosesAlone) state.up = false;
       return { code: 0, stdout: '', stderr: '' };
     }
-    if (/application processes whose background only/.test(script)) {
+    if (call.op === 'look') {
       state.inspects++;
       if (opts.denied) {
-        return {
-          code: 1,
-          stdout: '',
-          stderr: 'execution error: osascript is not allowed assistive access. (-25211)',
-        };
+        return { code: 0, denied: true };
       }
       return { code: 0, stdout: opts.dialogs || '', stderr: '' };
     }
-    if (/on run argv/.test(script)) {
-      const argv = args.slice(args.lastIndexOf('-e') + 2);
-      state.presses.push(argv);
+    if (call.op === 'press') {
+      state.presses.push(call.argv);
       state.up = false;
       return { code: 0, stdout: 'pressed', stderr: '' };
     }
-    throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-  };
+    throw new Error('unexpected call: ' + call.op);
+  });
   let slept = 0;
   return {
     state: state,
@@ -68,7 +60,7 @@ function fakeMac(opts) {
 
 test('Claude closes by itself: no dialog is read, so no Accessibility permission is needed', async function () {
   const m = fakeMac({ quitClosesAlone: true });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'closed');
   assert.strictEqual(m.state.inspects, 0);
   assert.strictEqual(m.state.presses.length, 0);
@@ -76,7 +68,7 @@ test('Claude closes by itself: no dialog is read, so no Accessibility permission
 
 test("Claude's own quit confirmation sheet gets the Quit button pressed and the app closes", async function () {
   const m = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']) });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'closed');
   assert.strictEqual(r.pressed, 'Quit');
   assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit', '4242']]);
@@ -87,28 +79,121 @@ test('the real "Claude is still working" sheet: Quit anyway is pressed, never Wa
   const m = fakeMac({
     dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway', 'Wait for Claude', 'Cancel']),
   });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'closed');
   assert.strictEqual(r.pressed, 'Quit anyway');
   assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit anyway', '4242']]);
   assert.strictEqual(appctl.matchQuitButton(['Wait for Claude', 'Cancel']), null);
 });
 
-test('the quit request never waits for the reply, so a confirmation sheet cannot block the runner', async function () {
-  const m = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway']) });
-  await appctl.quitClaude('darwin', m.opts);
-  const byName = m.calls.find((c) => c.join(' ').includes('to quit')).join('\n');
-  assert.match(byName, /ignoring application responses/);
-  const p = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway']) });
-  await appctl.quitClaude('darwin', Object.assign({}, p.opts, { appPath: '/Apps/Claude.app' }));
-  const byPath = p.calls.find((c) => c.join(' ').includes('to quit')).join('\n');
-  assert.match(byPath, /ignoring application responses/);
+test('without Keyflip.app the quit is only asked for: no dialog is read or pressed, and the message says how to build it', async function () {
+  for (const appPath of [undefined, '/Apps/Claude.app']) {
+    const seen = [];
+    let up = true;
+    const opts = {
+      appBin: null,
+      appPath: appPath,
+      isRunning: () => up,
+      waitMs: 3000,
+      sleep: async () => {},
+      run: (cmd, args) => {
+        seen.push([cmd].concat(args));
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    };
+    const r = await quit(opts);
+    assert.strictEqual(r.result, 'needs-accessibility');
+    assert.strictEqual(r.permission, 'no-app');
+    assert.match(r.message, /build-keyflip-app\.sh/);
+    assert.match(r.message, /Nothing was changed/);
+    assert.strictEqual(seen.length, 1, 'one request, nothing else is started');
+    const text = seen[0].join('\n');
+    assert.strictEqual(seen[0][0], 'osascript');
+    // Not waiting for the reply: Claude answers a quit only once its confirmation was answered.
+    assert.match(text, /ignoring application responses[^]* to quit/);
+    assert.ok(!/System Events|click|button/.test(text));
+    assert.strictEqual(text.includes('/Apps/Claude.app'), !!appPath);
+    // It closes by itself, or the person answers the question: closed.
+    up = false;
+    assert.strictEqual((await quit(Object.assign({}, opts, { isRunning: () => false }))).result, 'closed');
+  }
+  const refused = await quit({
+    appBin: null,
+    isRunning: () => true,
+    sleep: async () => assert.fail('nothing to wait for'),
+    run: () => ({ code: 1, stdout: '', stderr: 'Not authorized to send Apple events to Claude. (-1743)' }),
+  });
+  assert.strictEqual(refused.dialogDecision, 'permission:automation');
+});
+
+test('without the permission an app that is only slow to close is still seen closing; one that stays ends in 5 s', async function () {
+  const slowly = fakeMac({ denied: true });
+  let polls = 0;
+  const r = await quit(Object.assign({}, slowly.opts, { waitMs: 20000, isRunning: () => ++polls < 6 }));
+  assert.strictEqual(r.result, 'closed');
+  const stays = fakeMac({ denied: true });
+  const n = await quit(Object.assign({}, stays.opts, { waitMs: 20000 }));
+  assert.strictEqual(n.result, 'needs-accessibility');
+  assert.strictEqual(n.permission, 'accessibility');
+  assert.strictEqual(stays.state.inspects, 1, 'the app is not started again and again');
+  assert.ok(stays.slept() >= 5000 && stays.slept() <= 6500, 'slept ' + stays.slept());
+});
+
+test('an answer of Keyflip.app that is missing, late or torn is a failed look: nothing is pressed', async function () {
+  for (const text of [null, '{"code":"dialog"', 'not json\n', '{"dialogs":[]}\n']) {
+    let looks = 0;
+    const r = await quit({
+      isRunning: () => true,
+      waitMs: 700,
+      pollMs: 100,
+      graceMs: 0,
+      run: (cmd, args) => {
+        if (cmd === 'ps')
+          return { code: 0, stdout: '4242 /Applications/Claude.app/Contents/MacOS/Claude\n', stderr: '' };
+        if (args.includes('--claude-look')) looks++;
+        assert.ok(!args.includes('--claude-press'));
+        if (text !== null) fs.writeFileSync(args[args.indexOf('--stdout') + 1], text);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.strictEqual(r.result, 'timeout', String(text));
+    assert.ok(looks >= (text && text.endsWith('\n') ? 1 : 0));
+  }
+});
+
+test('the button lists of Keyflip.app are the ones of keyflip', function () {
+  const swift = fs.readFileSync(new URL('../src/native/keyflip-app/claude-quit.swift', import.meta.url), 'utf8');
+  const list = (name) => {
+    const body = new RegExp('let ' + name + ': \\[String\\] = \\[([^\\]]*)\\]').exec(swift)[1];
+    return body
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => /^"(.*)",$/.exec(l)[1]);
+  };
+  assert.deepStrictEqual(list('quitButtonTitles'), Array.from(appctl.QUIT_BUTTON_TITLES));
+  assert.deepStrictEqual(list('cancelButtonTitles'), Array.from(appctl.CANCEL_BUTTON_TITLES));
+});
+
+test('nothing in keyflip reads or presses a dialog through System Events any more', function () {
+  const src = fs.readFileSync(new URL('../src/platform.js', import.meta.url), 'utf8');
+  assert.ok(!/tell application "System Events"/.test(src));
+});
+
+test('every press is reported with its window, button and AXError', async function () {
+  const m = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit anyway', 'Cancel']) });
+  const r = await quit(m.opts);
+  assert.deepStrictEqual(r.attempts, [
+    { window: 1, kind: 'sheet', button: 'Quit anyway', result: 'pressed', axError: 0, closed: false },
+  ]);
+  assert.match(r.message, /pressed "Quit anyway"/);
+  assert.strictEqual((await quit(fakeMac({ quitClosesAlone: true }).opts)).attempts, undefined);
 });
 
 test('the localized quit titles are matched (Turkish Çık, German Beenden), whole-title only', async function () {
   for (const title of ['Çık', 'Beenden', 'Yine de Çık']) {
     const m = fakeMac({ dialogs: row('Claude', BUNDLE, 2, 'dialog', 0, ['İptal', title]) });
-    const r = await appctl.quitClaude('darwin', m.opts);
+    const r = await quit(m.opts);
     assert.strictEqual(r.result, 'closed', title);
     assert.deepStrictEqual(m.state.presses, [['2', 'dialog', title, '4242']], title);
   }
@@ -128,7 +213,7 @@ test("a dialog of ANOTHER process is never pressed: foreign-dialog, with the oth
   const m = fakeMac({
     dialogs: row('Safari', 'com.apple.Safari', 1, 'dialog', 0, ['Quit', 'Cancel']),
   });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'foreign-dialog');
   assert.match(r.message, /Safari/);
   assert.match(r.message, /Nothing was changed/);
@@ -137,19 +222,19 @@ test("a dialog of ANOTHER process is never pressed: foreign-dialog, with the oth
 
 test('a process that only calls itself Claude (another bundle id) is foreign too', async function () {
   const m = fakeMac({ dialogs: row('Claude', 'org.example.imposter', 1, 'dialog', 0, ['Quit']) });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'foreign-dialog');
   assert.strictEqual(m.state.presses.length, 0);
 });
 
 test("Claude's own dialog with a text field, or with no quit button, is not pressed", async function () {
   const withField = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'dialog', 1, ['Quit', 'Cancel']) });
-  const a = await appctl.quitClaude('darwin', withField.opts);
+  const a = await quit(withField.opts);
   assert.strictEqual(a.result, 'timeout');
   assert.strictEqual(withField.state.presses.length, 0);
 
   const unknown = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Delete all chats']) });
-  const b = await appctl.quitClaude('darwin', unknown.opts);
+  const b = await quit(unknown.opts);
   assert.strictEqual(b.result, 'timeout');
   assert.match(b.message, /does not treat as a quit confirmation/);
   assert.strictEqual(unknown.state.presses.length, 0);
@@ -162,7 +247,7 @@ test('missing Accessibility permission: the exact settings path, result needs-ac
     const snap = () => fs.readdirSync(home).sort().join(',') + fs.readFileSync(path.join(home, 'login.json'), 'utf8');
     const before = snap();
     const m = fakeMac({ denied: true });
-    const r = await appctl.quitClaude('darwin', m.opts);
+    const r = await quit(m.opts);
     assert.strictEqual(r.result, 'needs-accessibility');
     assert.match(r.message, /System Settings > Privacy & Security > Accessibility/);
     assert.strictEqual(m.state.presses.length, 0);
@@ -175,7 +260,7 @@ test('missing Accessibility permission: the exact settings path, result needs-ac
 
 test('an app that never closes: a bounded wait, a clear timeout, no press', async function () {
   const m = fakeMac({ dialogs: '' });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'timeout');
   assert.match(r.message, /did not close within 5 s, so nothing was changed/);
   assert.ok(m.slept() <= 5500, 'the wait is bounded by waitMs, slept ' + m.slept());
@@ -190,44 +275,55 @@ test('Linux and Windows keep their behaviour, now as a structured result', async
   assert.strictEqual(win.result, 'closed');
 });
 
-test('parseDialogRows reads the inspect script output and flags only Claude itself as own', function () {
-  const rows = appctl.parseDialogRows(
-    row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']) +
-      row('Finder', 'com.apple.finder', 3, 'dialog', 2, ['OK']),
-  );
+test('dialogRows takes only what the answer really says', function () {
+  const rows = appctl.dialogRows({
+    dialogs: [
+      { own: true, process: 'Claude', pid: 1, window: 1, kind: 'sheet', textFields: 0, buttons: ['Quit'] },
+      { own: 'yes', process: 'Finder', pid: 2, window: 3, kind: 'dialog' },
+      null,
+    ],
+  });
   assert.strictEqual(rows.length, 2);
-  assert.strictEqual(rows[0].own, true);
-  assert.deepStrictEqual(rows[0].buttons, ['Cancel', 'Quit']);
+  assert.deepStrictEqual([rows[0].own, rows[0].buttons, rows[0].textFields], [true, ['Quit'], 0]);
   assert.strictEqual(rows[1].own, false);
-  assert.strictEqual(rows[1].textFields, 2);
+  assert.strictEqual(rows[1].textFields, 1, 'an unknown number of fields is not "none"');
+  assert.deepStrictEqual(appctl.dialogRows({}), []);
 });
 
-test('with several Claude processes (handover) only the named pids are Claude, and the quit names the bundle by path', async function () {
-  const clone = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 200) });
-  const a = await appctl.quitClaude(
-    'darwin',
-    Object.assign({}, clone.opts, { pids: [100], appPath: '/Apps/Claude.app' }),
+test('only the main app is asked: a keyflip clone next to it, or the pids a caller names', async function () {
+  const clone = '/Users/x/.keyflip-instances/claude/work/Claude.app/Contents/MacOS/Claude --user-data-dir=/x';
+  const ps = '100 /Applications/Claude.app/Contents/MacOS/Claude\n 200 ' + clone + '\n';
+  assert.deepStrictEqual(
+    appctl.desktopPids(() => ({ code: 0, stdout: ps })),
+    { main: [100], instances: [200] },
   );
-  assert.strictEqual(a.result, 'foreign-dialog', "a dialog of the other instance's pid is not pressed");
-  assert.strictEqual(clone.state.presses.length, 0);
-  const quitCall = clone.calls.find((c) => c.join(' ').includes('to quit'));
-  assert.ok(quitCall.includes('/Apps/Claude.app'), 'the quit addresses the bundle by path');
-  assert.ok(!quitCall.join(' ').includes('application "Claude"'));
+  assert.strictEqual(
+    appctl.desktopPids(() => ({ code: 1, stdout: '' })),
+    null,
+  );
+  const dialogs =
+    row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 200) + row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 100);
+  const m = fakeMac({ dialogs: dialogs });
+  const base = m.opts.run;
+  m.opts.run = (cmd, ...rest) => (cmd === 'ps' ? { code: 0, stdout: ps, stderr: '' } : base(cmd, ...rest));
+  assert.strictEqual((await quit(m.opts)).result, 'closed');
+  assert.deepStrictEqual(m.state.presses, [['1', 'sheet', 'Quit', '100']]);
+  assert.ok(m.calls.every((c) => c.pids.join() === '100'));
 
-  const main = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 100) });
-  const b = await appctl.quitClaude('darwin', Object.assign({}, main.opts, { pids: [100] }));
-  assert.strictEqual(b.result, 'closed');
-  assert.deepStrictEqual(main.state.presses, [['1', 'sheet', 'Quit', '100']]);
+  const named = fakeMac({ dialogs: row('Claude', BUNDLE, 1, 'sheet', 0, ['Quit'], 200) });
+  const r = await quit(Object.assign({}, named.opts, { pids: [100] }));
+  assert.strictEqual(r.result, 'foreign-dialog', "a dialog of the other instance's pid is not pressed");
+  assert.strictEqual(named.state.presses.length, 0);
 });
 
-test('wall clock bounds the quit wait when osascript inspect calls are slow', async function () {
+test('wall clock bounds the quit wait when the looks at the dialogs are slow', async function () {
   let t = 0;
   let slept = 0;
   const sleepSteps = [];
   let inspects = 0;
   let quitTimeout = null;
   const inspectTimeouts = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 5000,
     pollMs: 500,
@@ -238,20 +334,19 @@ test('wall clock bounds the quit wait when osascript inspect calls are slow', as
       sleepSteps.push(ms);
       t += ms;
     },
-    run: (_cmd, args, _input, callOpts) => {
-      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-      if (/to quit/.test(script)) {
+    run: viaApp((call, callOpts) => {
+      if (call.op === 'quit') {
         quitTimeout = callOpts && callOpts.timeoutMs;
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (/application processes whose background only/.test(script)) {
+      if (call.op === 'look') {
         inspects++;
         inspectTimeouts.push(callOpts && callOpts.timeoutMs);
         t += 2000;
         return { code: 0, stdout: '', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(inspects, 2);
@@ -266,7 +361,7 @@ test('slow quit request and isRunning count against waitMs, and the last sleep i
   let t = 0;
   let slept = 0;
   let inspects = 0;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 1200,
     pollMs: 500,
@@ -279,19 +374,18 @@ test('slow quit request and isRunning count against waitMs, and the last sleep i
       slept += ms;
       t += ms;
     },
-    run: (_cmd, args) => {
-      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-      if (/to quit/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') {
         t += 300;
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (/application processes whose background only/.test(script)) {
+      if (call.op === 'look') {
         inspects++;
         t += 100;
         return { code: 0, stdout: '', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(inspects, 1);
@@ -299,7 +393,7 @@ test('slow quit request and isRunning count against waitMs, and the last sleep i
 
   let t2 = 0;
   const steps = [];
-  const r2 = await appctl.quitClaude('darwin', {
+  const r2 = await quit({
     now: () => t2,
     waitMs: 1200,
     pollMs: 500,
@@ -309,7 +403,7 @@ test('slow quit request and isRunning count against waitMs, and the last sleep i
       steps.push(ms);
       t2 += ms;
     },
-    run: () => ({ code: 0, stdout: '', stderr: '' }),
+    run: viaApp(() => ({ code: 0, stdout: '', stderr: '' })),
   });
   assert.strictEqual(r2.result, 'timeout');
   assert.deepStrictEqual(steps, [500, 500, 200]);
@@ -319,7 +413,7 @@ test('slow quit request and isRunning count against waitMs, and the last sleep i
 test('a timed-out or failed inspect does not erase a previously observed foreign dialog', async function () {
   let t = 0;
   let inspects = 0;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 2000,
     pollMs: 500,
@@ -328,10 +422,9 @@ test('a timed-out or failed inspect does not erase a previously observed foreign
     sleep: async (ms) => {
       t += ms;
     },
-    run: (_cmd, args) => {
-      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         inspects++;
         if (inspects === 1) {
           return { code: 0, stdout: row('Safari', 'com.apple.Safari', 1, 'dialog', 0, ['Quit', 'Cancel']), stderr: '' };
@@ -339,8 +432,8 @@ test('a timed-out or failed inspect does not erase a previously observed foreign
         t += 1500;
         return { code: 1, stdout: '', stderr: '', timedOut: true };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'foreign-dialog');
   assert.match(r.message, /Safari/);
@@ -349,7 +442,7 @@ test('a timed-out or failed inspect does not erase a previously observed foreign
 test('a press is skipped once inspect exhausts the deadline, and a timed-out press does not report pressed', async function () {
   let tA = 0;
   let pressesA = 0;
-  const rA = await appctl.quitClaude('darwin', {
+  const rA = await quit({
     now: () => tA,
     waitMs: 1000,
     pollMs: 500,
@@ -358,26 +451,25 @@ test('a press is skipped once inspect exhausts the deadline, and a timed-out pre
     sleep: async (ms) => {
       tA += ms;
     },
-    run: (_cmd, args) => {
-      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         tA += 600;
         return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
       }
-      if (/on run argv/.test(script)) {
+      if (call.op === 'press') {
         pressesA++;
         return { code: 0, stdout: 'pressed', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(rA.result, 'timeout');
   assert.strictEqual(pressesA, 0);
 
   let tB = 0;
   let pressesB = 0;
-  const rB = await appctl.quitClaude('darwin', {
+  const rB = await quit({
     now: () => tB,
     waitMs: 2000,
     pollMs: 500,
@@ -386,19 +478,18 @@ test('a press is skipped once inspect exhausts the deadline, and a timed-out pre
     sleep: async (ms) => {
       tB += ms;
     },
-    run: (_cmd, args) => {
-      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
       }
-      if (/on run argv/.test(script)) {
+      if (call.op === 'press') {
         pressesB++;
         tB += 1500;
         return { code: 1, stdout: '', stderr: '', timedOut: true };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(rB.result, 'timeout');
   assert.strictEqual(pressesB, 1);
@@ -407,21 +498,20 @@ test('a press is skipped once inspect exhausts the deadline, and a timed-out pre
 
 test('default real wall clock bounds wait without injected now or sleep', async function () {
   let inspects = 0;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     waitMs: 100,
     pollMs: 20,
     graceMs: 0,
     isRunning: () => true,
-    run: (_cmd, args) => {
-      const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         inspects++;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 70);
         return { code: 0, stdout: '', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.ok(inspects <= 2, 'expected inspects <= 2, got ' + inspects);
@@ -429,18 +519,17 @@ test('default real wall clock bounds wait without injected now or sleep', async 
 
 // ---- FAB-4822 second slice: a process check needs a limit and three answers ----------------------
 
-function fakeOsascript(state) {
+function fakeClaude(state) {
   state.quits = 0;
-  state.run = function (cmd, args) {
-    if (cmd === 'sh') return state.process();
-    const script = osaScript(args);
-    if (/to quit/.test(script)) {
+  state.run = viaApp((call) => {
+    if (call.op === 'sh') return state.process();
+    if (call.op === 'quit') {
       state.quits++;
       return { code: 0, stdout: '', stderr: '' };
     }
-    if (/application processes whose background only/.test(script)) return { code: 0, stdout: '', stderr: '' };
-    throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-  };
+    if (call.op === 'look') return { code: 0, stdout: '', stderr: '' };
+    throw new Error('unexpected call: ' + call.op);
+  });
   return state;
 }
 
@@ -448,7 +537,7 @@ test('K1: a clock that runs out between the press check and the press starts no 
   let armed = false;
   let phase = 0;
   let presses = 0;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: function () {
       if (!armed) return 0;
       phase++;
@@ -459,19 +548,18 @@ test('K1: a clock that runs out between the press check and the press starts no 
     graceMs: 0,
     isRunning: () => true,
     sleep: async function () {},
-    run: function (_cmd, args) {
-      const script = osaScript(args);
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         armed = true;
         return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
       }
-      if (/on run argv/.test(script)) {
+      if (call.op === 'press') {
         presses++;
         return { code: 0, stdout: 'pressed', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(presses, 0, 'the press must not start when less than 200 ms are left');
@@ -480,18 +568,17 @@ test('K1: a clock that runs out between the press check and the press starts no 
 test('K2: waitMs 0 still sends one quit request, with a 2000 ms limit', async function () {
   let quits = 0;
   let quitOptions = null;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     waitMs: 0,
     isRunning: () => true,
-    run: function (_cmd, args, _input, callOpts) {
-      const script = osaScript(args);
-      if (/to quit/.test(script)) {
+    run: viaApp((call, callOpts) => {
+      if (call.op === 'quit') {
         quits++;
         quitOptions = callOpts;
         return { code: 0, stdout: '', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(quits, 1);
   assert.ok(quitOptions, 'the quit request carries options');
@@ -506,8 +593,8 @@ test('K3: a timed-out or unreadable process check is unknown, so the result is t
   ];
   for (const answer of answers) {
     let t = 0;
-    const fake = fakeOsascript({ process: () => answer });
-    const r = await appctl.quitClaude('darwin', {
+    const fake = fakeClaude({ process: () => answer });
+    const r = await quit({
       now: () => t,
       waitMs: 300,
       pollMs: 20,
@@ -524,8 +611,8 @@ test('K3: a timed-out or unreadable process check is unknown, so the result is t
 
 test('K4: only a numeric zero means the app is gone; a later zero closes after the quit request', async function () {
   let t0 = 0;
-  const zeroFake = fakeOsascript({ process: () => ({ code: 0, stdout: '0\n', stderr: '' }) });
-  const zero = await appctl.quitClaude('darwin', {
+  const zeroFake = fakeClaude({ process: () => ({ code: 0, stdout: '0\n', stderr: '' }) });
+  const zero = await quit({
     now: () => t0,
     waitMs: 100,
     pollMs: 20,
@@ -540,8 +627,8 @@ test('K4: only a numeric zero means the app is gone; a later zero closes after t
 
   let t = 0;
   const counts = ['2\n', '0\n'];
-  const fake = fakeOsascript({ process: () => ({ code: 0, stdout: counts.shift() || '0\n', stderr: '' }) });
-  const r = await appctl.quitClaude('darwin', {
+  const fake = fakeClaude({ process: () => ({ code: 0, stdout: counts.shift() || '0\n', stderr: '' }) });
+  const r = await quit({
     now: () => t,
     waitMs: 500,
     pollMs: 20,
@@ -559,7 +646,7 @@ test('K5: a slow process check cannot stretch the call past one check after wait
   let t = 0;
   let quits = 0;
   const checkStarts = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 1200,
     pollMs: 500,
@@ -567,23 +654,22 @@ test('K5: a slow process check cannot stretch the call past one check after wait
     sleep: async function (ms) {
       t += ms;
     },
-    run: function (cmd, args) {
-      if (cmd === 'sh') {
+    run: viaApp((call) => {
+      if (call.op === 'sh') {
         checkStarts.push(t);
         t += 2000;
         return { code: 0, stdout: '2\n', stderr: '' };
       }
-      const script = osaScript(args);
-      if (/to quit/.test(script)) {
+      if (call.op === 'quit') {
         quits++;
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (/application processes whose background only/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      if (call.op === 'look') return { code: 0, stdout: '', stderr: '' };
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
-  assert.strictEqual(quits, 0, 'the first check used the whole wait, so no osascript is started');
+  assert.strictEqual(quits, 0, 'the first check used the whole wait, so no request is started');
   assert.ok(checkStarts.filter((s) => s >= 1200).length <= 1, 'at most one process check may start after the limit');
   assert.ok(t <= 1200 + 2000, 'the call ends at most one check after the limit, t=' + t);
 });
@@ -599,20 +685,19 @@ test('K6: a system clock jump back does not stretch the wait', async function ()
     const waitMs = 400 * slow();
     let inspects = 0;
     const started = performance.now();
-    const r = await appctl.quitClaude('darwin', {
+    const r = await quit({
       waitMs: waitMs,
       pollMs: 10,
       graceMs: 0,
       isRunning: () => true,
-      run: function (_cmd, args) {
-        const script = osaScript(args);
-        if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-        if (/application processes whose background only/.test(script)) {
+      run: viaApp((call) => {
+        if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+        if (call.op === 'look') {
           inspects++;
           return { code: 0, stdout: '', stderr: '' };
         }
-        throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-      },
+        throw new Error('unexpected call: ' + call.op);
+      }),
     });
     const took = performance.now() - started;
     assert.strictEqual(r.result, 'timeout');
@@ -627,15 +712,15 @@ test('K6: a system clock jump back does not stretch the wait', async function ()
 
 test('the first process check gets a whole-millisecond timeout', async function () {
   const limits = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => 0,
     waitMs: 3000.5,
-    run: function (cmd, _args, _input, callOpts) {
-      if (cmd !== 'sh') throw new Error('unexpected command: ' + cmd);
+    run: viaApp((call, callOpts) => {
+      if (call.op !== 'sh') throw new Error('unexpected command: ' + call.op);
       limits.push(callOpts && callOpts.timeoutMs);
       if (!Number.isInteger(callOpts && callOpts.timeoutMs)) throw new RangeError('non-integer timeoutMs');
       return { code: 0, stdout: '0\n', stderr: '' };
-    },
+    }),
   });
   assert.strictEqual(r.result, 'closed');
   assert.deepStrictEqual(limits, [3001]);
@@ -646,7 +731,7 @@ test('the press path reads the clock once: a second reading must not cancel a pr
   let pressStage = false;
   let reads = 0;
   let presses = 0;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: function () {
       if (!pressStage) return t;
       reads++;
@@ -659,22 +744,21 @@ test('the press path reads the clock once: a second reading must not cancel a pr
     sleep: async function (ms) {
       t += ms;
     },
-    run: function (_cmd, args) {
-      const script = osaScript(args);
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         pressStage = true;
         reads = 0;
         return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
       }
-      if (/on run argv/.test(script)) {
+      if (call.op === 'press') {
         presses++;
         pressStage = false;
         t = 1000;
         return { code: 0, stdout: 'pressed', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(presses, 1, 'one clock reading: the press uses the time the first reading saw');
   assert.strictEqual(r.result, 'timeout');
@@ -684,24 +768,23 @@ test('the first check using the whole wait starts no quit request even when the 
   let t = 0;
   let quits = 0;
   let quitTimeout = null;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 1200,
     pollMs: 500,
     graceMs: 0,
-    run: function (cmd, args, _input, callOpts) {
-      if (cmd === 'sh') {
+    run: viaApp((call, callOpts) => {
+      if (call.op === 'sh') {
         t += 2000;
         return { code: 0, stdout: '2\n', stderr: '' };
       }
-      const script = osaScript(args);
-      if (/to quit/.test(script)) {
+      if (call.op === 'quit') {
         quits++;
         quitTimeout = callOpts && callOpts.timeoutMs;
         return { code: 0, stdout: '', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(quits, 0, 'no request after the wait is spent');
@@ -712,7 +795,7 @@ test('an injected sleep without an injected clock still bounds the wait', async 
   let slept = 0;
   const steps = [];
   let quits = 0;
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     waitMs: 300,
     pollMs: 100,
     graceMs: 0,
@@ -721,15 +804,14 @@ test('an injected sleep without an injected clock still bounds the wait', async 
       slept += ms;
       steps.push(ms);
     },
-    run: function (_cmd, args) {
-      const script = osaScript(args);
-      if (/to quit/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') {
         quits++;
         return { code: 0, stdout: '', stderr: '' };
       }
-      if (/application processes whose background only/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      if (call.op === 'look') return { code: 0, stdout: '', stderr: '' };
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(quits, 1);
@@ -740,40 +822,40 @@ test('an injected sleep without an injected clock still bounds the wait', async 
 test('a first process check that times out at the limit starts no quit request', async function () {
   let t = 0;
   const commands = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 1200,
     pollMs: 500,
     graceMs: 0,
-    run: function (cmd, _args, _input, callOpts) {
-      commands.push([cmd, callOpts && callOpts.timeoutMs]);
-      if (cmd !== 'sh') return { code: 0, stdout: '', stderr: '' };
+    run: viaApp((call, callOpts) => {
+      commands.push([call.op, callOpts && callOpts.timeoutMs]);
+      if (call.op !== 'sh') return { code: 0, stdout: '', stderr: '' };
       t += 1200;
       return { code: 1, stdout: '', stderr: '', timedOut: true };
-    },
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.deepStrictEqual(
     commands.map((c) => c[0]),
     ['sh'],
-    'the wait is spent, so no osascript may start (old code sent the quit request with 2000 ms)',
+    'the wait is spent, so nothing may start (old code sent the quit request with 2000 ms)',
   );
 });
 
 test('less than NO_TIME_LEFT_MS left after the first check starts no quit request', async function () {
   let t = 0;
   const commands = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 1000,
     pollMs: 500,
     graceMs: 0,
-    run: function (cmd) {
-      commands.push(cmd);
-      if (cmd !== 'sh') return { code: 0, stdout: '', stderr: '' };
+    run: viaApp((call) => {
+      commands.push(call.op);
+      if (call.op !== 'sh') return { code: 0, stdout: '', stderr: '' };
       t += 900;
       return { code: 0, stdout: '2\n', stderr: '' };
-    },
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.deepStrictEqual(
@@ -787,7 +869,7 @@ test('a sub-millisecond remainder neither sleeps nor runs another process check'
   let t = 0;
   let checks = 0;
   const order = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 1000,
     pollMs: 10,
@@ -796,9 +878,9 @@ test('a sub-millisecond remainder neither sleeps nor runs another process check'
       order.push('sleep:' + ms);
       t += ms;
     },
-    run: function (cmd) {
-      if (cmd !== 'sh') {
-        order.push(cmd);
+    run: viaApp((call) => {
+      if (call.op !== 'sh') {
+        order.push(call.op);
         return { code: 0, stdout: '', stderr: '' };
       }
       checks++;
@@ -807,7 +889,7 @@ test('a sub-millisecond remainder neither sleeps nor runs another process check'
         return { code: 0, stdout: '2\n', stderr: '' };
       }
       return { code: 0, stdout: '2\n', stderr: '' };
-    },
+    }),
   });
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(checks, 1, 'no process check may start after the wait is spent');
@@ -818,7 +900,7 @@ test('a look at the dialogs that failed is not taken for the last one: Cancel is
   let t = 0;
   let looks = 0;
   const presses = [];
-  const r = await appctl.quitClaude('darwin', {
+  const r = await quit({
     now: () => t,
     waitMs: 5000,
     pollMs: 1000,
@@ -827,23 +909,57 @@ test('a look at the dialogs that failed is not taken for the last one: Cancel is
     sleep: async (ms) => {
       t += ms;
     },
-    run: (_cmd, args) => {
-      const script = osaScript(args);
-      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
-      if (/application processes whose background only/.test(script)) {
+    run: viaApp((call) => {
+      if (call.op === 'quit') return { code: 0, stdout: '', stderr: '' };
+      if (call.op === 'look') {
         looks++;
         // Three presses and one more look at the same sheet, then a look that fails, then the sheet is gone.
         if (looks <= 4)
           return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
         return looks === 5 ? { code: 1, stdout: '', stderr: 'busy' } : { code: 0, stdout: '', stderr: '' };
       }
-      if (/on run argv/.test(script)) {
-        presses.push(args[args.length - 2]);
+      if (call.op === 'press') {
+        presses.push(call.argv[2]);
         return { code: 0, stdout: 'pressed', stderr: '' };
       }
-      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
-    },
+      throw new Error('unexpected call: ' + call.op);
+    }),
   });
   assert.notStrictEqual(r.result, 'closed');
   assert.deepStrictEqual(presses, ['Quit', 'Quit', 'Quit'], 'no Cancel for a sheet that is no longer there');
+});
+
+test('a Keyflip.app from before it could answer a quit is not asked: the plain request goes out instead', async function () {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-old-app-'));
+  const contents = path.join(dir, 'Keyflip.app', 'Contents');
+  fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true });
+  fs.writeFileSync(path.join(contents, 'MacOS', 'Keyflip'), '#!/bin/sh\n', { mode: 0o755 });
+  const now = fs.readFileSync(new URL('../src/native/keyflip-app/Info.plist', import.meta.url), 'utf8');
+  const old = now.replace(/\s*<key>KeyflipAnswersQuit<\/key>\s*<true\/>/, '');
+  assert.notStrictEqual(old, now);
+  const had = process.env.KEYFLIP_NOTIFY_APP;
+  process.env.KEYFLIP_NOTIFY_APP = path.join(dir, 'Keyflip.app');
+  try {
+    for (const [plist, first] of [
+      [old, 'osascript'],
+      [now, 'open'],
+    ]) {
+      fs.writeFileSync(path.join(contents, 'Info.plist'), plist);
+      const seen = [];
+      await appctl.quitClaude('darwin', {
+        pids: [4242],
+        waitMs: 300,
+        isRunning: () => seen.length === 0,
+        run: (cmd) => {
+          seen.push(cmd);
+          return { code: cmd === 'open' ? 1 : 0, stdout: '', stderr: '' };
+        },
+      });
+      assert.strictEqual(seen[0], first);
+    }
+  } finally {
+    if (had === undefined) delete process.env.KEYFLIP_NOTIFY_APP;
+    else process.env.KEYFLIP_NOTIFY_APP = had;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

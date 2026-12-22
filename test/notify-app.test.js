@@ -471,7 +471,12 @@ test('scripts/build-keyflip-app.sh --dry-run prints swiftc and codesign steps an
   });
   assert.strictEqual(r.status, 0, r.stderr);
   assert.match(r.stdout, /swiftc\b/);
-  assert.match(r.stdout, /codesign\b.*--sign -/);
+  assert.match(r.stdout, /main\.swift" "[^"]*claude-quit\.swift"/);
+  assert.match(
+    r.stdout,
+    /make the certificate "Keyflip Local Signing" in "[^"]*signing\/keyflip-signing\.keychain-db"/,
+  );
+  assert.match(r.stdout, /codesign\b.*--sign "Keyflip Local Signing"/);
   assert.match(r.stdout, /dev\.keyflip\.notify/);
   assert.deepStrictEqual(fs.readdirSync(emptyHome), [], '--dry-run must write no files into HOME');
 
@@ -708,6 +713,7 @@ test('Swift main.swift typechecks cleanly and parseArgs handles -psn_ arguments 
   const which = _child_process.spawnSync('which', ['swiftc'], { encoding: 'utf8' });
   assert.strictEqual(which.status, 0, 'swiftc is required to typecheck main.swift (Xcode command line tools)');
   const swiftSrcPath = path.join(REPO_ROOT, 'src', 'native', 'keyflip-app', 'main.swift');
+  const quitSrcPath = path.join(REPO_ROOT, 'src', 'native', 'keyflip-app', 'claude-quit.swift');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-swift-test-'));
   const modCache = path.join(tmpDir, 'mod-cache');
   fs.mkdirSync(modCache, { recursive: true });
@@ -724,6 +730,7 @@ test('Swift main.swift typechecks cleanly and parseArgs handles -psn_ arguments 
         '-framework',
         'UserNotifications',
         swiftSrcPath,
+        quitSrcPath,
       ],
       { encoding: 'utf8' },
     );
@@ -742,6 +749,11 @@ func checkCase(_ name: String, _ args: [String], expectedKind: String, title: St
   case .success(.clickHandler):
     if expectedKind != "click" {
       fputs("FAIL \\(name): got clickHandler, expected \\(expectedKind)\\n", stderr)
+      exit(1)
+    }
+  case .success(.claude):
+    if expectedKind != "claude" {
+      fputs("FAIL \\(name): got a claude call, expected \\(expectedKind)\\n", stderr)
       exit(1)
     }
   case .success(.send(let req)):
@@ -766,6 +778,29 @@ checkCase("stray_psn_x_fails", ["Keyflip", "-psn_x"], expectedKind: "fail")
 checkCase("stray_psn_empty_fails", ["Keyflip", "-psn_"], expectedKind: "fail")
 checkCase("stray_psn_trailing_underscore_fails", ["Keyflip", "-psn_0_"], expectedKind: "fail")
 checkCase("stray_psn_three_parts_fails", ["Keyflip", "-psn_0_1_2"], expectedKind: "fail")
+
+// The calls keyflip makes to have Claude's quit confirmation answered: exact, and nothing beyond the two button lists.
+let press = ["Keyflip", "--claude-press", "--pid", "42", "--window", "1", "--kind", "sheet"]
+checkCase("claude_quit", ["Keyflip", "--claude-quit", "--pid", "42", "--pid", "43"], expectedKind: "claude")
+checkCase("claude_quit_no_pid", ["Keyflip", "--claude-quit"], expectedKind: "fail")
+checkCase("claude_quit_bad_pid", ["Keyflip", "--claude-quit", "--pid", "1x"], expectedKind: "fail")
+checkCase("claude_quit_zero_pid", ["Keyflip", "--claude-quit", "--pid", "0"], expectedKind: "fail")
+checkCase("claude_look", ["Keyflip", "--claude-look", "--pid", "42", "--limit-ms", "500"], expectedKind: "claude")
+checkCase("claude_press", press + ["--button", "Quit anyway"], expectedKind: "claude")
+checkCase("claude_press_no_button", press, expectedKind: "fail")
+checkCase("claude_press_two_pids", press + ["--pid", "43", "--button", "Quit"], expectedKind: "fail")
+checkCase("claude_press_bad_kind", ["Keyflip", "--claude-press", "--pid", "42", "--window", "1", "--kind", "window", "--button", "Quit"], expectedKind: "fail")
+checkCase("claude_access", ["Keyflip", "--claude-access", "--ask"], expectedKind: "claude")
+checkCase("claude_unknown", ["Keyflip", "--claude-type", "--pid", "42"], expectedKind: "fail")
+checkCase("claude_after_other_flags", ["Keyflip", "--title", "T", "--body", "B", "--claude-quit"], expectedKind: "fail")
+for title in ["Quit anyway", " QUIT ", "Yine de Çık", "Cancel", "\\u{0130}ptal", "İPTAL"] where !isPressableTitle(title) {
+  fputs("FAIL pressable \\(title)\\n", stderr)
+  exit(1)
+}
+for title in ["Wait for Claude", "Delete", "Quit and discard", "OK", ""] where isPressableTitle(title) {
+  fputs("FAIL not pressable \\(title)\\n", stderr)
+  exit(1)
+}
 
 // What a click opens: the stored address, checked again. Anything else opens nothing.
 func checkClick(_ name: String, _ userInfo: [AnyHashable: Any], opens: String?) {
@@ -804,7 +839,7 @@ check("no_group_own_identifier", loose.request.identifier != loose2.request.iden
 check("no_open_click", clickURL(first.request.content.userInfo) == nil)
 print("swift-parseArgs-ok")
 `;
-    const harnessFile = path.join(tmpDir, 'harness.swift');
+    const harnessFile = path.join(tmpDir, 'main.swift');
     const harnessBin = path.join(tmpDir, 'harness');
     fs.writeFileSync(harnessFile, harnessBody, 'utf8');
     const comp = _child_process.spawnSync(
@@ -817,6 +852,7 @@ print("swift-parseArgs-ok")
         '-framework',
         'UserNotifications',
         harnessFile,
+        quitSrcPath,
         '-o',
         harnessBin,
       ],
@@ -834,11 +870,15 @@ print("swift-parseArgs-ok")
 // The whole build, not only a typecheck: compile, bundle, sign, verify, run. The binary only ever gets --self-test or
 // a bad argument here, so it posts nothing and asks for no permission.
 test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old launcher too', DARWIN_ONLY, function (t) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-real-build-'));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  // The certificate goes to a folder of the test, never to the person's own.
+  const signDir = path.join(base, 'signing');
+  const env = Object.assign({}, process.env, { KEYFLIP_SIGN_DIR: signDir });
   const spawn = function (cmd, args) {
-    return _child_process.spawnSync(cmd, args, { encoding: 'utf8', timeout: 300000 });
+    return _child_process.spawnSync(cmd, args, { encoding: 'utf8', timeout: 300000, env: env });
   };
   if (spawn('swiftc', ['--version']).status !== 0) return t.skip('swiftc does not run here (Xcode command line tools)');
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-real-build-'));
   try {
     const app = path.join(base, 'Keyflip.app');
     const macos = path.join(app, 'Contents', 'MacOS');
@@ -855,8 +895,11 @@ test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old la
       fs.writeFileSync(path.join(macos, 'applet'), 'old launcher');
     }
 
-    const built = spawn('bash', [path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh'), '--out', app]);
+    const keychains = spawn('security', ['list-keychains', '-d', 'user']).stdout;
+    const buildScript = path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh');
+    const built = spawn('bash', [buildScript, '--out', app]);
     assert.strictEqual(built.status, 0, built.stderr);
+    assert.match(built.stdout, /^Signed with: Keyflip Local Signing \(/m, built.stderr);
     assert.deepStrictEqual(fs.readdirSync(macos), ['Keyflip'], 'only the app itself is in the bundle');
 
     const verify = spawn('/usr/bin/codesign', ['--verify', '--strict', app]);
@@ -885,6 +928,28 @@ test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old la
     const bad = spawn(exe, ['--self-test', '--title', 'T', '--body', 'B', '--open', 'file:///etc/hosts']);
     assert.strictEqual(bad.status, 2, bad.stderr);
     assert.strictEqual(spawn(exe, ['--no-such-flag']).status, 2);
+    assert.strictEqual(info.KeyflipAnswersQuit, true);
+
+    // macOS keeps a permission for the app's "designated requirement": the same one after a build of other code.
+    const requirement = () => spawn('/usr/bin/codesign', ['-d', '-r-', app]).stdout;
+    const before = requirement();
+    assert.match(before, /identifier "dev\.keyflip\.notify" and certificate leaf = H"[0-9a-f]{40}"/);
+    const cdhash = () => /^CDHash=(.*)$/m.exec(spawn('/usr/bin/codesign', ['-dvvv', app]).stderr)[1];
+    const oldCode = cdhash();
+    const copy = path.join(base, 'copy');
+    fs.cpSync(path.join(REPO_ROOT, 'src', 'native'), path.join(copy, 'src', 'native'), { recursive: true });
+    fs.mkdirSync(path.join(copy, 'scripts'));
+    fs.copyFileSync(buildScript, path.join(copy, 'scripts', 'build-keyflip-app.sh'));
+    fs.appendFileSync(path.join(copy, 'src', 'native', 'keyflip-app', 'claude-quit.swift'), 'let laterVersion = 2\n');
+    const again = spawn('bash', [path.join(copy, 'scripts', 'build-keyflip-app.sh'), '--out', app]);
+    assert.strictEqual(again.status, 0, again.stderr);
+    assert.notStrictEqual(cdhash(), oldCode, 'it is another build');
+    assert.strictEqual(requirement(), before);
+
+    // The certificate stays among its own files, readable by the person only, and no list or login keychain changed.
+    assert.deepStrictEqual(fs.readdirSync(signDir).sort(), ['keychain-pass', 'keyflip-signing.keychain-db']);
+    assert.strictEqual(fs.statSync(path.join(signDir, 'keychain-pass')).mode & 0o777, 0o600);
+    assert.strictEqual(spawn('security', ['list-keychains', '-d', 'user']).stdout, keychains);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

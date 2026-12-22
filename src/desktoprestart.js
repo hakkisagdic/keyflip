@@ -28,6 +28,7 @@ import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _usage from './usage.js';
 import * as _ledger from './ledger.js';
+import * as _claudequit from './claudequit.js';
 import * as _journal from './kfagent/journal.js';
 import * as _ui from './kfagent/ui.js';
 import * as _desktopnotice from './desktopnotice.js';
@@ -93,28 +94,9 @@ function deferredOut(ctx, out, nowMs) {
 // The MAIN app only: its own executable, not a `Claude Helper`, not a keyflip instance clone
 // (~/.keyflip-instances/claude/<slug>/Claude.app, or anything started with --user-data-dir). Counting
 // helpers or clones as "the app is still running" left a quit Desktop closed and retried forever.
-const MAIN_EXE_RE = /(^|\s)(\S*\/Claude\.app)\/Contents\/MacOS\/Claude(\s|$)/;
 function desktopProcesses(ctx, runner) {
-  const out = { main: [], instances: [] };
-  if (ctx.platform !== 'darwin') return out;
-  const r = (runner || _run)('ps', ['-Axo', 'pid=,command=']);
-  if (!r || r.code !== 0) return null;
-  const inst = ctx.instancesBase ? String(ctx.instancesBase) : null;
-  String(r.stdout || '')
-    .split('\n')
-    .forEach(function (l) {
-      const m = /^\s*([0-9]+)\s+(.*)$/.exec(l);
-      if (!m) return;
-      const cmd = m[2];
-      const exe = MAIN_EXE_RE.exec(cmd);
-      if (!exe) return;
-      const isClone =
-        /--user-data-dir/.test(cmd) ||
-        /[\\/]\.keyflip-instances[\\/]/.test(exe[2]) ||
-        (inst && exe[2].indexOf(inst) === 0);
-      (isClone ? out.instances : out.main).push(parseInt(m[1], 10));
-    });
-  return out;
+  if (ctx.platform !== 'darwin') return { main: [], instances: [] };
+  return _appctl.desktopPids(runner || _run, ctx.instancesBase);
 }
 function testMode() {
   return process.env.KEYFLIP_TEST_CLAUDE;
@@ -1404,7 +1386,7 @@ async function processPendingAgent(ctx, deps) {
   const quit =
     deps.quit ||
     function () {
-      return _appctl.quitClaude(ctx.platform);
+      return _claudequit.quitClaude(ctx);
     };
   const open =
     deps.open ||
@@ -1741,7 +1723,7 @@ async function processPending(ctx, deps) {
   const quit =
     deps.quit ||
     function () {
-      return _appctl.quitClaude(ctx.platform);
+      return _claudequit.quitClaude(ctx);
     };
   const open =
     deps.open ||

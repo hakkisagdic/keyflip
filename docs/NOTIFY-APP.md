@@ -4,7 +4,7 @@ Keyflip sends macOS desktop notifications through a small signed background app 
 
 ## Architecture & Transport Choice
 
-- **Bundle**: `src/native/keyflip-app/main.swift` + `src/native/keyflip-app/Info.plist` + `src/native/keyflip-app/Keyflip.icns`.
+- **Bundle**: `src/native/keyflip-app/main.swift` + `src/native/keyflip-app/claude-quit.swift` + `src/native/keyflip-app/Info.plist` + `src/native/keyflip-app/Keyflip.icns`.
 - **LSUIElement**: `true` (no Dock icon or menu bar).
 - **Invocation**: `src/notify.js` (`sendDesktop`) executes `Keyflip.app/Contents/MacOS/Keyflip` directly with separate `argv` entries (`--title`, `--body`, optional `--group`, optional `--open`), never through a shell or `osascript` string.
 - **Why direct binary invocation instead of `open -a` or a Unix socket**:
@@ -56,17 +56,35 @@ There is **no fallback to `osascript`**. If the app is missing (`app-missing`), 
 2. On the first real notification run for a built `Keyflip.app` (before permission is known in `~/.config/keyflip/notify-app-state.json`, `0600`, or after rebuilding / changing the app path), macOS prompts once (or records the app under Notifications). That first call intentionally uses a generous `120 s` timeout (`DESKTOP_FIRST_RUN_TIMEOUT_MS = 120000`, with no shorter wrapper timer) so the owner has plenty of time to notice and answer the system permission dialog even if it appears late or behind another window. Once macOS records a granted (`0`) or denied (`4`) decision, subsequent normal sends use the `5 s` timeout (`DESKTOP_TIMEOUT_MS = 5000`).
 3. To enable or change banner permissions manually: open **System Settings > Notifications > Keyflip** and turn on **Allow Notifications**.
 
+## Answering Claude's quit confirmation
+
+The same app holds the Accessibility permission with which keyflip closes Claude Desktop for a switch, so that your terminal and node do not need it. See [Quitting the app](DESKTOP-SWITCH.md#quitting-the-app-macos).
+
+1. Build the app, then run `open -n ~/Applications/Keyflip.app --args --claude-access --ask`.
+2. Switch **Keyflip** on under **System Settings > Privacy & Security > Accessibility**.
+
+It takes four calls and answers each with one JSON line on stdout; `code` in it says what happened. `src/platform.js` starts it with `open`, because macOS counts a program started directly as part of the one that starts it.
+
+| Call | What it does |
+| --- | --- |
+| `--claude-quit --pid N…` | asks these processes to quit, if they are Claude (`asked`, `not-running`) |
+| `--claude-look --pid N… [--limit-ms N]` | lists the dialogs on the screen and presses nothing (`dialog`, `no-dialog`, `foreign-dialog`, `unreadable`). Of another app's dialog only the app's name is given |
+| `--claude-press --pid N --window I --kind sheet\|dialog --button TITLE` | presses one button (`pressed`, `press-failed`, `refused`), only in a dialog of Claude without a text field and only a title from its own list of quit and cancel buttons |
+| `--claude-access [--ask]` | says whether the permission is there (`trusted`, `needs-accessibility`); `--ask` shows macOS's own question |
+
 ## Building & Rebuilding
 
 ```sh
 # Preview build steps without writing files (works without Xcode)
 bash scripts/build-keyflip-app.sh --dry-run
 
-# Build and ad-hoc sign ~/Applications/Keyflip.app
+# Build and sign ~/Applications/Keyflip.app
 bash scripts/build-keyflip-app.sh
 ```
 
 - The app is compiled first and only then put in place, so a failed build leaves the installed app as it was.
 - `Keyflip.app/Contents/MacOS/Keyflip --self-test --title T --body B [--open URL] [--group GROUP]` prints, as JSON, the request these arguments would post: `identifier`, the delivered banners it `replaces`, `thread`, `title`, `body`, and `clickOpens` (what a click opens, empty for nothing). It shows no banner and asks for no permission.
-- Uses `swiftc` and `codesign --force --sign - --identifier dev.keyflip.notify` (no full Xcode IDE required; Xcode Command Line Tools are sufficient).
+- **Signature**: macOS ties a permission to the signature. The first build makes a self-signed certificate, "Keyflip Local Signing", in a keychain file of its own under `~/.config/keyflip/signing` (`0600`; `KEYFLIP_SIGN_DIR` for another place), and every later build uses it, so the app's permissions stay. The login keychain, the keychain search list and the trust settings are not touched. If the certificate cannot be made, the app is signed ad hoc with a warning, and macOS asks again after each build. Deleting the folder makes a new certificate at the next build, and the permissions are asked for once more.
+- An app built before this was signed ad hoc: after the first rebuild macOS asks for its permissions once again.
+- Uses `swiftc`, `security` and `codesign --identifier dev.keyflip.notify` (no full Xcode IDE required; Xcode Command Line Tools are sufficient).
 - Override the target bundle or executable path for testing with `KEYFLIP_NOTIFY_APP=/path/to/Keyflip.app` (or `KEYFLIP_APP_OUT` for `scripts/build-keyflip-app.sh --out`).
