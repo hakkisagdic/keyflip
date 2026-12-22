@@ -55,6 +55,8 @@ const QUIT_RETRY_MS = 30 * 60 * 1000;
 const EPISODE_NOTIFY_FILE = '.autoswitch-notify.json';
 const EPISODE_NOTIFY_COOLDOWN_MS = 60 * 60 * 1000;
 const EPISODE_NOTIFY_RETENTION_MS = 24 * 60 * 60 * 1000;
+// "A background switch cannot be checked on this Mac" stays true until a person acts: said once a day.
+const UNCHECKED_NOTIFY_COOLDOWN_MS = EPISODE_NOTIFY_RETENTION_MS;
 const _memoryEpisodeNotifies = new WeakMap();
 // While the reason a restart is waiting does not change, the service log gets one line per change and
 // then at most one every this long — never the same line every poll.
@@ -903,6 +905,36 @@ function desktopAccountNow(ctx) {
     return null;
   }
 }
+// Can this pass tell which account the app is on? On macOS that takes the Keychain, which only a switch a
+// person started may ask for (deps.allowKeychainPrompt, set by switchViaAgent) or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.
+function canCheckDesktop(ctx, deps) {
+  return !!(deps && deps.allowKeychainPrompt === true) || _appauth.canReadSafeStorage(ctx);
+}
+function uncheckedNotice(target) {
+  const name = target ? _journal.sanitizeText(String(target), null).replace(/\s+/g, ' ').trim() : '';
+  return (
+    'Claude Desktop is not switched' +
+    (name ? ' to ' + name : '') +
+    ' in the background: on this Mac keyflip cannot check which account the app is on without your permission. ' +
+    'Switch it by hand: keyflip ' +
+    (name || '<account>') +
+    ' --only app'
+  );
+}
+// -> { sent } ; at most once a day per target ('' = the automatic switch as a whole).
+function notifyUnchecked(ctx, target, notify, nowMs, opts) {
+  return notifyOncePerEpisode(
+    ctx,
+    'desktop-unchecked:' + (target || '*'),
+    function () {
+      const message = uncheckedNotice(target);
+      return typeof notify === 'function'
+        ? notify('desktop-restart', message)
+        : defaultNotify(ctx, 'desktop-restart', message, { run: opts && opts.run });
+    },
+    { nowMs: nowMs, cooldownMs: UNCHECKED_NOTIFY_COOLDOWN_MS },
+  );
+}
 // Live detection for desktopflow: status/token path first; allowlist fallback is marked fallback: true.
 function detectDesktopLive(ctx) {
   try {
@@ -1304,6 +1336,27 @@ async function processPendingAgent(ctx, deps) {
   const target = (openFlows[0] && openFlows[0].target) || (acctAction && acctAction.target) || '';
   if (!target) return { state: 'none' };
 
+  // Never quit Claude for a switch whose result this pass cannot check: say so and leave everything as it is.
+  // A flow that already quit the app is finished (the app must come back), and says itself that it is unverified.
+  const flow = openFlows[0] || null;
+  const quitDone = !!(flow && flow.steps && flow.steps.quit && flow.steps.quit.status === 'done');
+  const seamed = typeof deps.detect === 'function' || typeof deps.desktopAccount === 'function' || customKinds;
+  if (!seamed && !quitDone && !canCheckDesktop(ctx, deps)) {
+    const why = uncheckedNotice(target);
+    const told = await notifyUnchecked(ctx, target, notify, now);
+    // The flow may belong to `keyflip <acct> --only app` running in a terminal, so it stays open while its request
+    // does. With no request left nobody will finish it: close it, or it would block every later switch.
+    if (flow && !acctAction) {
+      _journal.close(ctx, flow.id, 'not-checked', { nowMs: now, reason: why });
+      return { state: 'none', dropped: true };
+    }
+    return deferredOut(
+      ctx,
+      { state: 'deferred', reason: why, unchecked: true, ownerNotified: !!told.sent, pending: rec || undefined },
+      now,
+    );
+  }
+
   let ui = deps.ui;
   if (ui === undefined) {
     const candidate = _ui.createDesktopUi(ctx, {
@@ -1394,7 +1447,10 @@ async function processPendingAgent(ctx, deps) {
     };
   } else {
     flowOpts.detect = function (c) {
-      return detectDesktopLive(c);
+      if (deps.allowKeychainPrompt !== true) return detectDesktopLive(c);
+      return detectDesktopLive(
+        Object.assign({}, c, { allowKeychainPrompt: true, safeStorageOnce: deps.safeStorageOnce }),
+      );
     };
   }
 
@@ -1823,7 +1879,12 @@ async function switchViaAgent(ctx, target, deps) {
   const email = _profiles.email(ctx.configDir, target) || null;
   request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
-  const tickDeps = Object.assign({ minSwitchIntervalHours: 0, enabled: true }, deps);
+  // A person asked for this switch and is there to answer, so its check may ask for the Keychain, once. Only the
+  // account check gets this permission, nothing else the flow runs.
+  const tickDeps = Object.assign(
+    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, safeStorageOnce: {} },
+    deps,
+  );
   delete tickDeps.nowFn;
   delete tickDeps.onDeferred;
   let out;
@@ -1865,6 +1926,8 @@ export {
   revalidate,
   desktopAccountNow,
   detectDesktopLive,
+  canCheckDesktop,
+  notifyUnchecked,
   readDesktopAccountCache,
   writeDesktopAccountCache,
   writeDesktopAccountUnknown,

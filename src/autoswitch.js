@@ -593,6 +593,23 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   } catch (e) {
     app = null;
   }
+  if (!app && !seamed && !_desktoprestart.canCheckDesktop(ctx)) {
+    // Without the Keychain nothing here can tell the app's account, so the automatic switch is off. Say it where
+    // the person sees it, but only to someone it could have switched (two saved desktop logins).
+    const logins = core.listProfiles(ctx).filter(function (e) {
+      return e.enabled !== false && _appauth.hasProfile(ctx, e.name);
+    }).length;
+    let told = null;
+    if (logins > 1) {
+      told = await _desktoprestart.notifyUnchecked(ctx, '', opts.notify, nowMs, { run: opts.run });
+    }
+    return result(
+      'unchecked',
+      { reason: 'Keychain permission needed', ownerNotified: !!(told && told.sent) },
+      'not switched automatically: its account cannot be read without Keychain permission; ' +
+        'switch it by hand with: keyflip <account> --only app',
+    );
+  }
   if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
   base.account = app;
 

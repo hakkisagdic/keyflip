@@ -2860,7 +2860,14 @@ async function cmdAutoswitch(ctx, rest) {
     const dk = r && r.desktop;
     if (dk && dk.line && dk.state !== 'below') {
       const dkAt = nowIso();
-      print('[' + dkAt + '] ' + (dk.state === 'no-target' || dk.state === 'cooldown' ? style.warn(dk.line) : dk.line));
+      print(
+        '[' +
+          dkAt +
+          '] ' +
+          (dk.state === 'no-target' || dk.state === 'cooldown' || dk.state === 'unchecked'
+            ? style.warn(dk.line)
+            : dk.line),
+      );
       logmod.log('autoswitch: ' + dk.line);
     }
     const to = r && r.switchedTo;

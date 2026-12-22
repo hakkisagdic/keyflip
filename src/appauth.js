@@ -23,6 +23,7 @@ import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _log from './log.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
 
@@ -124,6 +125,13 @@ function decryptBlob(b64, password) {
     return null;
   }
 }
+// May this call learn which account the app is on without asking the person at the Mac? A background pass has
+// no consent to open the Keychain window, so there the answer is no and nothing it does can be checked.
+function canReadSafeStorage(ctx) {
+  if (ctx && Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword') && ctx.safeStoragePassword) return true;
+  if (process.env.KEYFLIP_SAFE_STORAGE_PW) return true;
+  return hasKeychainConsent(ctx);
+}
 function getSafeStoragePassword(ctx) {
   // An explicitly-set property (even null) is authoritative — lets tests inject a
   // locked/denied keychain without shelling out to the real `security`/`secret-tool` binary.
@@ -143,8 +151,22 @@ function getSafeStoragePassword(ctx) {
   if (!(ctx && ctx.allowKeychainPrompt === true) && process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT !== '1') {
     return null;
   }
-  const r = run('/usr/bin/security', ['find-generic-password', '-s', 'Claude Safe Storage', '-a', 'Claude Key', '-w']);
-  return r.code === 0 ? r.stdout.replace(/\r?\n$/, '') : null;
+  // One switch asks once: the key stays the same while the app restarts, so the check after the restart uses the
+  // answer given before it (ctx.safeStorageOnce, in memory only, set by desktoprestart.switchViaAgent).
+  const once = ctx && ctx.safeStorageOnce;
+  if (once && once.key) return once.key;
+  const reader = ctx && typeof ctx.run === 'function' ? ctx.run : run;
+  const r = reader('/usr/bin/security', [
+    'find-generic-password',
+    '-s',
+    'Claude Safe Storage',
+    '-a',
+    'Claude Key',
+    '-w',
+  ]);
+  const key = r && r.code === 0 ? String(r.stdout || '').replace(/\r?\n$/, '') : null;
+  if (once && key) once.key = key;
+  return key;
 }
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
@@ -955,6 +977,7 @@ export {
   hasProfile,
   detectActiveOrg,
   detectAppAccount,
+  canReadSafeStorage,
   cookiesLookLoggedIn,
   jarHasSession,
   liveAppSession,
