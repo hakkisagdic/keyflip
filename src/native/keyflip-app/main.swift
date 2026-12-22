@@ -211,6 +211,64 @@ func parseArgs(_ rawArgs: [String]) -> Result<LaunchMode, ArgError> {
   return .success(.send(SendRequest(title: cleanTitle, body: cleanBody, openURL: openURL, group: group)))
 }
 
+// What a send posts, and the delivered banners it takes away first: the one of the same group.
+func buildRequest(_ req: SendRequest) -> (request: UNNotificationRequest, replaces: [String]) {
+  let content = UNMutableNotificationContent()
+  content.title = req.title
+  content.body = req.body
+  content.sound = .default
+
+  if let openURL = req.openURL {
+    content.userInfo = ["open": openURL.absoluteString]
+  }
+
+  var replaces: [String] = []
+  let identifier: String
+  if let group = req.group {
+    content.threadIdentifier = group
+    identifier = "group:\(group)"
+    replaces = [identifier]
+  } else {
+    identifier = UUID().uuidString
+  }
+  return (UNNotificationRequest(identifier: identifier, content: content, trigger: nil), replaces)
+}
+
+// The address a click on a banner opens, checked again: nil opens nothing.
+func clickURL(_ userInfo: [AnyHashable: Any]) -> URL? {
+  guard let raw = userInfo["open"] as? String else { return nil }
+  return validateOpenURL(raw)
+}
+
+// `--self-test` before the usual arguments prints what they would post as JSON. No banner, no permission prompt.
+func runSelfTest(_ rawArgs: [String]) -> Never {
+  var args = rawArgs
+  args.remove(at: 1)
+  switch parseArgs(args) {
+  case .failure(let err):
+    terminateWith(.invalidArgs, err.message)
+  case .success(.clickHandler):
+    terminateWith(.invalidArgs, "--self-test needs --title and --body")
+  case .success(.send(let req)):
+    let built = buildRequest(req)
+    let content = built.request.content
+    let clickOpens: String = clickURL(content.userInfo)?.absoluteString ?? ""
+    let report: [String: Any] = [
+      "identifier": built.request.identifier,
+      "replaces": built.replaces,
+      "thread": content.threadIdentifier,
+      "title": content.title,
+      "body": content.body,
+      "clickOpens": clickOpens,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]) else {
+      terminateWith(.error, "self-test report failed")
+    }
+    FileHandle.standardOutput.write(data)
+    terminateWith(.ok)
+  }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, @unchecked Sendable {
   private let mode: LaunchMode
   private var idleTimer: Timer?
@@ -259,26 +317,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   }
 
   private func postNotification(_ req: SendRequest, center: UNUserNotificationCenter) {
-    let content = UNMutableNotificationContent()
-    content.title = req.title
-    content.body = req.body
-    content.sound = .default
-
-    if let openURL = req.openURL {
-      content.userInfo = ["open": openURL.absoluteString]
+    let built = buildRequest(req)
+    if !built.replaces.isEmpty {
+      center.removeDeliveredNotifications(withIdentifiers: built.replaces)
     }
-
-    let identifier: String
-    if let group = req.group {
-      content.threadIdentifier = group
-      identifier = "group:\(group)"
-      center.removeDeliveredNotifications(withIdentifiers: [identifier])
-    } else {
-      identifier = UUID().uuidString
-    }
-
-    let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-    center.add(request) { error in
+    center.add(built.request) { error in
       if let nsErr = error as NSError? {
         if nsErr.domain == UNErrorDomain && nsErr.code == UNError.Code.notificationsNotAllowed.rawValue {
           terminateWith(.notAllowed, "notifications not allowed")
@@ -302,9 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    let userInfo = response.notification.request.content.userInfo
-    let rawOpen = userInfo["open"] as? String
-    if let raw = rawOpen, let url = validateOpenURL(raw) {
+    if let url = clickURL(response.notification.request.content.userInfo) {
       DispatchQueue.main.async {
         NSWorkspace.shared.open(url)
       }
@@ -314,6 +355,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       NSApp.terminate(nil)
     }
   }
+}
+
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "--self-test" {
+  runSelfTest(CommandLine.arguments)
 }
 
 switch parseArgs(CommandLine.arguments) {

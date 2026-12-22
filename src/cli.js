@@ -3705,6 +3705,9 @@ async function cmdNotify(ctx, rest) {
       '  desktop: ' +
         (cfg.desktop ? 'on' + (ctx.platform === 'darwin' ? '' : style.dim(' (macOS only — inactive here)')) : 'off'),
     );
+    const app = notify.appStatus(ctx);
+    if (app && app.used && !app.installed)
+      print(style.warn('⚠ ') + 'the notification app is missing, no banner is shown. Build it: ' + app.fix);
     print(
       '  command: ' +
         (cfg.command
@@ -22590,7 +22593,7 @@ async function cmdUninstall(ctx, rest) {
       }
     });
     if (failed.length) print(style.warn('⚠️ could not remove (delete manually): ' + failed.join(', ')));
-    else print('  ✓ removed keyflip program files' + (ctx.platform === 'darwin' ? ' and launcher app' : '') + '.');
+    else print('  ✓ removed keyflip program files' + (ctx.platform === 'darwin' ? ' and apps' : '') + '.');
     if (plan.pathNote) print('  • ' + plan.pathNote);
   }
 

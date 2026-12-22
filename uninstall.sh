@@ -6,7 +6,6 @@ set -euo pipefail
 SHARE_DIR="${KEYFLIP_DIR:-${KEYFLIP_SHARE_DIR:-$HOME/.local/share/keyflip}}"
 BIN_DIR="${KEYFLIP_BIN_DIR:-$HOME/.local/bin}"
 APP_DIR="${KEYFLIP_APP_DIR:-$HOME/Applications}"
-APP_NAME="Keyflip"
 CONFIG_DIR="${KEYFLIP_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/keyflip}"
 KC_PREFIX="keyflip:"
 KC_ACCT="${USER:-$(id -un)}"
@@ -37,9 +36,12 @@ if [ -L "$SHARE_DIR" ]; then
 elif [ -d "$SHARE_DIR" ]; then
   rm -rf "$SHARE_DIR"; info "• removed files: $SHARE_DIR"; removed_any=1
 fi
-if [ -d "$APP_DIR/$APP_NAME.app" ]; then
-  rm -rf "$APP_DIR/$APP_NAME.app"; info "• removed app: $APP_DIR/$APP_NAME.app"; removed_any=1
-fi
+# The menu launcher, and Keyflip.app: the notification app, or the launcher of an older install.
+for app in "$APP_DIR/Keyflip Menu.app" "$APP_DIR/Keyflip.app"; do
+  if [ -d "$app" ]; then
+    rm -rf "$app"; info "• removed app: $app"; removed_any=1
+  fi
+done
 [ "$removed_any" -eq 1 ] || info "• nothing to remove (already uninstalled?)"
 
 if [ "${1:-}" = "--purge" ]; then

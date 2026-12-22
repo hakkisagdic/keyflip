@@ -766,6 +766,42 @@ checkCase("stray_psn_x_fails", ["Keyflip", "-psn_x"], expectedKind: "fail")
 checkCase("stray_psn_empty_fails", ["Keyflip", "-psn_"], expectedKind: "fail")
 checkCase("stray_psn_trailing_underscore_fails", ["Keyflip", "-psn_0_"], expectedKind: "fail")
 checkCase("stray_psn_three_parts_fails", ["Keyflip", "-psn_0_1_2"], expectedKind: "fail")
+
+// What a click opens: the stored address, checked again. Anything else opens nothing.
+func checkClick(_ name: String, _ userInfo: [AnyHashable: Any], opens: String?) {
+  let got = clickURL(userInfo)?.absoluteString
+  if got != opens {
+    fputs("FAIL \\(name): a click opens \\(got ?? "nothing")\\n", stderr)
+    exit(1)
+  }
+}
+checkClick("click_https", ["open": "https://example.com/a?b=c"], opens: "https://example.com/a?b=c")
+checkClick("click_local_panel", ["open": "http://127.0.0.1:4321/"], opens: "http://127.0.0.1:4321/")
+checkClick("click_none", [:], opens: nil)
+checkClick("click_not_text", ["open": 7], opens: nil)
+checkClick("click_file", ["open": "file:///etc/hosts"], opens: nil)
+checkClick("click_javascript", ["open": "javascript:alert(1)"], opens: nil)
+checkClick("click_credentials", ["open": "https://user:FAKE@example.com/"], opens: nil)
+
+// A second notification of a group takes the first one's place; without a group nothing is replaced.
+func check(_ name: String, _ ok: Bool) {
+  if !ok {
+    fputs("FAIL \\(name)\\n", stderr)
+    exit(1)
+  }
+}
+let first = buildRequest(SendRequest(title: "One", body: "1", openURL: nil, group: "quota"))
+let second = buildRequest(SendRequest(title: "Two", body: "2", openURL: nil, group: "quota"))
+let other = buildRequest(SendRequest(title: "Three", body: "3", openURL: nil, group: "switch"))
+let loose = buildRequest(SendRequest(title: "Four", body: "4", openURL: nil, group: nil))
+let loose2 = buildRequest(SendRequest(title: "Four", body: "4", openURL: nil, group: nil))
+check("group_replaces_previous", second.replaces == [first.request.identifier])
+check("group_same_identifier", second.request.identifier == first.request.identifier)
+check("group_thread", second.request.content.threadIdentifier == "quota")
+check("group_other_stays", other.replaces != [first.request.identifier])
+check("no_group_replaces_nothing", loose.replaces.isEmpty)
+check("no_group_own_identifier", loose.request.identifier != loose2.request.identifier)
+check("no_open_click", clickURL(first.request.content.userInfo) == nil)
 print("swift-parseArgs-ok")
 `;
     const harnessFile = path.join(tmpDir, 'harness.swift');
@@ -792,5 +828,64 @@ print("swift-parseArgs-ok")
     assert.match(runHarness.stdout, /swift-parseArgs-ok/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// The whole build, not only a typecheck: compile, bundle, sign, verify, run. The binary only ever gets --self-test or
+// a bad argument here, so it posts nothing and asks for no permission.
+test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old launcher too', DARWIN_ONLY, function (t) {
+  const spawn = function (cmd, args) {
+    return _child_process.spawnSync(cmd, args, { encoding: 'utf8', timeout: 300000 });
+  };
+  if (spawn('swiftc', ['--version']).status !== 0) return t.skip('swiftc does not run here (Xcode command line tools)');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-real-build-'));
+  try {
+    const app = path.join(base, 'Keyflip.app');
+    const macos = path.join(app, 'Contents', 'MacOS');
+    // What install.sh used to leave at this path, made by the real osacompile where it runs. "applet" is the name
+    // install.sh and the build script know a launcher by.
+    const script = path.join(base, 'launcher.applescript');
+    fs.writeFileSync(script, 'on run\nend run\n');
+    if (spawn('/usr/bin/osacompile', ['-o', app, script]).status === 0) {
+      assert.ok(fs.existsSync(path.join(macos, 'applet')), 'osacompile names its program applet');
+    } else {
+      t.diagnostic('osacompile does not run here: a stand-in launcher is used');
+      fs.rmSync(app, { recursive: true, force: true });
+      fs.mkdirSync(macos, { recursive: true });
+      fs.writeFileSync(path.join(macos, 'applet'), 'old launcher');
+    }
+
+    const built = spawn('bash', [path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh'), '--out', app]);
+    assert.strictEqual(built.status, 0, built.stderr);
+    assert.deepStrictEqual(fs.readdirSync(macos), ['Keyflip'], 'only the app itself is in the bundle');
+
+    const verify = spawn('/usr/bin/codesign', ['--verify', '--strict', app]);
+    assert.strictEqual(verify.status, 0, verify.stderr);
+    const signed = spawn('/usr/bin/codesign', ['-dv', app]);
+    assert.match(signed.stderr, /^Identifier=dev\.keyflip\.notify$/m);
+    const plist = spawn('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(app, 'Contents', 'Info.plist')]);
+    assert.strictEqual(plist.status, 0, plist.stderr);
+    const info = JSON.parse(plist.stdout);
+    assert.strictEqual(info.CFBundleIdentifier, 'dev.keyflip.notify');
+    assert.strictEqual(info.CFBundleExecutable, 'Keyflip');
+
+    const exe = path.join(macos, 'Keyflip');
+    const url = 'https://example.com/browse/X-1?a=b';
+    const send = ['--title', 'Çalışma', '--body', 'Bitti', '--group', 'quota', '--open', url];
+    const self = spawn(exe, ['--self-test'].concat(send));
+    assert.strictEqual(self.status, 0, self.stderr);
+    assert.deepStrictEqual(JSON.parse(self.stdout), {
+      identifier: 'group:quota',
+      replaces: ['group:quota'],
+      thread: 'quota',
+      title: 'Çalışma',
+      body: 'Bitti',
+      clickOpens: url,
+    });
+    const bad = spawn(exe, ['--self-test', '--title', 'T', '--body', 'B', '--open', 'file:///etc/hosts']);
+    assert.strictEqual(bad.status, 2, bad.stderr);
+    assert.strictEqual(spawn(exe, ['--no-such-flag']).status, 2);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });

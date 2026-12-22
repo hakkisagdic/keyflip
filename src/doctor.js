@@ -30,6 +30,7 @@ import * as _failover from './failover.js';
 import * as _config from './config.js';
 import * as _agentUi from './kfagent/ui.js';
 import * as _keyflipd from './keyflipd.js';
+import * as _notify from './notify.js';
 import { redact } from './redact.js';
 
 async function probe(url, opts) {
@@ -106,6 +107,7 @@ async function diagnose(ctx, opts) {
   keyflipOnPath(ctx, add, opts);
   failoverLeftovers(ctx, add);
   desktopAgentUi(ctx, add, opts);
+  notificationApp(ctx, add, opts);
   settingsJson(ctx, add);
 
   const active = provider.readActive(ctx);
@@ -1412,6 +1414,18 @@ function desktopAgentUi(ctx, add, opts) {
     'agent-desktop found (' + path.basename(bin) + '); accessibility permission: unknown',
     undefined,
     { available: true, accessibility: 'unknown' },
+  );
+}
+
+// Without its app every macOS banner is dropped (`keyflip notify send` exits 3), and nothing else says so.
+function notificationApp(ctx, add, opts) {
+  const st = _notify.appStatus(ctx, { env: opts.env });
+  if (!st || !st.used) return;
+  add(
+    'notification app',
+    st.installed ? true : 'warn',
+    st.installed ? 'installed' : 'Keyflip.app is missing, desktop notifications are not shown',
+    st.installed ? undefined : 'build it: ' + st.fix,
   );
 }
 

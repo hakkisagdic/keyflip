@@ -57,7 +57,7 @@ Claude (web ve masaüstü uygulama) artık **passkey (WebAuthn) ile giriş** sun
 
 ## Kurulum
 
-**macOS / Linux — tek satır** (npm ve sudo gerekmez; kaynakları indirir, macOS'ta başlatıcı uygulamayı da kurar):
+**macOS / Linux — tek satır** (npm ve sudo gerekmez; kaynakları indirir, macOS'ta başlatıcı uygulamayı, `~/Applications/Keyflip Menu.app`, da kurar):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hakkisagdic/keyflip/main/install.sh | bash
@@ -108,7 +108,7 @@ kaydeder (tek tek). macOS'ta ilk Keychain okumasında **"Always Allow"** (Her Za
 
 ## Günlük kullanım
 
-`keyflip` çalıştırın (veya macOS/Windows'ta **"Keyflip"** başlatıcısını açın) ve numarayla hesap seçin:
+`keyflip` çalıştırın (veya başlatıcıyı açın: macOS'ta **"Keyflip Menu"**, Windows'ta **"Keyflip"**) ve numarayla hesap seçin:
 
 ```
         Keyflip (keyflip)
@@ -2298,7 +2298,7 @@ otomatik algılar ve doğru şeyleri kaldırır; canlı Claude oturumuna asla do
 kopyasını (checkout) silmez. Kabuk betiği de hâlâ çalışır:
 
 ```bash
-./uninstall.sh               # macOS/Linux: CLI + uygulamayı kaldır, kayıtlı profilleri tut
+./uninstall.sh               # macOS/Linux: CLI + uygulamaları kaldır, kayıtlı profilleri tut
 ./uninstall.sh --purge       # kayıtlı profilleri de sil
 npm uninstall -g keyflip     # npm ile kurulduysa (her OS)
 ```

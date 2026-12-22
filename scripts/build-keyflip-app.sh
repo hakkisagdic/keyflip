@@ -65,7 +65,13 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 BIN_PATH="$MACOS_DIR/Keyflip"
 
+# install.sh used to put its AppleScript launcher at this path (now "Keyflip Menu.app"). It goes first, so that
+# two programs never end up in one bundle.
+OLD_LAUNCHER=0
+if [ -e "$MACOS_DIR/applet" ]; then OLD_LAUNCHER=1; fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
+  if [ "$OLD_LAUNCHER" -eq 1 ]; then echo "[dry-run] rm -rf \"$OUT_APP\""; fi
   echo "[dry-run] mkdir -p \"$MACOS_DIR\" \"$RESOURCES_DIR\""
   echo "[dry-run] cp \"$PLIST_SRC\" \"$CONTENTS_DIR/Info.plist\""
   echo "[dry-run] cp \"$ICNS_SRC\" \"$RESOURCES_DIR/Keyflip.icns\""
@@ -84,13 +90,20 @@ if ! command -v codesign >/dev/null 2>&1; then
   exit 1
 fi
 
+# Compile before anything at the target changes: a failed build leaves what is there as it was.
+TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/keyflip-app.XXXXXX")"
+trap 'rm -rf "$TMP_BUILD"' EXIT
+TMP_BIN="$TMP_BUILD/Keyflip"
+swiftc -O -framework Cocoa -framework UserNotifications "$SWIFT_SRC" -o "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+
+if [ "$OLD_LAUNCHER" -eq 1 ]; then
+  rm -rf "$OUT_APP"
+  echo "Removed the old menu launcher: $OUT_APP (install.sh builds it as \"Keyflip Menu.app\")"
+fi
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$PLIST_SRC" "$CONTENTS_DIR/Info.plist"
 cp "$ICNS_SRC" "$RESOURCES_DIR/Keyflip.icns"
-
-TMP_BIN="$BIN_PATH.tmp.$$"
-swiftc -O -framework Cocoa -framework UserNotifications "$SWIFT_SRC" -o "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
 mv "$TMP_BIN" "$BIN_PATH"
 
 codesign --force --sign - --identifier dev.keyflip.notify "$OUT_APP"
