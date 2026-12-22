@@ -128,10 +128,85 @@ def extract_embeddings(resp, expected_count):
     return embs
 
 
+def default_busy_file():
+    """keyflip's `compute/mac-ane.jsonl`, found the way keyflip finds its config directory."""
+    base = os.environ.get("KEYFLIP_CONFIG_DIR")
+    if not base:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        base = os.path.join(xdg, "keyflip")
+    return os.path.join(base, "compute", "mac-ane.jsonl")
+
+
+class BusyLog:
+    """Writes how long the Neural Engine worked: one JSON line per busy minute, as docs/POOL-PACE.md describes.
+
+    macOS shows that load to root only. A failed write is reported once and never stops the embedding.
+    """
+
+    def __init__(self, path, source="coreml-embed", log_fn=None, clock=time.time):
+        self.path = path
+        self.source = source
+        self.log_fn = log_fn or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        self.clock = clock
+        self._minutes = {}
+        self._lock = threading.Lock()
+        self._failed = False
+
+    def add(self, start, end):
+        """Work from start to end (seconds since 1970), split at the full minutes."""
+        with self._lock:
+            while start < end:
+                minute = int(start // 60)
+                stop = min(end, (minute + 1) * 60)
+                self._minutes[minute] = self._minutes.get(minute, 0.0) + stop - start
+                start = stop
+
+    def flush(self, everything=False):
+        """Appends the minutes that are over, or all of them when the server stops."""
+        now = int(self.clock() // 60)
+        with self._lock:
+            done = sorted(m for m in self._minutes if everything or m < now)
+            lines = [(m, min(60.0, self._minutes.pop(m))) for m in done]
+        if not lines:
+            return
+        text = "".join(
+            json.dumps(
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(minute * 60)),
+                    "source": self.source,
+                    "busySec": round(sec, 3),
+                }
+            )
+            + "\n"
+            for minute, sec in lines
+        )
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, text.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            if not self._failed:
+                self.log_fn(f"[coreml-embed] busy time not written: {exc.strerror}")
+            self._failed = True
+
+    def run(self, stop_event, every=20):
+        """Flushes in the background until stop_event is set, then writes the rest."""
+
+        def loop():
+            while not stop_event.wait(every):
+                self.flush()
+
+        threading.Thread(target=loop, daemon=True).start()
+
+
 class CoreMLBackend:
     """Lazy-loaded Core ML (CPU_AND_NE) + offline Hugging Face tokenizer backend."""
 
-    def __init__(self, model_path, tokenizer_id="BAAI/bge-m3"):
+    def __init__(self, model_path, tokenizer_id="BAAI/bge-m3", busy_log=None):
+        self.busy_log = busy_log
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
@@ -194,7 +269,11 @@ class CoreMLBackend:
             ids_arr[row_i, :n] = ids
             mask_arr[row_i, :n] = 1
         with self._lock:
+            started = time.time()
+            t0 = time.monotonic()
             res = self.mlmodel.predict({"input_ids": ids_arr, "attention_mask": mask_arr})
+            if self.busy_log:
+                self.busy_log.add(started, started + time.monotonic() - t0)
         vecs = next(iter(res.values()))
         out = []
         for row_i in range(len(batch_ids)):
@@ -661,6 +740,11 @@ def main():
     parser.add_argument("--tokenizer", default="BAAI/bge-m3", help="Hugging Face tokenizer id in local cache")
     parser.add_argument("--fallback-url", default="", help="Ollama /api/embed URL for inputs over max compiled length")
     parser.add_argument("--hold-file", action="append", default=[], help="Pause while this file exists (repeatable)")
+    parser.add_argument(
+        "--busy-file",
+        default=None,
+        help="Where to write the Neural Engine's busy time for keyflip (default: keyflip's compute/mac-ane.jsonl; '' = off)",
+    )
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test without Core ML")
     args = parser.parse_args()
 
@@ -685,8 +769,11 @@ def main():
 
     server = None
     svc = None
+    busy_log = None
     try:
-        backend = CoreMLBackend(model_abs, tokenizer_id=args.tokenizer)
+        busy_path = default_busy_file() if args.busy_file is None else args.busy_file
+        busy_log = BusyLog(busy_path) if busy_path else None
+        backend = CoreMLBackend(model_abs, tokenizer_id=args.tokenizer, busy_log=busy_log)
         svc = EmbedService(
             backend,
             model_name=args.model_name,
@@ -694,6 +781,8 @@ def main():
             hold_files=args.hold_file,
         )
         server = EmbedHTTPServer(("127.0.0.1", args.port), svc)
+        if busy_log:
+            busy_log.run(svc.stop_event)
         print(
             f"[coreml-embed] listening on 127.0.0.1:{args.port} model={args.model_name} "
             f"seq_lengths={backend.seq_lengths} batch_sizes={backend.batch_sizes}",
@@ -711,6 +800,8 @@ def main():
             svc.stop_event.set()
         if server is not None:
             server.server_close()
+        if busy_log is not None:
+            busy_log.flush(everything=True)
         lock.release()
 
 

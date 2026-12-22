@@ -119,7 +119,8 @@ test('waitForQuit returns at once while only a CLI runs; it still waits for the 
   await withMode('running', async function () {
     const t0 = Date.now();
     await cli.waitForQuit(ctx, 500);
-    assert.ok(Date.now() - t0 >= 500, 'waits for the app while it runs');
+    // a timer may fire a moment early by this clock (499 ms was seen in CI)
+    assert.ok(Date.now() - t0 >= 480, 'waits for the app while it runs');
   });
 });
 

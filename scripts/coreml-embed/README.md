@@ -45,6 +45,7 @@ Notes:
 - Texts longer than the largest compiled sequence length (`512` by default) are never truncated; they are forwarded to `--fallback-url` (Ollama on GPU).
 - `--hold-file` is repeatable; while any hold file exists, requests wait and resume automatically once all hold files are removed.
 - Logs only request counts and timings (never input texts or vectors).
+- Writes how long the model worked, one line per busy minute, to keyflip's `compute/mac-ane.jsonl` (`--busy-file PATH` for another file, `--busy-file ''` for none). `keyflip pools --compute` shows it as `mac-ane` and reports an idle Neural Engine from it; Core ML may run a small part of the model on the CPU, and that time is counted too.
 
 ## 4. Point sharded `keyflip conv index` workers at GPU + ANE
 

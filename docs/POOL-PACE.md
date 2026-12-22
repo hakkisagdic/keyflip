@@ -57,7 +57,7 @@ keyflip pools --compute --line       # the same on one line, for a scheduled rep
 - **mac-ane** (macOS): the Neural Engine's own counter needs root, so the programs that use it write their busy time to
   `<config>/compute/mac-ane.jsonl`: one line `{"ts": "<ISO time>", "source": "<name>", "busySec": 0..60}` per busy
   minute, opened, appended and closed each time, never truncated. Lines of the same minute are added up (at most 60 s);
-  an idle minute needs no line. keyflip renames both files to `<file>.<YYYY-MM>` when a month is over.
+  an idle minute needs no line. `scripts/coreml-embed/server.py` writes it by itself. keyflip renames both files to `<file>.<YYYY-MM>` when a month is over.
 - **colab**: enter what Colab shows with `keyflip pools record --source colab --account <label> --pool units --unit credits
   --used N --left N [--expires ISO]`, or set `pools.colabCommand` to a command that prints one JSON line per account:
   `{"account", "unitsLeft", "unitsUsed", "unitsTotal", "expiresAt", "readAt"}`, or `{"account", "error", "needsSignIn"}`
