@@ -7,7 +7,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { spawn, spawnSync } from 'child_process';
+import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as appctl from '../src/platform.js';
 
@@ -49,7 +49,7 @@ test(
     };
     const app = path.join(base, 'Keyflip.app');
     // The keychain search list, as macOS keeps it on disk.
-    const listFile = path.join(os.homedir(), 'Library', 'Preferences', 'com.apple.security.plist');
+    const listFile = path.join(os.userInfo().homedir, 'Library', 'Preferences', 'com.apple.security.plist');
     const searchList = () => (fs.existsSync(listFile) ? fs.readFileSync(listFile, 'base64') : null);
     const keychains = searchList();
     const buildScript = path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh');
@@ -83,31 +83,28 @@ test(
     must('swiftc', ['-framework', 'Cocoa', fake, '-o', exe]);
     must('codesign', ['--force', '--sign', '-', claude]);
 
-    // One stand-in Claude, asked to quit by quitClaude -> { result, answers: the buttons Claude says were pressed, alive }.
+    // One stand-in Claude, asked to quit by quitClaude -> { r, answers: the buttons Claude says were pressed, alive }. It is
+    // no child of this process: an ended child stays in the process list until its parent looks, and Claude is no child either.
+    const log = path.join(base, 'claude.log');
+    const said = () => fs.readFileSync(log, 'utf8');
     const quit = async (mode, bin, waitMs) => {
-      const child = spawn(exe, [mode], { stdio: ['ignore', 'pipe', 'inherit'] });
-      let out = '';
-      child.stdout.on('data', (d) => (out += d));
-      let gone = false;
-      child.on('exit', () => (gone = true));
+      fs.writeFileSync(log, '');
+      const start = '"$1" "$2" >"$3" 2>&1 </dev/null & echo $!';
+      const pid = Number(must('/bin/sh', ['-c', start, 'sh', exe, mode, log]).stdout.trim());
+      const alive = () => sh('ps', ['-o', 'pid=', '-p', String(pid)]).stdout.trim() !== '';
       try {
-        for (let i = 0; i < 300 && !out.includes('up'); i++) await new Promise((r) => setTimeout(r, 100));
-        assert.ok(out.includes('up'), 'the stand-in is on the screen');
+        for (let i = 0; i < 300 && !said().includes('up'); i++) await new Promise((ok) => setTimeout(ok, 100));
+        assert.ok(said().includes('up'), 'the stand-in is on the screen: ' + said());
         const r = await appctl.quitClaude('darwin', {
           run: (cmd, args) => sh(cmd, args),
           appBin: bin,
-          pids: [child.pid],
+          pids: [pid],
           waitMs: waitMs,
-          isRunning: () => {
-            // The exit event waits for this loop to give way; the process itself can be asked at once.
-            const s = sh('ps', ['-o', 'stat=', '-p', String(child.pid)]).stdout.trim();
-            return s !== '' && !s.startsWith('Z');
-          },
+          isRunning: alive,
         });
-        await new Promise((ok) => setTimeout(ok, 200));
-        return { r, answers: (out.match(/answer \d/g) || []).map((l) => Number(l.slice(7))), alive: !gone };
+        return { r, answers: (said().match(/answer \d/g) || []).map((l) => Number(l.slice(7))), alive: alive() };
       } finally {
-        child.kill('SIGKILL');
+        if (alive()) process.kill(pid, 'SIGKILL');
       }
     };
 
@@ -126,7 +123,11 @@ test(
     for (const mode of ['sheet', 'dialog']) {
       const done = await quit(mode, direct, 20000);
       assert.strictEqual(done.r.result, 'closed', mode + ': ' + done.r.message);
-      assert.deepStrictEqual([done.r.pressed, done.answers, done.alive], ['Quit anyway', [0], false], mode);
+      assert.deepStrictEqual(
+        [done.r.pressed, done.answers, done.alive],
+        ['Quit anyway', [0], false],
+        mode + ': ' + JSON.stringify(done.r),
+      );
       assert.strictEqual(done.r.attempts[0].closed, true);
     }
     // A question with a text field is not the quit confirmation.
