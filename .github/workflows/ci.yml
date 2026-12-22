@@ -7,8 +7,10 @@ on:
   workflow_dispatch: # a full run of a pushed branch on request, without a pull request
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new commit on a pull request cancels the older run. Every other run (main, a run on request) has its own group per commit,
+  # so a newer push never cuts it short.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
