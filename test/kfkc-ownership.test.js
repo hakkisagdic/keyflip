@@ -52,6 +52,10 @@ test('kfkc source: the one function that builds a query leaves the program when 
     /\n {2}CFDictionarySetValue\(q, kSecAttrService, svc\);/,
     'the service is set without a condition',
   );
+  // ownership is asked of every item of the name, never of the first one
+  const all = src.slice(src.indexOf('static OSStatus all_items('), src.indexOf('int main('));
+  assert.match(all, /kSecMatchLimitAll/);
+  assert.doesNotMatch(all, /kSecMatchLimitOne/);
   // every search, update and delete takes its dictionary from it
   const calls = src.match(/SecItem(?:CopyMatching|Update|Delete)\((\w+)/g).map((c) => c.split('(')[1]);
   assert.ok(calls.length >= 6);
@@ -200,6 +204,41 @@ test(
       const stLabeled = runKfkc(bin, kc, ['stat', labeledForeignSvc], undefined, timeoutMs);
       assert.equal(stLabeled.status, 6, stLabeled.stderr);
       assert.match(stLabeled.stderr, /not owned/);
+
+      // 4b. Two items of one name, one of them foreign: a write or delete would reach both, so it is refused.
+      const mixedSvc = 'keyflip:kiro-apikey:mixed';
+      const mixedVal = mkFakeKey('mixed');
+      assert.equal(runKfkc(bin, kc, ['put', mixedSvc, 'kiro-apikey'], mixedVal + '\n', timeoutMs).status, 0);
+      const addMixed = spawnSync(
+        SEC,
+        ['add-generic-password', '-s', mixedSvc, '-a', 'other', '-l', 'foreign-app', '-w', mkFakeKey('fgn'), kc],
+        { encoding: 'utf8', timeout: timeoutMs },
+      );
+      assert.equal(addMixed.status, 0, addMixed.stderr);
+      for (const args of [
+        ['put', mixedSvc, 'kiro-apikey'],
+        ['set', mixedSvc],
+        ['del', mixedSvc],
+      ]) {
+        const r = runKfkc(bin, kc, args, mkFakeKey('next') + '\n', timeoutMs);
+        assert.equal(r.status, 6, args[0] + ': ' + r.stderr);
+      }
+      const still = spawnSync(SEC, ['find-generic-password', '-s', mixedSvc, '-a', 'other', kc], {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+      });
+      assert.equal(still.status, 0, 'the foreign item is still there');
+
+      // 4c. An account name that is not UTF-8 writes nothing.
+      const badSvc = 'keyflip:kiro-apikey:bad-account';
+      const bad = spawnSync('/bin/sh', ['-c', '"$0" put "$1" "$(printf \'\\377\')"', bin, badSvc], {
+        input: mkFakeKey('bad') + '\n',
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        env: Object.assign({}, process.env, { KFKC_KEYCHAIN: kc }),
+      });
+      assert.equal(bad.status, 7, bad.stderr);
+      assert.equal(runKfkc(bin, kc, ['stat', badSvc], undefined, timeoutMs).status, 4);
 
       // 5. Kiro CLI live items refuse set unless KFKC_ALLOW_KIRO_SWITCH=1 is explicitly set.
       const kiroLiveVal = mkFakeKey('kirolive');
