@@ -165,6 +165,22 @@ const QUIT_BUTTON_TITLES = Object.freeze([
   '結束',
   '仍要結束',
 ]);
+// Closed set of cancel button titles for dismissing Claude's own quit confirmation when another app's
+// window blocks the switch. Matched whole-title only, never in another app's dialog.
+const CANCEL_BUTTON_TITLES = Object.freeze([
+  'Cancel',
+  'İptal',
+  'Vazgeç',
+  'Abbrechen',
+  'Annuler',
+  'Cancelar',
+  'Annulla',
+  'Annuleer',
+  'Отмена',
+  'キャンセル',
+  '취소',
+  '取消',
+]);
 
 const ACCESSIBILITY_MESSAGE =
   'Claude is still open and keyflip cannot see its quit confirmation: macOS has not given the app that runs ' +
@@ -302,12 +318,31 @@ function parseDialogRows(stdout) {
   return rows;
 }
 
+function normButtonTitle(s) {
+  return String(s == null ? '' : s)
+    .trim()
+    .replace(/\u0130/g, 'i')
+    .replace(/\u0307/g, '')
+    .toLowerCase();
+}
+
 function matchQuitButton(buttons) {
+  if (!Array.isArray(buttons)) return null;
   const wanted = QUIT_BUTTON_TITLES.map(function (t) {
     return t.toLowerCase();
   });
   for (let i = 0; i < buttons.length; i++) {
     if (wanted.indexOf(String(buttons[i]).trim().toLowerCase()) !== -1) return String(buttons[i]);
+  }
+  return null;
+}
+
+function matchCancelButton(buttons) {
+  if (!Array.isArray(buttons)) return null;
+  const wanted = CANCEL_BUTTON_TITLES.map(normButtonTitle);
+  for (let i = 0; i < buttons.length; i++) {
+    if (typeof buttons[i] !== 'string') continue;
+    if (wanted.indexOf(normButtonTitle(buttons[i])) !== -1) return buttons[i];
   }
   return null;
 }
@@ -337,6 +372,24 @@ async function quitClaude(p, opts) {
     // KEYFLIP_TEST_CLAUDE_QUIT=timeout|needs-accessibility|foreign-dialog: the app refuses to close.
     const refuse = process.env.KEYFLIP_TEST_CLAUDE_QUIT;
     if (refuse && refuse !== 'closed') {
+      if (refuse === 'foreign-dialog') {
+        const foreignApp =
+          String(process.env.KEYFLIP_TEST_FOREIGN_APP || 'OtherApp')
+            .replace(/[\r\n\t]+/g, ' ')
+            .trim() || 'başka uygulama';
+        return {
+          result: 'foreign-dialog',
+          message:
+            'geçiş yapılmadı, sebep: ' +
+            foreignApp +
+            ' penceresi. keyflip never presses buttons of other apps. Nothing was changed.',
+          foreign: foreignApp,
+          method: 'test',
+          exitCode: 1,
+          dialogInspected: true,
+          dialogDecision: 'foreign-dialog',
+        };
+      }
       return {
         result: refuse,
         message: 'Claude Desktop did not close (test).',
@@ -490,9 +543,13 @@ async function quitClaude(p, opts) {
   }
 
   let pressed = null;
+  let cancelledOwn = null;
   let presses = 0;
   let foreign = [];
   let unmatched = [];
+  let ownConfirm = null;
+  let checkedAfterPress = false;
+  let inspectedAfterPress = false;
   let dialogInspected = false;
   let dialogDecision = 'not-inspected';
   // Only "stopped" means the app is gone. An unknown answer counts as still running: the loop goes on
@@ -541,6 +598,12 @@ async function quitClaude(p, opts) {
           if (title) target = { row: own[i], title: title };
           else unmatched.push(own[i]);
         }
+        if (target && target.row.pid > 0) {
+          const cTitle = matchCancelButton(target.row.buttons);
+          ownConfirm = cTitle ? { row: target.row, title: cTitle } : null;
+        } else {
+          ownConfirm = null;
+        }
         if (target && presses < 3) {
           const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
           const pr = runOsa(PRESS_SCRIPT, pressArgs);
@@ -558,16 +621,21 @@ async function quitClaude(p, opts) {
             };
           }
           presses++;
+          checkedAfterPress = false;
+          inspectedAfterPress = false;
           if (pr.code === 0 && !pr.timedOut) {
             pressed = target.title;
             dialogDecision = 'pressed:' + pressed;
           }
-        } else if (foreign.length && !pressed && !unmatched.length) {
-          dialogDecision = 'foreign-dialog';
-        } else if (unmatched.length && !pressed) {
-          dialogDecision = 'unmatched-buttons';
-        } else if (!pressed) {
-          dialogDecision = 'no-dialog';
+        } else {
+          if (presses > 0) inspectedAfterPress = true;
+          if (foreign.length && !unmatched.length) {
+            dialogDecision = 'foreign-dialog';
+          } else if (unmatched.length && !pressed) {
+            dialogDecision = 'unmatched-buttons';
+          } else if (!pressed) {
+            dialogDecision = 'no-dialog';
+          }
         }
       }
     }
@@ -577,25 +645,103 @@ async function quitClaude(p, opts) {
     await sleep(step);
     slept += step;
     state = appState();
+    if (presses > 0) checkedAfterPress = true;
   }
 
-  if (foreign.length && !pressed && !unmatched.length) {
-    const names = foreign
-      .map(function (x) {
-        return x.process;
-      })
-      .filter(function (v, i, a) {
-        return a.indexOf(v) === i;
-      })
-      .join(', ');
+  // Only when the wait ended with Claude still running and its own quit confirmation still open,
+  // dismiss that confirmation once (Claude's pid only, closed CANCEL_BUTTON_TITLES set) so it does
+  // not stay left on screen.
+  if (state !== 'stopped' && checkedAfterPress && ownConfirm) {
+    if (!inspectedAfterPress) {
+      const fr = runner('osascript', osaArgs(INSPECT_SCRIPT), undefined, { timeoutMs: QUIT_REQUEST_TIMEOUT_MS });
+      dialogInspected = true;
+      const fp = fr && fr.code !== 0 ? permissionProblem(fr) : null;
+      if (fp) {
+        return {
+          result: 'needs-accessibility',
+          permission: fp,
+          message: fp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+          method: method,
+          exitCode: typeof fr.code === 'number' ? fr.code : exitCode,
+          dialogInspected: true,
+          dialogDecision: 'permission:' + fp,
+        };
+      }
+      if (fr && fr.code === 0 && !fr.timedOut) {
+        const fRows = parseDialogRows(fr.stdout);
+        const fOwn = fRows.filter(function (x) {
+          return x.own && (!pids || pids.indexOf(x.pid) !== -1);
+        });
+        foreign = fRows.filter(function (x) {
+          return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
+        });
+        unmatched = [];
+        let fTarget = null;
+        for (let i = 0; i < fOwn.length && !fTarget; i++) {
+          const fTitle = fOwn[i].textFields === 0 ? matchQuitButton(fOwn[i].buttons) : null;
+          if (fTitle) fTarget = { row: fOwn[i], title: fTitle };
+          else unmatched.push(fOwn[i]);
+        }
+        if (fTarget && fTarget.row.pid > 0) {
+          const fcTitle = matchCancelButton(fTarget.row.buttons);
+          ownConfirm = fcTitle ? { row: fTarget.row, title: fcTitle } : null;
+        } else {
+          ownConfirm = null;
+        }
+      } else {
+        ownConfirm = null;
+      }
+    }
+    if (ownConfirm) {
+      const cancelArgs = [
+        String(ownConfirm.row.window),
+        ownConfirm.row.kind,
+        ownConfirm.title,
+        String(ownConfirm.row.pid),
+      ];
+      const cr = runner('osascript', osaArgs(PRESS_SCRIPT, cancelArgs), undefined, {
+        timeoutMs: QUIT_REQUEST_TIMEOUT_MS,
+      });
+      const cp = cr && cr.code !== 0 ? permissionProblem(cr) : null;
+      if (cp) {
+        return {
+          result: 'needs-accessibility',
+          permission: cp,
+          message: cp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
+          method: method,
+          exitCode: typeof cr.code === 'number' ? cr.code : exitCode,
+          dialogInspected: true,
+          dialogDecision: 'permission:' + cp,
+        };
+      }
+      if (cr && cr.code === 0 && !cr.timedOut) {
+        cancelledOwn = ownConfirm.title;
+      }
+    }
+  }
+
+  if (foreign.length && !unmatched.length) {
+    const names =
+      foreign
+        .map(function (x) {
+          return String(x.process || '')
+            .replace(/[\r\n\t]+/g, ' ')
+            .trim();
+        })
+        .filter(function (v, i, a) {
+          return v && a.indexOf(v) === i;
+        })
+        .join(', ') || 'başka uygulama';
     return {
       result: 'foreign-dialog',
       message:
-        'Claude is still open and a dialog of another app (' +
+        'geçiş yapılmadı, sebep: ' +
         names +
-        ') is on screen. keyflip never presses buttons of other apps. Answer that dialog, then run the command ' +
+        ' penceresi. keyflip never presses buttons of other apps. Answer that dialog, then run the command ' +
         'again. Nothing was changed.',
       foreign: names,
+      pressed: pressed || undefined,
+      cancelled: cancelledOwn || undefined,
       method: method,
       exitCode: exitCode,
       dialogInspected: dialogInspected,
@@ -619,15 +765,21 @@ async function quitClaude(p, opts) {
       ' s, so nothing was changed. Quit it with Cmd+Q and run the command again.' +
       why,
     pressed: pressed || undefined,
+    cancelled: cancelledOwn || undefined,
     method: method,
     exitCode: exitCode,
     dialogInspected: dialogInspected,
-    dialogDecision: dialogInspected ? dialogDecision : 'not-inspected',
+    dialogDecision: cancelledOwn
+      ? 'cancelled:' + cancelledOwn
+      : dialogInspected
+        ? dialogDecision
+        : 'not-inspected',
   };
 }
 
 function openClaude(p) {
   if (testMode()) {
+    _testStopped = false;
     return true;
   }
   p = plat(p);
@@ -689,6 +841,8 @@ export {
   claudeInstances,
   parseDialogRows,
   matchQuitButton,
+  matchCancelButton,
   QUIT_BUTTON_TITLES,
+  CANCEL_BUTTON_TITLES,
   ACCESSIBILITY_MESSAGE,
 };
