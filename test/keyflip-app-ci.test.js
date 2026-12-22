@@ -1,6 +1,7 @@
-// quitClaude against a real window: the real Keyflip.app program and a stand-in Claude (test/fixtures/fake-claude) that asks
-// whether to quit. FAB-4823. It opens windows and needs the Accessibility permission, which GitHub's own macOS machines give to
-// what they run, so it runs there and nowhere else, above all not on a person's Mac.
+// The real Keyflip.app, signed with its own certificate, and a stand-in Claude (test/fixtures/fake-claude) that asks whether to
+// quit. FAB-4823. This makes a keychain file, opens windows and needs the Accessibility permission, which GitHub's own macOS
+// machines give to what they run. So it runs on those throwaway machines and nowhere else, above all not on a person's Mac, and
+// only here the stand-ins for `security` and `open` that test/run.js puts first on PATH are left out.
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
@@ -27,16 +28,17 @@ const PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 
 test(
-  "Claude's real quit confirmation is pressed, and only the right button",
+  "Keyflip.app keeps its signature over a rebuild and presses Claude's quit confirmation, only that",
   { skip: !HERE && 'GitHub macOS only' },
   async function (t) {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-quit-window-'));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const signDir = path.join(base, 'signing');
     const sh = (cmd, args) => {
       const r = spawnSync(cmd, args, {
         encoding: 'utf8',
         timeout: 300000,
-        env: Object.assign({}, process.env, { KEYFLIP_SIGN_DIR: path.join(base, 'signing') }),
+        env: Object.assign({}, process.env, { KEYFLIP_SIGN_DIR: signDir, PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }),
       });
       return { code: r.status, stdout: r.stdout || '', stderr: r.stderr || '' };
     };
@@ -46,7 +48,33 @@ test(
       return r;
     };
     const app = path.join(base, 'Keyflip.app');
-    must('bash', [path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh'), '--out', app]);
+    // The keychain search list, as macOS keeps it on disk.
+    const listFile = path.join(os.homedir(), 'Library', 'Preferences', 'com.apple.security.plist');
+    const searchList = () => (fs.existsSync(listFile) ? fs.readFileSync(listFile, 'base64') : null);
+    const keychains = searchList();
+    const buildScript = path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh');
+    const built = must('bash', [buildScript, '--out', app]);
+    assert.match(built.stdout, /^Signed with: Keyflip Local Signing \(/m, built.stderr);
+
+    // macOS keeps a permission for the app's "designated requirement": the same one after a build of other code.
+    const requirement = () => must('codesign', ['-d', '-r-', app]).stdout;
+    const cdhash = () => /^CDHash=(.*)$/m.exec(must('codesign', ['-dvvv', app]).stderr)[1];
+    const before = requirement();
+    assert.match(before, /identifier "dev\.keyflip\.notify" and certificate leaf = H"[0-9a-f]{40}"/);
+    const oldCode = cdhash();
+    const copy = path.join(base, 'copy');
+    fs.cpSync(path.join(REPO_ROOT, 'src', 'native'), path.join(copy, 'src', 'native'), { recursive: true });
+    fs.mkdirSync(path.join(copy, 'scripts'));
+    fs.copyFileSync(buildScript, path.join(copy, 'scripts', 'build-keyflip-app.sh'));
+    fs.appendFileSync(path.join(copy, 'src', 'native', 'keyflip-app', 'claude-quit.swift'), 'let laterVersion = 2\n');
+    must('bash', [path.join(copy, 'scripts', 'build-keyflip-app.sh'), '--out', app]);
+    assert.notStrictEqual(cdhash(), oldCode, 'it is another build');
+    assert.strictEqual(requirement(), before);
+    // The certificate stays in its own two files, the password readable by the person only, and the search list is as it was.
+    assert.deepStrictEqual(fs.readdirSync(signDir).sort(), ['keychain-pass', 'keyflip-signing.keychain-db']);
+    assert.strictEqual(fs.statSync(path.join(signDir, 'keychain-pass')).mode & 0o777, 0o600);
+    assert.strictEqual(searchList(), keychains);
+
     const claude = path.join(base, 'Claude.app');
     const exe = path.join(claude, 'Contents', 'MacOS', 'Claude');
     fs.mkdirSync(path.dirname(exe), { recursive: true });
