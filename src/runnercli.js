@@ -679,12 +679,14 @@ async function runCli(ctx, rest, io, deps) {
       try {
         timing.step('records');
         let records;
+        const missing = [];
         const jobs = runner.list(
           ctx,
           { owner: f.owner, tool: f.tool, running: !!f.running, all: !!f.all, archive: !!f.archive, fast: true },
           {
             ...deps,
             slowlog: timing,
+            onUnreadable: (message) => missing.push(message),
             onRecords: (rows) => {
               records = rows;
             },
@@ -692,14 +694,16 @@ async function runCli(ctx, rest, io, deps) {
         );
         const rs = runner.runnerState(ctx, { ...deps, fast: true, records });
         timing.step('output');
-        out({ jobs: jobs, runner: rs }, function () {
+        if (missing.length) process.exitCode = 1;
+        out(Object.assign({ jobs: jobs, runner: rs }, missing.length ? { unreadable: missing } : null), function () {
           if (rs.slots && rs.slots.max > 0) {
             io.print('slots: ' + rs.slots.used + '/' + rs.slots.max + ' busy, ' + rs.slots.waiting + ' waiting');
           }
-          if (!jobs.length) io.print('no jobs' + (f.running ? ' running' : ''));
+          if (!jobs.length && !missing.length) io.print('no jobs' + (f.running ? ' running' : ''));
           jobs.forEach(function (j) {
             io.print(fmtJob(j));
           });
+          missing.forEach((message) => io.print('❌ ' + message));
         });
       } finally {
         timing.finish();

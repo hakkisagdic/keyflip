@@ -21,6 +21,7 @@ import crypto from 'crypto';
 import * as fsutil from './fsutil.js';
 import { safeCause } from './redact.js';
 import { compareBackupNames, writeNewBackup } from './backupnames.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const MAX_BACKUPS = 10;
 // eslint-disable-next-line no-control-regex
@@ -457,6 +458,7 @@ function listBackups(ctx, surfaceId) {
       .sort(compareBackupNames(suffix))
       .reverse();
   } catch (e) {
+    if (!isMissing(e)) throw unreadable('the backups', dir, e);
     return [];
   }
   return files.map(function (f) {

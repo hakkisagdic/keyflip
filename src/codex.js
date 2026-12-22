@@ -27,6 +27,7 @@ import * as profiles from './profiles.js';
 import * as _log from './log.js';
 import * as backuprotate from './backuprotate.js';
 import { compareBackupNames, writeNewBackup } from './backupnames.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const SURFACE = 'codex';
 const TOKEN_URL = 'https://auth.openai.com/oauth/token';
@@ -609,7 +610,7 @@ function newerSavedCopy(ctx, live) {
     const read = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
     const id = read.identity;
     const meta = readMeta(ctx, slug) || {};
-    if (!read.auth || !id || !id.hasRefreshToken || meta.refused === true) return;
+    if (!read.auth || !id || !id.hasRefreshToken || id.authMode === 'apikey' || meta.refused === true) return;
     if (!isSameLiveAccount(savedLogin(read, meta), live)) return;
     const ms = Date.parse(read.auth.last_refresh || '');
     if (!(ms > bestMs)) return;
@@ -1105,6 +1106,7 @@ function listBackups(ctx) {
   try {
     names = fs.readdirSync(dir);
   } catch (e) {
+    if (!isMissing(e)) throw unreadable('the backups', dir, e);
     return [];
   }
   return names

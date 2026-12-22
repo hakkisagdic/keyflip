@@ -72,3 +72,24 @@ test('a half-written file is not left in a set that keeps its other files', func
   const dir = capturekeep.backupApp(ctx, 'work');
   assert.deepStrictEqual(fs.readdirSync(dir), ['app.json']);
 });
+
+test('an empty set, or one with the mark alone, is neither listed nor picked and takes no place from a real one', function () {
+  const ctx = makeCtx();
+  const real = capturekeep.backupCli(ctx, 'work', BLOB);
+  const base = path.dirname(real);
+  for (const [n, files] of [
+    ['9998-empty', []],
+    ['9999-mark', ['unconfirmed.txt']],
+  ]) {
+    fs.mkdirSync(path.join(base, n));
+    files.forEach((f) => fs.writeFileSync(path.join(base, n, f), 'x'));
+  }
+  assert.deepStrictEqual(
+    capturekeep.list(ctx, 'work', 'cli').map((b) => b.dir),
+    [real],
+  );
+  assert.strictEqual(capturekeep.restore(ctx, 'work', 'cli', {}).ok, true);
+  assert.strictEqual(capturekeep.restore(ctx, 'work', 'cli', { from: '9999-mark' }).ok, false);
+  const kept = capturekeep.prune(ctx, 'work', 'cli', 5, { trashAfterDays: 1e6 }).kept;
+  assert.ok(kept.includes(real) && !kept.some((d) => /999\d-/.test(d)));
+});

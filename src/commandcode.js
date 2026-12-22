@@ -25,6 +25,7 @@ import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as profiles from './profiles.js';
 import * as _log from './log.js';
 import * as backuprotate from './backuprotate.js';
+import { isMissing, unreadable } from './readfault.js';
 
 const SURFACE = 'command-code';
 const ENV_KEY = 'COMMAND_CODE_API_KEY';
@@ -419,7 +420,8 @@ function listBackups(ctx) {
   let names;
   try {
     names = fs.readdirSync(backupDir(ctx));
-  } catch {
+  } catch (e) {
+    if (!isMissing(e)) throw unreadable('the backups', backupDir(ctx), e);
     return [];
   }
   return names

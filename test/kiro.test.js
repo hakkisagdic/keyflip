@@ -509,6 +509,30 @@ test('switch: an IDE login nobody knows goes with the CLI account, and what that
   assert.strictEqual(t.saved('b', 'ide-registration.earlier.json'), t.b.ideReg);
 });
 
+test('switch: what is kept next to an IDE login is one whole login, never halves of two', function () {
+  const t = aSavedBLive();
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  const dir = kiro.accountDir(t.ctx, 'b');
+  fs.writeFileSync(path.join(dir, 'ide-registration.earlier.json'), 'FAKE-of-an-older-login');
+  fs.rmSync(path.join(dir, 'ide-registration.json'));
+  fs.writeFileSync(t.idePath, renewed(t.b.ideToken, { accessToken: 'IDE-AT-new', refreshToken: 'IDE-RT-new' }));
+  kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.strictEqual(t.saved('b', 'ide-token.earlier.json'), t.b.ideToken);
+  assert.strictEqual(fs.existsSync(path.join(dir, 'ide-registration.earlier.json')), false);
+});
+
+test('switch: a saved login that does not say its e-mail is recognised by the login, no second one is made', function () {
+  const t = aSavedBLive();
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  const metaPath = path.join(kiro.accountDir(t.ctx, 'b'), 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  const names = () => kiro.listAccounts(t.ctx).map((x) => x.name);
+  const before = names();
+  fs.writeFileSync(metaPath, JSON.stringify(Object.assign({}, meta, { email: '' })));
+  kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.deepStrictEqual(names(), before);
+});
+
 test('switch: the rollback touches no CLI item that this switch never reached', function () {
   const t = aSavedBLive();
   t.state.setFail((svc, value) => svc === kiro.CLI_TOKEN_SVC && value.includes('a@'));

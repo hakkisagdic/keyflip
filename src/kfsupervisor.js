@@ -301,7 +301,7 @@ async function tick(ctx, deps) {
     if (deps.jobs) jobs = await deps.jobs(ctx);
     else {
       const runner = await import('./runner.js');
-      jobs = runner.list(ctx, {});
+      jobs = runner.list(ctx, {}, { onUnreadable: () => {} });
     }
     return await scanEndedJobs(ctx, prev.seenJobs, jobs, nowMs);
   });
