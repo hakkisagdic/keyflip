@@ -236,6 +236,7 @@ test('vcsLabel keeps the command words and drops every argument value', async fu
     [['bad cmd', ['set']], 'update'],
     [[undefined, undefined], 'update'],
     [['status', null], 'status'],
+    [['pools', ['usable', 'qoder:' + VALUE]], 'pools usable'],
   ];
   cases.forEach(function (c) {
     assert.strictEqual(vcsLabel(c[0][0], c[0][1]), c[1], JSON.stringify(c[0]).slice(0, 80));

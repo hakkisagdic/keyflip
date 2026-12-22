@@ -309,7 +309,7 @@ const VCS_CLAUDE_PROFILES_SUBS = new Set([
 const VCS_SUBCOMMANDS = {
   provider: new Set(['add', 'fork', 'list', 'catalog', 'presets', 'models', 'use', 'off', 'official', 'remove', 'rm']),
   secrets: new Set(['list', 'tolerate', 'untolerate']),
-  pools: new Set(['pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
+  pools: new Set(['usable', 'pick', 'record', 'parked', 'park', 'unpark', 'watch', 'history', 'sample']),
   quota: new Set(['record', 'sources']),
   backup: new Set(['now', 'create', 'list', 'restore', 'prune']),
   mcpreg: new Set(['add', 'list', 'surfaces', 'enable', 'disable', 'remove', 'rm', 'import', 'set']),
@@ -17619,15 +17619,11 @@ async function cmdStatus(ctx, rest) {
     appLabel = null,
     appDet = null;
   if (ctx.appDataDir) {
-    appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org && !appDet.reason) appName = appauth.ownerOfLogin(ctx, appDet) || null;
-    else if (appDet && appDet.org) {
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (appName) return;
-        const m = profiles.read(ctx.configDir, n);
-        if (m && m.oauthAccount && m.oauthAccount.organizationUuid === appDet.org) appName = n;
-      });
-    }
+    // --read-keychain is the person's consent for every surface this command looks at.
+    const appCtx = rest.indexOf('--read-keychain') !== -1 ? Object.assign({}, ctx, { allowKeychainPrompt: true }) : ctx;
+    appDet = appauth.detectAppAccount(appCtx);
+    if (appDet && appDet.org)
+      appName = (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
     appEmail = appName ? profiles.email(ctx.configDir, appName) || null : null;
     appLabel =
       appEmail ||
@@ -19043,6 +19039,14 @@ function printExtensionLines(name, em, rows) {
           ', quit the browser, then `keyflip browser capture ' +
           name +
           '`.',
+      );
+    } else if (r.extension === 'other-account') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': the Claude extension is on another account. Quit the browser and run the switch again to move it too.',
       );
     } else {
       print(
@@ -22482,14 +22486,9 @@ async function cmdList(ctx, rest) {
     appDet = null;
   if (ctx.appDataDir) {
     appDet = appauth.detectAppAccount(ctx);
-    if (appDet && appDet.org && !appDet.reason) appActive = appauth.ownerOfLogin(ctx, appDet) || null;
-    else if (appDet && appDet.org) {
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (appActive) return;
-        const m = profiles.read(ctx.configDir, n);
-        if (m && m.oauthAccount && m.oauthAccount.organizationUuid === appDet.org) appActive = n;
-      });
-    }
+    if (appDet && appDet.org)
+      appActive =
+        (appDet.reason ? appauth.soleProfileOfOrg(ctx, appDet.org) : appauth.ownerOfLogin(ctx, appDet)) || null;
   }
   const appFallbackLabel = appActive
     ? null

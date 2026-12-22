@@ -299,7 +299,7 @@ const WRAPPER_ALLOWLIST = [
     callee: 'readClaudeCookies',
     count: 1,
     disposition: 'gated',
-    guardPattern: /noKeychainPrompt\s*===\s*true\s*&&\s*!canReadBrowserKeychain/,
+    guardPattern: /if \(mayReadCookies\(ctx, opts\)\)/,
     reason: 'Skips readClaudeCookies when noKeychainPrompt:true and no explicit consent (preview/default paths).',
   },
   {
@@ -307,8 +307,10 @@ const WRAPPER_ALLOWLIST = [
     fn: 'align',
     callee: 'readClaudeCookies',
     count: 1,
-    disposition: 'explicit',
-    reason: 'Explicit switch / `--only browser` verification after restoring browser cookies.',
+    disposition: 'gated',
+    guardPattern: /if \(mayReadCookies\(ctx, opts\)\)/,
+    reason:
+      'Verification after an explicit switch / `--only browser`; a caller with noKeychainPrompt:true reads nothing without consent.',
   },
   {
     file: 'src/browserswitch.js',

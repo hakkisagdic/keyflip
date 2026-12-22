@@ -24,6 +24,7 @@ import path from 'path';
 import * as profiles from './profiles.js';
 import * as history from './history.js';
 import * as toolusage from './toolusage.js';
+import { hasKeychainConsent } from './keychainconsent.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -1127,11 +1128,7 @@ async function recaptureApp(ctx, deps) {
   // showed nothing: the next pass asks.
   let probeCtx = ctx;
   if (ctx.platform === 'darwin' && !Object.prototype.hasOwnProperty.call(ctx, 'safeStoragePassword')) {
-    const canReadKeychain =
-      typeof deps.readSafeStorage === 'function' ||
-      deps.allowKeychainPrompt === true ||
-      (ctx && ctx.allowKeychainPrompt === true) ||
-      process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT === '1';
+    const canReadKeychain = typeof deps.readSafeStorage === 'function' || hasKeychainConsent(ctx, deps);
     if (!canReadKeychain) {
       return { result: 'skipped', reason: 'keychain-prompt-avoided' };
     }

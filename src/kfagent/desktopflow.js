@@ -887,8 +887,12 @@ async function runTick(ctx, opts) {
       }
       return closeFlow(
         'rolled-back',
-        'verified wrong account after open; rolled back to ' + rb.restored,
-        'Desktop switch to ' + rec.target + ' landed on wrong account; rolled back to ' + rb.restored + '.',
+        'verified wrong account after open; rolled back to ' + rb.restored + (rb.reopened ? '' : '; ' + NOT_REOPENED),
+        'Desktop switch to ' +
+          rec.target +
+          ' landed on wrong account; rolled back to ' +
+          rb.restored +
+          (rb.reopened ? '.' : ', but ' + NOT_REOPENED + '.'),
       );
     }
 
@@ -984,6 +988,8 @@ async function runTick(ctx, opts) {
   return closeFlow('completed', 'switched to ' + rec.target);
 }
 
+const NOT_REOPENED = 'Claude Desktop did not reopen';
+
 /**
  * Restore the previous Desktop login stored in a flow journal: quit if running,
  * apply previous profile while closed, reopen, and verify the restored login.
@@ -1039,7 +1045,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
     rbApply = { ok: false, reason: (e && e.message) || String(e) };
   }
   await open();
-  await pollUntil(
+  const reopened = await pollUntil(
     function () {
       return !!isRunning();
     },
@@ -1058,11 +1064,12 @@ async function rollbackToPrevious(ctx, rec, opts) {
   const rbDet = normalizeDetect(rawRbDet, ctx, opts.profileForOrg);
   const rbOk =
     !rbDet.fallback &&
-    ((rbDet.profile && rbDet.profile === prev) || (!rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
+    ((rbDet.profile && rbDet.profile === prev) ||
+      (!rbDet.profile && !rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
   if (!rbOk) {
     return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
   }
-  return { ok: true, restored: prev, detected: rbDet };
+  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened };
 }
 
 /**
@@ -1093,8 +1100,10 @@ async function abortFlow(ctx, opts) {
   const needsRestore = Boolean(
     rec.previous && (rec.step === 'swap' || stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1),
   );
+  let notReopened = false;
   if (needsRestore) {
     const rb = await rollbackToPrevious(ctx, rec, opts);
+    notReopened = !!rb.ok && !rb.reopened;
     if (!rb.ok) {
       return {
         ok: false,
@@ -1106,7 +1115,9 @@ async function abortFlow(ctx, opts) {
       };
     }
   }
-  const reason = needsRestore ? 'aborted; restored ' + rec.previous : 'aborted before swap';
+  const reason = needsRestore
+    ? 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '')
+    : 'aborted before swap';
   const closed = _journal.close(ctx, rec.id, 'aborted', { nowMs: now(), reason: reason });
   return {
     ok: true,

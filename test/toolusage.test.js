@@ -664,3 +664,70 @@ test('Kiro: without opt-in readKiro skips on darwin even when run is injected; r
   assert.strictEqual(allowed.used, 10);
   assert.ok(calls.some((c) => c[0] === '/usr/bin/security' && c[1].includes('-w')));
 });
+
+test('toolswitch: antigravity with an unknown active account is moved, or asked about, only when every one is spent', async () => {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const moves = [];
+  const tick = (rows, over) =>
+    ts
+      .tick(ctx, {
+        tools: ['antigravity'],
+        nowMs,
+        rows,
+        platform: 'darwin',
+        env: {},
+        adapters: {
+          antigravity: Object.assign(
+            {
+              requiresKeychainConsent: true,
+              active: async () => null,
+              accounts: () => [{ slug: 'acct-a' }, { slug: 'acct-b' }],
+              busy: () => [],
+              switchTo: async (s) => moves.push(s),
+            },
+            over,
+          ),
+        },
+      })
+      .then((r) => r[0]);
+  const [a] = agySpentRows(nowMs);
+  const b = Object.assign({}, a, { account: 'acct-b' });
+  assert.strictEqual((await tick([a, Object.assign({}, b, { used: 10 })])).state, 'no-reading');
+  const both = await tick([a, b]);
+  assert.strictEqual(both.state, 'keychain-skipped');
+  assert.match(both.reason, /which account is active is not known/);
+  // A plan promises no move that the real run would not make.
+  const known = { active: async () => 'acct-a' };
+  const plan = await ts.tick(ctx, {
+    tools: ['antigravity'],
+    nowMs,
+    rows: [a],
+    platform: 'darwin',
+    env: {},
+    dryRun: true,
+    adapters: {
+      antigravity: Object.assign(
+        { requiresKeychainConsent: true, accounts: () => [{ slug: 'acct-a' }, { slug: 'acct-b' }], busy: () => [] },
+        known,
+      ),
+    },
+  });
+  assert.strictEqual(plan[0].state, 'keychain-skipped');
+  assert.deepStrictEqual(moves, []);
+});
+
+test('toolswitch: a spent reading whose reset is no date rests its account for six hours, not for ever', async () => {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const adapter = {
+    active: async () => 'one',
+    accounts: () => [{ slug: 'one' }, { slug: 'two' }],
+    busy: () => [],
+    switchTo: async () => {},
+  };
+  const rows = [{ tool: 'codex', account: 'one', pool: 'weekly', used: 100, resetsAt: 'soon', ageSeconds: 5 }];
+  const [r] = await ts.tick(ctx, { tools: ['codex'], nowMs, rows, adapters: { codex: adapter } });
+  assert.strictEqual(r.state, 'switched');
+  assert.strictEqual(ts.readState(ctx).resting.codex.one, nowMs + 6 * 3600 * 1000);
+});

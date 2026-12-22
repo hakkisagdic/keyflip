@@ -8,6 +8,7 @@ import { atomicWrite } from './fsutil.js';
 import * as _journal from './kfagent/journal.js';
 import * as _selfbin from './selfbin.js';
 import * as backuprotate from './backuprotate.js';
+import { writeNewBackup } from './backupnames.js';
 
 const HOOK_MARKER = 'keyflip-desktop-notice';
 const HOOK_EVENTS = ['PostToolUse', 'UserPromptSubmit'];
@@ -202,12 +203,7 @@ function backupSettingsFile(ctx, raw) {
   if (typeof raw !== 'string') return null;
   const bdir = path.join(ctx.configDir, 'backups');
   const ts = String(typeof ctx.now === 'function' ? ctx.now() : new Date().toISOString()).replace(/[:.]/g, '-');
-  let dest = path.join(bdir, SETTINGS_BACKUP_PREFIX + ts + '.json');
-  let n = 1;
-  while (fs.existsSync(dest)) {
-    dest = path.join(bdir, SETTINGS_BACKUP_PREFIX + ts + '.' + n++ + '.json');
-  }
-  atomicWrite(dest, raw, 0o600);
+  const dest = writeNewBackup(bdir, SETTINGS_BACKUP_PREFIX + ts, '.json', raw);
   pruneSettingsBackups(ctx);
   return dest;
 }

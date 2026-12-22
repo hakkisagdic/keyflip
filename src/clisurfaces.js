@@ -20,6 +20,7 @@ import path from 'path';
 import crypto from 'crypto';
 import * as fsutil from './fsutil.js';
 import { safeCause } from './redact.js';
+import { compareBackupNames, writeNewBackup } from './backupnames.js';
 
 const MAX_BACKUPS = 10;
 // eslint-disable-next-line no-control-regex
@@ -414,82 +415,20 @@ function capture(ctx, surfaceId, opts) {
   return { slug: slug, dir: dir, meta: meta };
 }
 
-function backupNameKey(name, suffix) {
-  const head = name.slice(0, name.length - suffix.length);
-  const m = /^(.*?)\.(\d+)$/.exec(head);
-  return m ? { stamp: m[1], seq: Number(m[2]) } : { stamp: head, seq: 0 };
-}
-
-function compareBackupFiles(suffix) {
-  return function (a, b) {
-    const ka = backupNameKey(a, suffix);
-    const kb = backupNameKey(b, suffix);
-    if (ka.stamp !== kb.stamp) return ka.stamp < kb.stamp ? -1 : 1;
-    if (ka.seq !== kb.seq) return ka.seq - kb.seq;
-    return a < b ? -1 : a > b ? 1 : 0;
-  };
-}
-
-function nextBackupSeq(dir, stamp, suffix) {
-  let maxSeq = -1;
-  try {
-    const names = fs.readdirSync(dir);
-    for (let i = 0; i < names.length; i++) {
-      const name = names[i];
-      if (!name.endsWith(suffix)) continue;
-      const k = backupNameKey(name, suffix);
-      if (k.stamp === stamp && k.seq > maxSeq) maxSeq = k.seq;
-    }
-  } catch {
-    /* ignore: exclusive open below still guarantees uniqueness */
-  }
-  return maxSeq + 1;
-}
-
 function writeBackup(ctx, surfaceId, raw) {
   const spec = getSpec(surfaceId);
   const dir = backupsDir(ctx, surfaceId);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const rawNow = ctx && typeof ctx.now === 'function' ? ctx.now() : new Date().toISOString();
   const stamp = String(rawNow).replace(/[:.]/g, '-');
   const suffix = '.' + spec.bundleFile;
-  let file;
-  for (let n = nextBackupSeq(dir, stamp, suffix); ; n++) {
-    const name = n === 0 ? stamp + suffix : stamp + '.' + n + suffix;
-    const dest = path.join(dir, name);
-    let fd;
-    try {
-      fd = fs.openSync(dest, 'wx', 0o600);
-    } catch (e) {
-      if (e && e.code === 'EEXIST') continue;
-      throw e;
-    }
-    try {
-      fs.writeFileSync(fd, raw, 'utf8');
-    } catch (e) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-      try {
-        fs.unlinkSync(dest);
-      } catch {
-        /* ignore */
-      }
-      throw e;
-    }
-    fs.closeSync(fd);
-    file = dest;
-    break;
-  }
+  const file = writeNewBackup(dir, stamp, suffix, raw);
   try {
     const all = fs
       .readdirSync(dir)
       .filter(function (f) {
         return f.endsWith(suffix);
       })
-      .sort(compareBackupFiles(suffix));
+      .sort(compareBackupNames(suffix));
     while (all.length > MAX_BACKUPS) {
       const drop = all.shift();
       try {
@@ -515,7 +454,7 @@ function listBackups(ctx, surfaceId) {
       .filter(function (f) {
         return f.endsWith(suffix);
       })
-      .sort(compareBackupFiles(suffix))
+      .sort(compareBackupNames(suffix))
       .reverse();
   } catch (e) {
     return [];

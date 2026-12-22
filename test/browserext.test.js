@@ -450,3 +450,23 @@ test('align(): a sign-in that cannot be kept anywhere is not replaced', async fu
   assert.strictEqual(r.extensions[0].extension, 'failed');
   assert.strictEqual(whose(w, LOCAL), 'stranger');
 });
+
+test('align(): cookies on the account already, the extension on another one: it moves too, or that is said', async function () {
+  const w = world({ jar: 'alpha' });
+  put(w, LOCAL, 'alpha');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  put(w, LOCAL, 'beta');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'beta', w.b, { run: w.run }).ok);
+  w.running = true;
+  const open = await align(w, 'alpha');
+  assert.deepStrictEqual(open.already, ['Chrome']);
+  assert.deepStrictEqual(open.extensions, [
+    { browser: 'Chrome', extension: 'other-account', detail: 'browser-running' },
+  ]);
+  assert.strictEqual(whose(w, LOCAL), 'beta', 'nothing is written under an open browser');
+  w.running = false;
+  const closed = await align(w, 'alpha');
+  assert.strictEqual(closed.extensions[0].extension, 'restored');
+  assert.strictEqual(whose(w, LOCAL), 'alpha');
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [], 'and then there is nothing to say');
+});

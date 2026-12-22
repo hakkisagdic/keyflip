@@ -38,9 +38,12 @@ function psStart(pid, look, run) {
   const env = Object.assign({}, process.env, { LC_ALL: 'C', TZ: 'UTC' });
   let ms = null;
   try {
-    const r = run('ps', ['-o', 'lstart=', '-p', String(pid)], undefined, { timeoutMs: PS_TIMEOUT_MS, env: env });
-    const t = r && r.code === 0 ? Date.parse(String(r.stdout).trim() + ' UTC') : NaN;
-    if (Number.isFinite(t)) ms = t;
+    const r = run('ps', ['-o', 'stat=,lstart=', '-p', String(pid)], undefined, { timeoutMs: PS_TIMEOUT_MS, env: env });
+    const m = r && r.code === 0 ? /^\s*(\S+)\s+(.+?)\s*$/.exec(String(r.stdout)) : null;
+    const t = m ? Date.parse(m[2] + ' UTC') : NaN;
+    if (m && m[1][0] === 'Z')
+      ms = Infinity; // ended, as in linuxStart
+    else if (Number.isFinite(t)) ms = t;
   } catch {
     /* unknown */
   }
