@@ -185,12 +185,16 @@ function canReadBrowserKeychain(ctx, opts) {
   );
 }
 
+// A caller that must not raise a Keychain window (opts.noKeychainPrompt) reads no cookies without consent.
+function mayReadCookies(ctx, opts) {
+  const hasFakeBrowser = !!(opts.browser && opts.browser !== _browser);
+  return opts.noKeychainPrompt !== true || hasFakeBrowser || canReadBrowserKeychain(ctx, opts);
+}
+
 // Read ONE browser's state for `name` (read-only) and decide what the leg would do with it.
 function inspect(ctx, name, b, wantOrg, br, opts) {
   let ck = null;
-  const hasFakeBrowser = !!(opts.browser && opts.browser !== _browser);
-  const skipKeychain = opts.noKeychainPrompt === true && !canReadBrowserKeychain(ctx, opts) && !hasFakeBrowser;
-  if (!skipKeychain) {
+  if (mayReadCookies(ctx, opts)) {
     try {
       ck = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: opts.run });
     } catch (e) {
@@ -276,9 +280,23 @@ function moveExtension(ctx, name, b, br, run, saved) {
   return Object.assign({ browser: b.name }, r, lost ? { unsaved: true, aside: saved.aside } : null);
 }
 
+// The cookies are on `name` already, the extension is known to be on another account: with the browser closed its saved
+// sign-in comes back as in a switch, with the browser open that is said. Null when there is nothing to do or say.
+function extensionBehind(ctx, name, b, br, run) {
+  if (typeof br.extensionOwner !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
+  try {
+    const owner = br.extensionOwner(ctx.configDir, b);
+    if (!owner || !owner.account || owner.account === name || !br.extensionStorePaths(b).length) return null;
+    if (br.isRunning(b, run)) return { browser: b.name, extension: 'other-account', detail: 'browser-running' };
+  } catch {
+    return null;
+  }
+  return moveExtension(ctx, name, b, br, run, saveLeavingExtension(ctx, '', name, b, br, run));
+}
+
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
-//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'failed', detail?, unsaved?, aside? }] } (extensions: only profiles that have the extension)
+//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'other-account'|'failed', detail?, unsaved?, aside? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -314,7 +332,11 @@ async function align(ctx, name, opts) {
       } catch (e) {
         /* best-effort */
       }
-      saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
+      const kept = saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
+      if (!(kept && kept.ok)) {
+        const ext = extensionBehind(ctx, name, b, br, run);
+        if (ext) out.extensions.push(ext);
+      }
       out.already.push(b.name);
       continue;
     }
@@ -377,10 +399,12 @@ async function align(ctx, name, opts) {
   for (let i = 0; i < restored.length; i++) {
     const b = restored[i];
     let afterCk = null;
-    try {
-      afterCk = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: run });
-    } catch {
-      afterCk = null;
+    if (mayReadCookies(ctx, opts)) {
+      try {
+        afterCk = br.readClaudeCookies(b, { unprotect: opts.dpapi || (ctx && ctx.dpapi), run: run });
+      } catch {
+        afterCk = null;
+      }
     }
     if (!afterCk || !afterCk.cookie) {
       out.unverified.push({ browser: b.name, reason: 'cookies-unreadable' });

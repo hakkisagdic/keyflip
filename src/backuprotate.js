@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as config from './config.js';
+import { compareAnyBackupNames } from './backupnames.js';
 
 const DEFAULT_KEEP = 3;
 const DEFAULT_TRASH_AFTER_DAYS = 7;
@@ -383,10 +384,10 @@ function rotate(ctx, entries, opts) {
     normalized.push({ path: entry.path, mtimeMs: mtimeMs });
   }
 
-  // Newest first; tie-break by reverse basename so timestamped names stay deterministic.
+  // Newest first; files of the same moment by their names, which carry the time and the order within it.
   normalized.sort(function (a, b) {
     if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
-    return path.basename(b.path).localeCompare(path.basename(a.path));
+    return compareAnyBackupNames(path.basename(b.path), path.basename(a.path));
   });
 
   if (keepRaw === Infinity) {

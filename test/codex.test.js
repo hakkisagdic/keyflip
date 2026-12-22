@@ -30,6 +30,7 @@ import {
   TOKEN_URL,
 } from '../src/codex.js';
 import { tmpdir, makeCtx, assertPrivateMode } from './helpers.js';
+import { writeNewBackup } from '../src/backupnames.js';
 import { TOOLS } from '../src/mcp.js';
 import { main as cliMain } from '../src/cli.js';
 import * as _log from '../src/log.js';
@@ -2757,4 +2758,19 @@ test('a live file that does not say when it was refreshed does not write over a 
   // the live login is newer: a sign-in made since
   const fresh = undated({ refresh: 'FAKE-REFRESH-LIVE', exp: sec('2027-04-01T00:00:00Z') });
   assert.deepStrictEqual(await go(fresh, saved), ['FAKE-REFRESH-LIVE']);
+});
+
+test('backups of one second: none replaces another, and the list keeps the order they were written in', function () {
+  const ctx = setup();
+  const dir = path.join(ctx.configDir, 'backups');
+  const made = [];
+  for (let i = 0; i < 12; i++) {
+    writeLive(ctx, authFor('n' + i + '@example.com', { refresh: 'FAKE-REFRESH-' + i }));
+    made.push(writeNewBackup(dir, 'codex-auth-20260201T000000', '.json', fs.readFileSync(authPath(ctx))));
+  }
+  assert.strictEqual(new Set(made).size, 12);
+  assert.deepStrictEqual(
+    listBackups(ctx).map((b) => b.email),
+    Array.from({ length: 12 }, (_, i) => 'n' + (11 - i) + '@example.com'),
+  );
 });

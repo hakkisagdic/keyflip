@@ -806,3 +806,37 @@ test('a sub-millisecond remainder neither sleeps nor runs another process check'
   assert.strictEqual(checks, 1, 'no process check may start after the wait is spent');
   assert.deepStrictEqual(order, [], 'nothing is started or slept once less than NO_TIME_LEFT_MS is left');
 });
+
+test('a look at the dialogs that failed is not taken for the last one: Cancel is pressed only on what is there now', async function () {
+  let t = 0;
+  let looks = 0;
+  const presses = [];
+  const r = await appctl.quitClaude('darwin', {
+    now: () => t,
+    waitMs: 5000,
+    pollMs: 1000,
+    graceMs: 0,
+    isRunning: () => true,
+    sleep: async (ms) => {
+      t += ms;
+    },
+    run: (_cmd, args) => {
+      const script = osaScript(args);
+      if (/to quit/.test(script)) return { code: 0, stdout: '', stderr: '' };
+      if (/application processes whose background only/.test(script)) {
+        looks++;
+        // Three presses and one more look at the same sheet, then a look that fails, then the sheet is gone.
+        if (looks <= 4)
+          return { code: 0, stdout: row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit']), stderr: '' };
+        return looks === 5 ? { code: 1, stdout: '', stderr: 'busy' } : { code: 0, stdout: '', stderr: '' };
+      }
+      if (/on run argv/.test(script)) {
+        presses.push(args[args.length - 2]);
+        return { code: 0, stdout: 'pressed', stderr: '' };
+      }
+      throw new Error('unexpected osascript call: ' + script.slice(0, 80));
+    },
+  });
+  assert.notStrictEqual(r.result, 'closed');
+  assert.deepStrictEqual(presses, ['Quit', 'Quit', 'Quit'], 'no Cancel for a sheet that is no longer there');
+});

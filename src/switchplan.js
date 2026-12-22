@@ -79,14 +79,6 @@ function build(facts, opts) {
       'its stored CLI token cannot be refreshed (Claude stores no refresh token) — only a real sign-in fixes that surface.',
     );
 
-  // The switch itself is the user's call, so a warm turn is only a line in the plan, never a wait.
-  const warm = warmTurns(facts.turns, opts.nowMs !== undefined ? opts.nowMs : Date.now());
-  if (warm.length)
-    push(
-      plan.warns,
-      turnWords(warm) + ': switching now makes it write that context again on ' + facts.target + ' (or let it finish).',
-    );
-
   // --- surface selection ------------------------------------------------------------------------
   // Every surface moves by default; `--only` narrows it (opts.surfaces from the CLI's parser). The
   // legacy `opts.browser === false` still means "not the browser".
@@ -96,6 +88,15 @@ function build(facts, opts) {
     return refuse(
       facts.duplicate +
         (sf.app ? '; the desktop app alone can still move: keyflip ' + facts.target + ' --only app' : ''),
+    );
+  // The switch itself is the user's call, so a warm turn is only a line in the plan, never a wait. Those turns run on
+  // the CLI login: they lose their cache only when that one moves.
+  const cliMoves = sf.cli && !(facts.activeCliProfile && facts.activeCliProfile === facts.target);
+  const warm = cliMoves ? warmTurns(facts.turns, opts.nowMs !== undefined ? opts.nowMs : Date.now()) : [];
+  if (warm.length)
+    push(
+      plan.warns,
+      turnWords(warm) + ': switching now makes it write that context again on ' + facts.target + ' (or let it finish).',
     );
   // The saved desktop-app sign-in cannot be refreshed (a claude.ai cookie needs a human), so its AGE
   // is a fact the user should see before relying on it: near its hard 28-day end, or past the age at
@@ -396,7 +397,8 @@ function holdForTurn(input) {
   if (input.used >= 100) return go('the account is spent');
   const warm = warmTurns(input.sessions, input.nowMs);
   if (!warm.length) return go('no turn is running on a warm prompt cache');
-  if (input.nowMs - input.since >= input.maxWaitMs) return go('waited long enough');
+  // Also when the start of the wait is not known: a wait nobody can measure must not last for ever.
+  if (!(input.nowMs - input.since < input.maxWaitMs)) return go('waited long enough');
   return { hold: true, reason: turnWords(warm) };
 }
 

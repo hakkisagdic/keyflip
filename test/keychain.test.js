@@ -128,3 +128,14 @@ test('limitedReads: no read outlasts the time left, and the second try is made o
   assert.throws(() => s.getLive(), /timed out/);
   assert.deepStrictEqual(limits(), [5000, 3000], 'the store keeps its own limit; the second ask is shorter');
 });
+
+test('limitedReads: what is left is looked at once before the second try, so it cannot turn into no limit', function () {
+  const r = fakeRunner(() => ({ code: 1, stdout: '', stderr: '', timedOut: true }));
+  const left = [1200, 1, 0, -5];
+  const view = new KeychainStore({ account: 'me', runner: r }).limitedReads(() => left.shift());
+  assert.throws(() => view.getLive(), /timed out/);
+  assert.deepStrictEqual(
+    r.calls.map((c) => c.opts.timeoutMs),
+    [1200, 1],
+  );
+});

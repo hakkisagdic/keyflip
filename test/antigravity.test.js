@@ -302,4 +302,22 @@ test('status() on darwin with no keychain adapter threads opts.run for attribute
   const stMissing = await antigravity.status(ctx, { platform: 'darwin', env: {}, run: missingRun });
   assert.strictEqual(stMissing.keychainSkipped, true);
   assert.strictEqual(stMissing.signedIn, false);
+  assert.deepStrictEqual(
+    [stMissing.email, stMissing.slug, stMissing.saved],
+    [null, null, false],
+    'signed out: on nobody',
+  );
+
+  // A runner that answers later is waited for, and what the context carries counts as if the call said it.
+  const later = async (cmd, args) => missingRun(cmd, args);
+  assert.strictEqual((await antigravity.status(ctx, { platform: 'darwin', env: {}, run: later })).signedIn, false);
+  const asked = [];
+  const reading = async (cmd, args) => {
+    asked.push(args.includes('-w'));
+    return { code: 0, stdout: JSON.stringify({ email: 'alpha@example.com', access_token: 'FAKE-tok' }), stderr: '' };
+  };
+  const own = Object.assign({}, ctx, { platform: 'darwin', env: {}, run: reading, allowKeychainPrompt: true });
+  const read = await antigravity.status(own);
+  assert.strictEqual(read.keychainSkipped, undefined, 'the consent of the context counts');
+  assert.deepStrictEqual([read.slug, asked], ['alpha', [true]]);
 });

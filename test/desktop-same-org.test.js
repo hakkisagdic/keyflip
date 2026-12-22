@@ -12,6 +12,7 @@ import * as cli from '../src/cli.js';
 import * as dr from '../src/desktoprestart.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as profiles from '../src/profiles.js';
+import * as switchfacts from '../src/switchfacts.js';
 
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
 delete process.env.KEYFLIP_SAFE_STORAGE_PW;
@@ -223,4 +224,49 @@ test('a new account saved from a login that could not be read gets no identity f
   const saved = profiles.read(s.ctx.configDir, 'fresh');
   assert.strictEqual(saved.email, '');
   assert.deepStrictEqual(saved.oauthAccount, {});
+});
+
+test('a login that carries two saved accounts of one organization belongs to neither; two profiles of one do', function (t) {
+  const w = setup(t, { live: 'a1' });
+  const det = (names, email) => ({
+    org: TEAM,
+    tokenUuids: names.map((n) => PEOPLE[n].account),
+    accountSource: 'token',
+    email: email || null,
+    emailSource: email ? 'token' : null,
+  });
+  assert.strictEqual(appauth.ownerOfLogin(w.ctx, det(['a2'])), 'a2');
+  assert.strictEqual(appauth.ownerOfLogin(w.ctx, det(['a1', 'a2'])), null);
+  profiles.write(w.ctx.configDir, {
+    name: 'a0',
+    email: 'other@example.test',
+    oauthAccount: { organizationUuid: TEAM, accountUuid: PEOPLE.a1.account },
+  });
+  assert.strictEqual(appauth.ownerOfLogin(w.ctx, det(['a1'], mail('a1'))), 'a1', 'the e-mail of the token decides');
+  assert.strictEqual(appauth.ownerOfLogin(w.ctx, det(['a1'])), 'a0', 'one person under two names');
+});
+
+test('a login that could not be read is named by its organization only when one saved account has it', async function (t) {
+  const team = setup(t, { live: 'a1', locked: true });
+  assert.strictEqual(appauth.activeProfileName(team.ctx), null);
+  assert.strictEqual(switchfacts.appActiveProfile(team.ctx), null, 'several fit: nobody may act on it');
+  const alone = setup(t, { live: 'b', locked: true });
+  assert.strictEqual(appauth.activeProfileName(alone.ctx), 'b');
+  assert.strictEqual(switchfacts.appActiveProfile(alone.ctx), 'b');
+  const unsaved = setup(t, { live: 'b', saved: ['a1', 'c'], locked: true });
+  assert.strictEqual(switchfacts.appActiveProfile(unsaved.ctx), '');
+  const read = setup(t, { live: 'a2' });
+  assert.strictEqual(switchfacts.appActiveProfile(read.ctx), 'a2', 'a login that was read says whose it is');
+});
+
+test('canReadSafeStorage: a key set on the context is the whole answer, also when it is null', function () {
+  const env = process.env;
+  process.env = Object.assign({}, env, { KEYFLIP_SAFE_STORAGE_PW: 'FAKE-' + KEY });
+  try {
+    assert.strictEqual(appauth.canReadSafeStorage({ platform: 'darwin' }), true);
+    assert.strictEqual(appauth.canReadSafeStorage({ platform: 'darwin', safeStoragePassword: null }), false);
+    assert.strictEqual(appauth.canReadSafeStorage({ platform: 'darwin', safeStoragePassword: KEY }), true);
+  } finally {
+    process.env = env;
+  }
 });

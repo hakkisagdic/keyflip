@@ -203,3 +203,22 @@ test('toTrash on win32 removes via rmSync fallback', function () {
   assert.strictEqual(r.error, null);
   assert.strictEqual(fs.existsSync(target), false);
 });
+
+test('files of the same moment are rotated in the order they were written, .10 after .9 and both after the plain name', () => {
+  const ctx = makeCtx();
+  const names = ['a-20260101T000000.json'].concat(
+    Array.from({ length: 11 }, (_, i) => 'a-20260101T000000.' + (i + 1) + '.json'),
+  );
+  const folders = ['backup-20260101T000000', 'backup-20260101T000000.1', 'backup-20260101T000000.2'];
+  for (const [list, newest] of [
+    [names, ['a-20260101T000000.11.json', 'a-20260101T000000.10.json', 'a-20260101T000000.9.json']],
+    [folders, ['backup-20260101T000000.2', 'backup-20260101T000000.1', 'backup-20260101T000000']],
+  ]) {
+    const entries = list.map((n) => ({ path: path.join(ctx.configDir, n), mtimeMs: 1000 }));
+    const r = backuprotate.rotate(ctx, entries, { keep: 3, trashAfterDays: 1e6 });
+    assert.deepStrictEqual(
+      r.kept.map((p) => path.basename(p)),
+      newest,
+    );
+  }
+});

@@ -158,14 +158,27 @@ test('FAB-5248: the macOS start time comes from ps in UTC, once per process, and
   const calls = [];
   const run = (cmd, args, input, opts) => {
     calls.push([cmd, args.join(' '), opts.env.TZ, opts.env.LC_ALL]);
-    return { code: 0, stdout: 'Mon Dec 21 03:04:05 2026    \n' };
+    return { code: 0, stdout: 'S+   Mon Dec 21 03:04:05 2026    \n' };
   };
   const mac = { platform: 'darwin', run: run };
   assert.strictEqual(processStartMs(4000001, { ...mac, look: false }), null);
   assert.deepStrictEqual(calls, []);
   assert.strictEqual(processStartMs(4000001, mac), Date.UTC(2026, 11, 21, 3, 4, 5));
   assert.strictEqual(processStartMs(4000001, { ...mac, look: false }), Date.UTC(2026, 11, 21, 3, 4, 5));
-  assert.deepStrictEqual(calls, [['ps', '-o lstart= -p 4000001', 'UTC', 'C']]);
+  assert.deepStrictEqual(calls, [['ps', '-o stat=,lstart= -p 4000001', 'UTC', 'C']]);
+  const ended = { platform: 'darwin', run: () => ({ code: 0, stdout: 'Z+   Mon Dec 21 03:04:05 2026\n' }) };
+  assert.strictEqual(processStartMs(4000003, ended), Infinity, 'ended, its parent has not looked yet');
+  assert.strictEqual(processStartMs(4000003, { ...mac, look: false }), null, 'an end is not remembered');
+  assert.strictEqual(processStartMs(4000003, mac), Date.UTC(2026, 11, 21, 3, 4, 5), 'another program has the number');
+  // A process that ends while someone waits for its lock is seen soon.
+  const real = performance.now;
+  const from = real.call(performance);
+  try {
+    performance.now = () => from + 6000;
+    assert.strictEqual(processStartMs(4000003, ended), Infinity);
+  } finally {
+    performance.now = real;
+  }
   const failing = { platform: 'darwin', run: () => ({ code: 1, stdout: '' }) };
   assert.strictEqual(processStartMs(4000002, failing), null);
   assert.strictEqual(processStartMs(4, { platform: 'win32' }), null);

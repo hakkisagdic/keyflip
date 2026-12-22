@@ -26,6 +26,7 @@ import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as profiles from './profiles.js';
 import * as _log from './log.js';
 import * as backuprotate from './backuprotate.js';
+import { compareBackupNames, writeNewBackup } from './backupnames.js';
 
 const SURFACE = 'codex';
 const TOKEN_URL = 'https://auth.openai.com/oauth/token';
@@ -1079,16 +1080,8 @@ function status(ctx, opts) {
 
 function backupLiveAuth(ctx, live, deps) {
   const dir = path.join(ctx.configDir, 'backups');
-  fs.mkdirSync(dir, { recursive: true });
   const stamp = String(nowIso(deps)).replace(/[-:]/g, '').replace(/\..*$/, '');
-  const base = 'codex-auth-' + stamp;
-  let name = base + '.json';
-  let dest = path.join(dir, name);
-  for (let n = 2; fs.existsSync(dest); n++) {
-    name = base + '.' + n + '.json';
-    dest = path.join(dir, name);
-  }
-  atomicWrite(dest, live.rawBytes || live.raw, 0o600);
+  const dest = writeNewBackup(dir, 'codex-auth-' + stamp, '.json', live.rawBytes || live.raw);
   pruneAuthBackups(ctx);
   return dest;
 }
@@ -1118,7 +1111,7 @@ function listBackups(ctx) {
     .filter(function (n) {
       return /^codex-auth-.*\.json$/.test(n);
     })
-    .sort()
+    .sort(compareBackupNames('.json'))
     .reverse()
     .map(function (n) {
       const file = path.join(dir, n);
