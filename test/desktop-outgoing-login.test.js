@@ -227,6 +227,27 @@ test('desktopAccountNow names an account only from a full read', function (t) {
   assert.strictEqual(dr.desktopAccountNow(setup(t, { key: true }).ctx), 'b');
 });
 
+test('a read that already has the key reads the login once and does not ask again', function (t) {
+  const s = setup(t, { answers: true });
+  const opts = { allowKeychainPrompt: true, keyMemo: {} };
+  const configFile = path.join(s.ctx.appDataDir, 'config.json');
+  const readFileSync = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function (file, ...rest) {
+    if (file === configFile) reads++;
+    return readFileSync.call(fs, file, ...rest);
+  };
+  t.after(() => {
+    fs.readFileSync = readFileSync;
+  });
+  assert.strictEqual(dr.detectDesktopLive(s.ctx, opts).profile, 'b');
+  const first = reads;
+  reads = 0;
+  assert.strictEqual(dr.detectDesktopLive(s.ctx, opts).profile, 'b');
+  assert.ok(reads > 0 && reads < first, reads + ' reads after ' + first);
+  assert.strictEqual(s.asked.length, 1);
+});
+
 test('a rollback puts the previous login back without writing the unidentified one into a profile', async function (t) {
   const s = setup(t, { running: false });
   const r = await flow.rollbackToPrevious(

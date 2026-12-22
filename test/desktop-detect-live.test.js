@@ -193,6 +193,49 @@ test('(b) verification uses live token path: acct-b -> acct-a and acct-a -> acct
   }
 });
 
+const LIVE_READS = [
+  ['desktopAccountNow', (ctx) => dr.desktopAccountNow(ctx)],
+  ['detectDesktopLive', (ctx) => (dr.detectDesktopLive(ctx) || {}).profile],
+];
+
+LIVE_READS.forEach(function ([name, read]) {
+  test(name + ': a full read of an org that is not saved makes the cached account unknown', function () {
+    const org = '33333333-3333-4333-8333-333333333333';
+    const acct = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const { ctx } = seedFixture({ liveOrg: org, liveAcct: acct });
+    try {
+      fs.mkdirSync(path.join(ctx.appDataDir, 'claude-code-sessions', acct, org), { recursive: true });
+      dr.writeDesktopAccountCache(ctx, 'acct-b');
+      assert.strictEqual(read(ctx), null);
+      assert.strictEqual(dr.readDesktopAccountCache(ctx).unknown, true);
+    } finally {
+      cleanup(ctx);
+    }
+  });
+
+  test(name + ': an app that holds no login makes the cached account unknown', function () {
+    const { ctx } = seedFixture({ withPw: false, signedOut: true });
+    try {
+      dr.writeDesktopAccountCache(ctx, 'acct-b');
+      read(ctx);
+      assert.strictEqual(dr.readDesktopAccountCache(ctx).unknown, true);
+    } finally {
+      cleanup(ctx);
+    }
+  });
+
+  test(name + ': a partial read of a signed-in app leaves the cached account', function () {
+    const { ctx } = seedFixture({ withPw: false });
+    try {
+      dr.writeDesktopAccountCache(ctx, 'acct-b');
+      read(ctx);
+      assert.strictEqual(dr.readDesktopAccountCache(ctx).account, 'acct-b');
+    } finally {
+      cleanup(ctx);
+    }
+  });
+});
+
 test('(c) fallback-only pre-detection never ends with already on and returns unverified, not restarted', async function () {
   const { ctx } = seedFixture({ liveOrg: ORG_B, liveAcct: ACC_B, withPw: false });
   try {

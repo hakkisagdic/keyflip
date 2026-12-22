@@ -195,6 +195,22 @@ test('pace picks the newer timestamp between .desktop-account-cache.json and .us
   }
 });
 
+test('a cached account that is no longer saved makes the desktop unknown over an older appLive entry', async function () {
+  const { ctx } = seedFixture();
+  try {
+    const usage = sampleInfos()['acct-b'].usage;
+    const read = () => pace.pace(ctx, { cached: true, nowMs: NOW, infos: sampleInfos(), history: [], jobs: [] });
+    dr.writeDesktopAccountCache(ctx, 'acct-removed', { nowMs: NOW - 1000 });
+    writeUsageCache(ctx, { 'acct-b': { at: NOW - 5000, status: 'ok', usage: usage, appLive: true } });
+    assert.strictEqual((await read()).desktop.current, null);
+
+    writeUsageCache(ctx, { 'acct-b': { at: NOW, status: 'ok', usage: usage, appLive: true } });
+    assert.strictEqual((await read()).desktop.current, 'acct-b', 'a newer live reading names the account again');
+  } finally {
+    cleanup(ctx);
+  }
+});
+
 test('with both caches absent and stale allowlist present, pace returns null (unknown) and never touches Keychain', async function () {
   const { ctx } = seedFixture();
   try {

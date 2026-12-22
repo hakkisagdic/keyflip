@@ -11072,6 +11072,7 @@ const EXTERNAL_PARITY_SAMPLE = 64;
 const EXTERNAL_PARITY_MEDIAN_MIN = 0.9999;
 const EXTERNAL_PARITY_MIN_COS = 0.999;
 const EXTERNAL_PARITY_BATCH = 16;
+const EXTERNAL_LOCK_WAIT_MS = 10 * 60 * 1000; // an export is a long scan: it waits for a raw build rather than fail
 
 function externalChunkId(sourceId, n) {
   return sourceId + '#' + n;
@@ -11229,6 +11230,16 @@ function readExportRecord(rctx, exportId) {
   }
 }
 
+// The raw lock, waiting up to `waitMs` for whoever holds it. Returns the token, or null.
+function waitForRawLock(rctx, waitMs) {
+  const until = Date.now() + waitMs;
+  for (;;) {
+    const token = acquireRawLock(rctx, { purpose: 'embed-raw' });
+    if (token || Date.now() >= until) return token;
+    sleepSync(RAW_LOCK_POLL_MS);
+  }
+}
+
 function exportEmbedInput(ctx, opts) {
   opts = opts || {};
   if (opts.layer !== 'raw') throw new Error('--export-embed-input needs --layer raw');
@@ -11250,7 +11261,8 @@ function exportEmbedInput(ctx, opts) {
   const st = externalRawState(ctx, space);
   if (!st.meta) throw new Error('no raw layer yet: `keyflip conv index` fills it first');
   // A forget that was stopped half way leaves its rows in the raw layer: their text must not go into the package.
-  const forgotten = forgottenKeysOf(ctx);
+  let forgotten = forgottenKeysOf(ctx);
+  const gone = new Set(); // sources forgotten while the export ran: they stay out, also when the forget is undone
   const out = path.resolve(String(opts.out));
   if (fs.existsSync(out) && fs.readdirSync(out).length > 0) throw new Error('--out directory is not empty');
   if (st.pending.size > 0) {
@@ -11308,13 +11320,45 @@ function exportEmbedInput(ctx, opts) {
     }
     return bad;
   };
+  // `rows`: { id, text }. The file takes the next number.
+  const writeChunkFile = function (rows) {
+    const name = externalFileName('chunks', manifestFiles.length + 1, 'jsonl');
+    const file = path.join(out, name);
+    writePrivateFile(file, rows.map((l) => JSON.stringify({ id: l.id, text: l.text })).join('\n') + '\n');
+    manifestFiles.push({ name: name, sha256: sha256File(file), lines: rows.length });
+    count += rows.length;
+  };
+  // Read the forget list again and note which of `sources` are on it now.
+  const noteForgotten = function (sources) {
+    forgotten = forgottenKeysOf(ctx);
+    for (const source of sources) if (isForgotten(source, forgotten)) gone.add(source);
+  };
+  // Take the conversations forgotten since their file was written out of the package. The files that stay are numbered
+  // again without a gap; a new number is never above the old one, so no file is overwritten before it is read.
+  const dropForgotten = function () {
+    noteForgotten(Object.keys(sums));
+    const stale = Object.keys(sums).filter((source) => gone.has(source));
+    if (!stale.length) return;
+    for (const source of stale) delete sums[source];
+    count = 0;
+    for (const f of manifestFiles.splice(0)) {
+      const file = path.join(out, f.name);
+      const rows = parseJsonLines(fs.readFileSync(file, 'utf8'));
+      fs.rmSync(file, { force: true });
+      const kept = rows.filter((r) => !gone.has(parseExternalChunkId(r.id).source));
+      if (kept.length) writeChunkFile(kept);
+    }
+  };
   const finishFile = function () {
     if (!cur.length) return;
     const lines = cur;
     cur = [];
     const bad = useGitleaks ? scanPlain(lines) : new Map();
+    // The masking and the scan take minutes: what was forgotten meanwhile is not written at all.
+    noteForgotten(new Set(lines.map((l) => l.source)));
     const kept = [];
     lines.forEach(function (l, i) {
+      if (gone.has(l.source)) return;
       if (bad.has(i)) {
         gitleaksDropped[bad.get(i)] = (gitleaksDropped[bad.get(i)] || 0) + 1;
         blocked.add(l.source);
@@ -11328,11 +11372,7 @@ function exportEmbedInput(ctx, opts) {
       sums[l.source] = sha256Of((sums[l.source] || '') + l.sum);
     });
     if (!kept.length) return; // a file with nothing left takes no number: the kept files stay 0001, 0002, ...
-    const name = externalFileName('chunks', manifestFiles.length + 1, 'jsonl');
-    const file = path.join(out, name);
-    writePrivateFile(file, kept.map((l) => JSON.stringify({ id: l.id, text: l.text })).join('\n') + '\n');
-    manifestFiles.push({ name: name, sha256: sha256File(file), lines: kept.length });
-    count += kept.length;
+    writeChunkFile(kept);
     progress('file');
   };
   const maskSpace = { remote: true };
@@ -11343,6 +11383,8 @@ function exportEmbedInput(ctx, opts) {
     piiCustom: opts.piiCustom,
     residualCheck: opts.residualCheck,
   };
+  const sumsFile = exportSumsPath(st.rctx, exportId);
+  let manifest;
   try {
     for (const id of Object.keys(st.meta.sources)) {
       if (produced >= limit) break;
@@ -11386,33 +11428,43 @@ function exportEmbedInput(ctx, opts) {
       walkRawChunks(chunkPath(st.rctx, id), row.off, s.chunkBytes || 0, n - row.count, batch, step);
     }
     finishFile();
+    // A forget holds the raw lock while it works. With the lock held here, the list read now is the one the package
+    // is completed with.
+    const waitMs = opts.rawLockWaitMs != null ? Number(opts.rawLockWaitMs) : EXTERNAL_LOCK_WAIT_MS;
+    const rlock = waitForRawLock(st.rctx, waitMs);
+    if (!rlock) throw new Error('the raw layer is locked by another run; nothing was exported, try again');
+    try {
+      dropForgotten();
+      privateDir(path.dirname(sumsFile));
+      writePrivateFile(
+        sumsFile,
+        JSON.stringify({ createdAt: new Date().toISOString(), sources: sums, manifestFiles: manifestFiles }) + '\n',
+      );
+      manifest = {
+        layer: 'raw',
+        exportId: exportId,
+        model: space.model,
+        dims: space.dims || 0,
+        patternVersion: _secretscan.PATTERN_VERSION,
+        count: count,
+        refused: refused,
+        files: manifestFiles,
+        gitleaks: useGitleaks,
+        gitleaksDropped: gitleaksDropped,
+        blockedAfterRefusal: blockedTail,
+        blockedAfterGitleaks: blockedByGitleaks,
+        createdAt: new Date().toISOString(),
+        keyflipVersion: keyflipVersion(),
+      };
+      writePrivateFile(path.join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    } finally {
+      releaseRawLock(st.rctx, rlock);
+    }
   } catch (e) {
     for (const n of fs.readdirSync(out)) fs.rmSync(path.join(out, n), { force: true });
+    fs.rmSync(sumsFile, { force: true });
     throw e;
   }
-  const sumsFile = exportSumsPath(st.rctx, exportId);
-  privateDir(path.dirname(sumsFile));
-  writePrivateFile(
-    sumsFile,
-    JSON.stringify({ createdAt: new Date().toISOString(), sources: sums, manifestFiles: manifestFiles }) + '\n',
-  );
-  const manifest = {
-    layer: 'raw',
-    exportId: exportId,
-    model: space.model,
-    dims: space.dims || 0,
-    patternVersion: _secretscan.PATTERN_VERSION,
-    count: count,
-    refused: refused,
-    files: manifestFiles,
-    gitleaks: useGitleaks,
-    gitleaksDropped: gitleaksDropped,
-    blockedAfterRefusal: blockedTail,
-    blockedAfterGitleaks: blockedByGitleaks,
-    createdAt: new Date().toISOString(),
-    keyflipVersion: keyflipVersion(),
-  };
-  writePrivateFile(path.join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   return Object.assign({ ok: true, out: out, peakHeldLines: peakHeld }, manifest);
 }
 
@@ -11515,7 +11567,8 @@ function median(sorted) {
 async function importVectors(ctx, opts) {
   opts = opts || {};
   if (opts.layer !== 'raw') throw new Error('--import-vectors needs --layer raw');
-  const dir = path.resolve(String(opts.dir || ''));
+  if (!opts.dir || !String(opts.dir).trim()) throw new Error('--import-vectors needs a directory');
+  const dir = path.resolve(String(opts.dir));
   const dryRun = !!opts.dryRun;
   const sampleN = opts.paritySample != null ? Math.floor(Number(opts.paritySample)) : EXTERNAL_PARITY_SAMPLE;
   const minCos = opts.minCos != null ? Number(opts.minCos) : EXTERNAL_PARITY_MIN_COS;
@@ -11571,6 +11624,11 @@ async function importVectors(ctx, opts) {
 
   const expectDims = space.dims > 0 ? space.dims : manifest.dims > 0 ? manifest.dims : 0;
   const next = new Map();
+  // Conversations forgotten since the export are left out before anything is asked of the index: a finished forget took
+  // their rows away, one that was stopped half way did not.
+  const forgottenAtStart = forgottenKeysOf(ctx);
+  const skipped = new Set();
+  let forgottenChunks = 0;
   const plan = [];
   const chunkChanged = ' changed during the import; run it again';
   let totalRows = 0;
@@ -11609,6 +11667,11 @@ async function importVectors(ctx, opts) {
       if (!p) return fail(f.name + ' line ' + (i + 1) + ': bad chunk id');
       if (vec.idAt && vec.idAt(i) !== id)
         return fail(f.name + ' line ' + (i + 1) + ': vector id differs from chunk id');
+      if (isForgotten(p.source, forgottenAtStart)) {
+        skipped.add(p.source);
+        forgottenChunks++;
+        continue;
+      }
       const s = st.meta.sources[p.source];
       if (!s || !s.chunks) return fail(f.name + ' line ' + (i + 1) + ': chunk id ' + id + ' no longer exists');
       let t = next.get(p.source);
@@ -11664,12 +11727,11 @@ async function importVectors(ctx, opts) {
 
   // The final chunk offset marks where each source's vectors reach. The same read checks that the index still
   // holds the text that was exported: a source rebuilt or re-scrubbed since then is left out, its vectors are stale.
-  // So is a conversation forgotten since then whose rows are still here (a forget that was stopped half way).
+  // So is a conversation that was forgotten while the files above were read.
   const forgotten = forgottenKeysOf(ctx);
   const changed = new Set();
   let changedChunks = 0;
-  let forgottenSources = 0;
-  let forgottenChunks = 0;
+  let forgottenSources = skipped.size;
   for (const [source, t] of next) {
     const s = st.meta.sources[source];
     const need = t.count - t.base;

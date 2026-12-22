@@ -590,8 +590,11 @@ function mayHoldLogin(ctx) {
 function readAppLogin(ctx, opts) {
   opts = opts || {};
   const memo = opts.keyMemo || {};
-  const det = _appauth.detectAppAccount(ctx);
-  if (!det || det.reason !== 'keychain-locked' || opts.allowKeychainPrompt !== true || memo.refused) return det;
+  // With the key already in hand the read without it says nothing more.
+  if (opts.allowKeychainPrompt !== true || !memo.key) {
+    const det = _appauth.detectAppAccount(ctx);
+    if (!det || det.reason !== 'keychain-locked' || opts.allowKeychainPrompt !== true || memo.refused) return det;
+  }
   const full = _appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true, safeStorageMemo: memo }));
   if (full && full.reason === 'keychain-locked') memo.refused = true;
   return full;
@@ -1004,15 +1007,24 @@ function readDesktopAccountCache(ctx) {
     return null;
   }
 }
-// The saved profile the desktop app is signed into right now (may read the app's token cache), or null when a
-// full read did not name it: a partial read (det.reason) only guesses the org. A named one is cached.
-function desktopAccountNow(ctx) {
-  try {
-    const det = _appauth.detectAppAccount(ctx);
-    if (!det || !det.org || det.reason) return null;
+// Cache what a live read proved and return the saved profile it names, or null. A full read of an org keyflip has not
+// saved, and an app that holds no login, end the account cached before: it is written as unknown. A partial read
+// (det.reason) of an app that may be signed in only guesses the org: it proves nothing and the cache stays.
+function cacheLiveRead(ctx, det) {
+  if (det && det.org && !det.reason) {
     const profile = _sessionage.profileForOrg(ctx.configDir, det.org) || null;
     if (profile) writeDesktopAccountCache(ctx, profile);
+    else writeDesktopAccountUnknown(ctx);
     return profile;
+  }
+  if (ctx.appDataDir && fs.existsSync(ctx.appDataDir) && !mayHoldLogin(ctx)) writeDesktopAccountUnknown(ctx);
+  return null;
+}
+// The saved profile the desktop app is signed into right now (may read the app's token cache), or null when a
+// full read did not name it. Cached: see cacheLiveRead.
+function desktopAccountNow(ctx) {
+  try {
+    return cacheLiveRead(ctx, _appauth.detectAppAccount(ctx));
   } catch (e) {
     return null;
   }
@@ -1022,11 +1034,8 @@ function desktopAccountNow(ctx) {
 function detectDesktopLive(ctx, opts) {
   try {
     const det = readAppLogin(ctx, opts);
-    if (det && det.org && !det.reason) {
-      const profile = _sessionage.profileForOrg(ctx.configDir, det.org) || null;
-      if (profile) writeDesktopAccountCache(ctx, profile);
-      return { org: det.org, profile: profile, source: 'live', fallback: false };
-    }
+    const profile = cacheLiveRead(ctx, det);
+    if (det && det.org && !det.reason) return { org: det.org, profile: profile, source: 'live', fallback: false };
   } catch {
     /* fall through to allowlist fallback */
   }

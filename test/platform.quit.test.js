@@ -117,6 +117,13 @@ test('the localized quit titles are matched (Turkish Çık, German Beenden), who
   assert.ok(appctl.QUIT_BUTTON_TITLES.includes('Çık') && appctl.QUIT_BUTTON_TITLES.includes('Kapat'));
 });
 
+test('a quit title with a Turkish dotted capital I or a combining dot is matched and returned as shown', function () {
+  for (const title of ['QU\u0130T', 'Qui\u0307t Anyway', ' SAL\u0130R ']) {
+    assert.strictEqual(appctl.matchQuitButton(['Cancel', title]), title);
+  }
+  assert.strictEqual(appctl.matchQuitButton(['\u0130ptal', 'QU\u0130T and discard', null]), null);
+});
+
 test("a dialog of ANOTHER process is never pressed: foreign-dialog, with the other app's name", async function () {
   const m = fakeMac({
     dialogs: row('Safari', 'com.apple.Safari', 1, 'dialog', 0, ['Quit', 'Cancel']),
