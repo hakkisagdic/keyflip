@@ -1353,6 +1353,7 @@ async function cmdSwitch(ctx, rest) {
           already: res.already,
           skipped: res.skipped,
           unverified: res.unverified || [],
+          asides: res.asides || [],
           extensions: res.extensions || [],
         }
       : undefined;
@@ -18969,6 +18970,21 @@ function hasBrowserAuthFailure(res) {
   );
 }
 
+// A login of no saved account that a switch replaced in a browser: where its copy is.
+function printReplacedLogins(asides) {
+  (asides || []).forEach(function (a) {
+    print(
+      '  ' +
+        style.warn('⚠') +
+        ' ' +
+        a.browser +
+        ' was signed in to claude.ai with an account keyflip could not name. A copy of that login is in ' +
+        a.path +
+        '.',
+    );
+  });
+}
+
 // Print the browser leg of a switch (browserswitch.align). Every browser that did NOT end up on the
 // target is named with the reason and the one command that finishes it — the whole point of an
 // all-surfaces switch is that nothing is left on the old account without saying so.
@@ -18977,6 +18993,7 @@ function printBrowserLeg(name, em, res) {
   res.preserved.forEach(function (p) {
     print('  ' + style.dim("↳ kept '" + p.account + "'s " + p.browser + ' claude.ai session fresh for later.'));
   });
+  printReplacedLogins(res.asides);
   if (res.synced.length)
     print(
       '  ' +
@@ -19021,6 +19038,7 @@ function printBrowserLeg(name, em, res) {
         ' --only browser` closes it and switches anyway (or turn on "Continue where you left off")';
     else if (s.reason === 'did-not-quit')
       why = 'it did not close — quit it, then `keyflip ' + name + ' --only browser`';
+    else if (s.reason === 'outgoing-unsaved') why = 'the login it holds could not be kept (' + s.detail + ')';
     else why = 'its claude.ai session could not be written (' + s.reason + ')';
     print('  ' + style.warn('⏭') + ' browser ' + s.browser + ' NOT switched: ' + why + '.');
   });
@@ -19597,8 +19615,10 @@ async function cmdBrowser(ctx, rest) {
       print('  ' + style.ok('✅') + ' ' + n + ': claude.ai session restored for ' + label + '.');
     });
     r.skipped.forEach(function (s) {
-      print('  ' + style.warn('⏭') + ' ' + s.browser + ' NOT synced (' + s.reason + ').');
+      const why = s.reason === 'outgoing-unsaved' ? 'the login it holds could not be kept: ' + s.detail : s.reason;
+      print('  ' + style.warn('⏭') + ' ' + s.browser + ' NOT synced (' + why + ').');
     });
+    printReplacedLogins(r.asides);
     r.verify.forEach(function (v) {
       if (v.state === 'ok') print('  ' + style.ok('✓') + ' ' + v.browser + ': browser session is ' + label + '.');
       else
@@ -19628,6 +19648,7 @@ async function cmdBrowser(ctx, rest) {
       skipped: r.skipped,
       verified: r.verified,
       verify: r.verify,
+      asides: r.asides,
       extensions: r.extensions,
     });
     return;

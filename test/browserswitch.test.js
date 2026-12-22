@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as bs from '../src/browserswitch.js';
+import * as bp from '../src/browserplan.js';
 import * as browser from '../src/browser.js';
 
 const ORG = { gmail: 'org-gmail', yahoo: 'org-yahoo' };
@@ -33,6 +34,11 @@ function fakeBrowser(o) {
     readClaudeCookies: function () {
       return o.jar || null;
     },
+    snapshotClaudeCookies: function () {
+      if (o.copyFails) return null;
+      const ck = o.jar;
+      return ck && /sessionKey/.test(ck.cookie) ? "INSERT INTO cookies VALUES('sessionKey','FAKE-row');" : null;
+    },
     loadSession: function (dir, name) {
       return (o.snapshots || {})[name] || null;
     },
@@ -45,7 +51,7 @@ function fakeBrowser(o) {
     },
     saveSession: function (dir, name) {
       calls.saved.push(name);
-      return true;
+      return !o.saveFails;
     },
     restoreClaudeCookies: function (bb, sql) {
       calls.restored.push(sql);
@@ -646,5 +652,52 @@ test('status() and preview() on darwin skip readClaudeCookies without explicit o
   } finally {
     if (prevPrompt === undefined) delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
     else process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT = prevPrompt;
+  }
+});
+
+test('a login a switch or a sync replaces in a browser is kept first, or it is not replaced', async function () {
+  const BACKUPS = path.join('capture-backups', '.replaced', 'browser');
+  const stranger = { cookie: 'sessionKey=FAKE-cookie', org: 'org-of-nobody' };
+  const ways = {
+    switch: (ctx, f) =>
+      bs.align(ctx, 'gmail', { browser: f.br, run: f.run, sleep: noSleep, restoresTabs: () => true, verify: false }),
+    sync: (ctx, f) =>
+      bp.execute(ctx, 'gmail', bp.plan(ctx, 'gmail', { browser: f.br }), { browser: f.br, sleep: noSleep }),
+  };
+  for (const [way, go] of Object.entries(ways)) {
+    const at = (o) => {
+      const dir = configDir();
+      const f = fakeBrowser(Object.assign({ snapshots: { gmail: 'SQL-GMAIL' } }, o));
+      f.br.reopen = () => f.calls.opened++;
+      return { dir: dir, ctx: { platform: 'darwin', configDir: dir, home: dir }, f: f };
+    };
+    // Of an account that is not saved: a copy is kept, and the result says where.
+    let w = at({ jar: stranger });
+    let r = await go(w.ctx, w.f);
+    assert.deepStrictEqual(w.f.calls.restored, ['SQL-GMAIL'], way);
+    assert.strictEqual(r.asides.length, 1, way);
+    const copy = fs.readdirSync(r.asides[0].path).sort();
+    assert.deepStrictEqual(copy, ['chrome.sql', 'unconfirmed.txt'], way);
+    assert.ok(r.asides[0].path.includes(BACKUPS), way);
+    if (process.platform !== 'win32')
+      assert.strictEqual(fs.statSync(path.join(r.asides[0].path, 'chrome.sql')).mode & 0o777, 0o600);
+    // The same when the account is known and saving under it fails.
+    w = at({ jar: signedInAs('yahoo'), saveFails: true });
+    r = await go(w.ctx, w.f);
+    assert.deepStrictEqual([w.f.calls.saved, r.asides.length], [['yahoo'], 1], way);
+    // No copy, no switch; the browser comes back as it was.
+    for (const lose of ['copyFails', 'backupFails']) {
+      w = at({ jar: stranger, running: true, copyFails: lose === 'copyFails' });
+      if (lose === 'backupFails') fs.writeFileSync(path.join(w.dir, 'capture-backups'), 'a file');
+      r = await go(w.ctx, w.f);
+      assert.deepStrictEqual(w.f.calls.restored, [], way + ' ' + lose);
+      assert.strictEqual(r.skipped[0].reason, 'outgoing-unsaved', way + ' ' + lose);
+      assert.strictEqual(w.f.calls.opened, 1, way + ' ' + lose);
+    }
+    // Signed out: nothing to keep.
+    w = at({ jar: { cookie: 'x=1', org: null } });
+    r = await go(w.ctx, w.f);
+    assert.deepStrictEqual([w.f.calls.restored, r.asides], [['SQL-GMAIL'], []], way);
+    assert.ok(!fs.existsSync(path.join(w.dir, 'capture-backups')), way);
   }
 });
