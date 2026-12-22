@@ -594,7 +594,11 @@ already git-ignored `surfaces/`), and `meta.json` holds no secrets. The CLI valu
 never travels through argv: keyflip replaces the item with `security`, the way
 `kiro-cli` does, and gives the value on stdin (`docs/KEYCHAIN.md`). The login in
 place is replaced only when a saved copy holds it. A switch reads both surfaces back
-byte-for-byte; a positive `whoami` mismatch rolls the write back. Quit Kiro first
+byte-for-byte; a positive `whoami` mismatch rolls the write back. So does a saved CLI
+login that `kiro-cli` refuses: the previous login comes back, the command says so, and
+automatic switching leaves the refused one alone for 24 hours or until you capture it
+again (`keyflip health` lists it). No answer (offline) is no refusal: the switch stays,
+marked as not verified. `--no-verify` skips the question. Quit Kiro first
 — a running `Kiro`/`kiro_cli_desktop` holds the session and may rewrite it on
 exit, so the command refuses without `--force`.
 

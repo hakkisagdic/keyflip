@@ -457,6 +457,30 @@ function kiroRows(ctx, deps, nowMs) {
         return;
       }
       const exp = toMs(surf.expiresAt);
+      // A saved CLI login that was refused after a switch: the same row as Antigravity's, while the hold lasts.
+      let lf = null;
+      try {
+        lf = t[1] === 'cli' && deps.kiroLoginFailed ? deps.kiroLoginFailed(ctx, a.name, nowMs) : null;
+      } catch (e) {
+        lf = null;
+      }
+      if (lf) {
+        out.push(
+          row(t[0], a.name, t[1], {
+            kind: 'sso',
+            status: 'needs-human',
+            expiresAt: iso(exp),
+            renewal: 'human',
+            reason:
+              'its saved login was refused after a switch at ' +
+              lf.at +
+              '; keyflip does not switch to it for 24 hours or until it is captured again',
+            flags: hasKey ? ['has-api-key'] : ['no-api-key'],
+            next: 'sign in to Kiro CLI as ' + (a.email || a.name) + ', then: keyflip kiro capture ' + a.name,
+          }),
+        );
+        return;
+      }
       // keyflip never refreshes a saved Kiro SSO capture (its refresh token is single-use: a
       // refresh here would sign the IDE/CLI out), so its expiry is when a human is needed.
       out.push(
@@ -910,6 +934,9 @@ async function defaultDeps(ctx, opts) {
   };
   d.kiroAccounts = function (c) {
     return kiro.listAccounts(c);
+  };
+  d.kiroLoginFailed = function (c, name, ms) {
+    return kiro.loginFailed(c, name, ms);
   };
   d.kiroKeys = function (c) {
     return kiroapikey.listKeys(c, { noLength: true });
