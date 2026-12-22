@@ -10835,6 +10835,8 @@ const CONV_USAGE = [
   '       keyflip conv index --schedule [--interval N]   keep it current unattended (launchd/cron); --unschedule removes it',
   '       keyflip conv index --embed-images [--only-hashes FILE] [--duty PCT] [--hold-file PATH] [--max-images N] [--max-run-min N] [--retry-refused]   one Qwen3-VL vector per stored image (or listed hashes only; loopback endpoint only; default duty 25%)',
   '       keyflip conv index --embed-raw [--alongside-main] [--embed-url URL] [--embed-url-fallback] [--shard k/n] [--hold-file PATH] [--duty PCT] [--embed-batch N] [--embed-pause-ms N] [--max-chunks N] [--max-run-min N]  float16 vectors for the raw layer at low priority (default duty 25%; waits for the main layer first)',
+  '       keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--limit N] [--no-gitleaks]  write the masked, clean, not yet embedded raw chunks as files for an external embedding run (nothing is uploaded)',
+  '       keyflip conv index --import-vectors DIR --layer raw [--parity-sample N] [--min-cos X] [--dry-run]  check external vectors (same model, float16/32) against a local re-embed sample, then write them to the raw space',
   '       keyflip conv index --rescrub [--dry-run] [--max-run-min N]   re-mask secrets in existing main and raw chunks and drop changed vectors',
   '       keyflip conv index --audit-embed-input [--layer main|raw] [--remote] [--sample N] [--gitleaks-findings] [--json]   count secrets/PII masked and residual/gitleaks hits in embedding input (never prints text)',
   '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
@@ -10895,6 +10897,9 @@ const CONV_VALUE_FLAGS = [
   '--dedupe-chunks',
   '--duty',
   '--max-chunks',
+  '--import-vectors',
+  '--parity-sample',
+  '--min-cos',
   '--layer',
   '--sample',
   '--embed-url',
@@ -11457,6 +11462,47 @@ async function convShardWaitLoop(opts) {
     return Object.assign({}, merged, { lockWait: { gaveUp: true, waitedMs: waitedMs, pid: lastPid } });
   }
   return Object.assign({}, merged, { lockWait: { rounds: rounds, waitedMs: waitedMs } });
+}
+
+// FAB-4805: the text of `conv index --export-embed-input` and `--import-vectors`.
+function convExternalText(r) {
+  if (r.out) {
+    const lines = [
+      style.ok('Exported ') + r.count + ' masked raw chunk(s) in ' + r.files.length + ' file(s) to ' + r.out,
+      style.dim('  model ' + r.model + ' · gitleaks ' + (r.gitleaks ? 'on' : 'off')),
+    ];
+    const refused = Object.keys(r.refused || {});
+    if (refused.length) lines.push(style.dim('  refused: ' + refused.map((k) => k + ' ' + r.refused[k]).join(', ')));
+    const dropped = Object.keys(r.gitleaksDropped || {});
+    if (dropped.length)
+      lines.push(style.dim('  gitleaks dropped: ' + dropped.map((k) => k + ' ' + r.gitleaksDropped[k]).join(', ')));
+    return lines.join('\n');
+  }
+  const p = r.parity;
+  const stats = p
+    ? ' (parity: ' +
+      p.n +
+      ' sampled, median ' +
+      p.median.toFixed(5) +
+      ', min ' +
+      p.min.toFixed(5) +
+      (p.worstFile ? ', lowest in ' + p.worstFile.file : '') +
+      ')'
+    : '';
+  const left =
+    r.changed && r.changed.sources
+      ? '\n' +
+        style.dim(
+          '  ' +
+            r.changed.sources +
+            ' conversation(s) (' +
+            r.changed.chunks +
+            ' chunks) changed since the export and were left out; `--embed-raw` embeds them here',
+        )
+      : '';
+  if (!r.ok) return style.warn('Import refused: ') + r.error + (p && r.error.indexOf('parity') === -1 ? stats : '');
+  if (r.message) return style.ok(r.dryRun ? 'Dry run ok: ' : 'Import: ') + r.message + stats + left;
+  return style.ok('Imported ') + r.chunks + ' vector(s) into ' + r.sources + ' raw conversation(s)' + stats + left;
 }
 
 // FAB-2914 D3: `conv index --embed-raw` gives the raw layer its float16 vectors at low priority.
@@ -12557,6 +12603,60 @@ async function cmdConv(ctx, rest) {
       if (JSON_MODE) jsonOut(r);
       else print(convEmbedImagesText(r));
       if (!r.ok || r.error) process.exitCode = 1;
+      return;
+    }
+    if (args.indexOf('--export-embed-input') !== -1 || args.indexOf('--import-vectors') !== -1) {
+      const layers = flagVals(args, '--layer');
+      const layer = layers.length ? layers[layers.length - 1] : null;
+      let r;
+      try {
+        if (args.indexOf('--export-embed-input') !== -1) {
+          const outs = flagVals(args, '--out');
+          const shards = flagVals(args, '--shard');
+          const limit = convInt(args, '--limit', null, 1, 1000000000);
+          if (!limit.ok) throw new Error(limit.error);
+          r = _convindex.exportEmbedInput(ctx, {
+            layer: layer,
+            out: outs.length ? outs[outs.length - 1] : null,
+            shard: shards.length ? shards[shards.length - 1] : null,
+            limit: limit.value,
+            gitleaks: args.indexOf('--no-gitleaks') === -1,
+            // progress goes to stderr so --json on stdout stays one document
+            onProgress: (p) =>
+              process.stderr.write(
+                style.dim(
+                  new Date().toISOString() +
+                    ' conv index --export-embed-input: ' +
+                    p.produced +
+                    ' chunk(s) masked, ' +
+                    p.count +
+                    ' written in ' +
+                    p.files +
+                    ' file(s)',
+                ) + '\n',
+              ),
+          });
+        } else {
+          const dirs = flagVals(args, '--import-vectors');
+          const sample = convInt(args, '--parity-sample', null, 1, 100000);
+          if (!sample.ok) throw new Error(sample.error);
+          const mins = flagVals(args, '--min-cos');
+          const minCos = mins.length ? Number(mins[mins.length - 1]) : null;
+          if (minCos !== null && !(minCos > 0 && minCos <= 1)) throw new Error('--min-cos must be a number in (0, 1]');
+          r = await _convindex.importVectors(ctx, {
+            layer: layer,
+            dir: dirs[dirs.length - 1],
+            paritySample: sample.value,
+            minCos: minCos,
+            dryRun: args.indexOf('--dry-run') !== -1,
+          });
+        }
+      } catch (e) {
+        return fail((e && e.message) || String(e));
+      }
+      if (JSON_MODE) jsonOut(r);
+      else print(convExternalText(r));
+      if (!r.ok) process.exitCode = 1;
       return;
     }
     if (args.indexOf('--embed-raw') !== -1) {
