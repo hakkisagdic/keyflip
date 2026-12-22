@@ -108,47 +108,73 @@ static int allow_kiro_switch_set(const char *s) {
   return v && strcmp(v, "1") == 0;
 }
 
-/* Attribute-only ownership check (no kSecReturnData -> never prompts).
- * Returns 0 = owned (or legacy keyflip: item), 1 = missing (and keyflip:), 2 = not owned, -1 = error. */
+/* The attributes of every item with this service name (no kSecReturnData -> never prompts). An update or a delete
+ * reaches all of them, so a look at one of them says nothing about the others. */
+static OSStatus all_items(const char *service, CFArrayRef *items) {
+  *items = NULL;
+  CFMutableDictionaryRef q = q_service(service);
+  CFDictionarySetValue(q, kSecReturnAttributes, kCFBooleanTrue);
+  CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitAll);
+  CFTypeRef out = NULL;
+  OSStatus st = SecItemCopyMatching(q, &out);
+  CFRelease(q);
+  if (st != noErr || !out) {
+    if (out) CFRelease(out);
+    return st == noErr ? errSecItemNotFound : st;
+  }
+  if (CFGetTypeID(out) == CFArrayGetTypeID()) {
+    *items = (CFArrayRef)out;
+    return noErr;
+  }
+  const void *one[1] = { out };
+  *items = CFArrayCreate(kCFAllocatorDefault, one, 1, &kCFTypeArrayCallBacks);
+  CFRelease(out);
+  return noErr;
+}
+
+static int item_owned(CFTypeRef item, const char *service) {
+  if (!item || CFGetTypeID(item) != CFDictionaryGetTypeID()) return 0;
+  CFTypeRef lbl = CFDictionaryGetValue((CFDictionaryRef)item, kSecAttrLabel);
+  if (!lbl || lbl == kCFNull) return 1;
+  if (CFGetTypeID(lbl) != CFStringGetTypeID()) return 0;
+  CFStringRef s = (CFStringRef)lbl;
+  CFStringRef svc = CFStringCreateWithCString(kCFAllocatorDefault, service, kCFStringEncodingUTF8);
+  int owned = CFStringGetLength(s) == 0 ||
+      CFStringCompare(s, CFSTR(KFKC_LABEL), 0) == kCFCompareEqualTo ||
+      (svc && CFStringCompare(s, svc, 0) == kCFCompareEqualTo);
+  if (svc) CFRelease(svc);
+  return owned;
+}
+
+/* Attribute-only ownership check of every item with this name.
+ * Returns 0 = all owned (or legacy keyflip: items), 1 = missing (and keyflip:), 2 = not owned, -1 = error. */
 static int check_owned(const char *service, OSStatus *out_st) {
   if (!has_keyflip_prefix(service)) {
     if (out_st) *out_st = errSecItemNotFound;
     return 2;
   }
-  CFMutableDictionaryRef q = q_service(service);
-  CFDictionarySetValue(q, kSecReturnAttributes, kCFBooleanTrue);
-  CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitOne);
-  CFTypeRef out = NULL;
-  OSStatus st = SecItemCopyMatching(q, &out);
-  CFRelease(q);
+  CFArrayRef items = NULL;
+  OSStatus st = all_items(service, &items);
   if (out_st) *out_st = st;
   if (st == errSecItemNotFound) return 1;
-  if (st != noErr || !out) {
-    if (out) CFRelease(out);
-    return -1;
-  }
-  if (CFGetTypeID(out) != CFDictionaryGetTypeID()) {
-    CFRelease(out);
-    return 2;
-  }
-  CFDictionaryRef attrs = (CFDictionaryRef)out;
-  CFTypeRef lbl = CFDictionaryGetValue(attrs, kSecAttrLabel);
-  int owned = 0;
-  if (!lbl || lbl == kCFNull) {
-    owned = 1;
-  } else if (CFGetTypeID(lbl) == CFStringGetTypeID()) {
-    CFStringRef s = (CFStringRef)lbl;
-    CFStringRef want = CFSTR(KFKC_LABEL);
-    CFStringRef svc = CFStringCreateWithCString(kCFAllocatorDefault, service, kCFStringEncodingUTF8);
-    if (CFStringGetLength(s) == 0 ||
-        CFStringCompare(s, want, 0) == kCFCompareEqualTo ||
-        (svc && CFStringCompare(s, svc, 0) == kCFCompareEqualTo)) {
-      owned = 1;
-    }
-    if (svc) CFRelease(svc);
-  }
-  CFRelease(out);
+  if (st != noErr || !items) return -1;
+  CFIndex n = CFArrayGetCount(items);
+  int owned = 1;
+  for (CFIndex i = 0; i < n; i++) owned = owned && item_owned(CFArrayGetValueAtIndex(items, i), service);
+  CFRelease(items);
+  if (n == 0) return 1;
   return owned ? 0 : 2;
+}
+
+/* The Kiro login is not ours by its label: it may be replaced only while its name means one item. */
+static int is_single(const char *service, OSStatus *out_st) {
+  CFArrayRef items = NULL;
+  OSStatus st = all_items(service, &items);
+  if (out_st) *out_st = st;
+  if (st != noErr || !items) return 0;
+  CFIndex n = CFArrayGetCount(items);
+  CFRelease(items);
+  return n == 1;
 }
 
 int main(int argc, char **argv) {
@@ -162,6 +188,8 @@ int main(int argc, char **argv) {
     int own = check_owned(argv[2], &ost);
     if (own == 2) { fprintf(stderr, "%s: not owned\\n", argv[2]); return KFKC_EXIT_NOT_OWNED; }
     if (own == -1) { fprintf(stderr, "put(%s) -> %d\\n", argv[2], (int)ost); return 3; }
+    CFStringRef acct = CFStringCreateWithCString(kCFAllocatorDefault, argv[3], kCFStringEncodingUTF8);
+    if (!acct) { fprintf(stderr, "the account name is not valid UTF-8\\n"); return KFKC_EXIT_BAD_NAME; }
     size_t len = 0;
     char *val = read_stdin(&len);
     if (!val) { fprintf(stderr, "read failed\\n"); return 1; }
@@ -178,17 +206,16 @@ int main(int argc, char **argv) {
     } else {
       CFMutableDictionaryRef add = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
       CFStringRef svc = CFStringCreateWithCString(kCFAllocatorDefault, argv[2], kCFStringEncodingUTF8);
-      CFStringRef acct = CFStringCreateWithCString(kCFAllocatorDefault, argv[3], kCFStringEncodingUTF8);
       CFDictionarySetValue(add, kSecClass, kSecClassGenericPassword);
       if (svc) { CFDictionarySetValue(add, kSecAttrService, svc); CFRelease(svc); }
-      if (acct) { CFDictionarySetValue(add, kSecAttrAccount, acct); CFRelease(acct); }
+      CFDictionarySetValue(add, kSecAttrAccount, acct);
       CFDictionarySetValue(add, kSecAttrLabel, CFSTR(KFKC_LABEL));
       CFDictionarySetValue(add, kSecValueData, data);
       if (g_kc) CFDictionarySetValue(add, kSecUseKeychain, g_kc);
       st = SecItemAdd(add, NULL);
       CFRelease(add);
     }
-    CFRelease(data);
+    CFRelease(data); CFRelease(acct);
     memset(val, 0, len); free(val);
     if (st != noErr) { fprintf(stderr, "put(%s) -> %d\\n", argv[2], (int)st); return 3; }
     printf("put %s (%zu bytes)\\n", argv[2], len);
@@ -229,7 +256,10 @@ int main(int argc, char **argv) {
 
   if (strcmp(mode, "set") == 0) {
     int kiro_live = allow_kiro_switch_set(argv[2]);
-    if (!kiro_live) {
+    if (kiro_live) {
+      OSStatus ost = noErr;
+      if (!is_single(argv[2], &ost)) { fprintf(stderr, "%s: not exactly one item (%d)\\n", argv[2], (int)ost); return 3; }
+    } else {
       OSStatus ost = noErr;
       int own = check_owned(argv[2], &ost);
       if (own == 2) { fprintf(stderr, "%s: not owned\\n", argv[2]); return KFKC_EXIT_NOT_OWNED; }
@@ -456,6 +486,7 @@ function readCliRaw(ctx, deps) {
     registrationObj: regObj,
     registrationBytes: r.ok ? Buffer.byteLength(r.value) : 0,
     registrationUnreadable: !r.ok && !r.missing,
+    held: r.held || null, // the login is there, its registration was not asked for or did not answer
     registrationCorrupt: !!r.ok && !(regObj && regObj.client_id && regObj.client_secret),
   };
 }
@@ -704,6 +735,15 @@ function notInHand(cli) {
   return null;
 }
 
+// The IDE login an account has before one that is only believed to be the same person's takes its place: one copy,
+// next to it.
+function keepEarlierIde(ctx, slug) {
+  for (const part of ['token', 'registration']) {
+    const text = readText(path.join(accountDir(ctx, slug), 'ide-' + part + '.json'));
+    if (text) atomicWrite(path.join(accountDir(ctx, slug), 'ide-' + part + '.earlier.json'), text, 0o600);
+  }
+}
+
 // The one condition for replacing a live login: the saved copy holds it word for word. Asked of the files on the
 // disk, not of what the capture says it did. kind: 'cli' | 'ide'.
 function savedExactly(ctx, slug, kind, live) {
@@ -844,15 +884,24 @@ function nameForEmail(ctx, email) {
   return null;
 }
 
+// The same login as a saved one: the exact token, or one renewed from it that still carries the same refresh token.
+function sameLogin(saved, live, refreshKey) {
+  if (!saved || !live) return false;
+  if (saved.token === live.token) return true;
+  const a = (parseJson(saved.token) || {})[refreshKey];
+  const b = (parseJson(live.token) || {})[refreshKey];
+  return typeof a === 'string' && !!a && a === b;
+}
+
 // Fallback when whoami is unavailable (dead token): identify the outgoing
-// bundle by the exact live bytes, so a rotated registration is not lost.
+// bundle by the login itself, so a rotated registration is not lost.
 function nameForLive(ctx, liveCli, liveIde) {
   const accounts = listAccounts(ctx);
   for (let i = 0; i < accounts.length; i++) {
     const b = loadBundle(ctx, accounts[i].name);
     if (!b) continue;
-    if (liveCli && liveCli.present && b.cli && b.cli.token === liveCli.token) return accounts[i].name;
-    if (!(liveCli && liveCli.present) && liveIde && liveIde.present && b.ide && b.ide.token === liveIde.token) {
+    if (liveCli && liveCli.present && sameLogin(b.cli, liveCli, 'refresh_token')) return accounts[i].name;
+    if (!(liveCli && liveCli.present) && liveIde && liveIde.present && sameLogin(b.ide, liveIde, 'refreshToken')) {
       return accounts[i].name;
     }
   }
@@ -1057,10 +1106,13 @@ function restoreFile(snapshot) {
 
 function rollbackAll(ctx, snap, deps, wrote) {
   const failures = [];
-  if (snap.cli && snap.accounts) {
+  // Only what this switch may have touched: every replace deletes first, so an item it never reached stays alone.
+  const undo = { token: wrote.includes('cli-token'), registration: wrote.includes('cli-registration') };
+  if (snap.cli && snap.accounts && (undo.token || undo.registration)) {
     try {
-      if (snap.cli.token) replaceItem(ctx, CLI_TOKEN_SVC, snap.accounts.token, snap.cli.token, deps);
-      if (snap.cli.registration) replaceItem(ctx, CLI_REG_SVC, snap.accounts.registration, snap.cli.registration, deps);
+      if (undo.token && snap.cli.token) replaceItem(ctx, CLI_TOKEN_SVC, snap.accounts.token, snap.cli.token, deps);
+      if (undo.registration && snap.cli.registration)
+        replaceItem(ctx, CLI_REG_SVC, snap.accounts.registration, snap.cli.registration, deps);
       // "Rolled back" is said only after the login was read back the way kiro-cli reads it.
       const back = readCliRaw(ctx, deps);
       if (back.held) failures.push('CLI: the restored login could not be read back: ' + back.held);
@@ -1116,12 +1168,11 @@ function switchAccount(ctx, target, opts) {
 
   const running = runningApps(ctx, deps);
   const liveIde = readIdeRaw(ctx);
-  // Only what this switch replaces is read. An IDE-only one leaves the CLI login alone, and the Keychain too, unless
-  // the IDE login in place is under no saved account and whoami is needed to name it.
-  const ideOwner = bundle.cli ? null : nameForLive(ctx, null, liveIde);
-  // whoami is the only identity source, but running kiro-cli can refresh its own
-  // token — so a dry run must not touch it.
-  const askWho = !opts.dryRun && (!!bundle.cli || (liveIde.present && !ideOwner));
+  // Only what this switch replaces is read: an IDE-only one leaves the CLI login alone, and the Keychain too.
+  const ideOwner = liveIde.present ? nameForLive(ctx, null, liveIde) : null;
+  // whoami speaks for the CLI login only: the IDE can be on another account, and after an IDE-only switch it is. It
+  // never names an IDE login on its own. Running kiro-cli can refresh its token, so a dry run must not touch it.
+  const askWho = !opts.dryRun && !!bundle.cli;
   const liveWho = askWho ? readWhoami(ctx, deps) : null;
   /** @type {any} */
   const liveCli = bundle.cli ? readCliRaw(ctx, deps) : { present: false };
@@ -1154,26 +1205,36 @@ function switchAccount(ctx, target, opts) {
 
   // Preserve the outgoing account first (its refresh token may have rotated since capture).
   let capturedOutgoing = null;
-  let notSaved = '';
-  if (liveCli.present || liveIde.present) {
+  const savedAs = { cli: null, ide: null };
+  const notSaved = { cli: '', ide: '' };
+  const saveOutgoing = function (surfaces, name, email) {
     try {
-      const surfaces = [];
-      if (liveCli.present) surfaces.push('cli');
-      if (liveIde.present) surfaces.push('ide');
-      const outName =
-        ideOwner || (liveWho ? nameForEmail(ctx, liveWho) : nameForLive(ctx, liveCli, liveIde)) || undefined;
-      capturedOutgoing = captureAccount(ctx, {
-        name: outName,
-        email: liveWho,
+      const c = captureAccount(ctx, {
+        name: name,
+        email: email,
         cli: liveCli,
         ide: liveIde,
         surfaces: surfaces,
         source: 'live-outgoing',
         deps: deps,
       });
+      surfaces.forEach((s) => (savedAs[s] = c.slug));
+      capturedOutgoing = capturedOutgoing || c;
     } catch (e) {
-      notSaved = e && e.message ? e.message : String(e);
+      surfaces.forEach((s) => (notSaved[s] = e && e.message ? e.message : String(e)));
     }
+  };
+  if (liveCli.present || liveIde.present) {
+    const cliOwner = liveCli.present
+      ? (liveWho ? nameForEmail(ctx, liveWho) : nameForLive(ctx, liveCli, null)) || undefined
+      : undefined;
+    // An IDE login that is known goes to its own account, one that is not to the CLI's: most often both are one
+    // person. That is a guess, so it is made only when the IDE login is replaced, and what that account had stays.
+    const ideApart = liveIde.present && (!liveCli.present || (!!ideOwner && ideOwner !== cliOwner));
+    const ideAlong = liveIde.present && !ideApart && (!!ideOwner || !!bundle.ide);
+    if (ideAlong && !ideOwner && cliOwner) keepEarlierIde(ctx, cliOwner);
+    if (liveCli.present) saveOutgoing(ideAlong ? ['cli', 'ide'] : ['cli'], cliOwner, liveWho);
+    if (ideApart) saveOutgoing(['ide'], ideOwner || undefined, null);
     bundle = loadBundle(ctx, slug) || bundle;
   }
   // Every login this switch replaces must be in a saved copy, word for word, before the first delete or write. One
@@ -1183,8 +1244,8 @@ function switchAccount(ctx, target, opts) {
   if (bundle.ide)
     replaced.push({ kind: 'ide', label: 'IDE', live: liveIde, there: liveIde.present || !!liveIde.bytes });
   for (const r of replaced) {
-    if (!r.there || (capturedOutgoing && savedExactly(ctx, capturedOutgoing.slug, r.kind, r.live))) continue;
-    const why = notSaved || (r.live.present ? 'it has no usable registration' : 'it could not be understood');
+    if (!r.there || (savedAs[r.kind] && savedExactly(ctx, savedAs[r.kind], r.kind, r.live))) continue;
+    const why = notSaved[r.kind] || (r.live.present ? 'it has no usable registration' : 'it could not be understood');
     throw err(
       'Kiro was not switched, nothing was changed: the ' +
         r.label +
@@ -1528,6 +1589,13 @@ function importLegacy(ctx, slugs, opts) {
     const r = keychainRead(ctx, svc + 'device-registration', deps);
     const it = keychainRead(ctx, ideSvc + 'token', deps);
     const ir = keychainRead(ctx, ideSvc + 'device-registration', deps);
+    // One part that is there and could not be read: half a login is no capture, and the next try may get it whole.
+    const unread = [t, r, it, ir].filter((x) => !x.ok && !x.missing);
+    if (unread.length) {
+      const held = unread.find((x) => x.held);
+      skipped.push({ name: slug, reason: held ? 'keychain-held: ' + held.held : 'keychain-unreadable' });
+      return;
+    }
     if (!t.ok && !it.ok) {
       skipped.push({ name: slug, reason: 'no-legacy-capture' });
       return;

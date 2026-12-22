@@ -447,7 +447,7 @@ test('switch: an IDE-only one does not ask the Keychain when the IDE login in pl
   assert.strictEqual(t.saved('b', 'ide-token.json'), t.b.ideToken);
 });
 
-test('switch: an IDE-only one keeps the IDE login in place when nobody can name it, and saves it when whoami can', function () {
+test('switch: an IDE-only one keeps the IDE login in place when no saved account has it, whatever whoami says of the CLI', function () {
   const t = aSavedBLive();
   t.only('ide');
   const noName = Object.assign(depsFor(t.state), {
@@ -458,10 +458,79 @@ test('switch: an IDE-only one keeps the IDE login in place when nobody can name 
     (e) => untouched(e) && /kiro capture <name> --ide-only/.test(e.message),
   );
   assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.b.ideToken);
+  // b is saved, the IDE is on c: the CLI's answer must not put c's login over b's.
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  const c = fixture('c@example.com');
+  fs.writeFileSync(t.idePath, c.ideToken);
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', depsFor(t.state)), untouched);
+  assert.strictEqual(t.saved('b', 'ide-token.json'), t.b.ideToken);
+  assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), c.ideToken);
+});
+
+const renewed = (text, over) => JSON.stringify(Object.assign(JSON.parse(text), over));
+
+test('switch: an IDE login renewed since it was saved is still that account, by its refresh token', function () {
+  const t = aSavedBLive();
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  t.only('ide');
+  const now = renewed(t.b.ideToken, { accessToken: 'IDE-AT-renewed' });
+  fs.writeFileSync(t.idePath, now);
   const res = kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
   assert.strictEqual(res.capturedOutgoing, 'b');
+  assert.strictEqual(t.saved('b', 'ide-token.json'), now);
+});
+
+test('switch: with the CLI and the IDE on two saved accounts each login goes to its own', function () {
+  const t = aSavedBLive();
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  const c = fixture('c@example.com');
+  seedLive(t.ctx, t.state, c);
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  // the CLI is on b again, the IDE still on c with a renewed token
+  t.state.kv[kiro.CLI_TOKEN_SVC] = t.b.cliToken;
+  t.state.kv[kiro.CLI_REG_SVC] = t.b.cliReg;
+  const now = renewed(c.ideToken, { accessToken: 'IDE-AT-renewed' });
+  fs.writeFileSync(t.idePath, now);
+  const res = kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.deepStrictEqual(res.wrote, ['cli-token', 'cli-registration', 'ide-token', 'ide-registration']);
   assert.strictEqual(t.saved('b', 'ide-token.json'), t.b.ideToken);
-  assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.a.ideToken);
+  assert.strictEqual(t.saved('c', 'ide-token.json'), now);
+  assert.strictEqual(t.saved('c', 'cli-token.json'), c.cliToken);
+});
+
+test('switch: an IDE login nobody knows goes with the CLI account, and what that account had is kept next to it', function () {
+  const t = aSavedBLive();
+  kiro.captureAccount(t.ctx, depsFor(t.state));
+  const other = renewed(t.b.ideToken, { accessToken: 'IDE-AT-new', refreshToken: 'IDE-RT-new' });
+  fs.writeFileSync(t.idePath, other);
+  kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+  assert.strictEqual(t.saved('b', 'ide-token.json'), other);
+  assert.strictEqual(t.saved('b', 'ide-token.earlier.json'), t.b.ideToken);
+  assert.strictEqual(t.saved('b', 'ide-registration.earlier.json'), t.b.ideReg);
+});
+
+test('switch: the rollback touches no CLI item that this switch never reached', function () {
+  const t = aSavedBLive();
+  t.state.setFail((svc, value) => svc === kiro.CLI_TOKEN_SVC && value.includes('a@'));
+  assert.throws(() => kiro.switchAccount(t.ctx, 'a', depsFor(t.state)), /rolled back/);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+  assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.b.cliReg);
+  const touched = t.writes().filter((c) => (c.args.join(' ') + (c.input || '')).includes(kiro.CLI_REG_SVC));
+  assert.deepStrictEqual(touched, []);
+});
+
+test('a registration read that gave no answer is reported as such, by the read and by the switch', function () {
+  const t = aSavedBLive();
+  const run = (cmd, args, input) =>
+    args.includes('-w') && args.includes(kiro.CLI_REG_SVC)
+      ? { code: 1, stdout: '', stderr: '', timedOut: true }
+      : t.state.run(cmd, args, input);
+  const raw = kiro.readCliRaw(t.ctx, { run: run });
+  assert.strictEqual(raw.present, true);
+  assert.match(raw.held, /no answer in time/);
+  assert.throws(() => kiro.switchAccount(aSavedBLive().ctx, 'a', depsFor(t.state, { run: run })), {
+    code: 'KIRO_HELD',
+  });
 });
 
 test('switch: a copy that did not land on the disk stops it, whatever the capture said', function () {
@@ -610,4 +679,22 @@ test('ensureHelper compiles once and skips the compiler while the binary exists'
   const second = kiro.ensureHelper(ctx, { run: run });
   assert.strictEqual(second.ok, true);
   assert.strictEqual(compiles, 1);
+});
+
+test('import takes no half capture: a part that could not be read leaves the account out, with the reason', function () {
+  const fx = fixture('legacy@example.com');
+  const svc = 'keyflip:surface:kiro:legacy:';
+  for (const c of [
+    { answer: { code: 1, stdout: '', timedOut: true }, reason: /^keychain-held: / },
+    { answer: { code: 36, stdout: '' }, reason: /^keychain-unreadable$/ },
+  ]) {
+    const ctx = makeCtx();
+    const state = fakeState({ [svc + 'token']: fx.cliToken, [svc + 'device-registration']: fx.cliReg });
+    const run = (cmd, args, input) =>
+      args.includes(svc + 'device-registration') ? c.answer : state.run(cmd, args, input);
+    const r = kiro.importLegacy(ctx, ['legacy'], depsFor(state, { run: run }));
+    assert.deepStrictEqual(r.imported, []);
+    assert.match(r.skipped[0].reason, c.reason);
+    assert.ok(!fs.existsSync(kiro.accountDir(ctx, 'legacy')));
+  }
 });
