@@ -3,4 +3,5 @@ torchvision
 transformers>=4.57
 qwen-vl-utils>=0.0.14
 pillow
+scipy
 huggingface_hub

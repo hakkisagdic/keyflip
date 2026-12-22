@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The rerank server's requirements list `scipy` (FAB-3635, `contrib/qwen3-vl/requirements.txt`).** The rerank model's own code needs it; without it a rerank request ended with an error and the search kept its first order.
 - **`keyflip mcpreg remove` with a name that is not registered says so (FAB-1904, `src/mcpreg.js`).** It used to report a removal.
 - **One record that cannot be read does not hide the others, and is not taken for "no jobs" (FAB-5260, `src/runner.js`, `src/runnercli.js`, `src/runnermcp.js`, `src/clisurfaces.js`, `src/commandcode.js`, `src/cli.js`).** `keyflip run list` shows the readable jobs, names the rest and ends with `1`. Backup lists say when their folder cannot be read, and `keyflip state` says a fault once.
 - **Saved logins and extension data stay whole after an interrupted switch (FAB-5204, `src/browser.js`, `src/capturekeep.js`, `src/codex.js`, `src/kiro.js`).** A cut restore is undone on the next switch also when the account has no saved extension data, and a sign-in made since stays. Backup sets without a login are not offered. A saved API key is not taken for a renewed login. A Kiro login that does not say its e-mail is recognised by the login itself.
