@@ -92,6 +92,18 @@ const PLACES = {
   cookie: (v) => 'Cookie: a=1; sid=' + v + '; b=2',
 };
 
+test('a long key with no digit and few changes is masked, a long name is not', function () {
+  const UP = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const low = (n) => pick(n, UP.toLowerCase());
+  for (let i = 0; i < 20; i++) {
+    const part = () => pick(3, UP) + low(2) + pick(2, UP) + low(5);
+    const key = part() + part() + '-' + part();
+    assertGone(remote('loose ' + key + ' value').text, key, 'loose');
+  }
+  for (const name of ['forEachPropertyOfHTMLElementAndSVGElement', 'getUserAccountSettingsPageControllerFactory'])
+    assert.strictEqual(maskOutbound('see ' + name + '()').text, 'see ' + name + '()');
+});
+
 test('passwords are masked wherever they are usually written', function () {
   for (const secret of ['Kiraz!27x', 'kiraz27', 'Zeytin.dali#4', 'P@ss/w0rd@9'])
     for (const [name, at] of Object.entries(PLACES)) {
