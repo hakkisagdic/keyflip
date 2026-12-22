@@ -895,7 +895,10 @@ test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old la
       fs.writeFileSync(path.join(macos, 'applet'), 'old launcher');
     }
 
-    const keychains = spawn('security', ['list-keychains', '-d', 'user']).stdout;
+    // The keychain search list of the person, as macOS keeps it on disk.
+    const listFile = path.join(os.homedir(), 'Library', 'Preferences', 'com.apple.security.plist');
+    const searchList = () => (fs.existsSync(listFile) ? fs.readFileSync(listFile, 'base64') : null);
+    const keychains = searchList();
     const buildScript = path.join(REPO_ROOT, 'scripts', 'build-keyflip-app.sh');
     const built = spawn('bash', [buildScript, '--out', app]);
     assert.strictEqual(built.status, 0, built.stderr);
@@ -946,10 +949,10 @@ test('scripts/build-keyflip-app.sh builds a signed app that runs, over an old la
     assert.notStrictEqual(cdhash(), oldCode, 'it is another build');
     assert.strictEqual(requirement(), before);
 
-    // The certificate stays among its own files, readable by the person only, and no list or login keychain changed.
+    // The certificate stays among its own files, readable by the person only, and the search list is as it was.
     assert.deepStrictEqual(fs.readdirSync(signDir).sort(), ['keychain-pass', 'keyflip-signing.keychain-db']);
     assert.strictEqual(fs.statSync(path.join(signDir, 'keychain-pass')).mode & 0o777, 0o600);
-    assert.strictEqual(spawn('security', ['list-keychains', '-d', 'user']).stdout, keychains);
+    assert.strictEqual(searchList(), keychains);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
