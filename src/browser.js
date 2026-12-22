@@ -624,6 +624,9 @@ function undoCutRestore(configDir, b, extId) {
   all.forEach(function (s) {
     const bak = s.live + '.keyflip-bak';
     if (isDir(bak)) {
+      // A named mark is written after the last rename: what is left is the account that was replaced, also where the
+      // new one has no such store.
+      if (mark && mark.account) return rmTree(bak);
       if (!cut && isDir(s.live)) return rmTree(bak);
       fs.rmSync(s.live, { recursive: true, force: true });
       fs.renameSync(bak, s.live);
@@ -784,12 +787,19 @@ const ASIDE = '.replaced';
 function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
   opts = opts || {};
   if (!extensionStorePaths(b, opts.extId).length && !cutRestore(b, opts.extId)) return null;
+  if (isRunning(b, opts.run)) return { saved: null, aside: null, reason: 'browser-running' };
+  // Also when nothing is saved below: the browser must not open on a half-restored profile.
+  try {
+    undoCutRestore(configDir, b, opts.extId);
+  } catch (e) {
+    return { saved: null, aside: null, reason: 'copy-failed', detail: storeError('the state a cut restore left', e) };
+  }
+  if (!extensionStorePaths(b, opts.extId).length) return null; // a cut restore into an empty profile was undone
   const save = (name, o) =>
     snapshotExtension(configDir, name, b, Object.assign({ run: opts.run, extId: opts.extId }, o));
   if (jarAccount && save(jarAccount, { auto: 'jar' }).ok) return { saved: jarAccount, aside: null };
   if (!extensionSnapshotInfo(configDir, target, b)) return { saved: null, aside: null };
   const r = save(ASIDE, { aside: true });
-  if (r.reason === 'no-extension-state') return null; // a cut restore into an empty profile was undone
   return { saved: null, aside: r.ok ? extensionSnapshotPath(configDir, ASIDE, b.id) : null, reason: r.reason };
 }
 

@@ -1468,9 +1468,13 @@ test('switchTo targeting the live account uses the fresh live login and never wr
 test('switchTo falls back to live login when capture fails or hits sibling slug, and never mixes different accountIds', async function () {
   const nextAccess = jwt({ exp: Math.floor(new Date('2027-09-01T00:00:00Z').getTime() / 1000) });
 
-  // B1: capture fails with CODEX_NO_EMAIL; live matches target by accountId
+  // B1: capture fails with CODEX_NO_EMAIL; live matches target by the person's own id in the same workspace
   {
-    const noEmailId = jwt({ name: 'Tester', exp: Math.floor(Date.now() / 1000) + 5 * 86400 });
+    const noEmailId = jwt({
+      name: 'Tester',
+      exp: Math.floor(Date.now() / 1000) + 5 * 86400,
+      'https://api.openai.com/auth': { chatgpt_user_id: 'user-a' },
+    });
     const liveAuthNoEmail = {
       auth_mode: 'chatgpt',
       OPENAI_API_KEY: null,
@@ -2680,6 +2684,55 @@ test('two people of one workspace: the live login of one is not used for the oth
     ['FAKE-REFRESH-ANN'],
     'and hers is saved as hers',
   );
+});
+
+test('without an e-mail a shared workspace is no match: the person or the very same token decides', async function () {
+  const bare = function (user, o) {
+    const a = authFor('x@example.com', Object.assign({ accountId: 'FAKE-workspace' }, o));
+    const claims = user ? { 'https://api.openai.com/auth': { chatgpt_user_id: user } } : {};
+    const exp = Math.floor(Date.now() / 1000) + 5 * 86400;
+    a.tokens.id_token = jwt(Object.assign({ exp: exp }, claims));
+    a.tokens.access_token = jwt(Object.assign({ exp: exp }, claims));
+    return a;
+  };
+  const go = async function (live, saved) {
+    const ctx = setup();
+    writeLive(ctx, live);
+    writeCapture(ctx, 'bob', saved);
+    const stale = listCaptures(ctx)[0].staleReason;
+    const seen = [];
+    const r = await switchTo(ctx, 'bob', {
+      running: [],
+      fetch: rotatingFetch('bob@example.com', 'FAKE-REFRESH-NEXT', seen),
+    });
+    return { sent: seen[0], stale: stale, kept: refreshOf(r.backup) };
+  };
+  const newer = '2026-02-01T00:00:00.000Z';
+  const bob = bare('user-bob', { refresh: 'FAKE-REFRESH-BOB' });
+  // a colleague, an unknown person, and a person only one side knows: bob's own login goes to the server
+  for (const user of ['user-ann', null]) {
+    for (const saved of [bob, bare(null, { refresh: 'FAKE-REFRESH-BOB' })]) {
+      const r = await go(bare(user, { refresh: 'FAKE-REFRESH-LIVE', lastRefresh: newer }), saved);
+      assert.deepStrictEqual(r, { sent: 'FAKE-REFRESH-BOB', stale: null, kept: 'FAKE-REFRESH-LIVE' }, String(user));
+    }
+  }
+  // bob himself
+  const own = await go(bare('user-bob', { refresh: 'FAKE-REFRESH-LIVE', lastRefresh: newer }), bob);
+  assert.strictEqual(own.sent, 'FAKE-REFRESH-LIVE');
+  assert.strictEqual(own.stale, 'live refresh token changed');
+
+  // refreshLive() does not put a colleague's newer saved login in place either
+  const ctx = setup();
+  writeLive(ctx, bare('user-ann', { refresh: 'FAKE-REFRESH-ANN' }));
+  writeCapture(ctx, 'bob', bare('user-bob', { refresh: 'FAKE-REFRESH-BOB', lastRefresh: newer }));
+  const seen = [];
+  await refreshLive(ctx, {
+    force: true,
+    running: [],
+    fetch: rotatingFetch('ann@example.com', 'FAKE-REFRESH-ANN-NEW', seen),
+  });
+  assert.deepStrictEqual(seen, ['FAKE-REFRESH-ANN']);
+  assert.strictEqual(refreshOf(savedFile(ctx, 'bob')), 'FAKE-REFRESH-BOB');
 });
 
 test('a live file that does not say when it was refreshed does not write over a renewed saved login', async function () {

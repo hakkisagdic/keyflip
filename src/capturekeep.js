@@ -102,7 +102,8 @@ function cliVerdict(prevBlob, nextBlob) {
 
 // Write one backup set. `files` maps a file name to its content (Buffer|string) or to
 // { from: <path> } to copy. Prunes the account+surface folder to the last KEEP sets.
-// opts.whole: a set that lacks one of its files would say something else than it should, so it is all or nothing.
+// opts.whole: a set that lacks one of its files would say something else than it should, so it is all or nothing:
+// the first file that cannot be written ends it, and the ones after it are not written.
 function backup(ctx, account, surface, files, opts) {
   const whole = !!(opts && opts.whole);
   const names = Object.keys(files || {});
@@ -113,18 +114,19 @@ function backup(ctx, account, surface, files, opts) {
   for (let n = 2; fs.existsSync(dir); n++) dir = path.join(base, stampOf(nowIso(ctx)) + '-' + n);
   mkdirPrivate(dir);
   let wrote = 0;
-  names.forEach(function (name) {
+  names.every(function (name) {
     const v = files[name];
     const dest = path.join(dir, safeSegment(name));
     try {
       if (v && typeof v === 'object' && !Buffer.isBuffer(v) && v.from) {
-        if (!fs.existsSync(v.from)) return;
+        if (!fs.existsSync(v.from)) return !whole;
         fs.copyFileSync(v.from, dest);
       } else if (v != null) {
         fs.writeFileSync(dest, v, { mode: 0o600 });
-      } else return;
+      } else return !whole;
       fs.chmodSync(dest, 0o600);
       wrote++;
+      return true;
     } catch (e) {
       // One unreadable file must not block the rest; a half-written one is not a copy.
       try {
@@ -132,6 +134,7 @@ function backup(ctx, account, surface, files, opts) {
       } catch {
         /* ignore */
       }
+      return !whole;
     }
   });
   if (!wrote || (whole && wrote < names.length)) {

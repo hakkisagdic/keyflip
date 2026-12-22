@@ -38,6 +38,22 @@ for (const file of ['unconfirmed.txt', 'cli.json'])
     assert.deepStrictEqual(capturekeep.list(ctx, 'work', 'cli'), []);
   });
 
+test('a login is never written after its mark could not be, also when the folder cannot be cleared', function (t) {
+  const ctx = makeCtx();
+  const undo = failWrite(t, 'unconfirmed.txt');
+  const rm = fs.rmSync;
+  const back = () => (fs.rmSync = rm);
+  t.after(back);
+  fs.rmSync = function () {
+    throw Object.assign(new Error('no'), { code: 'EPERM' });
+  };
+  assert.strictEqual(capturekeep.backupCli(ctx, 'work', BLOB, { unconfirmed: true }), null);
+  back();
+  undo();
+  const left = capturekeep.list(ctx, 'work', 'cli').flatMap((s) => s.files);
+  assert.strictEqual(left.indexOf('cli.json'), -1);
+});
+
 test('a half-written file is not left in a set that keeps its other files', function (t) {
   const ctx = makeCtx();
   const app = path.join(ctx.configDir, 'app');

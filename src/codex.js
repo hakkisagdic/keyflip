@@ -609,7 +609,7 @@ function newerSavedCopy(ctx, live) {
     const id = read.identity;
     const meta = readMeta(ctx, slug) || {};
     if (!read.auth || !id || !id.hasRefreshToken || meta.refused === true) return;
-    if (!isSameLiveAccount(normalizeEmail(meta.email) || id.email, id.accountId, live.identity)) return;
+    if (!isSameLiveAccount(savedLogin(read, meta), live)) return;
     const ms = Date.parse(read.auth.last_refresh || '');
     if (!(ms > bestMs)) return;
     // the same token is the same login; a comparison with an unknown end is never true
@@ -759,25 +759,42 @@ function listCaptureSlugs(ctx) {
     });
 }
 
-function isSameLiveAccount(savedEmail, savedAccountId, liveId) {
+function refreshTokenOf(read) {
+  const t = read && read.auth && read.auth.tokens;
+  return (t && typeof t === 'object' && typeof t.refresh_token === 'string' && t.refresh_token) || null;
+}
+
+// What a saved copy says about whose login it is.
+function savedLogin(read, meta) {
+  const id = (read && read.identity) || {};
+  return {
+    email: normalizeEmail(meta && meta.email) || id.email || null,
+    accountId: id.accountId || safeStr(meta && meta.accountId) || null,
+    userId: id.userId || null,
+    token: refreshTokenOf(read),
+  };
+}
+
+// Is the live login the one of this saved copy? The account id names a workspace, and its members share it, so it can
+// only speak against a match. Where one side has no e-mail, the person's own id or the very same token decides; with
+// neither it is not known, and that is a no: each caller then leaves both logins as they are.
+function isSameLiveAccount(saved, live) {
+  const liveId = live && live.auth && live.identity;
   if (!liveId || liveId.authMode === 'apikey') return false;
-  if (savedEmail && liveId.email) {
-    return sameCodexLogin({ email: savedEmail, accountId: savedAccountId }, liveId.email, liveId.accountId);
-  }
-  if (savedAccountId && liveId.accountId) {
-    return savedAccountId === liveId.accountId;
-  }
-  return false;
+  if (saved.email && liveId.email) return sameCodexLogin(saved, liveId.email, liveId.accountId);
+  if (saved.token && saved.token === refreshTokenOf(live)) return true;
+  if (saved.accountId && liveId.accountId && saved.accountId !== liveId.accountId) return false;
+  return !!(saved.userId && liveId.userId && saved.userId === liveId.userId);
 }
 
 // Decide whether a saved copy's refresh token may already be revoked.
 // All token comparisons stay inside this function: neither a token, nor a hash,
 // nor its length ever leaves.
-function stalenessForCapture(stored, id, authMode, savedEmail, savedAccountId, capturedMs, rawAgeDays, live) {
+function stalenessForCapture(stored, id, meta, authMode, capturedMs, rawAgeDays, live) {
   if (authMode === 'apikey' || !id.hasRefreshToken) {
     return { maybeStale: false, staleReason: null };
   }
-  if (live && live.present && live.auth && isSameLiveAccount(savedEmail, savedAccountId, live.identity)) {
+  if (live && live.present && isSameLiveAccount(savedLogin(stored, meta), live)) {
     const storedTokens =
       stored.auth && stored.auth.tokens && typeof stored.auth.tokens === 'object' ? stored.auth.tokens : null;
     const liveTokens = live.auth.tokens && typeof live.auth.tokens === 'object' ? live.auth.tokens : null;
@@ -824,7 +841,7 @@ function captureInfo(ctx, slug, opts) {
   const email = normalizeEmail(meta.email) || id.email || '';
   const accountId = meta.accountId || id.accountId || null;
   const authMode = meta.authMode || id.authMode || null;
-  const stale = stalenessForCapture(stored, id, authMode, email, accountId, capturedMs, rawAgeDays, live);
+  const stale = stalenessForCapture(stored, id, meta, authMode, capturedMs, rawAgeDays, live);
   const due = stored.auth
     ? needsRefresh(stored.auth, { now: nowMs })
     : { needs: false, reason: 'missing', expiresAt: null };
@@ -1257,17 +1274,10 @@ function markCaptureRefused(ctx, slug, stored, cause, deps) {
   );
 }
 
-function liveBelongsToTarget(live, storedId, meta) {
-  if (!live || !live.present || !live.auth) return false;
-  const liveId = live.identity || {};
-  const targetId = storedId || {};
-  if (liveId.authMode === 'apikey' || targetId.authMode === 'apikey') return false;
-  // An account id alone is not enough: the members of one workspace share it.
-  return isSameLiveAccount(
-    normalizeEmail(meta && meta.email) || targetId.email || null,
-    targetId.accountId || safeStr(meta && meta.accountId) || null,
-    liveId,
-  );
+function liveBelongsToTarget(live, stored, meta) {
+  if (!live || !live.present) return false;
+  if (stored.identity && stored.identity.authMode === 'apikey') return false;
+  return isSameLiveAccount(savedLogin(stored, meta), live);
 }
 
 async function switchTo(ctx, target, opts) {
@@ -1339,7 +1349,7 @@ async function switchTo(ctx, target, opts) {
       source = live;
       sourceId = liveId;
     }
-  } else if (liveBelongsToTarget(live, storedId, meta)) {
+  } else if (liveBelongsToTarget(live, stored, meta)) {
     source = newer ? newer.read : live;
     sourceId = source.identity || {};
   }
@@ -1423,7 +1433,7 @@ async function switchTo(ctx, target, opts) {
         const rolledBack = rollbackLive(file, live);
         if (e && e.code === 'CODEX_LIVE_WRITE') {
           const noted = renewed && !(e.kept && e.kept.length) ? keepRenewedInBackup(ctx, renewed, file, e, deps) : e;
-          const sameAccount = liveBelongsToTarget(live, storedId, meta);
+          const sameAccount = liveBelongsToTarget(live, stored, meta);
           const ex = err(
             "switch to '" +
               slug +

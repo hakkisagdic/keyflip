@@ -380,6 +380,39 @@ test('restoreExtension(): leftovers of a finished restore are cleared, the state
   assert.deepStrictEqual(leftovers(w), []);
 });
 
+test('restoreExtension(): a leftover store the new account does not have never comes back into its profile', function () {
+  const w = twoSaved();
+  // The restore of beta finished (its mark is written); clearing alpha's own IndexedDB was cut.
+  assert.ok(browser.restoreExtension(w.ctx.configDir, 'beta', w.b, { run: w.run }).ok);
+  assert.strictEqual(whose(w, IDB), null, 'beta has no such store');
+  put(w, IDB + '.keyflip-bak', 'alpha');
+  const s = browser.saveLeavingExtension(w.ctx.configDir, 'beta', 'alpha', w.b, { run: w.run });
+  assert.deepStrictEqual(s, { saved: 'beta', aside: null });
+  assert.strictEqual(whose(w, IDB), null);
+  assert.deepStrictEqual(browser.extensionSnapshotInfo(w.ctx.configDir, 'beta', w.b).stores, [LOCAL, SYNC]);
+  assert.deepStrictEqual(leftovers(w), []);
+});
+
+test('align(): a cut restore is undone also when nobody is signed in and the target has nothing saved', async function () {
+  for (const placed of [true, false]) {
+    const w = twoSaved({ jar: null });
+    fs.rmSync(browser.extensionSnapshotPath(w.ctx.configDir, 'beta', 'chrome'), { recursive: true });
+    fs.writeFileSync(
+      ownerFile(w),
+      JSON.stringify({ account: null, restoring: { from: { known: true, account: 'alpha' }, absent: [SYNC] } }),
+    );
+    browser.extensionStorePaths(w.b).forEach(function (rel) {
+      fs.renameSync(path.join(w.profile, rel), path.join(w.profile, rel + '.keyflip-bak'));
+    });
+    if (placed) put(w, SYNC, 'gamma');
+    const r = await align(w, 'beta');
+    assert.deepStrictEqual(r.extensions, [{ browser: 'Chrome', extension: 'no-snapshot' }]);
+    assert.strictEqual(whose(w, LOCAL), 'alpha');
+    assert.strictEqual(whose(w, SYNC), null);
+    assert.deepStrictEqual(leftovers(w), []);
+  }
+});
+
 test('restoreExtension(): a cut state that cannot be moved back is an answer, not an exception', function (t) {
   const w = twoSaved();
   fs.writeFileSync(
