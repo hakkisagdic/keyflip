@@ -221,6 +221,43 @@ test('export: masked text only, files 0600 in a 0700 dir, manifest sha256 and co
   assert.ok(rows.every((x) => /#\d+$/.test(x.id) && typeof x.text === 'string'));
 });
 
+test('export: secrets in a long tool result never leave, wherever the text is cut into windows', async function () {
+  const ctx = ctxFor();
+  const rnd = (n) => crypto.randomBytes(n).toString('base64url');
+  const secrets = [];
+  const secret = (v) => (secrets.push(v), v);
+  let log = '';
+  // Every secret stands at another distance from the next window's edge.
+  for (let i = 0; i < 24; i++) {
+    log += 'step ' + i + ' walks the build and writes its report to the folder of the day. '.repeat(1 + (i % 7)) + '\n';
+    log += 'mail key ' + secret('SG.' + rnd(16) + '.' + rnd(32)) + '\n';
+    log += 'database password: ' + secret('Kiraz' + rnd(6)) + '\n';
+    log +=
+      'curl -u builder:' + secret('q7' + rnd(9)) + ' https://builder:' + secret('z4' + rnd(9)) + '@example.test/x\n';
+    log += 'loose ' + secret(rnd(32)) + ' value\n';
+  }
+  const sid = SIDS[0];
+  const file = path.join(ctx.home, '.claude', 'projects', '-work-external', sid + '.jsonl');
+  const rows = sessionRows(sid, 1);
+  rows[rows.length - 1].message.content[0].content = log;
+  fs.writeFileSync(file, lines(rows));
+  assert.strictEqual((await convindex.build(ctx, { embed: true, post: stub({}) })).ok, true);
+
+  const r = exportRaw(ctx);
+  const { manifest, rows: out } = chunkRows(r.out);
+  assert.strictEqual(r.count, rawChunkCount(ctx), 'nothing is refused');
+  assert.deepStrictEqual(Object.values(manifest.refused || {}).filter(Boolean), []);
+  const all = out.map((x) => x.text).join('\n');
+  assert.ok(out.length > 12, 'the log was cut into windows');
+  for (const s of secrets) {
+    assert.ok(!all.includes(s), 'a whole secret is in the package');
+    // a cut one: no eight characters in a row of it either
+    for (let i = 0; i + 8 <= s.length; i++)
+      assert.ok(!all.includes(s.slice(i, i + 8)), 'a part of a secret is in the package');
+  }
+  for (let i = 0; i < 24; i++) assert.ok(all.includes('step ' + i + ' walks'), 'the text around them is kept');
+});
+
 test('export: refuses a non-empty directory; --limit caps the count', async function () {
   const ctx = await ready();
   const out = freshOut();

@@ -20,6 +20,12 @@ keyflip conv index --export-embed-input --layer raw --out DIR [--shard k/n] [--l
 - `chunks-0001.jsonl`, `chunks-0002.jsonl`, ... hold at most 50 000 lines of `{ "id": "<source>#<n>", "text": "..." }`.
   The text is the masked embedding input for a remote endpoint (secrets and personal data masked). A chunk that is
   not clean after masking is not written; refusals are counted by category in the manifest, never listed.
+- Text that leaves the machine is masked with wider rules than reports use (`src/outboundmask.js`): anything that looks
+  random, what follows the name of a password or a token, and words that could be a password beside such a name. That
+  costs some search text (a digest or a file hash is masked, a commit id after the word `commit` is not). Long texts are
+  stored in windows, so the end of the window before is read along and a cut word at either end is masked. A password
+  made of letters only in a running sentence cannot be told from a word. A remote `--embed-raw` uses the same rules, but
+  each window on its own.
 - Only chunks without a vector in the raw space are written. A source's vectors are a prefix of its chunks, so
   nothing after a refused or dropped chunk of the same source is written either.
 - `--shard k/n` uses the same split as `--embed-raw --shard`. `--limit N` stops after N chunks.

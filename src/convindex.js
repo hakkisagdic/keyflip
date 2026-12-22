@@ -28,6 +28,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _bm25 from './bm25.js';
 import * as _embed from './embed.js';
 import * as _secretscan from './secretscan.js';
+import { maskOutbound } from './outboundmask.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
@@ -1747,6 +1748,14 @@ function prepareEmbedInput(text, space, opts) {
   masked.secret = sec.count + lined.count;
 
   const cfg = resolveEmbedMaskConfig(space, o);
+  // Lines of a key's body are counted before the wide rules mask some of them (FAB-4806).
+  const bodyRun = cfg.isRemote && _secretscan.hasBase64BodyRun(out);
+  if (cfg.isRemote) {
+    // The text leaves this machine: the wide rules too, before the personal data (an address can hold a password).
+    const wide = maskOutbound(out, o.piece);
+    out = wide.text;
+    masked.secret += wide.count;
+  }
   if (cfg.maskPii) {
     const piiRes = _pii.scrub(out, {
       categories: cfg.categories,
@@ -1770,8 +1779,8 @@ function prepareEmbedInput(text, space, opts) {
     embedInput: true,
   };
   const resCheck = checkFn(out, checkOpts);
-  const clean = !!(resCheck && resCheck.clean);
-  const residual = clean ? {} : extractResidualCategories(resCheck);
+  const clean = !!(resCheck && resCheck.clean) && !bodyRun;
+  const residual = clean ? {} : bodyRun ? { 'base64-body': 1 } : extractResidualCategories(resCheck);
 
   return { text: out, masked: masked, clean: clean, residual: residual, maskPii: cfg.maskPii, mode: cfg.mode };
 }
@@ -10828,6 +10837,16 @@ function readExportRecord(rctx, exportId) {
   }
 }
 
+// How `text` stands behind the window before it, for maskOutbound(). Stored text can be shorter than it was cut (a mask
+// is shorter than what it hides), so a long enough text counts as cut; that costs at most its first and last word.
+function pieceOf(prev, text) {
+  const long = (s) => s.length >= CHUNK_TARGET - 400;
+  if (prev === null) return { before: 'password: ', cutStart: true, cutEnd: long(text) };
+  if (!long(prev)) return { cutEnd: long(text) };
+  const overlap = prev.endsWith(text.slice(0, CHUNK_OVERLAP)) ? Math.min(CHUNK_OVERLAP, text.length) : 0;
+  return { before: prev.slice(0, prev.length - overlap).slice(-400), cutStart: true, cutEnd: long(text) };
+}
+
 function exportEmbedInput(ctx, opts) {
   opts = opts || {};
   if (opts.layer !== 'raw') throw new Error('--export-embed-input needs --layer raw');
@@ -10950,10 +10969,18 @@ function exportEmbedInput(ctx, opts) {
       const row = st.rowOf(id);
       if (row.count >= n) continue;
       let expect = row.count;
+      // A long text is stored in windows. The window before this one is read along, because a name can end it and the
+      // value start here; when it was not read (its vector exists), a password's name is assumed.
+      let prev = row.count > 0 ? null : '';
       const step = function (g) {
         if (produced >= limit) return false;
         if (!g.c || g.c.n !== expect || typeof g.c.text !== 'string') return false; // misaligned: the raw build repairs it
-        const prep = prepareEmbedInput(g.c.text, maskSpace, maskOpts);
+        const prep = prepareEmbedInput(
+          g.c.text,
+          maskSpace,
+          Object.assign({ piece: pieceOf(prev, g.c.text) }, maskOpts),
+        );
+        prev = g.c.text;
         if (!prep.clean) {
           // vectors are a prefix of a source's chunks: nothing after a refused chunk can come back
           addRefusedCounts(refused, prep.residual);
