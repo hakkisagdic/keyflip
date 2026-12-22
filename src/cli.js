@@ -19028,7 +19028,8 @@ function printExtensionLines(name, em, rows) {
         print(
           '    ' +
             style.dim(
-              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).',
+              'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).' +
+                (r.aside ? ' A copy is in ' + r.aside + '.' : ''),
             ),
         );
     } else if (r.extension === 'no-snapshot') {

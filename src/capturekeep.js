@@ -102,7 +102,10 @@ function cliVerdict(prevBlob, nextBlob) {
 
 // Write one backup set. `files` maps a file name to its content (Buffer|string) or to
 // { from: <path> } to copy. Prunes the account+surface folder to the last KEEP sets.
-function backup(ctx, account, surface, files) {
+// opts.whole: a set that lacks one of its files would say something else than it should, so it is all or nothing:
+// the first file that cannot be written ends it, and the ones after it are not written.
+function backup(ctx, account, surface, files, opts) {
+  const whole = !!(opts && opts.whole);
   const names = Object.keys(files || {});
   if (!names.length) return null;
   const base = surfaceDir(ctx, account, surface);
@@ -111,25 +114,32 @@ function backup(ctx, account, surface, files) {
   for (let n = 2; fs.existsSync(dir); n++) dir = path.join(base, stampOf(nowIso(ctx)) + '-' + n);
   mkdirPrivate(dir);
   let wrote = 0;
-  names.forEach(function (name) {
+  names.every(function (name) {
     const v = files[name];
     const dest = path.join(dir, safeSegment(name));
     try {
       if (v && typeof v === 'object' && !Buffer.isBuffer(v) && v.from) {
-        if (!fs.existsSync(v.from)) return;
+        if (!fs.existsSync(v.from)) return !whole;
         fs.copyFileSync(v.from, dest);
       } else if (v != null) {
         fs.writeFileSync(dest, v, { mode: 0o600 });
-      } else return;
+      } else return !whole;
       fs.chmodSync(dest, 0o600);
       wrote++;
+      return true;
     } catch (e) {
-      /* one unreadable file must not block the rest */
+      // One unreadable file must not block the rest; a half-written one is not a copy.
+      try {
+        fs.rmSync(dest, { force: true });
+      } catch {
+        /* ignore */
+      }
+      return !whole;
     }
   });
-  if (!wrote) {
+  if (!wrote || (whole && wrote < names.length)) {
     try {
-      fs.rmdirSync(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
     } catch (e) {
       /* ignore */
     }
@@ -229,9 +239,12 @@ function backupBrowser(ctx, account, browserId) {
 // opts.unconfirmed: it is not known whose login this is; such a set is restored only when --from names it.
 function backupCli(ctx, account, blob, opts) {
   if (!blob) return null;
-  const files = { 'cli.json': blob };
-  if (opts && opts.unconfirmed) files[UNCONFIRMED] = 'It is not known that this login belongs to the account.\n';
-  return backup(ctx, account, 'cli', files);
+  if (!opts || !opts.unconfirmed) return backup(ctx, account, 'cli', { 'cli.json': blob });
+  // The mark goes first: a run cut in between leaves a mark without a login, never a login without its mark.
+  const files = {};
+  files[UNCONFIRMED] = 'It is not known that this login belongs to the account.\n';
+  files['cli.json'] = blob;
+  return backup(ctx, account, 'cli', files, { whole: true });
 }
 
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,

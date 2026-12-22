@@ -203,8 +203,11 @@ test('align(): no saved extension sign-in: untouched, and later never filed unde
   put(w, LOCAL, 'unknown');
   const back = await align(w, 'alpha');
   assert.strictEqual(browser.extensionSnapshotInfo(w.ctx.configDir, 'beta', w.b), null);
-  assert.deepStrictEqual(back.extensions, [{ browser: 'Chrome', extension: 'restored', unsaved: true }]);
+  assert.deepStrictEqual(back.extensions, [
+    { browser: 'Chrome', extension: 'restored', unsaved: true, aside: asideDir(w) },
+  ]);
   assert.strictEqual(whose(w, LOCAL), 'alpha');
+  assert.strictEqual(inSnapshot(asideDir(w), LOCAL), 'unknown', 'the replaced sign-in is not lost');
 });
 
 test('align(): a profile without the extension says nothing about it', async function () {
@@ -288,4 +291,195 @@ test('CLI switch: the extension line says restored, or what to do when nothing i
   );
   w.target = 'alpha';
   assert.match(await runCli(w, ['alpha', '--only', 'browser']), /extension's saved sign-in is back too/);
+});
+
+// ---- a sign-in is never lost on the way -------------------------------------------------------------
+
+const ownerFile = (w) => path.join(w.ctx.configDir, 'browser-sessions', 'chrome.ext-owner.json');
+const asideDir = (w) => browser.extensionSnapshotPath(w.ctx.configDir, '.replaced', 'chrome');
+const inSnapshot = (dir, rel) =>
+  fs.readFileSync(path.join(dir, rel, '000003.log'), 'utf8').replace('FAKE-state-of-', '');
+
+test('extensionOwner(): only a missing mark is a first use, a damaged one is uncertain', function () {
+  const w = world({ jar: 'alpha' });
+  put(w, LOCAL, 'someone');
+  assert.deepStrictEqual(browser.extensionOwner(w.ctx.configDir, w.b), { known: false, account: null });
+  fs.mkdirSync(path.dirname(ownerFile(w)), { recursive: true });
+  for (const text of ['', '{"account":"al', 'null', '[]', '7', '{"account":7}']) {
+    fs.writeFileSync(ownerFile(w), text);
+    assert.deepStrictEqual(browser.extensionOwner(w.ctx.configDir, w.b), { known: true, account: null }, text);
+    const r = browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run, auto: 'jar' });
+    assert.strictEqual(r.reason, 'other-account', text);
+  }
+});
+
+// Saves alpha and beta, leaves the extension on alpha.
+function twoSaved(o) {
+  const w = world(Object.assign({ jar: 'alpha' }, o));
+  put(w, LOCAL, 'beta');
+  put(w, SYNC, 'beta');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'beta', w.b, { run: w.run }).ok);
+  put(w, LOCAL, 'alpha');
+  put(w, IDB, 'alpha');
+  fs.rmSync(path.join(w.profile, SYNC), { recursive: true });
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  return w;
+}
+
+test('restoreExtension(): cut at any rename, the next run gives the profile its own state back first', function () {
+  for (let cutAt = 1; cutAt <= 6; cutAt++) {
+    const w = twoSaved();
+    put(w, LOCAL, 'alpha-newest'); // not saved yet: the profile holds the only copy
+    put(w, IDB, 'alpha-newest');
+    let n = 0;
+    const real = fs.renameSync;
+    // As a crash would: nothing after the cut happens, the clean-up neither.
+    const cut = function (a, z) {
+      if (++n >= cutAt) throw Object.assign(new Error('cut'), { code: 'ECUT' });
+      return real(a, z);
+    };
+    const rm = fs.rmSync;
+    let r;
+    try {
+      r = browser.restoreExtension(w.ctx.configDir, 'beta', w.b, {
+        run: w.run,
+        rename: function (a, z) {
+          try {
+            return cut(a, z);
+          } catch (e) {
+            fs.renameSync = () => {
+              throw e;
+            };
+            fs.rmSync = () => {};
+            throw e;
+          }
+        },
+      });
+    } finally {
+      fs.renameSync = real;
+      fs.rmSync = rm;
+    }
+    if (r.ok) continue; // fewer renames than that
+    // What an automatic save finds afterwards is alpha's own newest state, whole and under alpha's name.
+    const s = browser.saveLeavingExtension(w.ctx.configDir, 'alpha', 'beta', w.b, { run: w.run });
+    assert.deepStrictEqual(s, { saved: 'alpha', aside: null }, 'cut at ' + cutAt);
+    assert.strictEqual(whose(w, LOCAL), 'alpha-newest', 'cut at ' + cutAt);
+    assert.strictEqual(whose(w, IDB), 'alpha-newest', 'cut at ' + cutAt);
+    assert.strictEqual(whose(w, SYNC), null, 'beta left nothing behind, cut at ' + cutAt);
+    const dir = browser.extensionSnapshotPath(w.ctx.configDir, 'alpha', 'chrome');
+    assert.strictEqual(inSnapshot(dir, LOCAL), 'alpha-newest');
+    assert.deepStrictEqual(leftovers(w), []);
+  }
+});
+
+test('restoreExtension(): leftovers of a finished restore are cleared, the state stays', function () {
+  const w = twoSaved();
+  put(w, LOCAL + '.keyflip-bak', 'older');
+  assert.ok(browser.restoreExtension(w.ctx.configDir, 'beta', w.b, { run: w.run }).ok);
+  assert.strictEqual(whose(w, LOCAL), 'beta');
+  assert.deepStrictEqual(leftovers(w), []);
+});
+
+test('restoreExtension(): a leftover store the new account does not have never comes back into its profile', function () {
+  const w = twoSaved();
+  // The restore of beta finished (its mark is written); clearing alpha's own IndexedDB was cut.
+  assert.ok(browser.restoreExtension(w.ctx.configDir, 'beta', w.b, { run: w.run }).ok);
+  assert.strictEqual(whose(w, IDB), null, 'beta has no such store');
+  put(w, IDB + '.keyflip-bak', 'alpha');
+  const s = browser.saveLeavingExtension(w.ctx.configDir, 'beta', 'alpha', w.b, { run: w.run });
+  assert.deepStrictEqual(s, { saved: 'beta', aside: null });
+  assert.strictEqual(whose(w, IDB), null);
+  assert.deepStrictEqual(browser.extensionSnapshotInfo(w.ctx.configDir, 'beta', w.b).stores, [LOCAL, SYNC]);
+  assert.deepStrictEqual(leftovers(w), []);
+});
+
+test('align(): a cut restore is undone also when nobody is signed in and the target has nothing saved', async function () {
+  for (const placed of [true, false]) {
+    const w = twoSaved({ jar: null });
+    fs.rmSync(browser.extensionSnapshotPath(w.ctx.configDir, 'beta', 'chrome'), { recursive: true });
+    fs.writeFileSync(
+      ownerFile(w),
+      JSON.stringify({ account: null, restoring: { from: { known: true, account: 'alpha' }, absent: [SYNC] } }),
+    );
+    browser.extensionStorePaths(w.b).forEach(function (rel) {
+      fs.renameSync(path.join(w.profile, rel), path.join(w.profile, rel + '.keyflip-bak'));
+    });
+    if (placed) put(w, SYNC, 'gamma');
+    const r = await align(w, 'beta');
+    assert.deepStrictEqual(r.extensions, [{ browser: 'Chrome', extension: 'no-snapshot' }]);
+    assert.strictEqual(whose(w, LOCAL), 'alpha');
+    assert.strictEqual(whose(w, SYNC), null);
+    assert.deepStrictEqual(leftovers(w), []);
+  }
+});
+
+test('restoreExtension(): a cut state that cannot be moved back is an answer, not an exception', function (t) {
+  const w = twoSaved();
+  fs.writeFileSync(
+    ownerFile(w),
+    JSON.stringify({ account: null, restoring: { from: { known: true, account: 'alpha' } } }),
+  );
+  fs.renameSync(path.join(w.profile, LOCAL), path.join(w.profile, LOCAL + '.keyflip-bak'));
+  const real = fs.renameSync;
+  fs.renameSync = function (a, z) {
+    if (String(a).endsWith('.keyflip-bak')) throw Object.assign(new Error('no'), { code: 'EPERM' });
+    return real(a, z);
+  };
+  t.after(() => {
+    fs.renameSync = real;
+  });
+  const r = browser.restoreExtension(w.ctx.configDir, 'beta', w.b, { run: w.run });
+  fs.renameSync = real;
+  assert.strictEqual(r.ok, false);
+  assert.match(r.detail, /EPERM/);
+  assert.strictEqual(whose(w, LOCAL + '.keyflip-bak'), 'alpha', 'still there for the next run');
+});
+
+test('align(): an extension on another account than the cookies is kept aside, no saved copy is written over', async function () {
+  const w = twoSaved({ jar: 'beta' }); // cookies on beta, extension on alpha
+  put(w, LOCAL, 'alpha-newest');
+  const gamma = path.join(w.ctx.configDir, 'gamma.json');
+  fs.writeFileSync(gamma, JSON.stringify({ name: 'gamma', oauthAccount: { organizationUuid: 'org-gamma' } }));
+  fs.cpSync(
+    browser.extensionSnapshotPath(w.ctx.configDir, 'beta', 'chrome'),
+    browser.extensionSnapshotPath(w.ctx.configDir, 'gamma', 'chrome'),
+    { recursive: true },
+  );
+  const r = await align(w, 'gamma');
+  assert.deepStrictEqual(r.extensions, [
+    { browser: 'Chrome', extension: 'restored', unsaved: true, aside: asideDir(w) },
+  ]);
+  assert.strictEqual(inSnapshot(asideDir(w), LOCAL), 'alpha-newest');
+  for (const n of ['alpha', 'beta'])
+    assert.strictEqual(inSnapshot(browser.extensionSnapshotPath(w.ctx.configDir, n, 'chrome'), LOCAL), n);
+});
+
+test('align(): a sign-in of nobody known is kept aside and reported, whatever the cookies say', async function () {
+  for (const jar of [null, 'stranger']) {
+    const w = twoSaved({ jar: jar });
+    fs.rmSync(ownerFile(w));
+    put(w, LOCAL, 'stranger');
+    const r = await align(w, 'beta');
+    assert.deepStrictEqual(r.extensions, [
+      { browser: 'Chrome', extension: 'restored', unsaved: true, aside: asideDir(w) },
+    ]);
+    assert.strictEqual(whose(w, LOCAL), 'beta');
+    assert.strictEqual(inSnapshot(asideDir(w), LOCAL), 'stranger');
+    if (POSIX) assert.strictEqual(fs.statSync(asideDir(w)).mode & 0o077, 0);
+    assert.strictEqual(
+      inSnapshot(browser.extensionSnapshotPath(w.ctx.configDir, 'alpha', 'chrome'), LOCAL),
+      'alpha',
+      'no account got it',
+    );
+  }
+});
+
+test('align(): a sign-in that cannot be kept anywhere is not replaced', async function () {
+  const w = twoSaved({ jar: null });
+  fs.rmSync(ownerFile(w));
+  put(w, LOCAL, 'stranger');
+  w.br.saveLeavingExtension = () => ({ saved: null, aside: null, reason: 'copy-failed' });
+  const r = await align(w, 'beta');
+  assert.strictEqual(r.extensions[0].extension, 'failed');
+  assert.strictEqual(whose(w, LOCAL), 'stranger');
 });

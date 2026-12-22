@@ -167,7 +167,7 @@ async function execute(ctx, name, p, deps) {
     // The extension's own sign-in moves with the cookies (FAB-648); the account the browser is leaving
     // keeps its own first, as in a switch.
     let extSaved = null;
-    if (typeof br.snapshotExtension === 'function') {
+    if (typeof br.saveLeavingExtension === 'function') {
       let ck = null;
       try {
         ck = br.readClaudeCookies(b, { run: run });
@@ -175,7 +175,7 @@ async function execute(ctx, name, p, deps) {
         ck = null;
       }
       const leaving = ck && _bs.signedIn(ck) ? _bs.orgOwner(ctx.configDir, ck.org) : '';
-      if (leaving && leaving !== name) extSaved = _bs.saveExtension(ctx, leaving, b, br, run);
+      extSaved = _bs.saveLeavingExtension(ctx, leaving, name, b, br, run);
     }
     const r = br.restoreClaudeCookies(b, sql, { force: true });
     if (!r || !r.ok) {

@@ -241,8 +241,7 @@ function preview(ctx, name, opts) {
   });
 }
 
-// The extension part of the leg (FAB-648): save the outgoing account's extension state, right after its
-// cookies, and put the target's back. Best-effort both ways: the extension never fails a switch.
+// The extension part of the leg (FAB-648). Best-effort both ways: the extension never fails a switch.
 function saveExtension(ctx, account, b, br, run) {
   if (typeof br.snapshotExtension !== 'function') return null;
   try {
@@ -251,10 +250,21 @@ function saveExtension(ctx, account, b, br, run) {
     return null;
   }
 }
-// `saved` is what saveExtension said about the outgoing account: a sign-in that is replaced without having
-// been saved under any name is reported (`unsaved`), because nothing brings it back.
+// Before another account comes in: what the extension holds is saved, or kept aside when nobody knows whose it is.
+function saveLeavingExtension(ctx, jarAccount, name, b, br, run) {
+  if (typeof br.saveLeavingExtension !== 'function') return null;
+  try {
+    return br.saveLeavingExtension(ctx.configDir, jarAccount, name, b, { run: run });
+  } catch (e) {
+    return { saved: null, aside: null, reason: (e && e.code) || 'error' };
+  }
+}
+// `saved` is what saveLeavingExtension said. A sign-in that is replaced without having been saved under an account is
+// reported (`unsaved`, and `aside` = where it is kept); one that could not be kept at all is not replaced.
 function moveExtension(ctx, name, b, br, run, saved) {
   if (typeof br.switchExtension !== 'function') return null;
+  if (saved && saved.reason && !saved.saved && !saved.aside)
+    return { browser: b.name, extension: 'failed', detail: 'the sign-in it holds could not be kept: ' + saved.reason };
   let r;
   try {
     r = br.switchExtension(ctx.configDir, name, b, { run: run });
@@ -262,13 +272,13 @@ function moveExtension(ctx, name, b, br, run, saved) {
     r = { extension: 'failed', detail: (e && e.code) || 'error' };
   }
   if (!r) return null;
-  const lost = r.extension === 'restored' && saved && !saved.ok && saved.reason !== 'no-extension-state';
-  return Object.assign({ browser: b.name }, r, lost ? { unsaved: true } : null);
+  const lost = r.extension === 'restored' && saved && !saved.saved;
+  return Object.assign({ browser: b.name }, r, lost ? { unsaved: true, aside: saved.aside } : null);
 }
 
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
-//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'failed', detail?, unsaved? }] } (extensions: only profiles that have the extension)
+//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'failed', detail?, unsaved?, aside? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -328,7 +338,6 @@ async function align(ctx, name, opts) {
     }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
     const outgoing = ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
-    let extSaved = null;
     if (outgoing && outgoing !== name) {
       try {
         if (br.saveSession(ctx.configDir, outgoing, b, { run: run }))
@@ -336,8 +345,8 @@ async function align(ctx, name, opts) {
       } catch (e) {
         /* best-effort */
       }
-      extSaved = saveExtension(ctx, outgoing, b, br, run);
     }
+    const extSaved = saveLeavingExtension(ctx, outgoing, name, b, br, run);
     const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
     if (r && r.ok) {
       restored.push(b);
@@ -514,7 +523,7 @@ function status(ctx, opts) {
 
 export {
   align,
-  saveExtension,
+  saveLeavingExtension,
   moveExtension,
   preview,
   status,
