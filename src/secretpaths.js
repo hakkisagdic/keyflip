@@ -41,6 +41,8 @@ const SECRET_DIRS = [
   // One MCP config file per agent run started with `--mcp <set>` (mcprun.js), deleted when the run ends:
   // the servers' env values and headers in plain text.
   'mcp-run',
+  // The certificate Keyflip.app is signed with (scripts/build-keyflip-app.sh): its keychain file and that file's password.
+  'signing',
 ];
 // Secret-shaped files, by extension (no leading dot).
 // `pre-scrub` is the reversible-copy suffix `memory audit --apply` leaves behind: a redacted keepsake

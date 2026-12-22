@@ -13,17 +13,16 @@ import { makeCtx, writeClaude } from './helpers.js';
 import * as core from '../src/core.js';
 import * as appctl from '../src/platform.js';
 import * as dr from '../src/desktoprestart.js';
+import { APP_BIN, BUNDLE, row, viaApp } from './claude-app-stub.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
-const BUNDLE = 'com.anthropic.claudefordesktop';
 
 function randVal() {
   return crypto.randomBytes(12).toString('hex');
 }
 
-const row = (proc, bundle, win, kind, fields, buttons, pid) =>
-  [proc, bundle, String(pid), String(win), kind, String(fields), buttons.join('||')].join('\t') + '\n';
+const quit = (opts) => appctl.quitClaude('darwin', Object.assign({ appBin: APP_BIN }, opts));
 
 function fakeMac(dialogs, opts) {
   opts = opts || {};
@@ -45,32 +44,26 @@ function fakeMac(dialogs, opts) {
       waitMs: opts.waitMs !== undefined ? opts.waitMs : 5000,
       pollMs: opts.pollMs !== undefined ? opts.pollMs : 500,
       graceMs: opts.graceMs !== undefined ? opts.graceMs : 500,
-      run: (cmd, args) => {
-        assert.strictEqual(cmd, 'osascript');
-        const script = args.filter((_a, i) => args[i - 1] === '-e').join('\n');
-        if (/to quit/.test(script)) {
+      run: viaApp((call) => {
+        assert.strictEqual(call.cmd, 'open');
+        if (call.op === 'quit') {
           quits++;
-          return { code: 0, stdout: '', stderr: '' };
+          return { code: 0 };
         }
-        if (/application processes whose background only/.test(script)) {
+        if (call.op === 'look') {
           inspects++;
           const out = typeof opts.dialogsFn === 'function' ? opts.dialogsFn(inspects, presses) : dialogs;
-          return { code: 0, stdout: out, stderr: '' };
+          return { code: 0, stdout: out };
         }
-        if (/on run argv/.test(script)) {
-          const argv = args.slice(args.lastIndexOf('-e') + 2);
-          presses.push(argv);
-          if (opts.onPress) {
-            const custom = opts.onPress(argv, presses.length);
-            if (custom) return custom;
-          }
-          if (opts.closeOnQuitPress && appctl.matchQuitButton([argv[2]])) {
-            running = false;
-          }
-          return { code: 0, stdout: 'pressed', stderr: '' };
+        assert.strictEqual(call.op, 'press');
+        presses.push(call.argv);
+        if (opts.onPress) {
+          const custom = opts.onPress(call.argv, presses.length);
+          if (custom) return custom;
         }
-        throw new Error('unexpected osascript call');
-      },
+        if (opts.closeOnQuitPress && appctl.matchQuitButton([call.argv[2]])) running = false;
+        return { code: 0 };
+      }),
     },
   };
 }
@@ -94,7 +87,7 @@ test('(a1) own quit sheet + foreign window, app quits after press: result closed
     row('Preview', 'com.apple.Preview', 1, 'dialog', 0, ['OK', 'Cancel'], 9001) +
     row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242);
   const m = fakeMac(dialogs, { closeOnQuitPress: true });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'closed');
   assert.strictEqual(r.pressed, 'Quit');
   assert.strictEqual(r.cancelled, undefined);
@@ -110,7 +103,7 @@ test('(a2) Turkish Claude quit confirmation + foreign Finder window, app quits a
     row('Finder', 'com.apple.finder', 2, 'dialog', 0, ['Tamam', 'İptal'], 7777) +
     row('Claude', BUNDLE, 1, 'sheet', 0, ['İptal', 'Çık'], 4242);
   const m = fakeMac(dialogs, { closeOnQuitPress: true });
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'closed');
   assert.strictEqual(r.pressed, 'Çık');
   assert.strictEqual(r.cancelled, undefined);
@@ -126,7 +119,7 @@ test('(b1) app does not quit and both windows stay: Quit pressed up to 3 times t
     row('Preview', 'com.apple.Preview', 1, 'dialog', 0, ['OK', 'Cancel'], 9001) +
     row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242);
   const m = fakeMac(dialogs);
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'foreign-dialog');
   assert.strictEqual(r.foreign, 'Preview');
   assert.strictEqual(r.pressed, 'Quit');
@@ -148,7 +141,7 @@ test('(b1) app does not quit and both windows stay: Quit pressed up to 3 times t
 test('(b2) app does not quit and no other window: Quit pressed up to 3 times then exactly one Cancel on Claude pid, result timeout', async function () {
   const dialogs = row('Claude', BUNDLE, 1, 'sheet', 0, ['İptal', 'Çık'], 4242);
   const m = fakeMac(dialogs);
-  const r = await appctl.quitClaude('darwin', m.opts);
+  const r = await quit(m.opts);
   assert.strictEqual(r.result, 'timeout');
   assert.strictEqual(r.pressed, 'Çık');
   assert.strictEqual(r.cancelled, 'İptal');
@@ -165,7 +158,7 @@ test('(b3) post-wait Cancel edge cases: disappeared sheet, timed-out cancel, and
   const gone = fakeMac('', {
     dialogsFn: (n) => (n <= 3 ? row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242) : ''),
   });
-  const rGone = await appctl.quitClaude('darwin', gone.opts);
+  const rGone = await quit(gone.opts);
   assert.strictEqual(rGone.result, 'timeout');
   assert.strictEqual(rGone.cancelled, undefined);
   assert.deepStrictEqual(gone.presses, [
@@ -178,22 +171,15 @@ test('(b3) post-wait Cancel edge cases: disappeared sheet, timed-out cancel, and
   const timed = fakeMac(row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242), {
     onPress: (argv) => (argv[2] === 'Cancel' ? { code: 1, stdout: '', stderr: '', timedOut: true } : null),
   });
-  const rTimed = await appctl.quitClaude('darwin', timed.opts);
+  const rTimed = await quit(timed.opts);
   assert.strictEqual(rTimed.result, 'timeout');
   assert.strictEqual(rTimed.cancelled, undefined);
 
-  // (iii) Post-wait Cancel press hits Accessibility error (-25211) -> needs-accessibility.
+  // (iii) Post-wait Cancel press finds the permission gone -> needs-accessibility.
   const denied = fakeMac(row('Claude', BUNDLE, 1, 'sheet', 0, ['Cancel', 'Quit'], 4242), {
-    onPress: (argv) =>
-      argv[2] === 'Cancel'
-        ? {
-            code: 1,
-            stdout: '',
-            stderr: 'execution error: osascript is not allowed assistive access. (-25211)',
-          }
-        : null,
+    onPress: (argv) => (argv[2] === 'Cancel' ? { code: 0, denied: true } : null),
   });
-  const rDenied = await appctl.quitClaude('darwin', denied.opts);
+  const rDenied = await quit(denied.opts);
   assert.strictEqual(rDenied.result, 'needs-accessibility');
 });
 

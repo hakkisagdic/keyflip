@@ -8,8 +8,10 @@
 // KEYFLIP_TEST_CLAUDE_QUIT names a failure result (then the app stays "running").
 import { run } from './exec.js';
 import _fs from 'fs';
+import _os from 'os';
 import _path from 'path';
 import { pidAlive } from './pid.js';
+import * as _notify from './notify.js';
 
 let _testStopped = false;
 
@@ -113,26 +115,24 @@ function isDesktopAppUp(p) {
 
 // ---- Quitting the Claude desktop app (macOS) -------------------------------------------------------
 //
-// `tell application "Claude" to quit` is only a request. While Code sessions run, Claude asks for a
-// confirmation (a sheet on its window or a small dialog), and nothing closes until someone presses the
-// button. quitClaude sends the request, waits a bounded time, and — only if the app is still up —
-// reads the on-screen dialogs through System Events (the Accessibility API) and presses the quit
-// confirmation of Claude's OWN window. It never presses anything in another process.
+// A quit is only a request. While Code sessions run, Claude asks for a confirmation (a sheet on its window or a small
+// dialog), and nothing closes until someone presses the button. quitClaude sends the request, waits a bounded time, and,
+// only if the app is still up, has that confirmation of Claude's OWN window pressed. Nothing in another process is pressed.
+//
+// Looking at the screen and pressing a button is done by the signed Keyflip.app (src/native/keyflip-app/claude-quit.swift,
+// FAB-4823), which holds macOS's Accessibility permission for it. node needs no permission, and there is no other way in here:
+// without the app, or without its permission, the confirmation is left to the person and the result says so.
 //
 // Result (a structured object, never a boolean):
 //   { result: 'closed' | 'needs-accessibility' | 'foreign-dialog' | 'timeout' | 'unsupported',
-//     message, pressed? }
-// Only 'closed' means the app is gone. Every other result changed nothing on disk.
-
-// The Claude desktop app, as System Events names it. A dialog belongs to Claude only when the PROCESS
-// matches (name and, when readable, bundle id); the text of a dialog is never used to find its owner.
-const CLAUDE_PROCESS_NAME = 'Claude';
-const CLAUDE_BUNDLE_ID = 'com.anthropic.claudefordesktop';
+//     message, pressed?, attempts? }
+// Only 'closed' means the app is gone. Every other result changed nothing on disk. `attempts` lists every press.
 
 // Button titles that confirm a quit in Claude's own confirmation, one per macOS UI language keyflip
 // users run (Quit / Quit Anyway, Turkish, German, French, Spanish, Italian, Portuguese, Dutch, Russian,
 // Japanese, Korean, Simplified and Traditional Chinese). Matched case-insensitively against the WHOLE
-// title, so "Quit and discard" or "Cancel" never match. Cancel-like titles are deliberately absent.
+// title, so "Quit and discard" or "Cancel" never match. Cancel-like titles are deliberately absent. Keyflip.app has the same
+// two lists and presses nothing else.
 const QUIT_BUTTON_TITLES = Object.freeze([
   'Quit',
   'Quit Anyway',
@@ -183,89 +183,19 @@ const CANCEL_BUTTON_TITLES = Object.freeze([
 ]);
 
 const ACCESSIBILITY_MESSAGE =
-  'Claude is still open and keyflip cannot see its quit confirmation: macOS has not given the app that runs ' +
-  'keyflip (your terminal or node) the Accessibility permission. Open System Settings > Privacy & Security > ' +
-  'Accessibility, switch that app on, and run the command again. Nothing was changed.';
-const AUTOMATION_MESSAGE =
-  'macOS refused to let keyflip control Claude (Apple events were not authorized). Open System Settings > ' +
-  'Privacy & Security > Automation (and Accessibility), allow the app that runs keyflip to control Claude and ' +
-  'System Events, then run the command again. Nothing was changed.';
+  'Claude is still open and keyflip cannot see its quit confirmation: Keyflip.app has no Accessibility permission. Open ' +
+  'System Settings > Privacy & Security > Accessibility, switch "Keyflip" on (only that one, not your terminal or node), ' +
+  'and run the command again. Or quit Claude yourself with Cmd+Q. Nothing was changed.';
+function noAppMessage() {
+  return (
+    'Claude is still open. If it asks whether to quit, answer it and run the command again. keyflip answers it by itself ' +
+    'once its app is built from this version (' +
+    _notify.buildAppCommand() +
+    ') and "Keyflip" is switched on under System Settings > Privacy & Security > Accessibility. Nothing was changed.'
+  );
+}
 
-// One row per dialog or sheet of every visible app: process, bundle id, pid, window index, kind, how many
-// text fields it holds (a secure field is one of them) and its button titles. Read-only.
-const INSPECT_SCRIPT = [
-  'on rowFor(pn, bid, pid, i, kind, el)',
-  '  set tf to 0',
-  '  set bn to {}',
-  '  tell application "System Events"',
-  '    try',
-  '      set tf to count of text fields of el',
-  '    end try',
-  '    try',
-  '      set bn to name of buttons of el',
-  '    end try',
-  '  end tell',
-  '  set AppleScript\'s text item delimiters to "||"',
-  '  set joined to ""',
-  '  try',
-  '    set joined to (bn as text)',
-  '  end try',
-  '  set AppleScript\'s text item delimiters to ""',
-  '  return pn & tab & bid & tab & (pid as text) & tab & (i as text) & tab & kind & tab & (tf as text) & tab & joined & linefeed',
-  'end rowFor',
-  'set out to ""',
-  'tell application "System Events"',
-  '  set procs to application processes whose background only is false',
-  '  repeat with p in procs',
-  '    set pn to name of p',
-  '    set pid to 0',
-  '    try',
-  '      set pid to unix id of p',
-  '    end try',
-  '    set bid to ""',
-  '    try',
-  '      set bid to bundle identifier of p',
-  '    end try',
-  '    try',
-  '      repeat with i from 1 to (count of windows of p)',
-  '        set w to window i of p',
-  '        set sr to ""',
-  '        try',
-  '          set sr to subrole of w',
-  '        end try',
-  '        if sr is "AXDialog" or sr is "AXSystemDialog" then set out to out & my rowFor(pn, bid, pid, i, "dialog", w)',
-  '        try',
-  '          if (count of sheets of w) > 0 then set out to out & my rowFor(pn, bid, pid, i, "sheet", sheet 1 of w)',
-  '        end try',
-  '      end repeat',
-  '    end try',
-  '  end repeat',
-  'end tell',
-  'return out',
-];
-
-// Presses one named button of one window of one Claude process (window index, kind, title and pid come
-// from the row that was just read and matched; they travel as argv, never inside the script text).
-const PRESS_SCRIPT = [
-  'on run argv',
-  '  set wi to (item 1 of argv) as integer',
-  '  set kind to item 2 of argv',
-  '  set btn to item 3 of argv',
-  '  set thePid to (item 4 of argv) as integer',
-  '  tell application "System Events"',
-  '    tell (first application process whose unix id is thePid)',
-  '      if kind is "sheet" then',
-  '        click button btn of sheet 1 of window wi',
-  '      else',
-  '        click button btn of window wi',
-  '      end if',
-  '    end tell',
-  '  end tell',
-  '  return "pressed"',
-  'end run',
-];
-
-// The quit request itself, fire-and-forget (see quitClaude).
+// The quit request for a Mac without Keyflip.app, sent without waiting for Claude's reply. It reads and presses nothing.
 const QUIT_REQUEST = ['ignoring application responses', '  tell application "Claude" to quit', 'end ignoring'];
 const QUIT_REQUEST_BY_PATH = [
   'on run argv',
@@ -283,39 +213,93 @@ function osaArgs(lines, extra) {
   return args.concat(extra || []);
 }
 
-// macOS reports a missing permission through these codes/phrases in osascript's stderr.
-function permissionProblem(r) {
-  const text = String((r && (r.stderr || '')) || '') + String((r && r.error && r.error.message) || '');
-  if (/-1743|not authorized to send apple events/i.test(text)) return 'automation';
-  if (/-25211|-1719|-25204|-10004|privilege violation|assistive access|not allowed assistive|accessibility/i.test(text))
-    return 'accessibility';
-  return null;
+// The process ids of the main Claude app and of the keyflip clones that run next to it, from ps. null: ps did not answer.
+// A clone has its own data directory or lives under .keyflip-instances (or `instancesBase`).
+const MAIN_EXE_RE = /(^|\s)(\S*\/Claude\.app)\/Contents\/MacOS\/Claude(\s|$)/;
+function desktopPids(runner, instancesBase, timeoutMs) {
+  const out = { main: [], instances: [] };
+  const callOpts = typeof timeoutMs === 'number' ? { timeoutMs: timeoutMs } : undefined;
+  const r = runner('ps', ['-Axo', 'pid=,command='], undefined, callOpts);
+  if (!r || r.code !== 0) return null;
+  const inst = instancesBase ? String(instancesBase) : null;
+  String(r.stdout || '')
+    .split('\n')
+    .forEach(function (l) {
+      const m = /^\s*([0-9]+)\s+(.*)$/.exec(l);
+      if (!m) return;
+      const cmd = m[2];
+      const exe = MAIN_EXE_RE.exec(cmd);
+      if (!exe) return;
+      const isClone =
+        /--user-data-dir/.test(cmd) ||
+        /[\\/]\.keyflip-instances[\\/]/.test(exe[2]) ||
+        (inst && exe[2].indexOf(inst) === 0);
+      (isClone ? out.instances : out.main).push(parseInt(m[1], 10));
+    });
+  return out;
 }
 
-// Parse the inspect script's output into rows. A row is Claude's own only when the process name AND the
-// bundle id are Claude's (an unreadable bundle id is not Claude's: nothing is pressed then).
-function parseDialogRows(stdout) {
-  const rows = [];
-  String(stdout || '')
-    .split(/\r?\n/)
-    .forEach(function (line) {
-      if (!line.trim()) return;
-      const f = line.split('\t');
-      if (f.length < 7) return;
-      const proc = f[0];
-      const bundle = f[1];
-      rows.push({
-        process: proc,
-        bundle: bundle,
-        pid: parseInt(f[2], 10) || 0,
-        window: parseInt(f[3], 10) || 0,
-        kind: f[4] === 'sheet' ? 'sheet' : 'dialog',
-        textFields: parseInt(f[5], 10) || 0,
-        buttons: f[6] ? f[6].split('||') : [],
-        own: proc === CLAUDE_PROCESS_NAME && bundle === CLAUDE_BUNDLE_ID,
-      });
+// One call to Keyflip.app -> { code, report }: `code` is the app's own word (see claudeExitCodes in claude-quit.swift) or
+// 'failed'. It is started with `open`, not as a child of node: macOS then asks for the permission of Keyflip.app and not of
+// the program that runs keyflip. The answer, one line, comes back through a file: `open` passes no output on, and it does
+// not reliably wait for an app that ends this soon.
+async function askKeyflipApp(runner, bin, args, timeoutMs) {
+  const bundle = /^(.*\.app)\/Contents\/MacOS\/[^/]+$/.exec(bin);
+  const failed = { code: 'failed', report: {} };
+  const read = function (text) {
+    try {
+      const report = JSON.parse(text);
+      return report && typeof report.code === 'string' ? { code: report.code, report: report } : failed;
+    } catch {
+      return failed;
+    }
+  };
+  if (!bundle) {
+    const r = runner(bin, args, undefined, { timeoutMs: timeoutMs });
+    return !r || r.timedOut ? failed : read(r.stdout);
+  }
+  const dir = _fs.mkdtempSync(_path.join(_os.tmpdir(), 'keyflip-claude-'));
+  const file = _path.join(dir, 'answer.json');
+  const until = performance.now() + timeoutMs;
+  try {
+    const how = ['-n', '-g', '-j', '--stdout', file, bundle[1], '--args'];
+    const r = runner('open', how.concat(args), undefined, { timeoutMs: timeoutMs });
+    if (!r || r.code !== 0 || r.timedOut) return failed;
+    while (true) {
+      let text = '';
+      try {
+        text = _fs.readFileSync(file, 'utf8');
+      } catch {
+        /* not written yet */
+      }
+      if (text.endsWith('\n')) return read(text);
+      if (performance.now() >= until) return failed;
+      await sleepMs(50);
+    }
+  } finally {
+    _fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The dialogs of a look, checked field by field. `own` is the app's answer: a process that was named and is Claude by its
+// bundle id. A dialog of another app comes without its buttons.
+function dialogRows(report) {
+  const list = report && Array.isArray(report.dialogs) ? report.dialogs : [];
+  return list
+    .filter(function (d) {
+      return d && typeof d === 'object';
+    })
+    .map(function (d) {
+      return {
+        process: String(d.process || ''),
+        pid: Number(d.pid) || 0,
+        window: Number(d.window) || 0,
+        kind: d.kind === 'sheet' ? 'sheet' : 'dialog',
+        textFields: typeof d.textFields === 'number' ? d.textFields : 1,
+        buttons: Array.isArray(d.buttons) ? d.buttons.map(String) : [],
+        own: d.own === true,
+      };
     });
-  return rows;
 }
 
 function normButtonTitle(s) {
@@ -356,13 +340,31 @@ const NO_TIME_LEFT_MS = 200; // below this nothing is started; the call has no t
 const QUIT_REQUEST_TIMEOUT_MS = 2000; // the first request with waitMs 0 or negative
 const PROCESS_CHECK_MAX_MS = 5000; // one process check may never take longer
 const PROCESS_CHECK_MIN_MS = 1000; // its floor, even when the wait itself is used up
+const NO_PERMISSION_WAIT_MS = 5000; // how long an app that is just closing is given once nothing can be pressed
+
+// Where Keyflip.app's program is, or null when the app is not built here or was built before it could answer a quit. Such an
+// app would not answer at all, so its Info.plist is asked first.
+function keyflipAppBin() {
+  const r = _notify.resolveAppPath(null, { verifyOnDisk: true });
+  if (!r.ok) return null;
+  const bundle = /^(.*\.app)\/Contents\/MacOS\/[^/]+$/.exec(r.bin);
+  if (!bundle) return r.bin;
+  try {
+    const plist = _fs.readFileSync(_path.join(bundle[1], 'Contents', 'Info.plist'), 'utf8');
+    return /<key>KeyflipAnswersQuit<\/key>\s*<true\/>/.test(plist) ? r.bin : null;
+  } catch {
+    return null;
+  }
+}
 
 // opts (every one injectable; tests use them so no real app is ever touched):
-//   run(cmd, args, input, opts) -> { code, stdout, stderr, timedOut? }   the osascript runner
+//   run(cmd, args, input, opts) -> { code, stdout, stderr, timedOut? }   runs ps, open and osascript
+//   appBin                                        Keyflip.app's program, or null for "not built" (default: looked up)
 //   isRunning()                                   is the Claude DESKTOP app still up
 //   now()                                         clock in ms (default performance.now, monotonic)
 //   sleep(ms), waitMs (total wait, default 20000), pollMs (500), graceMs (before the first look, 1500)
-//   appPath (quit this bundle by path), pids (only these processes' dialogs are Claude's own)
+//   appPath (the bundle the request names when Keyflip.app is missing), pids (the processes to quit; default: the main app's)
+//   instancesBase (where keyflip's clones of Claude live)
 async function quitClaude(p, opts) {
   opts = opts || {};
   const injected = typeof opts.run === 'function';
@@ -430,14 +432,14 @@ async function quitClaude(p, opts) {
       dialogDecision: 'not-inspected',
     };
   }
-  const method = opts.appPath ? 'osascript-by-path' : 'osascript';
+  const bin = opts.appBin !== undefined ? opts.appBin : keyflipAppBin();
+  const method = bin ? 'keyflip-app' : opts.appPath ? 'osascript-by-path' : 'osascript';
 
   const sleep = typeof opts.sleep === 'function' ? opts.sleep : sleepMs;
   const waitMs = typeof opts.waitMs === 'number' && Number.isFinite(opts.waitMs) ? Math.max(0, opts.waitMs) : 20000;
   const pollMs = Math.max(1, typeof opts.pollMs === 'number' && Number.isFinite(opts.pollMs) ? opts.pollMs : 500);
   const graceMs = typeof opts.graceMs === 'number' && Number.isFinite(opts.graceMs) ? Math.max(0, opts.graceMs) : 1500;
-  // Only these processes count as "Claude's own" when several Claude processes run (handover).
-  const pids = Array.isArray(opts.pids) && opts.pids.length ? opts.pids.map(Number) : null;
+  const givenPids = Array.isArray(opts.pids) && opts.pids.length ? opts.pids.map(Number) : null;
 
   // The default clock is monotonic: a changed system time can neither cut nor stretch the wait.
   // `opts.now` still replaces it (tests inject a fake clock).
@@ -473,24 +475,69 @@ async function quitClaude(p, opts) {
           const limit = Math.ceil(Math.min(PROCESS_CHECK_MAX_MS, Math.max(PROCESS_CHECK_MIN_MS, remaining())));
           return desktopAppProcessState(runner, limit);
         };
+  const attempts = [];
+  // Only these processes are asked and looked at: a keyflip clone of Claude that runs next to the main app is left alone.
+  let pids = givenPids;
+  const pidArgs = function () {
+    if (!pids || !pids.length) {
+      const left = Math.ceil(Math.min(PROCESS_CHECK_MAX_MS, Math.max(PROCESS_CHECK_MIN_MS, remaining())));
+      const found = desktopPids(runner, opts.instancesBase, left);
+      pids = found && found.main.length ? found.main : null;
+    }
+    return (pids || []).reduce(function (out, pid) {
+      return out.concat('--pid', String(pid));
+    }, []);
+  };
   // One clock reading per call. With less than NO_TIME_LEFT_MS left nothing is started and the caller
   // gets null, which means "no time left": no press, no permission problem, the loop ends.
-  const runOsa = function (lines, extra) {
+  const askApp = function (args) {
     const left = remaining();
     if (left < NO_TIME_LEFT_MS) return null;
-    return runner('osascript', osaArgs(lines, extra), undefined, { timeoutMs: Math.max(1, Math.ceil(left)) });
+    return askKeyflipApp(runner, bin, args, Math.max(1, Math.ceil(left)));
   };
-  // By default the app is addressed by name. When another Claude (a keyflip clone) runs next to it, the
-  // caller names the bundle by path instead, so the quit cannot land on the wrong instance.
-  // The request is sent without waiting for the reply: while Claude shows its "still working" sheet the
-  // quit event gets no answer until someone presses a button, so a plain `tell ... to quit` would block
-  // this (synchronous) runner for the whole Apple-event timeout before a single dialog is read.
+  const lookArgs = function (limitMs) {
+    // The app ends its look at the other apps in time to answer.
+    return ['--claude-look']
+      .concat(pidArgs())
+      .concat('--limit-ms', String(Math.min(4000, Math.max(100, Math.floor(limitMs / 2)))));
+  };
+  const pressArgs = function (row, title) {
+    return ['--claude-press', '--pid', String(row.pid), '--window', String(row.window), '--kind', row.kind].concat(
+      '--button',
+      title,
+    );
+  };
+  const noteAttempt = function (row, title, a) {
+    attempts.push({
+      window: row.window,
+      kind: row.kind,
+      button: title,
+      result: a.code,
+      axError: typeof a.report.axError === 'number' ? a.report.axError : null,
+      closed: a.report.closed === true,
+    });
+  };
+  const noPermission = function (decision) {
+    return {
+      result: 'needs-accessibility',
+      permission: bin ? 'accessibility' : 'no-app',
+      message: bin ? ACCESSIBILITY_MESSAGE : noAppMessage(),
+      attempts: attempts.length ? attempts : undefined,
+      method: method,
+      exitCode: exitCode,
+      dialogInspected: decision === 'permission:accessibility',
+      dialogDecision: decision,
+    };
+  };
+  // The request is sent without waiting for the reply: while Claude shows its "still working" sheet a quit
+  // gets no answer until someone presses a button.
   // The first request has a limit: what is left, or QUIT_REQUEST_TIMEOUT_MS when waitMs is 0 or
   // negative (waitMs 0 still means one request and no waiting loop; QUIT_REQUEST_TIMEOUT_MS is only for
-  // that case). With waitMs > 0 the request obeys the same NO_TIME_LEFT_MS guard as runOsa, whether the
+  // that case). With waitMs > 0 the request obeys the same NO_TIME_LEFT_MS guard as askApp, whether the
   // first check said running or unknown: a request started with less time left is only killed unread.
   // When no request can be sent, nothing else would help — the app cannot close without one — so the
   // call ends here instead of sleeping and running another process check after the wait.
+  let exitCode = null;
   let state = appState();
   if (state === 'stopped') {
     return {
@@ -522,22 +569,19 @@ async function quitClaude(p, opts) {
       dialogDecision: 'not-inspected',
     };
   }
-  const asked = opts.appPath
-    ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, {
-        timeoutMs: firstLimit,
-      })
-    : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
-  let exitCode = asked && typeof asked.code === 'number' ? asked.code : null;
-  if (asked && asked.code !== 0 && permissionProblem(asked) === 'automation') {
-    return {
-      result: 'needs-accessibility',
-      permission: 'automation',
-      message: AUTOMATION_MESSAGE,
-      method: method,
-      exitCode: exitCode,
-      dialogInspected: false,
-      dialogDecision: 'permission:automation',
-    };
+  if (bin) {
+    // No process of the main app: only its helpers are left, it is closing already.
+    const who = pidArgs();
+    const asked = who.length ? await askKeyflipApp(runner, bin, ['--claude-quit'].concat(who), firstLimit) : null;
+    exitCode = asked && asked.code !== 'asked' && asked.code !== 'not-running' ? 1 : 0;
+  } else {
+    const asked = opts.appPath
+      ? runner('osascript', osaArgs(QUIT_REQUEST_BY_PATH, [String(opts.appPath)]), undefined, { timeoutMs: firstLimit })
+      : runner('osascript', osaArgs(QUIT_REQUEST), undefined, { timeoutMs: firstLimit });
+    exitCode = asked && typeof asked.code === 'number' ? asked.code : null;
+    // macOS did not let the request through: waiting would not change that.
+    if (asked && asked.code !== 0 && /-1743|not authorized to send apple events/i.test(String(asked.stderr || '')))
+      return noPermission('permission:automation');
   }
 
   let pressed = null;
@@ -546,18 +590,42 @@ async function quitClaude(p, opts) {
   let foreign = [];
   let unmatched = [];
   let ownConfirm = null;
+  let target = null;
   let checkedAfterPress = false;
   let inspectedAfterPress = false;
+  // What one look saw: Claude's own quit confirmation with its confirm and cancel buttons, its other dialogs, other apps'.
+  const readRows = function (report) {
+    const rows = dialogRows(report);
+    foreign = rows.filter(function (x) {
+      return !x.own;
+    });
+    unmatched = [];
+    target = null;
+    ownConfirm = null;
+    rows.forEach(function (x) {
+      if (!x.own) return;
+      const title = !target && x.textFields === 0 && x.pid > 0 ? matchQuitButton(x.buttons) : null;
+      if (title) target = { row: x, title: title };
+      else if (!target) unmatched.push(x);
+    });
+    const cancel = target ? matchCancelButton(target.row.buttons) : null;
+    if (cancel) ownConfirm = { row: target.row, title: cancel };
+  };
   let dialogInspected = false;
   let dialogDecision = 'not-inspected';
+  let blocked = bin ? null : 'permission:no-app'; // why nothing can be pressed
+  let blockedAt = null;
   // Only "stopped" means the app is gone. An unknown answer counts as still running: the loop goes on
   // and the call ends as timeout, never closed.
   while (true) {
     if (state === 'stopped') {
       return {
         result: 'closed',
-        message: 'Claude closed.',
+        message: pressed
+          ? 'Claude asked whether to quit; keyflip pressed "' + pressed + '". Claude closed.'
+          : 'Claude closed.',
         pressed: pressed || undefined,
+        attempts: attempts.length ? attempts : undefined,
         method: method,
         exitCode: exitCode,
         dialogInspected: dialogInspected,
@@ -565,67 +633,35 @@ async function quitClaude(p, opts) {
       };
     }
     if (elapsed() >= waitMs) break;
-    if (elapsed() >= graceMs) {
-      const r = runOsa(INSPECT_SCRIPT);
+    // Without the permission nothing more can be done here. An app that was just closing still gets a moment; without the
+    // app the whole wait is left to the person, who may be answering the question right now.
+    if (blockedAt !== null && elapsed() - blockedAt >= NO_PERMISSION_WAIT_MS) break;
+    if (!blocked && elapsed() >= graceMs) {
+      const r = await askApp(lookArgs(remaining()));
       if (r === null) break;
       dialogInspected = true;
       // Every look replaces the one before. One that failed says nothing about what is on the screen now.
       inspectedAfterPress = false;
-      const problem = r.code !== 0 ? permissionProblem(r) : null;
-      if (problem) {
-        return {
-          result: 'needs-accessibility',
-          permission: problem,
-          message: problem === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-          method: method,
-          exitCode: typeof r.code === 'number' ? r.code : exitCode,
-          dialogInspected: true,
-          dialogDecision: 'permission:' + problem,
-        };
-      }
-      if (r.code === 0 && !r.timedOut) {
-        const rows = parseDialogRows(r.stdout);
-        const own = rows.filter(function (x) {
-          return x.own && (!pids || pids.indexOf(x.pid) !== -1);
-        });
-        foreign = rows.filter(function (x) {
-          return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
-        });
-        unmatched = [];
-        let target = null;
-        for (let i = 0; i < own.length && !target; i++) {
-          const title = own[i].textFields === 0 ? matchQuitButton(own[i].buttons) : null;
-          if (title) target = { row: own[i], title: title };
-          else unmatched.push(own[i]);
-        }
-        if (target && target.row.pid > 0) {
-          const cTitle = matchCancelButton(target.row.buttons);
-          ownConfirm = cTitle ? { row: target.row, title: cTitle } : null;
-        } else {
-          ownConfirm = null;
-        }
+      if (r.code === 'needs-accessibility') {
+        blocked = 'permission:accessibility';
+        blockedAt = elapsed();
+      } else if (r.code === 'dialog' || r.code === 'no-dialog' || r.code === 'foreign-dialog') {
+        readRows(r.report);
         if (target && presses < 3) {
-          const pressArgs = [String(target.row.window), target.row.kind, target.title, String(target.row.pid)];
-          const pr = runOsa(PRESS_SCRIPT, pressArgs);
+          const pr = await askApp(pressArgs(target.row, target.title));
           if (pr === null) break;
-          const pp = pr.code !== 0 ? permissionProblem(pr) : null;
-          if (pp) {
-            return {
-              result: 'needs-accessibility',
-              permission: pp,
-              message: pp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-              method: method,
-              exitCode: typeof pr.code === 'number' ? pr.code : exitCode,
-              dialogInspected: true,
-              dialogDecision: 'permission:' + pp,
-            };
-          }
-          presses++;
-          checkedAfterPress = false;
-          inspectedAfterPress = false;
-          if (pr.code === 0 && !pr.timedOut) {
-            pressed = target.title;
-            dialogDecision = 'pressed:' + pressed;
+          noteAttempt(target.row, target.title, pr);
+          if (pr.code === 'needs-accessibility') {
+            blocked = 'permission:accessibility';
+            blockedAt = elapsed();
+          } else {
+            presses++;
+            checkedAfterPress = false;
+            inspectedAfterPress = false;
+            if (pr.code === 'pressed') {
+              pressed = target.title;
+              dialogDecision = 'pressed:' + pressed;
+            }
           }
         } else {
           if (presses > 0) inspectedAfterPress = true;
@@ -651,74 +687,23 @@ async function quitClaude(p, opts) {
   // Only when the wait ended with Claude still running and its own quit confirmation still open,
   // dismiss that confirmation once (Claude's pid only, closed CANCEL_BUTTON_TITLES set) so it does
   // not stay left on screen.
-  if (state !== 'stopped' && checkedAfterPress && ownConfirm) {
+  if (!blocked && state !== 'stopped' && checkedAfterPress && ownConfirm) {
     if (!inspectedAfterPress) {
-      const fr = runner('osascript', osaArgs(INSPECT_SCRIPT), undefined, { timeoutMs: QUIT_REQUEST_TIMEOUT_MS });
+      const fr = await askKeyflipApp(runner, bin, lookArgs(QUIT_REQUEST_TIMEOUT_MS), QUIT_REQUEST_TIMEOUT_MS);
       dialogInspected = true;
-      const fp = fr && fr.code !== 0 ? permissionProblem(fr) : null;
-      if (fp) {
-        return {
-          result: 'needs-accessibility',
-          permission: fp,
-          message: fp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-          method: method,
-          exitCode: typeof fr.code === 'number' ? fr.code : exitCode,
-          dialogInspected: true,
-          dialogDecision: 'permission:' + fp,
-        };
-      }
-      if (fr && fr.code === 0 && !fr.timedOut) {
-        const fRows = parseDialogRows(fr.stdout);
-        const fOwn = fRows.filter(function (x) {
-          return x.own && (!pids || pids.indexOf(x.pid) !== -1);
-        });
-        foreign = fRows.filter(function (x) {
-          return !(x.own && (!pids || pids.indexOf(x.pid) !== -1));
-        });
-        unmatched = [];
-        let fTarget = null;
-        for (let i = 0; i < fOwn.length && !fTarget; i++) {
-          const fTitle = fOwn[i].textFields === 0 ? matchQuitButton(fOwn[i].buttons) : null;
-          if (fTitle) fTarget = { row: fOwn[i], title: fTitle };
-          else unmatched.push(fOwn[i]);
-        }
-        if (fTarget && fTarget.row.pid > 0) {
-          const fcTitle = matchCancelButton(fTarget.row.buttons);
-          ownConfirm = fcTitle ? { row: fTarget.row, title: fcTitle } : null;
-        } else {
-          ownConfirm = null;
-        }
-      } else {
-        ownConfirm = null;
-      }
+      if (fr.code === 'needs-accessibility') blocked = 'permission:accessibility';
+      if (fr.code === 'dialog' || fr.code === 'no-dialog' || fr.code === 'foreign-dialog') readRows(fr.report);
+      else ownConfirm = null;
     }
     if (ownConfirm) {
-      const cancelArgs = [
-        String(ownConfirm.row.window),
-        ownConfirm.row.kind,
-        ownConfirm.title,
-        String(ownConfirm.row.pid),
-      ];
-      const cr = runner('osascript', osaArgs(PRESS_SCRIPT, cancelArgs), undefined, {
-        timeoutMs: QUIT_REQUEST_TIMEOUT_MS,
-      });
-      const cp = cr && cr.code !== 0 ? permissionProblem(cr) : null;
-      if (cp) {
-        return {
-          result: 'needs-accessibility',
-          permission: cp,
-          message: cp === 'automation' ? AUTOMATION_MESSAGE : ACCESSIBILITY_MESSAGE,
-          method: method,
-          exitCode: typeof cr.code === 'number' ? cr.code : exitCode,
-          dialogInspected: true,
-          dialogDecision: 'permission:' + cp,
-        };
-      }
-      if (cr && cr.code === 0 && !cr.timedOut) {
-        cancelledOwn = ownConfirm.title;
-      }
+      const { row, title } = ownConfirm;
+      const cr = await askKeyflipApp(runner, bin, pressArgs(row, title), QUIT_REQUEST_TIMEOUT_MS);
+      noteAttempt(row, title, cr);
+      if (cr.code === 'needs-accessibility') blocked = 'permission:accessibility';
+      if (cr.code === 'pressed') cancelledOwn = title;
     }
   }
+  if (blocked) return noPermission(blocked);
 
   if (foreign.length && !unmatched.length) {
     const names =
@@ -742,6 +727,7 @@ async function quitClaude(p, opts) {
       foreign: names,
       pressed: pressed || undefined,
       cancelled: cancelledOwn || undefined,
+      attempts: attempts.length ? attempts : undefined,
       method: method,
       exitCode: exitCode,
       dialogInspected: dialogInspected,
@@ -766,6 +752,7 @@ async function quitClaude(p, opts) {
       why,
     pressed: pressed || undefined,
     cancelled: cancelledOwn || undefined,
+    attempts: attempts.length ? attempts : undefined,
     method: method,
     exitCode: exitCode,
     dialogInspected: dialogInspected,
@@ -835,7 +822,8 @@ export {
   openClaude,
   canManageApp,
   claudeInstances,
-  parseDialogRows,
+  desktopPids,
+  dialogRows,
   matchQuitButton,
   matchCancelButton,
   QUIT_BUTTON_TITLES,

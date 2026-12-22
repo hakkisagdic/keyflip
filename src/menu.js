@@ -5,6 +5,7 @@ import readline from 'readline';
 import * as core from './core.js';
 import * as profiles from './profiles.js';
 import * as appctl from './platform.js';
+import * as claudequit from './claudequit.js';
 import * as appsessions from './appsessions.js';
 import * as appauth from './appauth.js';
 import * as lock from './lock.js';
@@ -164,7 +165,7 @@ async function switchInteractive(ctx, name, p, rl) {
       return false;
     }
     p('  Quitting Claude...');
-    const quit = await appctl.quitClaude(ctx.platform);
+    const quit = await claudequit.quitClaude(ctx);
     if (quit && quit.result !== 'closed') p('  ' + quit.message);
     for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
       await delay(500);
@@ -703,7 +704,7 @@ function runMenuKeys(ctx, io) {
           return false;
         }
         write('  Quitting Claude...\n');
-        const quit = await appctl.quitClaude(ctx.platform);
+        const quit = await claudequit.quitClaude(ctx);
         if (quit && quit.result !== 'closed') write('  ' + quit.message + '\n');
         for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
           await delay(500);

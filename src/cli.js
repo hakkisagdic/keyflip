@@ -156,6 +156,7 @@ import * as _chatsession from './chatsession.js';
 import * as _skillsync from './skillsync.js';
 import * as _archive from './archive.js';
 import * as _convverify from './convverify.js';
+import * as _claudequit from './claudequit.js';
 import * as _sessionmap from './sessionmap.js';
 import * as attrib from './attrib.js';
 import * as _threads from './threads.js';
@@ -22176,7 +22177,7 @@ function sleep(ms) {
   });
 }
 // Quit the Claude desktop app and say why when it stays open (see platform.js quitClaude: it presses
-// only Claude's own quit confirmation and reports a missing Accessibility permission exactly).
+// only Claude's own quit confirmation, through Keyflip.app, and reports a missing permission exactly).
 // The switch gate before keyflip quits an app for a switch (switchgate.js): wait while a keyflip run job
 // of that tool is in a critical section, then record what the quit cuts. -> { ok, gate?, check?, reason? }
 async function gateBeforeQuit(ctx, tool, account, deps) {
@@ -22200,8 +22201,9 @@ function wakeAfterReopen(ctx, g) {
 }
 
 async function quitClaudeApp(ctx) {
-  const r = await appctl.quitClaude(ctx.platform);
+  const r = await _claudequit.quitClaude(ctx);
   if (r && r.result && r.result !== 'closed') print(style.warn('⚠️') + ' ' + r.message);
+  else if (r && r.pressed) print(style.dim('  ' + r.message));
   return r;
 }
 

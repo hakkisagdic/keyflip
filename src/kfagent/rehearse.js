@@ -4,6 +4,7 @@ import path from 'path';
 import { atomicWrite } from '../fsutil.js';
 import * as _identity from '../identity.js';
 import * as _appctl from '../platform.js';
+import * as _claudequit from '../claudequit.js';
 import * as _desktoprestart from '../desktoprestart.js';
 import * as _desktopnotice from '../desktopnotice.js';
 import * as _desktopresume from '../desktopresume.js';
@@ -166,7 +167,7 @@ async function rehearse(ctx, opts) {
       typeof opts.quit === 'function'
         ? opts.quit
         : function () {
-            return _appctl.quitClaude(ctx.platform);
+            return _claudequit.quitClaude(ctx);
           },
     open:
       typeof opts.open === 'function'
@@ -340,7 +341,7 @@ async function abort(ctx, opts) {
   }
   if (typeof flowOpts.quit !== 'function') {
     flowOpts.quit = function () {
-      return _appctl.quitClaude(ctx.platform);
+      return _claudequit.quitClaude(ctx);
     };
   }
   if (typeof flowOpts.open !== 'function') {
