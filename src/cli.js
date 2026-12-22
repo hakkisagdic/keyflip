@@ -181,6 +181,7 @@ import * as _checkpoint from './checkpoint.js';
 import * as _handoffmod from './handoff.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convrerank from './convrerank.js';
 import * as _convquery from './convquery.js';
 import * as _convforget from './convforget.js';
 import { embedUrlFailureText } from './embedlink.js';
@@ -10847,7 +10848,7 @@ async function cmdRecall(ctx, rest) {
 // Kiro, Gemini, Command Code and the foreign adapters through the same shape, and no live store is modified.
 const CONV_USAGE = [
   'usage: keyflip conv [list] [--app claude,codex,kiro,…] [--since 7d] [--cwd <dir>] [--search T] [--account <name>] [--no-subagents] [--limit N] [--json]',
-  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
+  '       keyflip conv search "<query>" [--hybrid|--semantic|--lexical] [--exact] [--rerank] [--per-conv N] [--limit N] [--since 7d] [--account <name>] [--no-subagents] [--has-image] [--mine] [--raw] [--images]',
   '                                     a query that starts with a dash, or holds the name of an option, goes after a bare --: conv search -- --raw layer',
   '                                     --mine keeps only what you typed: no answers, tool output, reminders or agent messages',
   '                                     --images finds pictures by a phrase via their Qwen3-VL vectors (needs `conv index --embed-images`)',
@@ -11059,6 +11060,8 @@ function convPrintHits(query, r, limit) {
     const pairs = Object.keys(r.fuzzy).map((q) => q + ' -> ' + r.fuzzy[q].join(', '));
     print(style.dim('fuzzy: ' + pairs.join('; ')));
   }
+  const orderLine = _convrerank.line(r.rerank);
+  if (orderLine) print(style.dim(orderLine));
   r.hits.forEach(function (h, i) {
     const appLabel = (h.app || '?') + (h.surface === 'subagent' ? ' (subagent)' : '');
     print(
@@ -13040,7 +13043,7 @@ async function cmdConv(ctx, rest) {
       if (other) return fail('--mine keeps only what you typed, and ' + other + ' searches something else: drop one.');
     }
     if (sub === 'search' && args.indexOf('--images') !== -1) {
-      const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact'].filter(function (flag) {
+      const badMode = ['--raw', '--lexical', '--semantic', '--hybrid', '--exact', '--rerank'].filter(function (flag) {
         return args.indexOf(flag) !== -1;
       });
       if (badMode.length)
@@ -13122,7 +13125,10 @@ async function cmdConv(ctx, rest) {
     };
     let r;
     try {
-      r = await _convindex.search(ctx, query, qopts);
+      r =
+        sub === 'context' || args.indexOf('--rerank') !== -1
+          ? await _convrerank.search(ctx, query, qopts, sub === 'search')
+          : await _convindex.search(ctx, query, qopts);
     } catch (e) {
       return fail('search failed: ' + ((e && e.message) || String(e)));
     }
@@ -13159,6 +13165,7 @@ async function cmdConv(ctx, rest) {
         budget: budget.value,
         expand: expand.value,
         stats: packStats,
+        orderLine: _convrerank.line(r.rerank),
       });
       if (JSON_MODE) {
         return jsonOut({
@@ -13171,6 +13178,7 @@ async function cmdConv(ctx, rest) {
           scan: r.scan || null,
           vectors: r.vectors || 0,
           ms: r.ms || null,
+          ...(r.rerank ? { rerank: r.rerank } : {}),
         });
       }
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
@@ -13190,6 +13198,7 @@ async function cmdConv(ctx, rest) {
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(qopts.mine ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
       });
     if (r.mineUnread)

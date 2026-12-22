@@ -1681,6 +1681,7 @@ async function search(ctx, query, opts) {
 }
 
 export {
+  isStrictLoopback,
   DEFAULT_URL,
   DEFAULT_MODEL,
   SEARCH_INSTRUCTION,

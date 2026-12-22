@@ -10783,6 +10783,7 @@ function contextPack(ctx, query, hits, opts) {
     '',
     'Query: ' + qRes.text,
     'Retrieved from ' + (hits.length || 0) + ' local conversation chunks. Read-only; no conversation was uploaded.',
+    ...(opts.orderLine ? [opts.orderLine] : []),
     '',
   ];
   let used = lines.join('\n').length;

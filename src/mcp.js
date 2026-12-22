@@ -123,6 +123,7 @@ import * as _fsutil from './fsutil.js';
 import * as _secretmask from './secretscan.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convrerank from './convrerank.js';
 import * as _convwrites from './convwrites.js';
 import * as _convwhy from './convwhy.js';
 import * as _convaccounts from './convaccounts.js';
@@ -2108,6 +2109,11 @@ const TOOLS = [
           description:
             'Score every vector exactly instead of the sign-bit prefilter. Slower, but useful to confirm a ranking. Default false.',
         },
+        rerank: {
+          type: 'boolean',
+          description:
+            'Let the local reranker (conv.rerankUrl) read the best candidates and order them. `rerank` in the result says whether it was used, or why not. Slower. Default false.',
+        },
         images: {
           type: 'boolean',
           description:
@@ -2124,6 +2130,7 @@ const TOOLS = [
       if (args.mine === true && (args.raw === true || args.images === true))
         throw new Error('mine: true keeps only what the owner typed; it does not combine with raw or images.');
       if (args.images === true) {
+        if (args.rerank === true) throw new Error('images: true ranks pictures; it does not combine with rerank.');
         if (args.raw === true)
           throw new Error(
             'images: true is a phrase over image vectors; it does not search the raw layer. Drop raw (or drop images and search text).',
@@ -2178,7 +2185,8 @@ const TOOLS = [
       }
       const f = convFilters(args);
       const limit = Math.max(1, Math.min(100, Number(args.limit) || 10));
-      const r = await _convindex.search(ctx, q, {
+      const find = args.rerank === true ? _convrerank.search : _convindex.search;
+      const sopts = {
         mode: mode,
         apps: f.apps,
         sinceMs: f.sinceMs,
@@ -2189,7 +2197,8 @@ const TOOLS = [
         raw: args.raw === true,
         mine: args.mine === true,
         exact: args.exact === true,
-      });
+      };
+      const r = await find(ctx, q, sopts, true);
       if (!r.ok) {
         const why =
           r.reason === 'no-index'
@@ -2214,6 +2223,7 @@ const TOOLS = [
         vectors: r.vectors || 0,
         ms: r.ms || null,
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(args.mine === true ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
         hits: r.hits.map(function (h) {
           const snip = convRedactText(h.snippet || '', args);
@@ -2286,7 +2296,7 @@ const TOOLS = [
         );
       }
       const f = convFilters(args);
-      const r = await _convindex.search(ctx, q, {
+      const r = await _convrerank.search(ctx, q, {
         mode: mode,
         apps: f.apps,
         sinceMs: f.sinceMs,
@@ -2309,6 +2319,7 @@ const TOOLS = [
         budget: Math.max(500, Math.min(200000, Number(args.budget) || 12000)),
         expand: Math.max(0, Math.min(5, args.expand == null ? 1 : Number(args.expand))),
         stats: packStats,
+        orderLine: _convrerank.line(r.rerank),
       });
       const red = convRedactText(pack, args);
       return {
@@ -2324,6 +2335,7 @@ const TOOLS = [
         redacted: packStats.masked + (red.count || 0),
         masked: packStats.masked,
         chars: red.text.length,
+        ...(r.rerank ? { rerank: r.rerank } : {}),
         context: red.text,
         warning: r.semanticError
           ? r.semanticError === 'no-vectors'

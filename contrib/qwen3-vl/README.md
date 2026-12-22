@@ -52,6 +52,8 @@ Note: `keyflip` (`src/convindex.js`) keys its stored vector files by a hash of t
   - `dimensions` (`32..4096`) truncates each vector (Matryoshka) and re-normalizes to unit L2 length.
 - `POST /api/rerank` -> `{ model?, query, documents, top_n?, instruction? }` returns `{ model, results: [{ index, relevance_score }, ...] }` sorted descending by score (`404` when rerank is disabled).
 
+keyflip uses it for `conv context` once it has the address: `keyflip config set conv.rerankUrl http://127.0.0.1:11435/api/rerank`. `keyflip conv search --rerank` asks it too.
+
 Requests are capped at 64 MiB and 256 input items (`413` above). Request logs record only method, path, item count, status, and latency.
 
 ## Benchmarking

@@ -16,6 +16,7 @@ const SWITCHES = [
   '--images',
   '--has-image',
   '--mine',
+  '--rerank',
   '--no-subagents',
   '--no-redact',
   '--json',
