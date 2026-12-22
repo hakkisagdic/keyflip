@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import * as surfacesteps from '../src/surfacesteps.js';
 import * as accountdir from '../src/accountdir.js';
+import * as capturekeep from '../src/capturekeep.js';
 import * as antigravity from '../src/antigravity.js';
 import * as config from '../src/config.js';
 import * as profiles from '../src/profiles.js';
@@ -239,6 +240,85 @@ test(
     assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run, allowKeychainPrompt: true }).wrote, true);
     assert.strictEqual(k.deletes(), 1);
     assert.strictEqual(identity(dir).accountUuid, 'uuid-a');
+  }),
+);
+
+const keptLogins = (ctx) =>
+  capturekeep.list(ctx, 'a', 'cli').map((b) => fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8'));
+
+test(
+  'the login a job directory loses is kept as a backup that is not restored by default',
+  withoutConsentEnv(async function () {
+    const file = blob('other', NOW + 7200e3);
+    for (const [platform, keychain] of [
+      ['linux', null],
+      ['darwin', null],
+      ['darwin', NOW + 9000e3],
+    ]) {
+      const ctx = accountCtx();
+      ctx.platform = platform;
+      const k = copyRun(keychain);
+      const dir = lostIdentity(ctx, k, DAMAGES.missing);
+      if (keychain) {
+        assert.throws(() => accountdir.prepare(ctx, 'a', { run: k.run }));
+        assert.deepStrictEqual(keptLogins(ctx), [], 'a refused run keeps nothing');
+      }
+      accountdir.prepare(ctx, 'a', { run: k.run, allowKeychainPrompt: !!keychain });
+      const kept = keptLogins(ctx);
+      assert.ok(kept.includes(file), platform);
+      assert.strictEqual(kept.length, keychain ? 2 : 1, platform);
+      assert.strictEqual(capturekeep.restore(ctx, 'a', 'cli', {}).ok, false, 'not without naming it');
+      const stamp = capturekeep.list(ctx, 'a', 'cli').find(function (b) {
+        return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === file;
+      }).stamp;
+      const r = capturekeep.restore(ctx, 'a', 'cli', { from: stamp });
+      assert.ok(r.ok && /not known/.test(r.warning));
+      assert.ok(fs.existsSync(dir));
+    }
+  }),
+);
+
+test(
+  'an identity, a login or a Keychain copy that cannot be read stops the job and changes nothing',
+  { skip: process.platform === 'win32' || (process.getuid && process.getuid() === 0) },
+  withoutConsentEnv(async function () {
+    for (const name of ['.claude.json', '.credentials.json']) {
+      const ctx = accountCtx();
+      const k = copyRun(null);
+      const dir = lostIdentity(ctx, k, name === '.claude.json' ? () => {} : DAMAGES.missing);
+      const before = filesOf(dir);
+      fs.chmodSync(path.join(dir, name), 0);
+      assert.throws(
+        () => accountdir.prepare(ctx, 'a', { run: k.run }),
+        (e) => e.code === 'JOB_LOGIN_UNREADABLE',
+        name,
+      );
+      fs.chmodSync(path.join(dir, name), 0o600);
+      assert.deepStrictEqual(filesOf(dir), before, name);
+    }
+    const ctx = accountCtx();
+    const k = copyRun(NOW + 9000e3);
+    const dir = lostIdentity(ctx, k, DAMAGES.missing);
+    const before = filesOf(dir);
+    const locked = (cmd, args, ...rest) =>
+      args.includes('-w') ? { code: 36, stdout: '', stderr: '' } : k.run(cmd, args, ...rest);
+    assert.throws(
+      () => accountdir.prepare(ctx, 'a', { run: locked, allowKeychainPrompt: true }),
+      (e) => e.code === 'JOB_LOGIN_UNREADABLE',
+    );
+    assert.deepStrictEqual([filesOf(dir), k.deletes()], [before, 0]);
+  }),
+);
+
+test(
+  'the login of a removed account is not kept',
+  withoutConsentEnv(async function () {
+    const ctx = accountCtx();
+    const k = copyRun(NOW + 7200e3);
+    accountdir.prepare(ctx, 'a', { run: k.run });
+    accountdir.forget(ctx, 'a', { run: k.run });
+    accountdir.prepare(ctx, 'a', { run: k.run, allowKeychainPrompt: true });
+    assert.deepStrictEqual(keptLogins(ctx), []);
   }),
 );
 

@@ -31,6 +31,7 @@ import * as _capturekeep from './capturekeep.js';
 import * as _login from './login.js';
 import * as longtoken from './longtoken.js';
 import * as _oauth from './oauth.js';
+import * as _log from './log.js';
 import { run as execRun } from './exec.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 import { atomicWrite } from './fsutil.js';
@@ -120,6 +121,76 @@ function dirCredential(ctx, dir, opts) {
 function newerOf(c) {
   if (c.file && c.keychain) return expiresOf(c.keychain) > expiresOf(c.file) ? c.keychain : c.file;
   return c.file || c.keychain;
+}
+
+// Before prepare() replaces a login: is the identity file there but unreadable (a permission, a disk error)? Then nobody
+// can tell whose login the directory holds, and it stays as it is. A file that is just being written is read again.
+function requireReadableIdentity(name, dir) {
+  const file = path.join(dir, '.claude.json');
+  for (let i = 0; ; i++) {
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return;
+      throw stop(name, 'its .claude.json could not be read (' + ((e && e.code) || 'error') + ')');
+    }
+    try {
+      JSON.parse(text);
+      return;
+    } catch {
+      if (i === 2) return; // damaged: isUnknown() below
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+function stop(name, why) {
+  const e = /** @type {any} */ (
+    new Error("the job directory of '" + name + "' was left as it is: " + why + '; fix that and try again')
+  );
+  e.code = 'JOB_LOGIN_UNREADABLE';
+  return e;
+}
+
+function isKept(ctx, name, blob) {
+  return _capturekeep.list(ctx, name, 'cli').some(function (b) {
+    try {
+      return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === blob;
+    } catch {
+      return false;
+    }
+  });
+}
+
+// The logins a directory holds that prepare() is about to delete or write over are kept as a dated backup of `name`,
+// marked as not confirmed (they can be another account's). One that cannot be read or kept stops prepare().
+function keepReplaced(ctx, name, dir, stored, opts) {
+  const blobs = [];
+  try {
+    blobs.push(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'));
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') throw stop(name, 'its .credentials.json could not be read');
+  }
+  if (hasKeychainConsent(ctx, opts) && !noKeychainCopy(ctx, dir, opts)) {
+    const copies = dirCopies(ctx, dir, opts);
+    if (!copies.keychainKnown) throw stop(name, 'its Keychain copy could not be read');
+    if (copies.keychain) blobs.push(copies.keychain);
+  }
+  blobs.forEach(function (raw, i) {
+    const blob = _login.validBlob(raw);
+    if (!blob || blob === stored || blobs.indexOf(raw) !== i || isKept(ctx, name, blob)) return;
+    const kept = _capturekeep.backupCli(ctx, name, blob, { unconfirmed: true });
+    if (!kept) throw stop(name, 'a copy of its login could not be written');
+    _log.log(
+      'jobs: the login in the job directory of ' +
+        name +
+        ' was replaced; it is not known to be the login of this account and is kept as ' +
+        path.basename(kept) +
+        ' (keyflip restore-capture ' +
+        name +
+        ' --list)',
+    );
+  });
 }
 
 // The identity the directory is signed in to (.claude.json oauthAccount), and whether it is `name`.
@@ -271,15 +342,9 @@ function isUnknown(ctx, name, dir, stored, opts) {
 }
 
 // The directory holds another account's login, or one nobody can tell (`unknown`): its Keychain copy goes before
-// anything is written for `name`. Without consent, or when the removal is not confirmed, this throws and the
-// directory stays as it is.
-function removeForeignCopy(ctx, name, dir, opts, unknown) {
-  if (unknown && noKeychainCopy(ctx, dir, opts)) return;
-  const consent = hasKeychainConsent(ctx, opts);
-  if (consent && removeKeychainCopy(ctx, dir, opts)) return;
-  const why = consent
-    ? 'its Keychain copy could not be removed; unlock the login keychain and try again'
-    : 'removing its Keychain copy needs your consent; run this once with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1';
+// anything is written for `name`. Without consent (asked first), or when the removal is not confirmed, this throws and
+// the directory stays as it is.
+function foreignCopyError(name, unknown, why) {
   const e = /** @type {any} */ (
     new Error(
       "the job directory of '" +
@@ -291,7 +356,25 @@ function removeForeignCopy(ctx, name, dir, opts, unknown) {
     )
   );
   e.code = 'KEYCHAIN_FOREIGN_LOGIN';
-  throw e;
+  return e;
+}
+function requireRemovable(ctx, name, dir, opts, unknown) {
+  if ((unknown && noKeychainCopy(ctx, dir, opts)) || hasKeychainConsent(ctx, opts)) return;
+  if (platformOf(ctx, opts) !== 'darwin') return;
+  throw foreignCopyError(
+    name,
+    unknown,
+    'removing its Keychain copy needs your consent; run this once with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1',
+  );
+}
+function removeForeignCopy(ctx, name, dir, opts, unknown) {
+  if (unknown && noKeychainCopy(ctx, dir, opts)) return;
+  if (removeKeychainCopy(ctx, dir, opts)) return;
+  throw foreignCopyError(
+    name,
+    unknown,
+    'its Keychain copy could not be removed; unlock the login keychain and try again',
+  );
 }
 
 // Create or refresh the account's own directory. Returns { dir, wrote }: wrote says whether the saved
@@ -317,10 +400,14 @@ function prepare(ctx, name, opts) {
   // keeps nothing: the saved login of `name` replaces it. So does one that forget() marked, and one that does not say
   // whose login it holds: it gets the identity of `name` below, and syncBack() would then save that login as `name`'s.
   const marker = path.join(dir, FORGOTTEN);
-  const same = fs.existsSync(marker) ? false : sameAccount(ctx, name, identityOf(dir));
+  const removed = fs.existsSync(marker);
+  if (!removed && !fresh) requireReadableIdentity(name, dir);
+  const same = removed ? false : sameAccount(ctx, name, identityOf(dir));
   const unknown = same === null && !fresh && isUnknown(ctx, name, dir, stored, opts);
   const foreign = same === false || unknown;
   if (foreign) {
+    requireRemovable(ctx, name, dir, opts, unknown);
+    if (!removed) keepReplaced(ctx, name, dir, stored, opts); // a removed account's login is not kept
     removeForeignCopy(ctx, name, dir, opts, unknown);
     // With a one-year token no file is written over it.
     if (token) fs.rmSync(path.join(dir, '.credentials.json'), { force: true });

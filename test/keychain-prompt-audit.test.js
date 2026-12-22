@@ -189,6 +189,15 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/accountdir.js',
+    fn: 'keepReplaced',
+    callee: 'dirCopies',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /dirCopies\(ctx,\s*dir,\s*opts\)/,
+    reason: 'dirCopies skips macOS Keychain -w read unless allowKeychainPrompt / KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.',
+  },
+  {
+    file: 'src/accountdir.js',
     fn: 'prepare',
     callee: 'dirCopies',
     count: 1,
