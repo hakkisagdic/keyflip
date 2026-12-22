@@ -241,8 +241,10 @@ including a delayed bank payment, is type `other`: the issuer answers 200 and
 does not mint a license. That license is minted when
 `checkout.session.async_payment_succeeded` arrives, so the Stripe webhook
 endpoint must include that event type along with `checkout.session.completed`.
-The ledger dedupes by Checkout Session id, so a paid session that sends both
-events is issued once.
+The ledger dedupes by the session's id and by its payment (the invoice id and the
+payment intent), so a payment that Stripe reports as a session and as
+`invoice.paid` is issued once, whichever event comes first. The next invoice of a
+subscription is a new payment and gets its own license.
 
 ---
 

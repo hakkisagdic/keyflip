@@ -9,7 +9,7 @@
 //   3. verifies the signature with the provider secret from process.env,
 //   4. parses the business event, maps product -> tier (config.js),
 //   5. MINTS an Ed25519-signed license (sign.js -> loadPrivateKey) exactly once
-//      per orderId (idempotency ledger), and
+//      per order and per payment (idempotency ledger), and
 //   6. answers 200 {issued:true, tier} without ever leaking the token.
 // An order whose money is not what the plan asks for (another currency, less than the price, already given back)
 // mints nothing: it is HELD, answered with 200 {issued:false, held:true} and left to the operator.
@@ -29,7 +29,7 @@
 //   * :provider is validated against a strict allowlist charset so it can never
 //     traverse the filesystem when resolving the adapter module.
 //   * The persisted ledger (issuer/state/ledger.json, 0600) stores only
-//     non-secret metadata (orderId, tier, email, timestamps) — NEVER the token —
+//     non-secret metadata (orderId, payment ids, tier, email, timestamps) — NEVER the token —
 //     so a leaked ledger file can't unlock anything.
 //   * Binds 127.0.0.1 by default (put a TLS-terminating reverse proxy in front);
 //     PORT comes from env.
@@ -171,6 +171,9 @@ function defaultDeliverLicense(/* record, token */) {
 // ---- ledger (idempotency) ----------------------------------------------------
 // In-memory Map keyed by orderId, optionally mirrored to a 0600 JSON file so a
 // restart still refuses to double-issue. The file holds NO token — metadata only.
+// A record also keeps the ids of its payment: a provider may report one payment as
+// several objects, each with an orderId of its own (Stripe: a checkout session and
+// an invoice), and a payment gets one license. Older records have no payment ids.
 // An order is recorded only after its delivery succeeded; a failed delivery
 // answers 502 so the provider retries.
 
@@ -199,13 +202,15 @@ function persistLedgerFile(file, ledger) {
   const arr = [];
   for (const rec of ledger.values()) {
     // Whitelist non-secret fields only — never persist a token.
-    arr.push({
+    const row = {
       orderId: rec.orderId,
       provider: rec.provider,
       tier: rec.tier,
       email: rec.email,
       issuedAt: rec.issuedAt,
-    });
+    };
+    if (Array.isArray(rec.paymentIds) && rec.paymentIds.length) row.paymentIds = rec.paymentIds;
+    arr.push(row);
   }
   const tmp = file + '.tmp.' + process.pid;
   try {
@@ -215,6 +220,19 @@ function persistLedgerFile(file, ledger) {
   }
   fs.writeFileSync(tmp, JSON.stringify(arr, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
+}
+
+// The ids by which this purchase's payment is known at its provider; [] when the event names none.
+function paymentIdsOf(event) {
+  const ids = Array.isArray(event.paymentIds) ? event.paymentIds : [event.money && event.money.paymentId];
+  return ids.filter((id) => typeof id === 'string' && id !== '');
+}
+
+// Are two records ({ orderId, provider, paymentIds }) about the same sale?
+function sameSale(a, b) {
+  if (a.orderId === b.orderId) return true;
+  if (a.provider !== b.provider || !Array.isArray(a.paymentIds) || !Array.isArray(b.paymentIds)) return false;
+  return a.paymentIds.some((id) => b.paymentIds.indexOf(id) !== -1);
 }
 
 // ---- small http helpers ------------------------------------------------------
@@ -292,8 +310,12 @@ function createIssuer(deps) {
     };
   const ledgerFile = deps.ledgerFile || null;
   const ledger = deps.ledger || new Map();
-  // Order ids whose delivery runs (or is held after a timeout); memory only, never persisted.
+  // orderId -> { sale } whose delivery runs (or is held after a timeout); memory only, never persisted.
   const delivering = new Map();
+  const isDelivering = (sale) => Array.from(delivering.values()).some((attempt) => sameSale(attempt.sale, sale));
+  // The record of the license this order, or its payment under another order id, already has; else undefined.
+  const issuedFor = (sale) =>
+    ledger.get(sale.orderId) || Array.from(ledger.values()).find((record) => sameSale(record, sale));
   function release(orderId, attempt) {
     if (delivering.get(orderId) === attempt) delivering.delete(orderId);
   }
@@ -452,7 +474,7 @@ function createIssuer(deps) {
       if (abandonTimer) clearTimeout(abandonTimer);
       try {
         if (lateOutcome === 'ok') {
-          if (!ledger.has(orderId)) {
+          if (!issuedFor(record)) {
             commitIssued(record, 'issued from ' + record.provider + ' after a delivery timeout');
             log({
               evt: 'webhook',
@@ -473,7 +495,7 @@ function createIssuer(deps) {
             });
           }
         } else {
-          if (ledger.has(orderId)) {
+          if (issuedFor(record)) {
             log({
               evt: 'webhook',
               provider: record.provider,
@@ -600,15 +622,16 @@ function createIssuer(deps) {
       return;
     }
 
-    // 4) Idempotency: a replay of the same orderId must NOT mint again.
+    // 4) Idempotency: a replay of the same orderId, or another event of the same payment, must NOT mint again.
     // A webhook for an order whose delivery runs now answers 503 (retryable).
     // No await may sit between this check and delivering.set() below.
-    if (delivering.has(orderId)) {
+    const sale = { orderId: orderId, provider: provider, paymentIds: paymentIdsOf(event) };
+    if (isDelivering(sale)) {
       log({ evt: 'webhook', provider: provider, status: 503, orderId: orderId, reason: 'delivery-in-progress' });
       sendJson(res, 503, { error: 'delivery in progress' });
       return;
     }
-    const existing = ledger.get(orderId);
+    const existing = issuedFor(sale);
     if (existing) {
       log({
         evt: 'webhook',
@@ -624,7 +647,7 @@ function createIssuer(deps) {
         provider: provider,
         orderId: orderId,
         tier: existing.tier,
-        note: 'already issued',
+        note: existing.orderId === orderId ? 'already issued' : 'already issued as order ' + existing.orderId,
       });
       sendJson(res, 200, { issued: true, tier: existing.tier, idempotent: true });
       return;
@@ -692,8 +715,8 @@ function createIssuer(deps) {
       return;
     }
 
-    const record = { orderId: orderId, provider: provider, tier: tier, email: payload.email, issuedAt: issuedAt };
-    const attempt = {};
+    const record = Object.assign({ tier: tier, email: payload.email, issuedAt: issuedAt }, sale);
+    const attempt = { sale: sale };
     delivering.set(orderId, attempt);
     const hasHold = deliveryAbandonMs > deliveryTimeoutMs;
     let outcome;
@@ -729,7 +752,7 @@ function createIssuer(deps) {
     }
 
     if (outcome !== 'ok') {
-      const alreadyIssued = ledger.get(orderId);
+      const alreadyIssued = issuedFor(sale);
       if (alreadyIssued) {
         log({
           evt: 'webhook',
@@ -756,7 +779,7 @@ function createIssuer(deps) {
       return;
     }
 
-    if (ledger.has(orderId)) {
+    if (issuedFor(sale)) {
       log({
         evt: 'webhook',
         provider: provider,
