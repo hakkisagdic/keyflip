@@ -2248,11 +2248,9 @@ Her işletim sistemine sahip olmanız gerekmez. İki katman:
    npm test
    ```
 
-2. **GitHub Actions matrisi** (`.github/workflows/ci.yml`) test setini
-   **`ubuntu-latest` + `macos-latest` + `windows-latest`** üzerinde
-   **Node 18 / 20 / 22** ile çalıştırır — her push'ta gerçek farklı OS ve
-   sürümler, ücretsiz. Ayrıca özel bir macOS işi, tek kullanımlık bir keychain'e
-   karşı gerçek `security` yolunu uçtan uca test eder.
+2. **GitHub Actions** (`.github/workflows/ci.yml`) test setini her pull request'te
+   ve `main`'de **`ubuntu-latest` + `macos-latest`** üzerinde **Node 22** ile
+   çalıştırır: iki gerçek işletim sistemi, ücretsiz. Windows bunun içinde değil.
 
 ---
 
