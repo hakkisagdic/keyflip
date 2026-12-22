@@ -48,6 +48,13 @@ const MAX_MESSAGE_CHARS = 200000;
 const MAX_MESSAGES = 500000;
 const PER_APP_BUDGET = 25000;
 
+// A source keyflip does not read because of its size: the callers tell it apart from one that is broken.
+function tooLarge(limitBytes) {
+  const e = new Error('source is larger than ' + Math.round(limitBytes / 1048576) + ' MB');
+  e.code = 'CONV_TOO_LARGE';
+  return e;
+}
+
 function sourceKey(x) {
   if (!x) return '';
   const p = x.path || (x.source && x.source.path) || '';
@@ -204,8 +211,7 @@ function makeConv(fields) {
 function readText(file) {
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error('not a file');
-  if (st.size > MAX_FILE_BYTES)
-    throw new Error('source is larger than ' + Math.round(MAX_FILE_BYTES / 1048576) + ' MB');
+  if (st.size > MAX_FILE_BYTES) throw tooLarge(MAX_FILE_BYTES);
   let buf = fs.readFileSync(file);
   if (/\.zst$/i.test(file)) {
     if (typeof zlib.zstdDecompressSync === 'function') {
@@ -236,8 +242,7 @@ function forEachLine(file, onLine, opts) {
   const onOversized = typeof opts.onOversizedLine === 'function' ? opts.onOversizedLine : null;
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error('not a file');
-  if (st.size > MAX_STREAM_BYTES)
-    throw new Error('source is larger than ' + Math.round(MAX_STREAM_BYTES / 1048576) + ' MB');
+  if (st.size > MAX_STREAM_BYTES) throw tooLarge(MAX_STREAM_BYTES);
   // An archived transcript (FAB-2914 D4): the same lines, decompressed (see gzlines.js).
   if (_gzlines.isGz(file)) {
     const lineOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized, memoryBytes: opts.gzMemoryBytes };
@@ -331,8 +336,7 @@ function readSourceInput(file, opts, warningsOut) {
   if (/\.zst$/i.test(file)) return readText(file);
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error('not a file');
-  if (st.size > MAX_STREAM_BYTES)
-    throw new Error('source is larger than ' + Math.round(MAX_STREAM_BYTES / 1048576) + ' MB');
+  if (st.size > MAX_STREAM_BYTES) throw tooLarge(MAX_STREAM_BYTES);
   const maxLineChars = opts && opts.maxLineChars > 0 ? opts.maxLineChars : MAX_LINE_CHARS;
   const endByte =
     !_gzlines.isGz(file) &&

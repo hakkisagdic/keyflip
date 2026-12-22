@@ -10959,7 +10959,7 @@ const CONV_USAGE = [
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
-  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not',
+  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not; a session being written now or too large to read is only listed',
   CONV_WRITES_USAGE,
   CONV_WHY_USAGE,
 ].join('\n');
@@ -12187,7 +12187,8 @@ const cmdConvWhy = makeCmdConvWhy({
   print,
 });
 // `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
-// the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap.
+// the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap;
+// a session being written right now and one too large to read are listed with the reason and are no gap.
 const VERIFY_GAP_LIST = 40;
 function cmdConvVerify(ctx, args, f) {
   const deep = args.indexOf('--deep') !== -1;
@@ -12222,8 +12223,25 @@ function cmdConvVerify(ctx, args, f) {
   }
   if (r.indexOnly)
     print(style.dim('  ' + r.indexOnly + ' more conversation(s) only the index holds (their source is gone).'));
+  if (r.leftOut.length) {
+    const LEFT_OUT = {
+      writing: 'written in the last minutes, the next `keyflip conv index` picks it up',
+      'too-large': 'too large to read',
+    };
+    print('  ' + r.totals.leftOut + ' conversation(s) left out of this check:');
+    r.leftOut.slice(0, VERIFY_GAP_LIST).forEach((g) => {
+      print('  ' + g.id + '  ' + LEFT_OUT[g.reason] + (g.error ? style.dim('  (' + g.error + ')') : ''));
+    });
+    const rest = r.totals.leftOut - Math.min(r.leftOut.length, VERIFY_GAP_LIST);
+    if (rest > 0) print(style.dim('  … and ' + rest + ' more.'));
+  }
   if (r.ok) {
-    print(style.ok('✅') + ' every discovered source is in the index.');
+    print(
+      style.ok('✅') +
+        (r.totals.leftOut
+          ? ' every other discovered source is in the index.'
+          : ' every discovered source is in the index.'),
+    );
     return;
   }
   print(

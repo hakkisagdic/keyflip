@@ -12,6 +12,10 @@
 // those records were made from these very bytes. Every other source is read again (read-only: nothing is
 // written to the index, the image store or the source). `deep` reads every source again.
 //
+// Checking the whole index (`conv verify`), two kinds of source are listed under `leftOut` with the reason and do not
+// make the result red: one written in the last minutes ('writing': the next run picks it up) and one above the size keyflip reads
+// ('too-large'). A check of named sources, which archiving does before it removes a live file, leaves nothing out.
+//
 // The result names conversations by id (and the file's base name), counts and short hash prefixes; it never carries text.
 import fs from 'fs';
 import path from 'path';
@@ -24,6 +28,8 @@ import * as _config from './config.js';
 const MAX_GAPS = 500;
 // Runs that died reading one unchanged file before the index leaves it alone (convindex KILLED_GIVE_UP).
 const KILLED_GIVE_UP = 3;
+// What an index that is only a few minutes behind can miss. A damaged chunk file or a source it gave up on is not that.
+const BEHIND_KINDS = new Set(['not-indexed', 'messages', 'content', 'images', 'image-store', 'raw']);
 const GAP_KINDS = [
   'not-indexed', // no row in the index for this source
   'deferred', // the index put it off (e.g. runs died reading it)
@@ -60,6 +66,7 @@ function emptyCounts() {
     read: 0,
     clean: 0,
     gaps: 0,
+    leftOut: 0,
   };
 }
 
@@ -160,13 +167,42 @@ function guessId(src) {
   return (src.app || 'source') + ':' + (src.idHint || path.basename(String(src.path || '')));
 }
 
+function recentMs(ctx, opts) {
+  const min = opts.liveSkipMinutes != null ? opts.liveSkipMinutes : _config.get(ctx, 'conv.liveSkipMinutes');
+  return Number(min) > 0 ? Number(min) * 60000 : 0;
+}
+
 function isLive(ctx, src, opts) {
   const mb = opts.liveSkipMb != null ? opts.liveSkipMb : _config.get(ctx, 'conv.liveSkipMb');
-  const min = opts.liveSkipMinutes != null ? opts.liveSkipMinutes : _config.get(ctx, 'conv.liveSkipMinutes');
   const bytes = Number(mb) > 0 ? Number(mb) * 1048576 : 0;
-  const ms = Number(min) > 0 ? Number(min) * 60000 : 0;
   const now = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
-  return bytes > 0 && (src.size || 0) > bytes && now - (src.mtimeMs || 0) < ms;
+  return bytes > 0 && (src.size || 0) > bytes && now - (src.mtimeMs || 0) < recentMs(ctx, opts);
+}
+
+// Was this source written in the last conv.liveSkipMinutes, and after the index read it (`indexedMs`)? Its file is looked
+// at again: a long check outlives the listing.
+// A store that keeps many conversations in one file and no time of their own says nothing about one of them.
+function writtenLately(ctx, src, indexedMs, opts) {
+  let fileMs = 0;
+  try {
+    fileMs = fs.statSync(src.path).mtimeMs;
+  } catch {
+    /* gone since the listing: its own time counts */
+  }
+  const own = src.mtimeMs || 0;
+  if (src.subId && own === fileMs) return false;
+  const last = src.subId ? own : Math.max(own, fileMs);
+  const now = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
+  return last !== indexedMs && now - last < recentMs(ctx, opts);
+}
+
+// Why this gap is no fault of the index, or null: 'too-large' or 'writing'.
+function leftOutReason(ctx, src, res, opts) {
+  const g = res.gap;
+  if (g.tooLarge) return 'too-large';
+  // A live transcript was compared up to its indexed end only, and a source that shrank lost what the index had.
+  if (res.counted.live || res.shrank || !g.kinds.every((k) => BEHIND_KINDS.has(k))) return null;
+  return writtenLately(ctx, src, res.indexedMs, opts) ? 'writing' : null;
 }
 
 // Check one source. Returns { id, gap: null | {...}, counted: {...} }.
@@ -198,6 +234,8 @@ function checkSource(ctx, idx, src, opts) {
   const done = () => ({
     id: id || guessId(src),
     counted: c,
+    indexedMs: row ? row.mtimeMs : null,
+    shrank: !!row && typeof row.size === 'number' && row.size > (src.size || 0),
     gap: kinds.length
       ? Object.assign(
           { id: id || guessId(src), app: src.app || null, file: path.basename(String(src.path || '')), kinds: kinds },
@@ -287,6 +325,7 @@ function checkSource(ctx, idx, src, opts) {
   } catch (e) {
     c.unreadable = true;
     kinds.push('unreadable');
+    if (e && e.code === 'CONV_TOO_LARGE') detail.tooLarge = true;
     detail.error = String((e && e.message) || e)
       .split('\n')[0]
       .slice(0, 160);
@@ -367,7 +406,10 @@ function verify(ctx, opts) {
     gaps: [],
     gapsDropped: 0,
     gapKinds: {},
+    leftOut: [],
   };
+  // Without an index there is nothing that could be a few minutes behind.
+  const strict = Array.isArray(opts.sources) || !idx.meta;
   const seenRows = new Set();
   let done = 0;
   for (const src of sources) {
@@ -376,6 +418,7 @@ function verify(ctx, opts) {
     const bucket = bucketOf(src);
     const a = report.apps[bucket] || (report.apps[bucket] = emptyCounts());
     const res = checkSource(ctx, idx, src, opts);
+    const why = res.gap && !strict ? leftOutReason(ctx, src, res, opts) : null;
     seenRows.add(res.id);
     for (const t of [a, report.totals]) {
       t.discovered++;
@@ -386,10 +429,13 @@ function verify(ctx, opts) {
       if (res.counted.unreadable) t.unreadable++;
       if (res.counted.empty) t.empty++;
       if (res.counted.read) t.read++;
-      if (res.gap) t.gaps++;
+      if (why) t.leftOut++;
+      else if (res.gap) t.gaps++;
       else t.clean++;
     }
-    if (res.gap) {
+    if (why) {
+      if (report.leftOut.length < maxGaps) report.leftOut.push(Object.assign({ reason: why }, res.gap));
+    } else if (res.gap) {
       report.ok = false;
       res.gap.kinds.forEach((k) => (report.gapKinds[k] = (report.gapKinds[k] || 0) + 1));
       if (report.gaps.length < maxGaps) report.gaps.push(res.gap);
