@@ -78,6 +78,10 @@ SIGN_PASS_FILE="$SIGN_DIR/keychain-pass"
 # macOS ties a permission to the signature. An ad-hoc signature changes with every build and the permission is asked for
 # again; one certificate stays the same. It is self-signed and only this app is signed with it. It lives in a keychain file of
 # its own: the login keychain, the search list and the trust settings are not touched, and nothing is asked.
+# codesign looks an identity up only in the keychains of the search list, so it runs with a home folder of its own, whose list
+# holds this one file.
+sign_env() { env HOME="$TMP_BUILD/home" "$@"; }
+
 signing_hash() {
   security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null |
     awk -v name="\"$SIGN_NAME\"" 'index($0, name) { print $2; exit }'
@@ -122,10 +126,12 @@ sign_app() {
   if [ ! -f "$SIGN_KEYCHAIN" ] || [ ! -f "$SIGN_PASS_FILE" ]; then make_identity || true; fi
   if [ -f "$SIGN_KEYCHAIN" ] && [ -f "$SIGN_PASS_FILE" ]; then
     security unlock-keychain -p "$(cat "$SIGN_PASS_FILE")" "$SIGN_KEYCHAIN" || true
+    mkdir -p "$TMP_BUILD/home/Library/Preferences"
+    sign_env security list-keychains -d user -s "$SIGN_KEYCHAIN" || true
     hash="$(signing_hash)"
   fi
   if [ -n "$hash" ] &&
-    codesign --force --sign "$hash" --keychain "$SIGN_KEYCHAIN" --timestamp=none --identifier "$IDENTIFIER" "$OUT_APP"; then
+    sign_env codesign --force --sign "$hash" --keychain "$SIGN_KEYCHAIN" --timestamp=none --identifier "$IDENTIFIER" "$OUT_APP"; then
     security lock-keychain "$SIGN_KEYCHAIN" || true
     echo "Signed with: $SIGN_NAME ($hash)"
     return 0
@@ -181,4 +187,4 @@ codesign --verify --strict "$OUT_APP"
 echo "Built and signed: $OUT_APP"
 echo "To let keyflip answer Claude's own quit confirmation, switch on \"Keyflip\" once under"
 echo "System Settings > Privacy & Security > Accessibility. This puts it on the list:"
-echo "  open -W -n \"$OUT_APP\" --args --claude-access --ask"
+echo "  open -n \"$OUT_APP\" --args --claude-access --ask"
