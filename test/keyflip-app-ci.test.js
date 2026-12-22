@@ -130,13 +130,17 @@ test(
       );
       assert.strictEqual(done.r.attempts[0].closed, true);
     }
+    // Not closed. What else is on the screen (a dialog of the runner's own system) decides which of the two words it is.
+    const open = ['timeout', 'foreign-dialog'];
     // A question with a text field is not the quit confirmation.
     const field = await quit('field', direct, 6000);
-    assert.deepStrictEqual([field.r.result, field.answers, field.alive], ['timeout', [], true], field.r.message);
+    assert.ok(open.includes(field.r.result), JSON.stringify(field.r));
+    assert.deepStrictEqual([field.answers, field.alive, field.r.pressed], [[], true, undefined]);
     // An app that stays open after the press: tried three times, never called closed.
     const stubborn = await quit('stubborn', direct, 15000);
-    assert.strictEqual(stubborn.r.result, 'timeout', stubborn.r.message);
+    assert.ok(open.includes(stubborn.r.result), JSON.stringify(stubborn.r));
     assert.strictEqual(stubborn.alive, true);
-    assert.ok(stubborn.answers.length >= 1 && stubborn.answers.every((n) => n === 0));
+    const quits = stubborn.answers.filter((n) => n === 0).length;
+    assert.ok(quits >= 1 && quits <= 3 && !stubborn.answers.includes(1), 'answers ' + stubborn.answers);
   },
 );
