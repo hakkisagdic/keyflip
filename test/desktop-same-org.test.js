@@ -11,6 +11,7 @@ import * as appauth from '../src/appauth.js';
 import * as config from '../src/config.js';
 import * as cli from '../src/cli.js';
 import * as dr from '../src/desktoprestart.js';
+import * as ledger from '../src/ledger.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as profiles from '../src/profiles.js';
 import * as switchfacts from '../src/switchfacts.js';
@@ -316,4 +317,33 @@ test('a login that cannot be written to its account is not replaced', function (
     assert.strictEqual(s.appOn(), 'live');
   }
   assert.strictEqual(dr.KINDS.account(s.ctx, 'c', { rollback: true }).ok, true, 'putting a login back goes on');
+});
+
+test('a login that cannot be written after the app was quit: reopened, recorded as refused, told once', async function (t) {
+  for (const agent of [false, true]) {
+    const s = setup(t, { live: 'b' });
+    if (agent) config.set(s.ctx, 'desktop.agent', true);
+    const file = appauth.profilePath(s.ctx, 'b');
+    fs.rmSync(file);
+    fs.mkdirSync(path.join(file, 'x'), { recursive: true });
+    const told = [];
+    const over = {
+      notify: async (_event, text) => told.push(text) && { ok: true },
+      detector: { name: 'fake', check: () => ({ busy: false, reason: 'idle' }) },
+    };
+    for (let i = 0; i < 2; i++) {
+      const r = await backgroundPass(s, over);
+      assert.strictEqual(r.state, 'apply-failed', 'agent ' + agent);
+      assert.match(r.reason, /could not be saved to 'b'/);
+    }
+    assert.deepStrictEqual([s.log.slice(0, 2), s.appOn()], [['quit', 'open'], 'live'], 'agent ' + agent);
+    assert.strictEqual(told.filter((x) => /could not be saved to 'b'/.test(x)).length, 1, 'agent ' + agent);
+    const fails = ledger.query(s.ctx, {}).filter((e) => e.kind === 'switch.fail');
+    assert.deepStrictEqual(
+      fails.map((e) => e.result),
+      ['refused', 'refused'],
+      'agent ' + agent,
+    );
+    assert.strictEqual(dr.readPending(s.ctx), null);
+  }
 });

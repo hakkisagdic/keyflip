@@ -342,10 +342,10 @@ async function runTick(ctx, opts) {
     }
   }
 
-  async function closeFlow(result, reason, notifyMsg) {
+  async function closeFlow(result, reason, notifyMsg, closeOpts) {
     const cleanReason = reason ? _journal.sanitizeText(reason, ctx && ctx.home) : null;
     if (notifyMsg) await sendNotice(notifyMsg);
-    rec = _journal.close(ctx, rec.id, result, { nowMs: now(), reason: cleanReason });
+    rec = _journal.close(ctx, rec.id, result, Object.assign({ nowMs: now(), reason: cleanReason }, closeOpts));
     return { result: result, step: rec.step, target: rec.target, reason: cleanReason, journal: rec };
   }
 
@@ -767,7 +767,15 @@ async function runTick(ctx, opts) {
     if (applyRes && applyRes.ok === false) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
-      return closeFlow('apply-failed', failReason, 'Desktop switch to ' + rec.target + ' failed: ' + failReason);
+      // The caller reports a login that could not be saved, once per target (desktoprestart.refuseUnsaved).
+      const told = applyRes.outgoingUnsaved && opts.reportsUnsaved;
+      const out = await closeFlow(
+        'apply-failed',
+        failReason,
+        told ? null : 'Desktop switch to ' + rec.target + ' failed: ' + failReason,
+        told ? { ledger: false } : null,
+      );
+      return applyRes.outgoingUnsaved ? Object.assign(out, { outgoingUnsaved: true }) : out;
     }
     // Claude is closed now: apply the session field merge (titles, sticky archive) that prepare had to
     // leave out while the app owned its records. Best effort.

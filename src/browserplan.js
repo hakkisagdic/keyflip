@@ -144,7 +144,7 @@ async function execute(ctx, name, p, deps) {
         setTimeout(r, ms);
       });
     };
-  const out = { synced: [], skipped: [], verified: false, verify: [], extensions: [] };
+  const out = { synced: [], skipped: [], verified: false, verify: [], asides: [], extensions: [] };
   const wantOrg = targetOrg(ctx, name);
   for (let i = 0; i < p.browsers.length; i++) {
     const row = p.browsers[i];
@@ -167,13 +167,20 @@ async function execute(ctx, name, p, deps) {
     // The extension's own sign-in moves with the cookies (FAB-648); the account the browser is leaving
     // keeps its own first, as in a switch.
     let extSaved = null;
+    let ck = null;
+    try {
+      ck = br.readClaudeCookies(b, { run: run });
+    } catch {
+      ck = null;
+    }
+    const kept = _bs.keepLeavingLogin(ctx, ck, name, b, br, run);
+    if (kept.lost) {
+      out.skipped.push({ browser: row.browser, reason: 'outgoing-unsaved', detail: kept.lost });
+      if (was) br.reopen(b, run);
+      continue;
+    }
+    if (kept.aside) out.asides.push({ browser: row.browser, path: kept.aside });
     if (typeof br.saveLeavingExtension === 'function') {
-      let ck = null;
-      try {
-        ck = br.readClaudeCookies(b, { run: run });
-      } catch {
-        ck = null;
-      }
       const leaving = ck && _bs.signedIn(ck) ? _bs.orgOwner(ctx.configDir, ck.org) : '';
       extSaved = _bs.saveLeavingExtension(ctx, leaving, name, b, br, run);
     }

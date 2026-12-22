@@ -248,6 +248,14 @@ function backupBrowser(ctx, account, browserId) {
   return backup(ctx, account, 'browser', files);
 }
 
+// A browser login of no known account, before another one takes its place. `sql`: its cookie rows.
+function backupBrowserLogin(ctx, slot, browserId, sql) {
+  const files = {};
+  files[UNCONFIRMED] = 'It is not known which account this login belongs to.\n';
+  files[browserId + '.sql'] = sql;
+  return backup(ctx, slot, 'browser', files, { whole: true });
+}
+
 // opts.unconfirmed: it is not known whose login this is; such a set is restored only when --from names it.
 function backupCli(ctx, account, blob, opts) {
   if (!blob) return null;
@@ -398,6 +406,7 @@ export {
   backup,
   backupApp,
   backupBrowser,
+  backupBrowserLogin,
   backupCli,
   saveCli,
   list,

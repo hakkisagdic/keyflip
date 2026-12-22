@@ -46,6 +46,7 @@ function world(o) {
     supported: () => true,
     installed: () => [b],
     readClaudeCookies: () => (w.jar ? { cookie: 'sessionKey=FAKE-cookie', org: ORG[w.jar] } : null),
+    snapshotClaudeCookies: () => (w.jar ? "INSERT INTO cookies VALUES('sessionKey','FAKE-row');" : null),
     loadSession: () => 'SQL',
     saveSession: () => true,
     quit: () => (w.running = false),

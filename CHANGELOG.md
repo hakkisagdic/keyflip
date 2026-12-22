@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A browser's claude.ai login is kept before another one takes its place (FAB-3890, `src/browserswitch.js`, `src/browserplan.js`, `src/capturekeep.js`).** `keyflip <account>` and `keyflip browser sync` save it under its account; a login of an account keyflip does not know, or one that could belong to several accounts of an organization, is copied to `capture-backups/.replaced/browser` and the output says so. When no copy can be made, the browser is not switched. A desktop login that cannot be saved after the app was closed is recorded as refused and told once.
 - **A background desktop switch never takes away the only copy of a login (FAB-3890, `src/desktoprestart.js`).** With the app signed in to an account keyflip has not saved, an automatic switch does not start and one notification says how to save that login or to switch by hand. When the login the app leaves cannot be written to its account, the app is not switched, also in a switch by hand.
 - **The dry run of a switch names the Claude extension too (FAB-5204, `src/browserswitch.js`, `src/switchplan.js`).** Per browser it says whether the extension's saved sign-in comes back, stays because none is saved, or stays on another account while the browser is open.
 - **The rerank server's requirements list `scipy` (FAB-3635, `contrib/qwen3-vl/requirements.txt`).** The rerank model's own code needs it; without it a rerank request ended with an error and the search kept its first order.

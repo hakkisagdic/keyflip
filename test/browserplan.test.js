@@ -50,6 +50,11 @@ function fake(o) {
     readClaudeCookies: function () {
       return o.after || null;
     },
+    snapshotClaudeCookies: function () {
+      if (o.copyFails) return null;
+      const ck = o.after;
+      return ck && /sessionKey/.test(ck.cookie) ? "INSERT INTO cookies VALUES('sessionKey','FAKE-row');" : null;
+    },
   };
   return { br: br, calls: calls };
 }

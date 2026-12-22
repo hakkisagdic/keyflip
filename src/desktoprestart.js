@@ -1584,6 +1584,7 @@ async function processPendingAgent(ctx, deps) {
       if (customKinds) return true;
       return _appauth.hasProfile(c, t);
     },
+    reportsUnsaved: true,
     apply: async function (c, t, o) {
       const fn = kinds.account;
       if (!fn) return { ok: false, reason: 'unknown restart action account' };
@@ -1641,6 +1642,14 @@ async function processPendingAgent(ctx, deps) {
       !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE) &&
       out.journal.target === (acctAction && acctAction.target);
     if (!keep) clearPending(ctx);
+  }
+  if (out && out.outgoingUnsaved) {
+    const asked =
+      acctAction && acctAction.target === out.target
+        ? acctAction
+        : { kind: 'account', target: out.target, reason: 'autoswitch' };
+    const refused = await refuseUnsaved(ctx, { actions: [asked] }, out.reason, notify, applyOpts, now);
+    return Object.assign(refused, { flowTarget: out.target });
   }
   const mapped = mapAgentOutcome(out, rec);
   if (out && out.result === 'quit-failed') {
@@ -1966,6 +1975,7 @@ async function processPending(ctx, deps) {
       /* waking is best effort */
     }
   }
+  if (a && a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now);
   if (a && a.ok === false) {
     await notify(
       'desktop-restart',

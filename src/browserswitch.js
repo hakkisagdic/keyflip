@@ -19,6 +19,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as _browser from './browser.js';
+import * as _capturekeep from './capturekeep.js';
 import * as _chat from './chat.js';
 import * as profiles from './profiles.js';
 import { run as _run } from './exec.js';
@@ -160,6 +161,41 @@ function orgOwner(configDir, org) {
     if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) found = n;
   });
   return found;
+}
+
+// The login a restore into this browser is about to replace is kept first: under its account when exactly one saved
+// account has its organization, else as an unconfirmed copy. With the browser closed.
+// -> { saved: account } | { aside: folder } | { lost: reason } (it could not be kept: do not replace it) | {} (none)
+const ASIDE = '.replaced'; // no account can have this name
+function keepLeavingLogin(ctx, ck, name, b, br, run) {
+  if (ck && !signedIn(ck)) return {};
+  const owners = !ck
+    ? []
+    : profiles.list(ctx.configDir).filter(function (n) {
+        const m = profiles.read(ctx.configDir, n);
+        return !!(ck.org && m && m.oauthAccount && m.oauthAccount.organizationUuid === ck.org);
+      });
+  if (owners.length === 1 && owners[0] === name) return {};
+  try {
+    if (owners.length === 1 && br.saveSession(ctx.configDir, owners[0], b, { run: run })) return { saved: owners[0] };
+  } catch {
+    /* a copy without its account is still a copy */
+  }
+  let sql = null;
+  try {
+    sql = br.snapshotClaudeCookies(b, { run: run });
+  } catch {
+    sql = null;
+  }
+  // Cookies that could not be read (no Keychain consent) still hold a login when they carry its row.
+  if (!_capturekeep.hasSessionCookie(sql)) return ck ? { lost: 'its cookies could not be copied' } : {};
+  try {
+    const dir = _capturekeep.backupBrowserLogin(ctx, ASIDE, b.id, sql);
+    if (dir) return { aside: dir };
+  } catch {
+    /* said below */
+  }
+  return { lost: 'its copy could not be written' };
 }
 
 // What to do with ONE browser. s = { onTarget, hasSnapshot, running, restoresTabs, explicit }.
@@ -316,6 +352,7 @@ function extensionBehind(ctx, name, b, br, run) {
 
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
+//     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
 //     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'other-account'|'failed', detail?, unsaved?, aside? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
@@ -331,7 +368,7 @@ async function align(ctx, name, opts) {
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) {
     return { synced: [], already: [], skipped: [], preserved: [] };
   }
-  const out = { synced: [], already: [], skipped: [], preserved: [], unverified: [], extensions: [] };
+  const out = { synced: [], already: [], skipped: [], preserved: [], asides: [], unverified: [], extensions: [] };
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   // Several profiles of the SAME browser share one process: quit it once, restore every profile,
@@ -380,14 +417,13 @@ async function align(ctx, name, opts) {
     }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
     const outgoing = ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
-    if (outgoing && outgoing !== name) {
-      try {
-        if (br.saveSession(ctx.configDir, outgoing, b, { run: run }))
-          out.preserved.push({ browser: b.name, account: outgoing });
-      } catch (e) {
-        /* best-effort */
-      }
+    const kept = keepLeavingLogin(ctx, ck, name, b, br, run);
+    if (kept.lost) {
+      out.skipped.push({ browser: b.name, reason: 'outgoing-unsaved', detail: kept.lost });
+      continue;
     }
+    if (kept.saved) out.preserved.push({ browser: b.name, account: kept.saved });
+    if (kept.aside) out.asides.push({ browser: b.name, path: kept.aside });
     const extSaved = saveLeavingExtension(ctx, outgoing, name, b, br, run);
     const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
     if (r && r.ok) {
@@ -567,6 +603,7 @@ function status(ctx, opts) {
 
 export {
   align,
+  keepLeavingLogin,
   saveLeavingExtension,
   moveExtension,
   preview,
