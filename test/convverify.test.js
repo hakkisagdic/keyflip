@@ -98,6 +98,11 @@ function mainTranscript() {
     assistant(5, SID, [{ type: 'text', text: 'The panel is clean now.' }]),
   ]);
 }
+// The session is over: its file was last written some hours ago.
+function rest(file, hours) {
+  const at = new Date(Date.now() - (hours || 1) * 3600000);
+  fs.utimesSync(file, at, at);
+}
 function agentTranscript() {
   return lines([
     user(0, SID, [{ type: 'text', text: 'check the marmalade relay settings' }]),
@@ -125,6 +130,8 @@ function home() {
   fs.writeFileSync(mainPath(h), mainTranscript());
   fs.writeFileSync(path.join(dir, SID, 'subagents', 'agent-' + AGENT + '.jsonl'), agentTranscript());
   fs.writeFileSync(path.join(dir, SID, 'tool-results', 'toolu_v1.txt'), 'saved output: nebulawombat line\n');
+  rest(mainPath(h), 2);
+  rest(path.join(dir, SID, 'subagents', 'agent-' + AGENT + '.jsonl'), 2);
   return h;
 }
 function env(h) {
@@ -433,6 +440,7 @@ test('K9: conv verify is green on a fully indexed home and names a conversation 
       assistant(7, SID, [{ type: 'text', text: 'Answered.' }]),
     ]),
   );
+  rest(mainPath(h));
   const red = verify(h);
   assert.strictEqual(red.status, 1);
   const r = json(red).verify;
@@ -554,6 +562,63 @@ test('K9: a live transcript verifies against its indexed prefix, reports behindB
   assert.ok(missingGap && missingGap.kinds.includes('not-indexed'), JSON.stringify(missingGap));
   assert.ok(!missingGap.kinds.includes('deferred'));
   assert.strictEqual(missingGap.deferred, undefined);
+});
+
+test('conv verify lists a session that is being written, and is red for the same one when it rests or is damaged', function () {
+  const h = home();
+  index(h);
+  fs.appendFileSync(mainPath(h), lines([assistant(8, SID, [{ type: 'text', text: 'Still typing.' }])]));
+  const fresh = path.join(path.dirname(mainPath(h)), SID2 + '.jsonl');
+  fs.writeFileSync(fresh, otherTranscript()); // a session that began after the index run
+  const open = verify(h);
+  assert.strictEqual(open.status, 0, open.stdout);
+  const v = json(open).verify;
+  assert.deepStrictEqual([v.ok, v.gaps.length, v.totals.gaps, v.totals.leftOut], [true, 0, 0, 2]);
+  assert.deepStrictEqual(
+    v.leftOut.map((g) => [g.reason, g.id, g.kinds.includes('not-indexed')]).sort(),
+    [SID, SID2].map((id) => ['writing', 'claude:local:' + id, id === SID2]).sort(),
+  );
+  const human = run(h, ['conv', 'verify']);
+  assert.strictEqual(human.status, 0);
+  assert.match(human.stdout, new RegExp('claude:local:' + SID + ' {2}written in the last minutes'));
+  assert.match(human.stdout, /every other discovered source is in the index/);
+  // The check before a session's live files are removed leaves nothing out.
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  const strict = archive.archiveSession(ctx, PROJECT, SID, { verify: true });
+  assert.deepStrictEqual([strict.ok, strict.reason], [false, 'verify-red']);
+  assert.ok(fs.existsSync(mainPath(h)));
+  // A chunk file that is gone is no matter of minutes, whoever writes the session.
+  const chunks = path.join(h, '.config', 'keyflip', 'conv-index', 'chunks');
+  const files = fs.readdirSync(chunks).map((n) => path.join(chunks, n));
+  files.forEach((f) => fs.renameSync(f, f + '.away'));
+  assert.strictEqual(verify(h).status, 1);
+  files.forEach((f) => fs.renameSync(f + '.away', f));
+  // Nobody writes it any more: the index is behind.
+  rest(mainPath(h));
+  const behind = verify(h);
+  assert.strictEqual(behind.status, 1);
+  assert.deepStrictEqual(
+    json(behind).verify.gaps.map((g) => g.id),
+    ['claude:local:' + SID],
+  );
+});
+
+test('conv verify lists a session above the size limit with the reason; an archive of it still stops', function () {
+  const h = home();
+  index(h);
+  // A sparse file: 2 GB and a byte long, a few KB on the disk.
+  fs.truncateSync(mainPath(h), conversations.MAX_STREAM_BYTES + 1);
+  rest(mainPath(h));
+  const r = verify(h);
+  assert.strictEqual(r.status, 0, r.stdout);
+  const v = json(r).verify;
+  assert.strictEqual(v.leftOut.length, 1);
+  assert.strictEqual(v.leftOut[0].reason, 'too-large');
+  assert.strictEqual(v.leftOut[0].error, 'source is larger than 2048 MB');
+  assert.match(run(h, ['conv', 'verify']).stdout, /too large to read.*source is larger than 2048 MB/);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  assert.strictEqual(archive.archiveSession(ctx, PROJECT, SID, { verify: true }).ok, false);
+  assert.ok(fs.existsSync(mainPath(h)));
 });
 
 test('K9: conv verify --deep catches same-size content edits with restored mtime', function () {
