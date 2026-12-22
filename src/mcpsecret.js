@@ -51,16 +51,51 @@ function substitution(v) {
   return { inner: v.slice(open[0].length, end), rest: v.slice(end + 1) };
 }
 
-/** Is this, the value of something with a secret's name, a secret written out? */
-function isLiteral(raw) {
-  const v = unquote(String(raw)).replace(SCHEME, '').trim();
-  if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return false;
+// Known key shapes, whatever the text around them says.
+function hasKeyShape(text) {
+  return redact(text) !== text || scanText(text, { includeGenericHex: false }).length > 0;
+}
+
+// `./server.pem`, `~/.ssh/id_x`: only file name characters, an extension or a folder in it, and nothing in it that
+// looks like a key.
+function isFilePath(word) {
+  const p = word.replace(REF, 'x');
+  if (!/^(?:~|\.{1,2})[\\/][\p{L}\p{N}_.@+~\\/-]+$/u.test(p)) return false;
+  if (!/[\\/].*[\\/]|\.[A-Za-z]\w{0,9}$/.test(p.replace(/^\.{1,2}/, ''))) return false;
+  return !hasKeyShape(p) && !p.split(/[\\/]/).some(looksRandom);
+}
+
+const BREAK = /[\s"';&|)]/; // what ends a value in a command line
+const NOT_BREAK = /[^\s"';&|)]/;
+
+// The value of something with a secret's name -> { literal, inner, rest }. literal: a secret is written out in it.
+// inner: the command that prints the value. rest: the text after the value (a command line can go on there). The
+// caller still has to look into the last two.
+function judge(raw) {
+  const text = unquote(String(raw));
+  const v = text.replace(SCHEME, '').trim();
+  const none = { literal: false, inner: '', rest: '' };
+  if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return none;
   const sub = substitution(v);
-  // The value comes from a command, unless that only prints what stands here or more text is glued to it.
-  if (sub)
-    return (/^\s*(?:echo|printf)\b/.test(sub.inner) && sub.inner.search(REF) === -1) || /^[^\s"';&|)]/.test(sub.rest);
+  if (sub) {
+    // The value comes from a command, unless that only prints what stands here or more text is glued to it. After
+    // `Bearer $(…)` no command line goes on: more than references there is a part of the value.
+    const printed = /^\s*(?:echo|printf)\b/.test(sub.inner) && sub.inner.search(REF) === -1;
+    const glued = sub.rest !== '' && !BREAK.test(sub.rest[0]);
+    const more = SCHEME.test(text) && NOT_BREAK.test(sub.rest.replace(REF, ''));
+    return { literal: printed || glued || more, inner: sub.inner, rest: sub.rest };
+  }
   // `--key ./server.pem`: the name of a file. An absolute one must exist: base64 can start with a slash too.
-  return !(/^(?:~|\.{1,2})[\\/]/.test(v) || (path.isAbsolute(v) && fs.existsSync(v)));
+  if (path.isAbsolute(v) && fs.existsSync(v)) return none;
+  const end = v.search(BREAK);
+  const word = end === -1 ? v : v.slice(0, end);
+  return { literal: !isFilePath(word), inner: '', rest: v.slice(word.length) };
+}
+
+/** Is this a secret written out? For a value that stands alone: text after it that is no reference counts as one. */
+function isLiteral(raw) {
+  const r = judge(raw);
+  return r.literal || NOT_BREAK.test(r.rest.replace(REF, ''));
 }
 
 function decode(s) {
@@ -98,6 +133,9 @@ function inPath(authority, where) {
   return p.split('/').some((segment) => looksRandom(decode(segment)));
 }
 
+// The user names code hosts document for a token in the password: the same for everyone.
+const FIXED_USER = /^(?:git|oauth2|x-access-token|x-token-auth)$/;
+
 function inUserInfo(authority, scheme) {
   const at = authority.lastIndexOf('@');
   if (at === -1) return false;
@@ -105,9 +143,10 @@ function inUserInfo(authority, scheme) {
   const colon = info.indexOf(':');
   const user = decode(colon === -1 ? info : info.slice(0, colon));
   const pass = colon === -1 ? '' : decode(info.slice(colon + 1));
-  if (pass) return !ONLY_REF.test(pass); // a key can also be the user name: https://<key>:x@host
-  if (!user || user === 'git' || ONLY_REF.test(user)) return false;
-  // Over HTTP a name alone is usually a token; `postgresql://postgres@localhost/db` only says who connects.
+  if (pass && !ONLY_REF.test(pass)) return true;
+  if (!user || FIXED_USER.test(user) || ONLY_REF.test(user)) return false;
+  // Over HTTP the name can be the key, whatever the password is; `postgresql://postgres@localhost/db` only says who
+  // connects.
   return /^(?:[a-z0-9.-]+\+)?https?$/i.test(scheme) || looksRandom(user);
 }
 
@@ -136,8 +175,13 @@ function inText(text, depth) {
   if (url) return url;
   const named = NAMED.exec(text);
   if (named && isSecretName(named[1])) {
-    if (isLiteral(named[2])) return place(named[1]);
-    if (!substitution(unquote(named[2]))) return null; // else a command line goes on after `TOKEN=$(cat file)`
+    const value = judge(named[2]);
+    // only after `NAME=value` can a command line go on; after `Name: value` more text is a part of the value
+    const assigned = /^["']?[\w./-]+["']?\s*=/.test(text);
+    if (value.literal || (!assigned && isLiteral(named[2]))) return place(named[1]);
+    // a command line goes on inside and after `TOKEN=$(cat file)`, and after `KEY=./file.pem`
+    const rest = value.rest.slice(Math.max(0, value.rest.search(NOT_BREAK)));
+    return (value.inner && inText(value.inner.trim(), depth)) || (rest && inText(rest, depth)) || null;
   }
   const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1) : null;
   if (inner) return inner;
@@ -148,9 +192,7 @@ function inText(text, depth) {
     if (words) return words;
   }
   const bare = text.replace(new RegExp('(?:\\b(?:Bearer|Basic|Token)\\s+)?(?:' + REF.source + ')', 'gi'), REDACTED);
-  return redact(bare) !== bare || scanText(bare, { includeGenericHex: false }).length
-    ? 'a value with the shape of a key'
-    : null;
+  return hasKeyShape(bare) ? 'a value with the shape of a key' : null;
 }
 
 function place(name) {
@@ -179,10 +221,22 @@ function secretIn(def) {
   );
 }
 
-/** May this env value or header be written out? Only when it names variables and holds no secret beside them. */
-function isReference(name, value) {
-  const v = String(value);
-  return v.indexOf('${') !== -1 && !inText(name + ': ' + v, 0);
+// `${NAME}`, `Bearer ${NAME}`, `Basic ${USER}:${PASS}`; not `$NAME`, which is not expanded in env and headers.
+const BRACED = '\\$\\{(?:env:)?[A-Za-z_]\\w*(?::-)?\\}';
+const ONLY_BRACED = new RegExp('^' + BRACED + '(?:[:@/.,_-]?' + BRACED + ')*$');
+
+/** May this env value or header be written out? Only when it is nothing but variable references. */
+function isReference(value) {
+  return ONLY_BRACED.test(String(value).trim().replace(SCHEME, ''));
 }
 
-export { secretIn, isReference, isSecretName };
+// The path of a URL for a report. Any part can be a key, so only the usual names of an endpoint are shown.
+const ENDPOINT = /^(?:|mcp|sse|api|rpc|https?|stream|streamable|messages?|servers?|v\d{1,2}(?:(?:alpha|beta)\d?)?)$/;
+function publicPath(pathname) {
+  return pathname
+    .split('/')
+    .map((part) => (ENDPOINT.test(part) ? part : REDACTED))
+    .join('/');
+}
+
+export { secretIn, isReference, isSecretName, publicPath };

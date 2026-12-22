@@ -4,7 +4,7 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { secretIn } from '../src/mcpsecret.js';
+import { secretIn, isReference } from '../src/mcpsecret.js';
 import { randomBase64Url, randomAlnum } from './fake-secret.js';
 
 const V = 'FAKE-plain';
@@ -37,7 +37,7 @@ test('a value that its name calls a secret is found, and only its place is told'
 test('references, switches, files and names that only mention a secret are not one', function () {
   const here = fileURLToPath(import.meta.url);
   [
-    url('https://app:${PW}@h/mcp?token=${T}&page=2'),
+    url('https://${U}:${PW}@h/mcp?token=${T}&page=2'),
     cmd('--api-key', '${K}', '--token=${T}', '--secret', '$S'),
     cmd('--header', 'Authorization: Bearer ${T}', '--header', 'X-Api-Key:${K}'),
     cmd('-c', 'curl -H "Authorization: Bearer ${T}" https://h/'),
@@ -110,4 +110,33 @@ test('a user without a password, a pair of references and a command that reads t
     [cmd('-c', 'TOKEN=$(cat /run/x) srv --password ' + V), 'the argument --password'],
     [cmd('-c', 'TOKEN=$(srv login --password ' + V + ')'), 'the argument --password'],
   ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
+
+test('text after a file name or a command, and the user name beside a reference, are judged too', function () {
+  const random = randomAlnum(80);
+  [
+    [{ url: 'https://h/', headersHelper: 'KEY=./x.pem API_KEY=' + V }, "the value of 'API_KEY'"],
+    [cmd('KEY=./x.pem srv --password ' + V), 'the argument --password'],
+    [cmd('--api-key=./' + random), 'the argument --api-key'],
+    [cmd('--api-key', '~/keys/' + random + '.pem'), 'the argument --api-key'],
+    [cmd('--header', 'X-Api-Key: ./x.pem ' + V), "the value of 'X-Api-Key'"],
+    [cmd('--header', 'Authorization: Bearer $(id) ${X} ' + V), "the value of 'Authorization'"],
+    [url('https://' + V + ':${PW}@h/mcp'), 'the user name or password in a URL'],
+    [cmd('redis://' + random + ':${PW}@h/0'), 'the user name or password in a URL'],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  [
+    cmd('KEY=./x.pem srv --port 80'),
+    cmd('--key', '~/.ssh/id_srv', '--cert-key=../tls/server.key'),
+    cmd('--header', 'Authorization: Bearer $(cat /run/secrets/token)'),
+    cmd('postgres://app:${PW}@h/db', 'https://oauth2:${PW}@h/a.git'),
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('an env or header value is a reference only when nothing else stands in it', function () {
+  ['${A}', '${env:A}', '${A:-}', 'Bearer ${A}', 'Basic ${U}:${P}', ' ${A}${B} '].forEach((v) =>
+    assert.strictEqual(isReference(v), true, v),
+  );
+  ['', V, '$A', '${A:-' + V + '}', V + '-${A}', '${A}' + V, '${A} ' + V, 'https://${H}/x', '${A}\n' + V].forEach((v) =>
+    assert.strictEqual(isReference(v), false, v),
+  );
 });
