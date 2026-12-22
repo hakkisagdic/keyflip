@@ -69,8 +69,12 @@ function seedFixture(opts) {
   fs.mkdirSync(path.join(ctx.appDataDir, 'claude-code-sessions', ACC_A, ORG_A), { recursive: true });
   fs.mkdirSync(path.join(ctx.appDataDir, 'claude-code-sessions', ACC_B, ORG_B), { recursive: true });
 
-  // Fake Cookies file with sessionKey marker so cookiesLookLoggedIn() sees a signed-in app.
-  fs.writeFileSync(path.join(ctx.appDataDir, 'Cookies'), 'sessionKey=FAKE-SESSION');
+  // Fake Cookies file with sessionKey marker so cookiesLookLoggedIn() sees a signed-in app. Without the key a
+  // signed-in app is not switched at all (desktop-outgoing-login.test.js), so there the app is signed out.
+  fs.writeFileSync(
+    path.join(ctx.appDataDir, 'Cookies'),
+    opts.withPw === false ? 'no login here' : 'sessionKey=FAKE-SESSION',
+  );
 
   // Saved desktop captures for both accounts (each holds its own encrypted org token cache).
   const snapA = { 'oauth:tokenCacheV2': cacheBlob(ORG_A, ACC_A, pw) };
@@ -323,10 +327,22 @@ test(
           oauthAccount: { emailAddress: 'acct-b@example.test', organizationUuid: ORG_B },
         }),
       );
-      fs.writeFileSync(path.join(cfg, 'creds', 'acct-a.cred'), JSON.stringify({ claudeAiOauth: { accessToken: tokA } }));
-      fs.writeFileSync(path.join(cfg, 'creds', 'acct-b.cred'), JSON.stringify({ claudeAiOauth: { accessToken: tokB } }));
-      fs.writeFileSync(path.join(cfg, 'app', 'acct-a.json'), JSON.stringify({ 'oauth:tokenCacheV2': cacheBlob(ORG_A, ACC_A, pw) }));
-      fs.writeFileSync(path.join(cfg, 'app', 'acct-b.json'), JSON.stringify({ 'oauth:tokenCacheV2': cacheBlob(ORG_B, ACC_B, pw) }));
+      fs.writeFileSync(
+        path.join(cfg, 'creds', 'acct-a.cred'),
+        JSON.stringify({ claudeAiOauth: { accessToken: tokA } }),
+      );
+      fs.writeFileSync(
+        path.join(cfg, 'creds', 'acct-b.cred'),
+        JSON.stringify({ claudeAiOauth: { accessToken: tokB } }),
+      );
+      fs.writeFileSync(
+        path.join(cfg, 'app', 'acct-a.json'),
+        JSON.stringify({ 'oauth:tokenCacheV2': cacheBlob(ORG_A, ACC_A, pw) }),
+      );
+      fs.writeFileSync(
+        path.join(cfg, 'app', 'acct-b.json'),
+        JSON.stringify({ 'oauth:tokenCacheV2': cacheBlob(ORG_B, ACC_B, pw) }),
+      );
       fs.writeFileSync(path.join(cfg, 'app', 'acct-a.cookies'), 'sessionKey=FAKE-COOKIE-A');
       fs.writeFileSync(path.join(cfg, 'app', 'acct-b.cookies'), 'sessionKey=FAKE-COOKIE-B');
       fs.writeFileSync(path.join(appDir, 'Cookies'), 'sessionKey=FAKE-COOKIE');

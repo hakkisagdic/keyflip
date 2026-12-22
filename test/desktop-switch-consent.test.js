@@ -1,6 +1,6 @@
 // FAB-5204: on macOS the account of the desktop app can be checked only through the Keychain. A switch a person
-// started asks for it, once; a background pass never asks, so it does not quit Claude for a switch it cannot
-// check, and says so.
+// started asks for it once, for the check before and after the restart; a background pass never asks, so it does
+// not quit Claude for a switch it cannot check, and says so.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'crypto';
@@ -127,47 +127,27 @@ test('a switch started by hand asks the Keychain once and ends verified', async 
   assert.strictEqual(f.ctx.allowKeychainPrompt, undefined, 'the permission does not leak into the shared context');
 });
 
-test('a switch started by hand whose Keychain window is refused is not reported as done', async function (t) {
-  const f = fixture(t, 'deny');
-  const out = await dr.switchViaAgent(f.ctx, 'acct-a', f.deps);
-  assert.strictEqual(out.state, 'unverified');
-  assert.strictEqual(journal.listAll(f.ctx)[0].result, 'unverified');
-});
+// The app is signed out: there is no login to save first (desktop-outgoing-login.test.js covers a signed-in app),
+// but without the key the result of the switch still could not be checked.
+function signOut(f) {
+  fs.writeFileSync(path.join(f.ctx.appDataDir, 'Cookies'), 'no login here');
+}
 
-test('a background pass does not quit Claude for a switch it cannot check, and says so once a day', async function (t) {
+test('a background pass does not restart a signed-out open app for a switch it cannot check', async function (t) {
   const f = fixture(t);
-  dr.request(f.ctx, autoRequest, { nowMs: T0 });
+  signOut(f);
   const before = fs.readFileSync(appauth.configPath(f.ctx), 'utf8');
-  const tick = (h) => dr.processPending(f.ctx, Object.assign({}, f.deps, { nowMs: T0 + h * 3600 * 1000, maxAgeMs: 0 }));
-
-  const first = await tick(0);
-  assert.strictEqual(first.state, 'deferred');
-  assert.strictEqual(first.unchecked, true);
+  dr.request(f.ctx, autoRequest);
+  const out = await dr.processPending(f.ctx, f.deps);
+  assert.strictEqual(out.state, 'apply-failed', JSON.stringify(out));
+  assert.match(out.reason, /keyflip acct-a --only app/);
   assert.deepStrictEqual(f.app.events, [], 'Claude was neither quit nor opened');
   assert.deepStrictEqual(f.asked, [], 'no Keychain window from the background');
   assert.strictEqual(fs.readFileSync(appauth.configPath(f.ctx), 'utf8'), before, 'the login is untouched');
-  assert.strictEqual(journal.listOpen(f.ctx).length, 0, 'no flow was started');
-  assert.ok(dr.readPending(f.ctx), 'the request is kept');
+  assert.strictEqual(journal.listAll(f.ctx).length, 0, 'no flow was started');
+  assert.strictEqual(dr.readPending(f.ctx), null, 'the request is dropped');
   assert.strictEqual(f.app.notices.length, 1);
-  assert.match(f.app.notices[0], /not switched to acct-a in the background/);
-  assert.match(f.app.notices[0], /keyflip acct-a --only app/);
-
-  await tick(1);
-  await tick(23);
-  assert.strictEqual(f.app.notices.length, 1, 'not repeated on every tick');
-  await tick(25);
-  assert.strictEqual(f.app.notices.length, 2, 'said again the next day while it is still so');
-  assert.deepStrictEqual(f.app.events, []);
-});
-
-test('the held request is carried out when the person switches by hand', async function (t) {
-  const f = fixture(t);
-  dr.request(f.ctx, autoRequest);
-  await dr.processPending(f.ctx, f.deps);
-  assert.deepStrictEqual(f.app.events, []);
-  const out = await dr.switchViaAgent(f.ctx, 'acct-a', f.deps);
-  assert.strictEqual(out.state, 'restarted', JSON.stringify(out));
-  assert.strictEqual(dr.readPending(f.ctx), null);
+  assert.match(f.app.notices[0], /was not switched to acct-a/);
 });
 
 test('with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 the background pass switches and verifies', async function (t) {
@@ -179,51 +159,61 @@ test('with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1 the background pass switches and veri
   assert.strictEqual(journal.listAll(f.ctx)[0].result, 'completed');
 });
 
-test('a background pass leaves a flow that waits in a terminal open, and finishes one that already quit Claude', async function (t) {
-  const f = fixture(t);
-  const busy = async () => [{ entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 's1', pid: process.pid }];
-  const waiting = await dr.switchViaAgent(
+// A switch started by hand that waits for a busy session when its terminal goes away: the request and the open flow
+// stay behind. The clock jumps past every deadline, so switchViaAgent returns after its first tick.
+async function leftWaiting(f) {
+  let n = 0;
+  const out = await dr.switchViaAgent(
     f.ctx,
     'acct-a',
-    Object.assign({}, f.deps, { sessions: busy, turnWaitSeconds: 600, nowFn: tooLate() }),
+    Object.assign({}, f.deps, {
+      sessions: async () => [{ entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 's1', pid: process.pid }],
+      turnWaitSeconds: 600,
+      nowFn: () => (n++ === 0 ? 0 : 24 * 3600 * 1000),
+    }),
   );
-  assert.strictEqual(waiting.state, 'deferred', JSON.stringify(waiting));
-  assert.strictEqual(journal.listOpen(f.ctx).length, 1);
-  const bg = await dr.processPending(f.ctx, f.deps);
-  assert.strictEqual(bg.unchecked, true);
-  assert.strictEqual(journal.listOpen(f.ctx).length, 1, 'the flow of the terminal is still its own');
-  assert.deepStrictEqual(f.app.events, []);
-
-  const id = journal.listOpen(f.ctx)[0].id;
-  ['turn_edge', 'quit'].forEach(function (step) {
-    journal.advance(f.ctx, id, step, {
-      status: 'done',
-      nextStep: step === 'quit' ? 'swap' : 'quit',
-      nowMs: Date.now(),
-    });
-  });
-  f.app.running = false;
-  const end = await dr.processPending(f.ctx, f.deps);
-  // The app is closed at this point of the flow: whatever the check can say, it must be opened again.
-  assert.ok(f.app.running, 'the app came back: ' + JSON.stringify(end));
-  assert.strictEqual(journal.listOpen(f.ctx).length, 0);
-});
-
-// switchViaAgent's clock: the start, then far past every deadline, so it returns after its first tick.
-function tooLate() {
-  let n = 0;
-  return () => (n++ === 0 ? T0 : T0 + 24 * 3600 * 1000);
+  assert.strictEqual(out.state, 'deferred', JSON.stringify(out));
+  f.asked.length = 0;
+  return journal.listOpen(f.ctx)[0];
 }
 
-test('a waiting flow with no request left is closed, so it cannot block later switches', async function (t) {
+test('a background pass leaves the flow of a terminal that is still at work alone', async function (t) {
   const f = fixture(t);
-  journal.open(f.ctx, { target: 'acct-a', nowMs: T0, trigger: 'app quota', turnWaitSeconds: 60 });
-  const out = await dr.processPending(f.ctx, f.deps);
-  assert.strictEqual(out.state, 'none');
-  assert.strictEqual(journal.listOpen(f.ctx).length, 0);
-  assert.strictEqual(journal.listAll(f.ctx)[0].result, 'not-checked');
+  const flow = await leftWaiting(f);
+  const out = await dr.processPending(f.ctx, Object.assign({}, f.deps, { nowMs: flow.updatedAt + 30 * 1000 }));
+  assert.strictEqual(out.state, 'deferred');
+  assert.strictEqual(journal.listOpen(f.ctx)[0].id, flow.id);
+  assert.ok(dr.readPending(f.ctx));
   assert.deepStrictEqual(f.app.events, []);
+  assert.deepStrictEqual(f.app.notices, []);
+});
+
+test('a flow whose terminal is gone is closed with a notice, not carried out unchecked', async function (t) {
+  const f = fixture(t);
+  const flow = await leftWaiting(f);
+  const out = await dr.processPending(f.ctx, Object.assign({}, f.deps, { nowMs: flow.updatedAt + 10 * 60 * 1000 }));
+  assert.strictEqual(out.state, 'apply-failed', JSON.stringify(out));
+  assert.strictEqual(journal.listOpen(f.ctx).length, 0, 'it does not block a later switch');
+  assert.strictEqual(journal.read(f.ctx, flow.id).result, 'not-checked');
+  assert.strictEqual(dr.readPending(f.ctx), null);
+  assert.deepStrictEqual(f.app.events, []);
+  assert.deepStrictEqual(f.asked, []);
   assert.strictEqual(f.app.notices.length, 1);
+
+  const again = await dr.switchViaAgent(f.ctx, 'acct-a', f.deps);
+  assert.strictEqual(again.state, 'restarted', JSON.stringify(again));
+});
+
+test('a flow that already quit Claude is finished by the background: the app comes back', async function (t) {
+  const f = fixture(t);
+  const flow = await leftWaiting(f);
+  journal.advance(f.ctx, flow.id, 'turn_edge', { status: 'done', nextStep: 'quit' });
+  journal.advance(f.ctx, flow.id, 'quit', { status: 'done', nextStep: 'swap' });
+  f.app.running = false;
+  await dr.processPending(f.ctx, f.deps);
+  assert.ok(f.app.running);
+  assert.strictEqual(journal.listOpen(f.ctx).length, 0);
+  assert.deepStrictEqual(f.asked, []);
 });
 
 test('autoswitch says that the desktop app is not switched automatically instead of going quiet', async function (t) {

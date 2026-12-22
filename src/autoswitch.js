@@ -601,7 +601,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     }).length;
     let told = null;
     if (logins > 1) {
-      told = await _desktoprestart.notifyUnchecked(ctx, '', opts.notify, nowMs, { run: opts.run });
+      told = await _desktoprestart.notifyAutoOff(ctx, opts.notify, nowMs, { run: opts.run });
     }
     return result(
       'unchecked',
@@ -610,7 +610,12 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
         'switch it by hand with: keyflip <account> --only app',
     );
   }
-  if (!app) return result('unknown', { reason: 'account not recognised' }, 'its account is not a saved profile');
+  if (!app)
+    return result(
+      'unknown',
+      { reason: 'account not recognised' },
+      'its account could not be confirmed, or is not a saved profile',
+    );
   base.account = app;
 
   // Never undo a manual switch: a desktop someone moved here by hand stays for desktop.minSwitchIntervalHours.

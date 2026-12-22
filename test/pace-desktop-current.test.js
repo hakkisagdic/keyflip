@@ -335,10 +335,10 @@ test('unverified agent flow writes unknown desktop cache over older appLive entr
     });
     const ctxNoPw = Object.assign({}, ctx);
     delete ctxNoPw.safeStoragePassword;
-    // null = the password was looked up and is not there; without the field the flow asks the real Keychain.
-    const ctxNullPw = Object.assign({}, ctx, { safeStoragePassword: null });
+    // The login before the switch is read with the key; the saved one it lands on has no token to read back.
+    const ctxPw = Object.assign({}, ctx, { safeStoragePassword: pw });
     let running = true;
-    const out = await dr.switchViaAgent(ctxNullPw, 'acct-a', {
+    const out = await dr.switchViaAgent(ctxPw, 'acct-a', {
       nowMs: NOW,
       isRunning: () => running,
       quit: async () => {
@@ -378,7 +378,13 @@ test('unverified agent flow writes unknown desktop cache over older appLive entr
 
     const live = dr.desktopAccountNow(Object.assign({}, ctx, { safeStoragePassword: pw, nowMs: NOW + 1000 }));
     assert.strictEqual(live, 'acct-a');
-    const p2 = await pace.pace(ctxNoPw, { cached: true, nowMs: NOW + 1000, infos: sampleInfos(), history: [], jobs: [] });
+    const p2 = await pace.pace(ctxNoPw, {
+      cached: true,
+      nowMs: NOW + 1000,
+      infos: sampleInfos(),
+      history: [],
+      jobs: [],
+    });
     assert.strictEqual(p2.desktop.current, 'acct-a');
   } finally {
     cleanup(ctx);
@@ -455,7 +461,13 @@ test('contradictory or malformed unknown cache entries are rejected and newer ap
     writeUsageCache(ctx, {
       'acct-a': { at: NOW + 500, status: 'ok', usage: sampleInfos()['acct-a'].usage, appLive: true },
     });
-    const pNewer = await pace.pace(ctx, { cached: true, nowMs: NOW + 500, infos: sampleInfos(), history: [], jobs: [] });
+    const pNewer = await pace.pace(ctx, {
+      cached: true,
+      nowMs: NOW + 500,
+      infos: sampleInfos(),
+      history: [],
+      jobs: [],
+    });
     assert.strictEqual(pNewer.desktop.current, 'acct-a', 'newer appLive reading must replace older unknown marker');
   } finally {
     cleanup(ctx);
