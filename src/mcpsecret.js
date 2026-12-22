@@ -3,8 +3,9 @@
 // .mcp.json, which is committed. redact() cleans known key shapes out of text for a report; here a value that a
 // NAME calls a secret counts too, whatever it looks like: `--api-key x`, `?token=x`, `X-Api-Key: x`.
 //
-// The answer is the PLACE ("the argument --api-key"), never the value, or null. It errs towards refusing: the
-// way out is always the same, an environment variable reference such as ${NAME}.
+// The answer is the PLACE ("the argument --api-key"), never the value, or null. It errs towards refusing: what
+// a secret's name holds must be nothing but variable references, a plain word such as `none`, or one file path, and
+// a command substitution is refused wherever it stands. The way out is a reference such as ${NAME}.
 import fs from 'fs';
 import path from 'path';
 import { redact, REDACTED } from './redact.js';
@@ -36,20 +37,9 @@ function isSecretName(name) {
 
 const unquote = (v) => v.trim().replace(/^["']|["']$/g, '');
 
-// `$(cat file)` or `…` with backticks at the start of a shell value -> { inner, rest }, else null. A command line
-// that was split at its spaces has only the first word of it.
-function substitution(v) {
-  const open = /^(?:\$\(|`)/.exec(v);
-  if (!open) return null;
-  let depth = 1;
-  let end = open[0].length;
-  for (; end < v.length; end++) {
-    if (open[0] === '`' ? v[end] === '`' : v[end] === ')') depth--;
-    else if (open[0] !== '`' && v[end] === '(') depth++;
-    if (!depth) break;
-  }
-  return { inner: v.slice(open[0].length, end), rest: v.slice(end + 1) };
-}
+// What a shell would run in place: `$(…)` or backticks. What it prints cannot be judged from its text.
+const SUBSTITUTION = /\$\(|`/;
+const SUBSTITUTION_PLACE = 'a command substitution (use ${NAME}, or put the command in a script file)';
 
 // Known key shapes, whatever the text around them says.
 function hasKeyShape(text) {
@@ -65,37 +55,12 @@ function isFilePath(word) {
   return !hasKeyShape(p) && !p.split(/[\\/]/).some(looksRandom);
 }
 
-const BREAK = /[\s"';&|)]/; // what ends a value in a command line
-const NOT_BREAK = /[^\s"';&|)]/;
-
-// The value of something with a secret's name -> { literal, inner, rest }. literal: a secret is written out in it.
-// inner: the command that prints the value. rest: the text after the value (a command line can go on there). The
-// caller still has to look into the last two.
-function judge(raw) {
-  const text = unquote(String(raw));
-  const v = text.replace(SCHEME, '').trim();
-  const none = { literal: false, inner: '', rest: '' };
-  if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return none;
-  const sub = substitution(v);
-  if (sub) {
-    // The value comes from a command, unless that only prints what stands here or more text is glued to it. After
-    // `Bearer $(…)` no command line goes on: more than references there is a part of the value.
-    const printed = /^\s*(?:echo|printf)\b/.test(sub.inner) && sub.inner.search(REF) === -1;
-    const glued = sub.rest !== '' && !BREAK.test(sub.rest[0]);
-    const more = SCHEME.test(text) && NOT_BREAK.test(sub.rest.replace(REF, ''));
-    return { literal: printed || glued || more, inner: sub.inner, rest: sub.rest };
-  }
-  // `--key ./server.pem`: the name of a file. An absolute one must exist: base64 can start with a slash too.
-  if (path.isAbsolute(v) && fs.existsSync(v)) return none;
-  const end = v.search(BREAK);
-  const word = end === -1 ? v : v.slice(0, end);
-  return { literal: !isFilePath(word), inner: '', rest: v.slice(word.length) };
-}
-
-/** Is this a secret written out? For a value that stands alone: text after it that is no reference counts as one. */
+/** Is this value of something with a secret's name a secret written out? It is judged whole, never cut at a space. */
 function isLiteral(raw) {
-  const r = judge(raw);
-  return r.literal || NOT_BREAK.test(r.rest.replace(REF, ''));
+  const v = unquote(String(raw)).replace(SCHEME, '').trim();
+  if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return false;
+  // `--key ./server.pem`: the name of a file. An absolute one must exist: base64 can start with a slash too.
+  return !(path.isAbsolute(v) && fs.existsSync(v)) && !isFilePath(v);
 }
 
 function decode(s) {
@@ -170,26 +135,26 @@ function inUrls(text) {
 // NAME=value, --name=value and `Name: value`, in one argument.
 const NAMED = /^["']?((?:-{0,2}|\/)[A-Za-z_][\w.-]*)["']?\s*[=:](?!\/\/)\s*([\s\S]*)$/;
 
+// The words of a command line: first with quoted text kept whole, then split at every space, for a quote that is not
+// one (`don't`). A `;` or `)` after a word belongs to the shell.
+const SPLITS = [/(?:"(?:\\.|[^"\\])*"|'[^']*'|\S)+/g, /\S+/g];
+const shellWord = (w) => unquote(w.replace(/[;&|)]+$/, ''));
+
 function inText(text, depth) {
   const url = inUrls(text);
   if (url) return url;
   const named = NAMED.exec(text);
-  if (named && isSecretName(named[1])) {
-    const value = judge(named[2]);
-    // only after `NAME=value` can a command line go on; after `Name: value` more text is a part of the value
-    const assigned = /^["']?[\w./-]+["']?\s*=/.test(text);
-    if (value.literal || (!assigned && isLiteral(named[2]))) return place(named[1]);
-    // a command line goes on inside and after `TOKEN=$(cat file)`, and after `KEY=./file.pem`
-    const rest = value.rest.slice(Math.max(0, value.rest.search(NOT_BREAK)));
-    return (value.inner && inText(value.inner.trim(), depth)) || (rest && inText(rest, depth)) || null;
-  }
+  if (named && isSecretName(named[1])) return isLiteral(named[2]) ? place(named[1]) : null;
   const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1) : null;
   if (inner) return inner;
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
     if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
   if (/\s/.test(text.trim()) && depth < 4) {
-    const words = inWords(text.trim().split(/\s+/).map(unquote), depth + 1); // a command line in one argument
-    if (words) return words;
+    // a command line in one argument
+    for (const split of SPLITS) {
+      const hit = inWords(text.match(split).map(shellWord), depth + 1);
+      if (hit) return hit;
+    }
   }
   const bare = text.replace(new RegExp('(?:\\b(?:Bearer|Basic|Token)\\s+)?(?:' + REF.source + ')', 'gi'), REDACTED);
   return hasKeyShape(bare) ? 'a value with the shape of a key' : null;
@@ -214,11 +179,13 @@ function inWords(words, depth) {
 
 /** Where a server's own words (command, arguments, URL, headers helper, oauth) hold a secret, or null. */
 function secretIn(def) {
-  const words = [def.command].concat(def.args || [], def.url, def.headersHelper);
-  return (
-    inWords(words.filter((v) => v !== undefined && v !== null && v !== '').map(String), 0) ||
-    (def.oauth ? inText(JSON.stringify(def.oauth), 0) : null)
-  );
+  const words = [def.command]
+    .concat(def.args || [], def.url, def.headersHelper)
+    .filter((v) => v !== undefined && v !== null && v !== '')
+    .map(String);
+  const oauth = def.oauth ? JSON.stringify(def.oauth) : '';
+  if (words.concat(oauth).some((w) => SUBSTITUTION.test(w))) return SUBSTITUTION_PLACE;
+  return inWords(words, 0) || (oauth && inText(oauth, 0)) || null;
 }
 
 // `${NAME}`, `Bearer ${NAME}`, `Basic ${USER}:${PASS}`; not `$NAME`, which is not expanded in env and headers.

@@ -5,6 +5,7 @@
 // (and into metadata backups): `app/` was git-ignored in neither place, and
 // `pre-sync-backups/` (raw tokens) was skipped by backup.js but not by vcs. ADD A NEW
 // SECRET FILE OR DIR HERE — nowhere else — and every consumer picks it up.
+import path from 'path';
 
 // Directories (relative to configDir) that hold secrets or per-account secret snapshots.
 // NEVER git-versioned, NEVER copied into a metadata backup.
@@ -56,11 +57,14 @@ const DESKTOP_BACKUP = /^(?:cookies|config)-\d{4}-\d{2}-\d{2}t[\d-]+z(?:\.\d+)?(
 
 // A basename is secret if it carries a secret extension, matches a secret name, is a legacy/stray
 // `<something>credentials.json` or a desktop backup. A path relative to configDir is also secret when
-// it lies in a secret directory.
+// it lies in a secret directory; in a path that starts elsewhere (absolute, or with `..`) any part counts.
+// `.`, `..`, the kind of slash and upper case make no difference.
 function isSecretFile(name) {
-  const parts = String(name).split(/[\\/]/);
-  if (parts.length > 1 && SECRET_DIRS.indexOf(parts[0]) !== -1) return true;
-  const lower = parts[parts.length - 1].toLowerCase();
+  const full = path.posix.normalize(String(name).replace(/\\/g, '/')).toLowerCase();
+  const parts = full.split('/');
+  const isDir = (part) => SECRET_DIRS.indexOf(part) !== -1;
+  if (/^(?:\/|\.\.\/|[a-z]:)/.test(full) ? parts.some(isDir) : parts.length > 1 && isDir(parts[0])) return true;
+  const lower = parts[parts.length - 1];
   if (DESKTOP_BACKUP.test(lower)) return true;
   const ext = lower.indexOf('.') === -1 ? '' : lower.slice(lower.lastIndexOf('.') + 1);
   if (SECRET_FILE_EXTS.indexOf(ext) !== -1) return true;

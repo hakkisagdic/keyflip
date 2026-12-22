@@ -198,6 +198,26 @@ test('backups/ is in the shared secret set: gitignore lines, secret files, and a
   assert.ok(files.includes('keep.json') && !files.some((f) => f.startsWith('backups/')), files.join());
 });
 
+test('isSecretFile compares a normalized path without case, and any folder of an absolute one', function () {
+  [
+    './backups/settings.json',
+    'foo/../backups/settings.json',
+    'Backups/settings.json',
+    '.\\Surfaces\\codex\\CURRENT',
+    '/path/to/backups/settings.json',
+    '/path/to/Surfaces/codex/work/CURRENT',
+    'C:\\Users\\me\\keyflip\\backups\\settings.json',
+    '../keyflip/backups/settings.json',
+  ].forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), true, n));
+  [
+    'config.json',
+    './threads/backups.json',
+    'threads/app/x.json',
+    'backups/../config.json',
+    '/path/to/keyflip/config.json',
+  ].forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), false, n));
+});
+
 // SECURITY (review P0 #1): a repo initialised by an OLDER keyflip has a STALE .gitignore.
 // ensureRepo must refresh it AND untrack anything it now excludes (e.g. a leaked app/ blob).
 test('ensureRepo refreshes a stale .gitignore and purges now-ignored files from the index', function (t) {

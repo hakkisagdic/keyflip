@@ -87,47 +87,86 @@ test('ordinary URL paths are not secrets', function () {
   ].forEach((u) => assert.strictEqual(secretIn(cmd(u)), null, u));
 });
 
-test('a user without a password, a pair of references and a command that reads the secret are not one', function () {
+test('a user without a password and a pair of references are not a secret', function () {
   [
     cmd('postgresql://postgres@localhost/db'),
     cmd('--dsn=postgresql://postgres@localhost/db', 'ssh://deploy@h.example/x'),
     cmd('--header', 'Authorization: Basic ${U}:${P}'),
     cmd('--header', 'Authorization:Basic ${U}:${P}', '--auth', '${U}:${P}'),
     cmd('-c', 'curl -H "Authorization: Basic ${U}:${P}" https://h.example/'),
-    cmd('-c', 'TOKEN=$(cat /run/secrets/token) exec srv --port 80'),
-    cmd('-c', 'TOKEN="$(security find-generic-password -s srv -w)" srv'),
-    cmd('-c', 'export API_KEY=`cat ~/.srv/key`; srv'),
-    cmd('-c', 'srv --token $(cat /run/secrets/token)'),
-    cmd('TOKEN=$(cat /run/secrets/token)', '--api-key', '$(pass show srv)'),
   ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
   [
     [cmd('https://' + V + '@h.example/a'), 'the user name or password in a URL'],
     [cmd('git+https://' + V + '@h.example/a'), 'the user name or password in a URL'],
     [cmd('redis://' + randomAlnum(80) + '@h.example/0'), 'the user name or password in a URL'],
     [cmd('--header', 'Authorization: Basic ${U}:' + V), "the value of 'Authorization'"],
-    [cmd('-c', 'TOKEN=$(echo ' + V + ') srv'), "the value of 'TOKEN'"],
-    [cmd('-c', 'TOKEN=$(cat /run/x)' + V + ' srv'), "the value of 'TOKEN'"],
-    [cmd('-c', 'TOKEN=$(cat /run/x) srv --password ' + V), 'the argument --password'],
-    [cmd('-c', 'TOKEN=$(srv login --password ' + V + ')'), 'the argument --password'],
   ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
 });
 
-test('text after a file name or a command, and the user name beside a reference, are judged too', function () {
+test('a command substitution is refused wherever it stands, and the answer names the way out', function () {
+  [
+    cmd('API_KEY=$(echo $PREFIX ' + V + ')'),
+    cmd("API_KEY=$(printf '%s%s' $X " + V + ')'),
+    cmd('API_KEY=$(true && echo ' + V + ')'),
+    cmd('API_KEY=$(/bin/echo ' + V + ')'),
+    cmd('--api-key', "$(curl -H 'Authorization: Bearer " + V + "' https://vault.example)"),
+    cmd('--api-key', '$(cat /a || echo ' + V + ')'),
+    cmd('--api-key', '$(echo $X ' + V + ')'),
+    cmd("TOKEN='$(cat /dev/null) " + V + "'"),
+    cmd('TOKEN="$(cat /dev/null) ' + V + '"'),
+    cmd('-c', 'TOKEN=$(echo ' + V + ') srv'),
+    cmd('-c', 'TOKEN=$(cat /run/x)' + V + ' srv'),
+    cmd('-c', 'TOKEN=$(cat /run/x) srv --password ' + V),
+    cmd('-c', 'TOKEN=$(srv login --password ' + V + ')'),
+    cmd('--header', 'Authorization: Bearer $(id) ${X} ' + V),
+    // no secret is written out in these, and they are refused all the same
+    cmd('-c', 'TOKEN=$(cat /run/secrets/token) exec srv --port 80'),
+    cmd('-c', 'TOKEN="$(security find-generic-password -s srv -w)" srv'),
+    cmd('-c', 'export API_KEY=`cat ~/.srv/key`; srv'),
+    cmd('-c', 'srv --token $(cat /run/secrets/token)'),
+    cmd('TOKEN=$(cat /run/secrets/token)'),
+    cmd('--api-key', '$(pass show srv)'),
+    cmd('--header', 'Authorization: Bearer $(cat /run/secrets/token)'),
+    cmd('--port', '$(srv-port)'),
+    { command: '`which srv`' },
+    url('https://h.example/$(hostname)/mcp'),
+    { url: 'https://h.example/', headersHelper: 'print-headers `hostname`' },
+    { url: 'https://h.example/', oauth: { clientId: '$(hostname)' } },
+  ].forEach(function (def) {
+    const where = String(secretIn(def));
+    assert.match(where, /^a command substitution .*\$\{NAME\}.*script file/, JSON.stringify(def));
+    assert.strictEqual(where.indexOf(V), -1);
+  });
+});
+
+test('a quoted value is one value up to its closing quote', function () {
+  [
+    [cmd("TOKEN='./a.pem " + V + "'"), "the value of 'TOKEN'"],
+    [cmd('TOKEN="./a.pem ' + V + '"'), "the value of 'TOKEN'"],
+    [cmd('-c', "export TOKEN='./a.pem " + V + "'; srv"), "the value of 'TOKEN'"],
+    [cmd('-c', 'srv --token "./a.pem ' + V + '" --port 80'), 'the argument --token'],
+    [cmd('-c', 'srv "--token=./a.pem ' + V + '"'), 'the argument --token'],
+    [cmd('-c', "echo don't; srv --token " + V), 'the argument --token'],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
+
+test('a file path counts only when it stands alone, and the user name beside a reference is judged', function () {
   const random = randomAlnum(80);
   [
-    [{ url: 'https://h/', headersHelper: 'KEY=./x.pem API_KEY=' + V }, "the value of 'API_KEY'"],
-    [cmd('KEY=./x.pem srv --password ' + V), 'the argument --password'],
+    [{ url: 'https://h/', headersHelper: 'KEY=./x.pem API_KEY=' + V }, "the value of 'KEY'"],
+    [cmd('KEY=./x.pem srv --password ' + V), "the value of 'KEY'"],
+    [cmd('KEY=./x.pem srv --port 80'), "the value of 'KEY'"],
     [cmd('--api-key=./' + random), 'the argument --api-key'],
     [cmd('--api-key', '~/keys/' + random + '.pem'), 'the argument --api-key'],
     [cmd('--header', 'X-Api-Key: ./x.pem ' + V), "the value of 'X-Api-Key'"],
-    [cmd('--header', 'Authorization: Bearer $(id) ${X} ' + V), "the value of 'Authorization'"],
     [url('https://' + V + ':${PW}@h/mcp'), 'the user name or password in a URL'],
     [cmd('redis://' + random + ':${PW}@h/0'), 'the user name or password in a URL'],
   ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
   [
-    cmd('KEY=./x.pem srv --port 80'),
+    cmd('-c', 'export KEY=./x.pem; srv --port 80'),
+    cmd('-c', '(srv --key ./x.pem)'),
+    cmd("KEY='./x.pem'", '--token', '"${T}"'),
     cmd('--key', '~/.ssh/id_srv', '--cert-key=../tls/server.key'),
-    cmd('--header', 'Authorization: Bearer $(cat /run/secrets/token)'),
     cmd('postgres://app:${PW}@h/db', 'https://oauth2:${PW}@h/a.git'),
   ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
 });
