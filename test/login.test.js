@@ -190,6 +190,24 @@ test('login <saved name>: an account that cannot be checked, or an --email of an
   assert.strictEqual(t.state(), before);
 });
 
+test('login --email: an account that cannot be checked is saved under no name; without an expected e-mail it is', function () {
+  const t = savedTwo(null);
+  const before = t.state();
+  for (const opts of [
+    { email: 'new@example.test' },
+    { email: 'new@example.test', name: 'fresh1' },
+    { email: 'work@example.test' },
+  ])
+    assert.throws(
+      () => t.capture(opts),
+      (e) => e.code === 'unverified' && e.message.includes(opts.email),
+      JSON.stringify(opts),
+    );
+  assert.strictEqual(t.state(), before);
+  const r = t.capture({ name: 'fresh1' });
+  assert.deepStrictEqual([r.status, r.name, r.email], ['captured', 'fresh1', null]);
+});
+
 test('login <saved name>: the same account (any letter case) is refreshed in its own slot', function () {
   const t = savedTwo('Work@Example.test');
   // a second name for the same account must not take the login the person gave to `work`

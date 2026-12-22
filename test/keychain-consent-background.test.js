@@ -114,6 +114,94 @@ test(
   }),
 );
 
+// Every file of the directory with its content, to show that nothing was written.
+function filesOf(dir) {
+  return fs
+    .readdirSync(dir)
+    .sort()
+    .filter((f) => fs.statSync(path.join(dir, f)).isFile())
+    .map((f) => [f, fs.readFileSync(path.join(dir, f), 'utf8')]);
+}
+const identity = (dir) => JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')).oauthAccount;
+
+test(
+  'prepare on darwin stops at a directory of another account without consent, and replaces its login with consent',
+  withoutConsentEnv(async function () {
+    const ctx = accountCtx();
+    const k = copyRun(NOW + 7200e3);
+    const dir = accountdir.prepare(ctx, 'a', { run: k.run }).dir;
+    const other = { accountUuid: 'uuid-b', emailAddress: 'b@example.test' };
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: other }));
+    fs.writeFileSync(path.join(dir, '.credentials.json'), blob('other', NOW + 7200e3));
+    const before = filesOf(dir);
+    assert.throws(
+      () => accountdir.prepare(ctx, 'a', { run: k.run }),
+      (e) => e.code === 'KEYCHAIN_FOREIGN_LOGIN' && /KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1/.test(e.message),
+    );
+    assert.deepStrictEqual(filesOf(dir), before, 'nothing was written');
+    assert.strictEqual(k.deletes(), 0);
+
+    const refused = (_cmd, args) => ({ code: args[0] === 'delete-generic-password' ? 36 : 44, stdout: '' });
+    assert.throws(
+      () => accountdir.prepare(ctx, 'a', { run: refused, allowKeychainPrompt: true }),
+      (e) => e.code === 'KEYCHAIN_FOREIGN_LOGIN',
+      'a removal that is not confirmed stops it too',
+    );
+    assert.deepStrictEqual(filesOf(dir), before);
+
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run, allowKeychainPrompt: true }).wrote, true);
+    assert.strictEqual(k.deletes(), 1);
+    assert.strictEqual(identity(dir).accountUuid, 'uuid-a');
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run }).dir, dir, 'the same account needs no consent');
+  }),
+);
+
+test(
+  'forget without consent marks the directory, and the next prepare needs consent once',
+  withoutConsentEnv(async function () {
+    const ctx = accountCtx();
+    const k = copyRun(NOW + 7200e3);
+    const dir = accountdir.prepare(ctx, 'a', { run: k.run }).dir;
+    assert.strictEqual(accountdir.forget(ctx, 'a', { run: k.run }), true);
+    assert.strictEqual(k.deletes(), 0);
+    assert.ok(!identity(dir));
+    // the name now belongs to another account
+    profiles.write(ctx.configDir, {
+      name: 'a',
+      oauthAccount: { accountUuid: 'uuid-c', emailAddress: 'c@example.test' },
+    });
+    const stops = () =>
+      assert.throws(
+        () => accountdir.prepare(ctx, 'a', { run: k.run }),
+        (e) => e.code === 'KEYCHAIN_FOREIGN_LOGIN',
+      );
+    stops();
+    stops(); // the mark outlives a refused prepare
+    // the later expiry of the old copy does not count: the saved login is written
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run, allowKeychainPrompt: true }).wrote, true);
+    assert.strictEqual(k.deletes(), 1);
+    assert.strictEqual(identity(dir).accountUuid, 'uuid-c');
+    assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run }).dir, dir, 'the mark is gone');
+  }),
+);
+
+test(
+  'forget with consent, or off macOS, leaves no mark',
+  withoutConsentEnv(async function () {
+    for (const [platform, consent] of [
+      ['darwin', true],
+      ['linux', false],
+    ]) {
+      const ctx = accountCtx();
+      ctx.platform = platform;
+      const k = copyRun(null);
+      accountdir.prepare(ctx, 'a', { run: k.run });
+      accountdir.forget(ctx, 'a', { run: k.run, allowKeychainPrompt: consent });
+      assert.strictEqual(accountdir.prepare(ctx, 'a', { run: k.run }).wrote, true, platform);
+    }
+  }),
+);
+
 test(
   'prepare with consent deletes only a copy it has read and found older',
   withoutConsentEnv(async function () {

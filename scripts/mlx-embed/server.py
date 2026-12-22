@@ -13,6 +13,7 @@ import math
 import os
 import signal
 import socket
+import socketserver
 import sys
 import tempfile
 import threading
@@ -817,6 +818,12 @@ class EmbedHTTPServer(ThreadingHTTPServer):
         self.max_body_bytes = int(max_body_bytes)
         super().__init__(server_address, EmbedRequestHandler)
 
+    # HTTPServer.server_bind also looks up a host name for the address. Nothing here uses the
+    # name, and the lookup can hold the start for many seconds (seen on macOS).
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     # Handler threads are daemon threads and die with the process, so the service counts
     # every connection from accept until its socket is closed; the SIGTERM drain waits for
     # that count, not only for the batch, so a computed answer still reaches its client.
@@ -1403,6 +1410,19 @@ def _st_verify_index():
         raise AssertionError("a data item that is not an object must be refused")
 
 
+def _st_no_name_lookup():
+    # The start asks no resolver: with a slow one the port would open late.
+    def refuse(*_args):
+        raise AssertionError("the server looked up a host name while it started")
+
+    svc = EmbedService(FakeBackend(dims=4), idle_unload_s=0.0, log_fn=lambda line: None)
+    real, socket.getfqdn = socket.getfqdn, refuse
+    try:
+        EmbedHTTPServer((LOOPBACK_HOST, 0), svc).server_close()
+    finally:
+        socket.getfqdn = real
+
+
 def _st_content_length():
     backend = FakeBackend(dims=4)
     svc = EmbedService(backend, idle_unload_s=0.0, log_fn=lambda line: None)
@@ -1864,6 +1884,7 @@ def run_self_test():
     # is computed reaches its client before the process exits.
     _st_sigterm_between_batches(record_log)
     _st_drain_limit_with_client_not_reading(record_log)
+    _st_no_name_lookup()
     _st_sigterm_during_only_batch()
 
     # A backend that drops or corrupts a vector is an error, never a silent default.

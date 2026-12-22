@@ -3,8 +3,9 @@
 // .mcp.json, which is committed. redact() cleans known key shapes out of text for a report; here a value that a
 // NAME calls a secret counts too, whatever it looks like: `--api-key x`, `?token=x`, `X-Api-Key: x`.
 //
-// The answer is the PLACE ("the argument --api-key"), never the value, or null. It errs towards refusing: the
-// way out is always the same, an environment variable reference such as ${NAME}.
+// The answer is the PLACE ("the argument --api-key"), never the value, or null. It errs towards refusing: what
+// a secret's name holds must be nothing but variable references, a plain word such as `none`, or one file path, and
+// a command substitution is refused wherever it stands. The way out is a reference such as ${NAME}.
 import fs from 'fs';
 import path from 'path';
 import { redact, REDACTED } from './redact.js';
@@ -36,31 +37,30 @@ function isSecretName(name) {
 
 const unquote = (v) => v.trim().replace(/^["']|["']$/g, '');
 
-// `$(cat file)` or `…` with backticks at the start of a shell value -> { inner, rest }, else null. A command line
-// that was split at its spaces has only the first word of it.
-function substitution(v) {
-  const open = /^(?:\$\(|`)/.exec(v);
-  if (!open) return null;
-  let depth = 1;
-  let end = open[0].length;
-  for (; end < v.length; end++) {
-    if (open[0] === '`' ? v[end] === '`' : v[end] === ')') depth--;
-    else if (open[0] !== '`' && v[end] === '(') depth++;
-    if (!depth) break;
-  }
-  return { inner: v.slice(open[0].length, end), rest: v.slice(end + 1) };
+// What a shell would run in place: `$(…)` or backticks. What it prints cannot be judged from its text.
+const SUBSTITUTION = /\$\(|`/;
+const SUBSTITUTION_PLACE = 'a command substitution (use ${NAME}, or put the command in a script file)';
+
+// Known key shapes, whatever the text around them says.
+function hasKeyShape(text) {
+  return redact(text) !== text || scanText(text, { includeGenericHex: false }).length > 0;
 }
 
-/** Is this, the value of something with a secret's name, a secret written out? */
+// `./server.pem`, `~/.ssh/id_x`: only file name characters, an extension or a folder in it, and nothing in it that
+// looks like a key.
+function isFilePath(word) {
+  const p = word.replace(REF, 'x');
+  if (!/^(?:~|\.{1,2})[\\/][\p{L}\p{N}_.@+~\\/-]+$/u.test(p)) return false;
+  if (!/[\\/].*[\\/]|\.[A-Za-z]\w{0,9}$/.test(p.replace(/^\.{1,2}/, ''))) return false;
+  return !hasKeyShape(p) && !p.split(/[\\/]/).some(looksRandom);
+}
+
+/** Is this value of something with a secret's name a secret written out? It is judged whole, never cut at a space. */
 function isLiteral(raw) {
   const v = unquote(String(raw)).replace(SCHEME, '').trim();
   if (!v || ONLY_REFS.test(v) || PLAIN.test(v)) return false;
-  const sub = substitution(v);
-  // The value comes from a command, unless that only prints what stands here or more text is glued to it.
-  if (sub)
-    return (/^\s*(?:echo|printf)\b/.test(sub.inner) && sub.inner.search(REF) === -1) || /^[^\s"';&|)]/.test(sub.rest);
   // `--key ./server.pem`: the name of a file. An absolute one must exist: base64 can start with a slash too.
-  return !(/^(?:~|\.{1,2})[\\/]/.test(v) || (path.isAbsolute(v) && fs.existsSync(v)));
+  return !(path.isAbsolute(v) && fs.existsSync(v)) && !isFilePath(v);
 }
 
 function decode(s) {
@@ -98,6 +98,9 @@ function inPath(authority, where) {
   return p.split('/').some((segment) => looksRandom(decode(segment)));
 }
 
+// The user names code hosts document for a token in the password: the same for everyone.
+const FIXED_USER = /^(?:git|oauth2|x-access-token|x-token-auth)$/;
+
 function inUserInfo(authority, scheme) {
   const at = authority.lastIndexOf('@');
   if (at === -1) return false;
@@ -105,9 +108,10 @@ function inUserInfo(authority, scheme) {
   const colon = info.indexOf(':');
   const user = decode(colon === -1 ? info : info.slice(0, colon));
   const pass = colon === -1 ? '' : decode(info.slice(colon + 1));
-  if (pass) return !ONLY_REF.test(pass); // a key can also be the user name: https://<key>:x@host
-  if (!user || user === 'git' || ONLY_REF.test(user)) return false;
-  // Over HTTP a name alone is usually a token; `postgresql://postgres@localhost/db` only says who connects.
+  if (pass && !ONLY_REF.test(pass)) return true;
+  if (!user || FIXED_USER.test(user) || ONLY_REF.test(user)) return false;
+  // Over HTTP the name can be the key, whatever the password is; `postgresql://postgres@localhost/db` only says who
+  // connects.
   return /^(?:[a-z0-9.-]+\+)?https?$/i.test(scheme) || looksRandom(user);
 }
 
@@ -131,26 +135,29 @@ function inUrls(text) {
 // NAME=value, --name=value and `Name: value`, in one argument.
 const NAMED = /^["']?((?:-{0,2}|\/)[A-Za-z_][\w.-]*)["']?\s*[=:](?!\/\/)\s*([\s\S]*)$/;
 
+// The words of a command line: first with quoted text kept whole, then split at every space, for a quote that is not
+// one (`don't`). A `;` or `)` after a word belongs to the shell.
+const SPLITS = [/(?:"(?:\\.|[^"\\])*"|'[^']*'|\S)+/g, /\S+/g];
+const shellWord = (w) => unquote(w.replace(/[;&|)]+$/, ''));
+
 function inText(text, depth) {
   const url = inUrls(text);
   if (url) return url;
   const named = NAMED.exec(text);
-  if (named && isSecretName(named[1])) {
-    if (isLiteral(named[2])) return place(named[1]);
-    if (!substitution(unquote(named[2]))) return null; // else a command line goes on after `TOKEN=$(cat file)`
-  }
+  if (named && isSecretName(named[1])) return isLiteral(named[2]) ? place(named[1]) : null;
   const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1) : null;
   if (inner) return inner;
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
     if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
   if (/\s/.test(text.trim()) && depth < 4) {
-    const words = inWords(text.trim().split(/\s+/).map(unquote), depth + 1); // a command line in one argument
-    if (words) return words;
+    // a command line in one argument
+    for (const split of SPLITS) {
+      const hit = inWords(text.match(split).map(shellWord), depth + 1);
+      if (hit) return hit;
+    }
   }
   const bare = text.replace(new RegExp('(?:\\b(?:Bearer|Basic|Token)\\s+)?(?:' + REF.source + ')', 'gi'), REDACTED);
-  return redact(bare) !== bare || scanText(bare, { includeGenericHex: false }).length
-    ? 'a value with the shape of a key'
-    : null;
+  return hasKeyShape(bare) ? 'a value with the shape of a key' : null;
 }
 
 function place(name) {
@@ -172,17 +179,31 @@ function inWords(words, depth) {
 
 /** Where a server's own words (command, arguments, URL, headers helper, oauth) hold a secret, or null. */
 function secretIn(def) {
-  const words = [def.command].concat(def.args || [], def.url, def.headersHelper);
-  return (
-    inWords(words.filter((v) => v !== undefined && v !== null && v !== '').map(String), 0) ||
-    (def.oauth ? inText(JSON.stringify(def.oauth), 0) : null)
-  );
+  const words = [def.command]
+    .concat(def.args || [], def.url, def.headersHelper)
+    .filter((v) => v !== undefined && v !== null && v !== '')
+    .map(String);
+  const oauth = def.oauth ? JSON.stringify(def.oauth) : '';
+  if (words.concat(oauth).some((w) => SUBSTITUTION.test(w))) return SUBSTITUTION_PLACE;
+  return inWords(words, 0) || (oauth && inText(oauth, 0)) || null;
 }
 
-/** May this env value or header be written out? Only when it names variables and holds no secret beside them. */
-function isReference(name, value) {
-  const v = String(value);
-  return v.indexOf('${') !== -1 && !inText(name + ': ' + v, 0);
+// `${NAME}`, `Bearer ${NAME}`, `Basic ${USER}:${PASS}`; not `$NAME`, which is not expanded in env and headers.
+const BRACED = '\\$\\{(?:env:)?[A-Za-z_]\\w*(?::-)?\\}';
+const ONLY_BRACED = new RegExp('^' + BRACED + '(?:[:@/.,_-]?' + BRACED + ')*$');
+
+/** May this env value or header be written out? Only when it is nothing but variable references. */
+function isReference(value) {
+  return ONLY_BRACED.test(String(value).trim().replace(SCHEME, ''));
 }
 
-export { secretIn, isReference, isSecretName };
+// The path of a URL for a report. Any part can be a key, so only the usual names of an endpoint are shown.
+const ENDPOINT = /^(?:|mcp|sse|api|rpc|https?|stream|streamable|messages?|servers?|v\d{1,2}(?:(?:alpha|beta)\d?)?)$/;
+function publicPath(pathname) {
+  return pathname
+    .split('/')
+    .map((part) => (ENDPOINT.test(part) ? part : REDACTED))
+    .join('/');
+}
+
+export { secretIn, isReference, isSecretName, publicPath };

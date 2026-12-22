@@ -2,12 +2,14 @@
 // what it does not mention, and Codex's TOML config.
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as mcpreg from '../src/mcpreg.js';
 import * as mcp from '../src/mcp.js';
+import { REDACTED } from '../src/redact.js';
 import { makeCtx, homeEnv, assertPrivateMode } from './helpers.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
@@ -313,4 +315,24 @@ test('--project refuses a secret in the URL or the arguments, and writes nothing
   assert.deepStrictEqual(read(file).mcpServers.env.env, { DB: '${DB}', TOKEN: '${TOKEN}' });
   mcpreg.add(ctx, 'ok', { url: URL_, headers: { Authorization: 'FAKE-plain${T}' } });
   assert.throws(() => mcpreg.setScoped(ctx, 'ok', 'project', dir, true), /header value of Authorization/);
+  // whatever the name says about the value
+  mcpreg.add(ctx, 'env', { command: 'x', env: { MY_SETTING: 'FAKE-plain-${FOO}' } });
+  mcpreg.setScoped(ctx, 'env', 'project', dir, true);
+  assert.deepStrictEqual(read(file).mcpServers.env.env, { MY_SETTING: '${MY_SETTING}' });
+  mcpreg.add(ctx, 'named', { url: URL_, headers: { 'X-Auth-Header': '${TOKEN:-FAKE-plain}' } });
+  assert.throws(() => mcpreg.setScoped(ctx, 'named', 'project', dir, true), /header value of X-Auth-Header/);
+  assert.strictEqual(fs.readFileSync(file, 'utf8').indexOf('FAKE-plain'), -1);
+});
+
+test('a report shows only the usual endpoint names of a URL’s path', function (t) {
+  const ctx = mkCtx(t);
+  const shown = function (url) {
+    mcpreg.add(ctx, 's', { url: url });
+    return mcpreg.listPublic(ctx)[0].url;
+  };
+  const host = 'https://mcp.example.com';
+  [crypto.randomUUID(), crypto.randomBytes(24).toString('base64url'), 'FAKE-plain'].forEach((part) =>
+    assert.strictEqual(shown(host + '/api/' + part + '/mcp'), host + '/api/' + REDACTED + '/mcp'),
+  );
+  ['/', '/mcp', '/sse/', '/v1/mcp', '/v1beta2/messages'].forEach((p) => assert.strictEqual(shown(host + p), host + p));
 });
