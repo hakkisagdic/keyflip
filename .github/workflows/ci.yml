@@ -64,7 +64,7 @@ jobs:
           echo "$SUM  $RUNNER_TEMP/gl.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gl.tgz" -C "$RUNNER_TEMP" gitleaks
           [ -z "$(git rev-list --min-parents=3 "$RANGE")" ] || { echo "a merge of three parents cannot be scanned"; exit 1; }
-          "$RUNNER_TEMP/gitleaks" git --redact=100 --no-banner --verbose --log-opts="--remerge-diff $RANGE" .
+          "$RUNNER_TEMP/gitleaks" git --ignore-gitleaks-allow --redact=100 --no-banner --verbose --log-opts="--remerge-diff $RANGE" .
       - name: Every test job passed
         env:
           RESULT: ${{ needs.test.result }}
