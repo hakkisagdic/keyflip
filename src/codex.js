@@ -593,11 +593,17 @@ function liveWriteError(file, kept, cause) {
 // The saved copy of the live account that was refreshed after the live file was, or null: a renewed login whose live
 // write failed. The live file then holds a refresh token the server has already replaced; it must neither overwrite
 // that copy nor be offered to the server again.
+//
+// A live file that does not say when it was refreshed is compared by the end of its access token, and counts as older
+// when that is not known either: both callers keep the live login in a backup, while a saved copy written over is gone.
 function newerSavedCopy(ctx, live) {
-  const liveMs = live && live.auth ? Date.parse(live.auth.last_refresh || '') : NaN;
-  if (!Number.isFinite(liveMs)) return null;
+  if (!live || !live.auth) return null;
+  const liveMs = Date.parse(live.auth.last_refresh || '');
+  const dated = Number.isFinite(liveMs);
+  const liveEnd = Date.parse((live.identity && live.identity.expiresAt) || '');
+  const liveToken = live.auth.tokens && live.auth.tokens.refresh_token;
   let best = null;
-  let bestMs = liveMs;
+  let bestMs = dated ? liveMs : -Infinity;
   listCaptureSlugs(ctx).forEach(function (slug) {
     const read = readAuthFile(path.join(accountDir(ctx, slug), 'auth.json'));
     const id = read.identity;
@@ -606,10 +612,35 @@ function newerSavedCopy(ctx, live) {
     if (!isSameLiveAccount(normalizeEmail(meta.email) || id.email, id.accountId, live.identity)) return;
     const ms = Date.parse(read.auth.last_refresh || '');
     if (!(ms > bestMs)) return;
+    // the same token is the same login; a comparison with an unknown end is never true
+    if (!dated && (read.auth.tokens.refresh_token === liveToken || Date.parse(id.expiresAt || '') < liveEnd)) return;
     best = { slug: slug, read: read };
     bestMs = ms;
   });
   return best;
+}
+
+// No saved copy took the renewed login either: a backup file is the last place that can hold it. Returns the error to
+// throw: one that names the backup, or `cause` when that could not be written too.
+function keepRenewedInBackup(ctx, renewed, file, cause, deps) {
+  let backup;
+  try {
+    backup = backupLiveAuth(ctx, { raw: JSON.stringify(renewed, null, 2) }, deps);
+  } catch {
+    return cause;
+  }
+  const ex = err(
+    'the login was renewed, but ' +
+      file +
+      ' could not be written' +
+      (cause.writeCode ? ' (' + cause.writeCode + ')' : '') +
+      '. The renewed login is kept in a backup' +
+      restoreHint(backup),
+    'CODEX_LIVE_WRITE',
+  );
+  ex.kept = [];
+  ex.backup = backup;
+  return ex;
 }
 
 // The daemon path: refresh ONLY the live file, never a dormant capture, and never
@@ -698,25 +729,7 @@ async function refreshLive(ctx, opts) {
     r = await refreshAuth({ authPath: file, auth: live.auth, fetch: deps.fetch, now: at, keep: keep });
   } catch (e) {
     if (!e || e.code !== 'CODEX_LIVE_WRITE' || updatedCaptures.length) throw e;
-    // no saved copy of this login: a backup file is the last place that can hold it
-    let backup;
-    try {
-      backup = backupLiveAuth(ctx, { raw: JSON.stringify(renewed, null, 2) }, deps);
-    } catch {
-      throw e;
-    }
-    const ex = err(
-      'the login was renewed, but ' +
-        file +
-        ' could not be written' +
-        (e.writeCode ? ' (' + e.writeCode + ')' : '') +
-        '. The renewed login is kept in a backup' +
-        restoreHint(backup),
-      'CODEX_LIVE_WRITE',
-    );
-    ex.kept = [];
-    ex.backup = backup;
-    throw ex;
+    throw keepRenewedInBackup(ctx, renewed, file, e, deps);
   }
   return {
     ok: true,
@@ -1249,17 +1262,12 @@ function liveBelongsToTarget(live, storedId, meta) {
   const liveId = live.identity || {};
   const targetId = storedId || {};
   if (liveId.authMode === 'apikey' || targetId.authMode === 'apikey') return false;
-  const targetAccountId = targetId.accountId || safeStr(meta && meta.accountId) || null;
-  const liveAccountId = liveId.accountId || null;
-  if (targetAccountId && liveAccountId) {
-    return targetAccountId === liveAccountId;
-  }
-  const targetEmail = normalizeEmail(meta && meta.email) || targetId.email || null;
-  const liveEmail = liveId.email || null;
-  if (targetEmail && liveEmail) {
-    return targetEmail === liveEmail;
-  }
-  return false;
+  // An account id alone is not enough: the members of one workspace share it.
+  return isSameLiveAccount(
+    normalizeEmail(meta && meta.email) || targetId.email || null,
+    targetId.accountId || safeStr(meta && meta.accountId) || null,
+    liveId,
+  );
 }
 
 async function switchTo(ctx, target, opts) {
@@ -1367,7 +1375,9 @@ async function switchTo(ctx, target, opts) {
       verified = 'file-only';
     } else {
       const at = nowIso(deps);
+      let renewed = null;
       const keep = function (auth) {
+        renewed = auth;
         try {
           atomicWrite(path.join(accountDir(ctx, slug), 'auth.json'), JSON.stringify(auth, null, 2), 0o600);
         } catch (e) {
@@ -1412,12 +1422,13 @@ async function switchTo(ctx, target, opts) {
       } catch (e) {
         const rolledBack = rollbackLive(file, live);
         if (e && e.code === 'CODEX_LIVE_WRITE') {
+          const noted = renewed && !(e.kept && e.kept.length) ? keepRenewedInBackup(ctx, renewed, file, e, deps) : e;
           const sameAccount = liveBelongsToTarget(live, storedId, meta);
           const ex = err(
             "switch to '" +
               slug +
               "' not done: " +
-              e.message +
+              noted.message +
               ' ' +
               (sameAccount
                 ? 'The live auth.json is from before the renewal and may no longer work.'
@@ -1425,6 +1436,7 @@ async function switchTo(ctx, target, opts) {
             'CODEX_LIVE_WRITE',
           );
           ex.kept = e.kept;
+          if (noted !== e) ex.renewedBackup = noted.backup;
           ex.rolledBack = rolledBack;
           ex.backup = backup;
           throw ex;

@@ -2635,3 +2635,73 @@ test('refreshLive leaves the live login alone when it cannot be backed up before
   await assert.rejects(refreshLive(ctx, { running: [], now: '2026-02-01T00:00:00.000Z' }), { code: 'ENOSPC' });
   assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-LIVE');
 });
+
+test('a switch whose renewed login fits neither the live file nor the saved copy keeps it in a backup', async function (t) {
+  const ctx = setup();
+  writeLive(ctx, authFor('live@example.com', { refresh: 'FAKE-REFRESH-LIVE' }));
+  writeCapture(ctx, 'b', authFor('b@example.com', { refresh: 'FAKE-REFRESH-B-OLD' }));
+  const undoLive = failWrites(t, authPath(ctx), 'FAKE-REFRESH-NEW');
+  const undoSaved = failWrites(t, accountDir(ctx, 'b'), 'FAKE-REFRESH-NEW');
+  let error;
+  await assert.rejects(
+    switchTo(ctx, 'b', { running: [], fetch: rotatingFetch('b@example.com', 'FAKE-REFRESH-NEW') }),
+    function (e) {
+      error = e;
+      assert.strictEqual(e.code, 'CODEX_LIVE_WRITE');
+      assert.match(e.message, /renewed login is kept in a backup.*backups restore/);
+      assert.ok(!e.message.includes('FAKE-REFRESH'));
+      return true;
+    },
+  );
+  undoSaved();
+  undoLive();
+  assert.strictEqual(refreshOf(error.renewedBackup), 'FAKE-REFRESH-NEW');
+  assert.strictEqual(refreshOf(error.backup), 'FAKE-REFRESH-LIVE', 'the login that was live has its own backup');
+  assert.strictEqual(refreshOf(authPath(ctx)), 'FAKE-REFRESH-LIVE');
+  assertPrivateMode(error.renewedBackup);
+});
+
+test('two people of one workspace: the live login of one is not used for the other', async function () {
+  const ctx = setup();
+  const shared = { accountId: 'FAKE-workspace' };
+  writeLive(ctx, authFor('ann@example.com', Object.assign({ refresh: 'FAKE-REFRESH-ANN' }, shared)));
+  writeCapture(ctx, 'bob', authFor('bob@example.com', Object.assign({ refresh: 'FAKE-REFRESH-BOB' }, shared)));
+  const seen = [];
+  const r = await switchTo(ctx, 'bob', {
+    running: [],
+    fetch: rotatingFetch('bob@example.com', 'FAKE-REFRESH-BOB-NEW', seen),
+  });
+  assert.strictEqual(r.verified, 'refresh');
+  assert.deepStrictEqual(seen, ['FAKE-REFRESH-BOB']);
+  assert.strictEqual(refreshOf(savedFile(ctx, 'bob')), 'FAKE-REFRESH-BOB-NEW');
+  const ann = listCaptures(ctx).filter((c) => c.email === 'ann@example.com');
+  assert.deepStrictEqual(
+    ann.map((c) => refreshOf(savedFile(ctx, c.slug))),
+    ['FAKE-REFRESH-ANN'],
+    'and hers is saved as hers',
+  );
+});
+
+test('a live file that does not say when it was refreshed does not write over a renewed saved login', async function () {
+  const sec = (iso) => Math.floor(Date.parse(iso) / 1000);
+  const undated = function (o) {
+    const a = authFor('b@example.com', o);
+    delete a.last_refresh;
+    return a;
+  };
+  const go = async function (live, saved) {
+    const ctx = setup();
+    writeLive(ctx, live);
+    writeCapture(ctx, 'b', saved);
+    const seen = [];
+    await switchTo(ctx, 'b', { running: [], fetch: rotatingFetch('b@example.com', 'FAKE-REFRESH-NEXT', seen) });
+    return seen;
+  };
+  const saved = authFor('b@example.com', { refresh: 'FAKE-REFRESH-SAVED', exp: sec('2027-03-01T00:00:00Z') });
+  // the saved copy is the renewed one
+  const old = undated({ refresh: 'FAKE-REFRESH-LIVE', exp: sec('2027-02-01T00:00:00Z') });
+  assert.deepStrictEqual(await go(old, saved), ['FAKE-REFRESH-SAVED']);
+  // the live login is newer: a sign-in made since
+  const fresh = undated({ refresh: 'FAKE-REFRESH-LIVE', exp: sec('2027-04-01T00:00:00Z') });
+  assert.deepStrictEqual(await go(fresh, saved), ['FAKE-REFRESH-LIVE']);
+});
