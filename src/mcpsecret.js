@@ -23,17 +23,22 @@ const SECRET_WORD =
 const NOT_FIRST = /^(?:public|pub|max|min|num|no|disable|enable|skip|total|count)$/;
 const NOT_LAST =
   /^(?:files?|path|dir|url|uri|type|name|id|env|var|variable|limit|count|size|length|budget|ttl|expiry|timeout|helper|command|cmd|store|cache|provider|method|mode|scheme|format|alg|algorithm|issuer|endpoint|header|prefix|field|server|host|port|scopes?|required|enabled)$/;
-const PLAIN = /^(?:true|false|yes|no|on|off|none|bearer|basic|digest|oauth2?)$/i;
+const PLAIN = /^(?:true|false|yes|no|on|off|none|bearer|basic|token|digest|oauth2?)$/i;
 
-function isSecretName(name) {
-  const words = String(name)
+function wordsOf(name) {
+  return String(name)
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/[şŞ]/g, 's')
     .replace(/[ıİ]/g, 'i')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
-  if (!words.length || NOT_FIRST.test(words[0]) || NOT_LAST.test(words[words.length - 1])) return false;
+}
+const isAbout = (words) => NOT_LAST.test(words[words.length - 1]);
+
+function isSecretName(name) {
+  const words = wordsOf(name);
+  if (!words.length || NOT_FIRST.test(words[0]) || isAbout(words)) return false;
   return words.some((w) => SECRET_WORD.test(w));
 }
 
@@ -43,6 +48,7 @@ const unquote = (v) => v.trim().replace(/^["']|["']$/g, '');
 const SUBSTITUTION = /\$\(|`/;
 const SUBSTITUTION_PLACE = 'a command substitution (use ${NAME}, or put the command in a script file)';
 
+const KEY_SHAPE = 'a value with the shape of a key';
 // Known key shapes, whatever the text around them says.
 function hasKeyShape(text) {
   return redact(text) !== text || scanText(text, { includeGenericHex: false }).length > 0;
@@ -156,13 +162,26 @@ function inUrls(text) {
 // `name=value` and `name: value` anywhere in a text: a connection string (`Server=h;Pwd=x`), `a=1&pwd=x`,
 // `{'pwd': 'x'}`.
 const PAIR =
-  /(?<![\p{L}\p{N}_.-])([\p{L}_][\p{L}\p{N}_.-]{0,80})["']?\s{0,8}[=:](?!\/\/)\s{0,8}("[^"]{0,600}"|'[^']{0,600}'|[^\s"',;&|]{1,600})/gu;
-function inPairs(text) {
+  /(?<![\p{L}\p{N}_.-])([\p{L}_][\p{L}\p{N}_.-]{0,80})["']?\s{0,8}([=:])(?!\/\/)\s{0,8}("[^"]{0,600}"|'[^']{0,600}'|[^\s"',;&|]{1,600})/gu;
+// What follows the `:` after a path, an image or a host: a mount point, a port or a version.
+const AFTER_PATH = /^(?:\/[\w./:-]*|\d{1,5}(?:\/.*)?|v?\d+(?:\.\d+)+(?:-[a-z]+\d*)?|latest|r[ow])$/;
+// The query of a URL, which inUrls has judged part by part; not one that ends in `NAME=` before a quote.
+const QUERY = /(:\/\/[^\s"'<>?#]*)[?#][^\s"'<>]*(?<!=)(?=[\s"'<>]|$)/g;
+function inPairs(whole) {
+  const text = whole.replace(QUERY, '$1');
   PAIR.lastIndex = 0;
   for (let m = PAIR.exec(text); m; m = PAIR.exec(text)) {
-    if (isSecretName(m[1])) {
-      if (isLiteral(m[2])) return place(m[1]);
-    } else PAIR.lastIndex = m.index + m[0].length - m[2].length; // `conn="Server=h;Pwd=x"`: read on inside the value
+    // `./token:/run/token` is a mount, `acme/auth:1.2` an image and `//auth:3000` a host. An escaped quote is read in
+    // inText, without its backslash.
+    const other = m[2] === ':' && text[m.index - 1] === '/' && AFTER_PATH.test(m[3]) && !looksRandom(m[3]);
+    const rest = text.slice(m.index + m[0].length);
+    const escaped = /^\\+$/.test(m[3]) && /^["']/.test(rest);
+    if (isSecretName(m[1]) && !other) {
+      // `${KEY:-x}`: the default is the value. `KEY=${A}"x"`: a quoted part right after it belongs to it.
+      const isDefault = m[3][0] === '-' && /\$\{(?:env:)?$/.test(text.slice(0, m.index));
+      const value = isDefault ? m[3].slice(1).replace(/\}.*$/s, '') : m[3];
+      if (!escaped && (isLiteral(value) || (/\}$/.test(value) && /^["'][\w$./~+-]/.test(rest)))) return place(m[1]);
+    } else PAIR.lastIndex = m.index + m[0].length - m[3].length; // `conn="Server=h;Pwd=x"`: read on inside the value
   }
   return null;
 }
@@ -190,13 +209,66 @@ const NAMED = /^["']?((?:-{0,2}|\/)[\p{L}_][\p{L}\p{N}_.-]*)["']?\s*[=:](?!\/\/)
 const SPLITS = [/(?:"(?:\\.|[^"\\])*"|'[^']*'|\S)+/g, /\S+/g];
 const shellWord = (w) => unquote(w.replace(/[;&|)]+$/, ''));
 
+// A text that is JSON is read as JSON: each string is judged under its own name.
+const PLURAL = /(?:key|token|secret|password|passwd|passphrase|cookie|credential|cred)s$/i;
+const quotes = (text) => text.split('"').length;
+function parse(text) {
+  if (!/^\s*[[{]/.test(text)) return undefined;
+  try {
+    const node = JSON.parse(text);
+    // A name that stands twice would hide its first value.
+    return quotes(JSON.stringify(node)) === quotes(text) ? node : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// `name`: the secret's name this node stands under, and `where` how it is called; null outside of one.
+function inJson(node, name, where, depth) {
+  if (node === null || typeof node === 'boolean') return null;
+  if (typeof node !== 'object') return (where && isLiteral(node) && where) || inText(String(node), depth);
+  // `"tokens": {"input": 4096}` counts something
+  const count = (v) => typeof v === 'number' && PLURAL.test(name || '');
+  if (Array.isArray(node)) {
+    for (const v of node) {
+      const hit = count(v) ? null : inJson(v, name, where, depth);
+      if (hit) return hit;
+    }
+    return inWords(node.filter((v) => typeof v === 'string').map(String), depth);
+  }
+  const label = node.name || node.key; // {"name":"password","value":"x"}
+  for (const [k, v] of Object.entries(node)) {
+    let own = isSecretName(k) ? k : null;
+    if (k === 'value' && typeof label === 'string' && isSecretName(label)) own = label;
+    // Under `"api_keys": {"prod": …}` the names say whose key it is; under `"auth": {"type": …}` what it is.
+    const says = !PLURAL.test(name || '') && (isAbout(wordsOf(k)) || k === 'realm');
+    const [under, at] = own ? [own, "the field '" + own + "'"] : says ? [null, null] : [name, where];
+    const hit = count(v) && !own ? null : inJson(v, under, at, depth);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+// Quotes lose their backslashes, however many; `'\''` is one quote inside a single-quoted text.
+const unescape = (text) => text.replace(/'\\+''/g, "'").replace(/\\+(?=["'])/g, '');
+
 function inText(text, depth) {
   const url = inUrls(text);
   if (url) return url;
   const named = NAMED.exec(text);
+  const node = depth < 4 ? (parse(text) ?? (named ? parse(named[2]) : undefined)) : undefined;
+  if (node !== undefined) {
+    const name = named && isSecretName(named[1]) ? named[1] : null;
+    return inJson(node, name, name && place(name), depth + 1) || (hasKeyShape(text) ? KEY_SHAPE : null);
+  }
   if (named && isSecretName(named[1])) return isLiteral(named[2]) ? place(named[1]) : null;
   const inner = named && depth < 4 ? inText(unquote(named[2]), depth + 1) : null;
   if (inner) return inner;
+  const plain = unescape(text);
+  if (plain !== text && depth < 4) {
+    const hit = inText(plain, depth + 1);
+    if (hit) return hit;
+  }
   for (const m of text.matchAll(/"([\w.-]+)"\s*:\s*"([^"]*)"/g))
     if (isSecretName(m[1]) && isLiteral(m[2])) return "the field '" + m[1] + "'";
   // {"name":"password","value":"x"}
@@ -212,7 +284,7 @@ function inText(text, depth) {
     }
   }
   const bare = text.replace(new RegExp('(?:\\b(?:Bearer|Basic|Token)\\s+)?(?:' + REF.source + ')', 'gi'), REDACTED);
-  return hasKeyShape(bare) ? 'a value with the shape of a key' : null;
+  return hasKeyShape(bare) ? KEY_SHAPE : null;
 }
 
 function place(name) {

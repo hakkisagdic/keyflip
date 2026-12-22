@@ -239,3 +239,61 @@ test('a long argument takes linear time', function () {
     assert.ok(ms < 8000, part + ' took ' + ms + ' ms'); // a fraction of a second on a free machine
   }
 });
+
+test('a definition that holds JSON is judged string by string, each under its own name', function () {
+  [
+    [cmd('--conf={"api_keys":["${A}", "' + V + '"]}'), "the field 'api_keys'"],
+    [cmd('--conf={\n  "tokens": [\n    "${A}",\n    "' + V + '"\n  ]\n}'), "the field 'tokens'"],
+    [cmd('--conf={"auth":[["${A}"],["' + V + '"]]}'), "the field 'auth'"],
+    [cmd('--conf={"auth":[{"type":"bearer","apiKey":"' + V + '"}]}'), "the field 'apiKey'"],
+    [cmd('--conf={"api_keys":{"dev":"${A}","prod":"' + V + '"}}'), "the field 'api_keys'"],
+    [cmd('--conf={"tokens":{"prod":{"eu":["' + V + '"]}}}'), "the field 'tokens'"],
+    [cmd('--conf={"auth":{"value":"' + V + '"}}'), "the field 'auth'"],
+    [cmd('--conf={"env":[{"name":"password","value":"' + V + '"}]}'), "the field 'password'"],
+    [cmd('--conf={"password":12345678}'), "the field 'password'"],
+    [cmd('--conf={"args":["--token","' + V + '"]}'), 'the argument --token'],
+    [cmd('--conf={"token":"' + V + '","token":"${T}"}'), "the field 'token'"],
+    [cmd('API_KEYS=["${A}","' + V + '"]'), "the value of 'API_KEYS'"],
+    [{ url: 'https://h.example/', oauth: { cookies: ['${A}', V] } }, "the field 'cookies'"],
+    [{ url: 'https://h.example/', oauth: { secrets: { prod: V } } }, "the field 'secrets'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  [
+    cmd('--conf={"auth":{"type":"none"},"key":null,"token":"${T}","a":"b"}'),
+    cmd('--conf={"api_keys":["${A}", "Bearer ${B}"],"note":["a","b"]}'),
+    cmd('--conf={"auth":[{"type":"custom"}],"keys":[],"tokens":[1,2,null]}'),
+    cmd('--conf={"auth":{"type":"custom","realm":"main"}}'),
+    cmd('--conf={"api_keys":{"dev":"${A}","prod":"${B}"},"region":"eu"}'),
+    cmd('--conf={"tokens":{"input":4096,"output":null},"a":"b"}'),
+    cmd('API_KEYS=["${A}","${B}"]'),
+    { url: 'https://h.example/', oauth: { clientSecret: '${S}', tokens: ['${A}'], scopes: ['a', 'b'] } },
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+});
+
+test('a value in escaped quotes, or in a quoted part after a reference, is judged', function () {
+  [
+    [cmd('-c', 'srv --conf "{\\"apiKey\\":\\"' + V + '\\"}"'), "the field 'apiKey'"],
+    [cmd('-c', 'ssh h "srv \\"{\\\\\\"apiKey\\\\\\":\\\\\\"' + V + '\\\\\\"}\\""'), "the field 'apiKey'"],
+    [cmd('-c', 'sh -c "API_KEY=\\"' + V + '\\" srv"'), "the value of 'API_KEY'"],
+    [cmd('-c', "sh -c 'API_KEY='\\''" + V + "'\\'' srv'"), "the value of 'API_KEY'"],
+    [cmd('-c', 'true;TOKEN=${T}"' + V + '"'), "the value of 'TOKEN'"],
+    [cmd('--port=${API_KEY:-' + V + '}'), "the value of 'API_KEY'"],
+    [cmd('-c', 'curl https://h.example/?a=1&TOKEN="' + V + '"'), "the value of 'TOKEN'"],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+  assert.strictEqual(secretIn(cmd('-c', 'srv --conf "{\\"apiKey\\":\\"${K}\\",\\"a\\":\\"b\\"}"')), null);
+});
+
+test('a mount, an image, a host and a fragment are not taken for a secret', function () {
+  [
+    cmd('run', '-v', './token:/run/token:ro', '-v', './x:/key:ro', 'ghcr.io/acme/auth:1.2.3', 'acme/my-token:4'),
+    url('http://auth:3000/mcp'),
+    url('https://h.example/mcp?a=1&token=${T}#top'),
+    cmd('-c', 'curl "https://h.example/mcp?a=1&token=${T}#top" -H \'X-Api-Key: ${K}\''),
+    cmd('--port=${KEY:-}', '--mode=${AUTH:-none}'),
+    cmd('-c', "srv --api-key='Token ${T}'"),
+  ].forEach((def) => assert.strictEqual(secretIn(def), null, JSON.stringify(def)));
+  [
+    [cmd('./token:' + V), "the value of 'token'"],
+    [cmd('./token:/' + randomAlnum(40)), "the value of 'token'"],
+    [cmd('-c', "srv --api-key='Token " + V + "'"), 'the argument --api-key'],
+  ].forEach(([def, where]) => assert.strictEqual(secretIn(def), where, JSON.stringify(def)));
+});
