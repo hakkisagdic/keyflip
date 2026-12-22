@@ -77,16 +77,19 @@ function parseAuthStatus(stdout) {
   }
 }
 
-// Best-effort removal of the hashed Keychain item Claude may have created.
+// Best-effort removal of the hashed Keychain item Claude may have created. Never throws; true when no such item is
+// left (deleted, never there, or not macOS), false when that is not known.
 function cleanIsolatedKeychain(dir, opts) {
   opts = opts || {};
-  if ((opts.platform || process.platform) !== 'darwin' || !opts.run) return;
+  if ((opts.platform || process.platform) !== 'darwin') return true;
+  if (!opts.run) return false;
   try {
-    opts.run('/usr/bin/security', ['delete-generic-password', '-s', isoKeychainService(dir)], undefined, {
+    const r = opts.run('/usr/bin/security', ['delete-generic-password', '-s', isoKeychainService(dir)], undefined, {
       timeoutMs: 8000,
     });
+    return !!r && (r.code === 0 || r.code === 44); // 44: no such item
   } catch (e) {
-    /* ignore */
+    return false;
   }
 }
 

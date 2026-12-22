@@ -36,6 +36,9 @@ import { hasKeychainConsent } from './keychainconsent.js';
 import { atomicWrite } from './fsutil.js';
 
 const MANIFEST = '.keyflip-shared.json';
+// Left by forget() in a directory whose Keychain copy it could not remove: whatever that copy holds belongs to a
+// removed account, so prepare() treats the directory as another account's.
+const FORGOTTEN = '.keyflip-forgotten';
 
 function accountsRoot(ctx) {
   return path.join(ctx.configDir, 'accounts');
@@ -233,8 +236,24 @@ async function homeFor(ctx, name, opts) {
   return { mode: 'own', dir: dirOf(ctx, name), why: null };
 }
 
+// -> true when the directory has no Keychain copy any more (always so off macOS).
 function removeKeychainCopy(ctx, dir, opts) {
-  _login.cleanIsolatedKeychain(dir, { platform: platformOf(ctx, opts), run: runOf(opts) });
+  return _login.cleanIsolatedKeychain(dir, { platform: platformOf(ctx, opts), run: runOf(opts) });
+}
+
+// The directory held another account's login: its Keychain copy goes before anything is written for `name`. Without
+// consent, or when the removal is not confirmed, this throws and the directory stays as it is.
+function removeForeignCopy(ctx, name, dir, opts) {
+  const consent = hasKeychainConsent(ctx, opts);
+  if (consent && removeKeychainCopy(ctx, dir, opts)) return;
+  const why = consent
+    ? 'its Keychain copy could not be removed; unlock the login keychain and try again'
+    : 'removing its Keychain copy needs your consent; run this once with KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1';
+  const e = /** @type {any} */ (
+    new Error("the job directory of '" + name + "' was signed in to another account, and " + why)
+  );
+  e.code = 'KEYCHAIN_FOREIGN_LOGIN';
+  throw e;
 }
 
 // Create or refresh the account's own directory. Returns { dir, wrote }: wrote says whether the saved
@@ -257,18 +276,19 @@ function prepare(ctx, name, opts) {
   const fresh = !fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // A directory signed in to another identity (a removed and re-added name, a `claude /login` inside it)
-  // keeps nothing: the saved login of `name` replaces it.
-  const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
+  // keeps nothing: the saved login of `name` replaces it. So does one that forget() marked.
+  const marker = path.join(dir, FORGOTTEN);
+  const foreign = fs.existsSync(marker) || sameAccount(ctx, name, identityOf(dir)) === false;
+  if (foreign) removeForeignCopy(ctx, name, dir, opts);
   const copies = foreign || token ? null : dirCopies(ctx, dir, opts);
   const current = copies ? newerOf(copies) : null;
   let wrote = false;
   if (!token && (!current || expiresOf(stored) > expiresOf(current))) {
     atomicWrite(path.join(dir, '.credentials.json'), stored, 0o600);
-    // An older (or foreign) Keychain copy must not shadow it. Only a consented read can tell that the copy is
-    // older: claude may have moved a NEWER login out of .credentials.json into the Keychain, and deleting that
-    // one would lose the only valid login. Without consent, or when the read gave no answer, it stays.
-    if (hasKeychainConsent(ctx, opts) && (foreign || (copies && copies.keychainKnown)))
-      removeKeychainCopy(ctx, dir, opts);
+    // An older Keychain copy must not shadow it (a foreign one is gone already). Only a consented read can tell
+    // that the copy is older: claude may have moved a NEWER login out of .credentials.json into the Keychain, and
+    // deleting that one would lose the only valid login. Without consent, or when the read gave no answer, it stays.
+    if (hasKeychainConsent(ctx, opts) && copies && copies.keychainKnown) removeKeychainCopy(ctx, dir, opts);
     wrote = true;
   }
   const meta = profiles.read(ctx.configDir, name) || {};
@@ -285,6 +305,7 @@ function prepare(ctx, name, opts) {
     changed = true;
   }
   if (changed) claudeCfg.writeConfig(cfgPath, existing);
+  fs.rmSync(marker, { force: true }); // last: until here a failed prepare leaves the directory marked
   // The shared links are set up once; re-linking under a running job would pull them away from it.
   if (fresh || !fs.existsSync(path.join(dir, MANIFEST))) session.syncShared(ctx, dir, opts.share !== false, []);
   if (token) return { dir: dir, wrote: false, env: { CLAUDE_CODE_OAUTH_TOKEN: token } };
@@ -399,7 +420,8 @@ function syncAll(ctx, opts) {
 }
 
 // The account is removed: its directory keeps no login (the credential file and the identity go, and its Keychain
-// copy with explicit Keychain consent; conversation files a job wrote stay).
+// copy with explicit Keychain consent; conversation files a job wrote stay). Where the Keychain copy may remain,
+// the directory is marked for prepare().
 function forget(ctx, name, opts) {
   let dir;
   try {
@@ -413,8 +435,10 @@ function forget(ctx, name, opts) {
   } catch {
     /* ignore */
   }
-  if (hasKeychainConsent(ctx, opts)) removeKeychainCopy(ctx, dir, opts);
+  const removed = hasKeychainConsent(ctx, opts) && removeKeychainCopy(ctx, dir, opts);
   try {
+    // Before the identity goes: if the mark cannot be written, the identity still tells whose directory it was.
+    if (!removed) atomicWrite(path.join(dir, FORGOTTEN), '', 0o600);
     const cfgPath = path.join(dir, '.claude.json');
     const cfg = claudeCfg.readConfig(cfgPath);
     if (cfg) {
