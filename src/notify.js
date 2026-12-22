@@ -11,6 +11,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import * as _exec from './exec.js';
 import { active as spawnguardActive, refuseFetch, refuseCommand, GUARDED } from './spawnguard.js';
@@ -45,6 +46,7 @@ const OPEN_URL_MAX = 2048;
 const GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const DESKTOP_TIMEOUT_MS = 5000;
 const DESKTOP_FIRST_RUN_TIMEOUT_MS = 120000;
+const BUILD_APP_SCRIPT = fileURLToPath(new URL('../scripts/build-keyflip-app.sh', import.meta.url));
 
 function notifyPath(ctx) {
   return path.join(ctx.configDir, 'notify.json');
@@ -333,6 +335,28 @@ function resolveAppPath(ctx, opts) {
   return { ok: true, bin: bin, mtimeMs: mtimeMs };
 }
 
+// The command that builds (or brings back) the notification app, ready to paste.
+function buildAppCommand() {
+  const p = BUILD_APP_SCRIPT;
+  return 'bash ' + (/^[A-Za-z0-9_./:@=-]+$/.test(p) ? p : "'" + p.replace(/'/g, "'\\''") + "'");
+}
+
+function missingMessage() {
+  return 'Keyflip notification app is missing (build it: ' + buildAppCommand() + ')';
+}
+
+// Is the notification app there, and does this machine use it? Banners are on, or an earlier send got an answer
+// from the app. null off macOS.
+function appStatus(ctx, opts) {
+  if (((ctx && ctx.platform) || process.platform) !== 'darwin') return null;
+  const resolved = resolveAppPath(ctx, Object.assign({}, opts, { verifyOnDisk: true }));
+  return {
+    installed: resolved.ok,
+    used: getConfig(ctx).desktop || fs.existsSync(notifyAppStatePath(ctx)),
+    fix: buildAppCommand(),
+  };
+}
+
 function isDesktopPermissionKnown(ctx, resolved) {
   if (!ctx || !ctx.configDir || !resolved || !resolved.bin) return false;
   try {
@@ -446,7 +470,7 @@ async function sendDesktop(ctx, params, opts) {
         ok: false,
         code: 3,
         reason: 'app-missing',
-        message: 'Keyflip notification app is missing (build with scripts/build-keyflip-app.sh)',
+        message: missingMessage(),
       };
     }
 
@@ -477,9 +501,7 @@ async function sendDesktop(ctx, params, opts) {
           ok: false,
           code: code,
           reason: reason,
-          message: isMissing
-            ? 'Keyflip notification app is missing'
-            : 'Keyflip notification app failed (' + redact(detail) + ')',
+          message: isMissing ? missingMessage() : 'Keyflip notification app failed (' + redact(detail) + ')',
         };
       }
     }
@@ -526,7 +548,7 @@ async function sendDesktop(ctx, params, opts) {
       ok: false,
       code: 3,
       reason: 'app-missing',
-      message: 'Keyflip notification app is missing',
+      message: missingMessage(),
     };
   }
 
@@ -728,6 +750,8 @@ export {
   validateGroup,
   cutText,
   resolveAppPath,
+  appStatus,
+  buildAppCommand,
   KNOWN_EVENTS,
   TITLE_MAX,
   BODY_MAX,

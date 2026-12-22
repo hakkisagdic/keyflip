@@ -58,7 +58,7 @@ Claude (web and the desktop app) now offers **passkey (WebAuthn) sign-in**. What
 
 ## Install
 
-**macOS / Linux — one line** (no npm, no sudo; fetches the sources and, on macOS, builds a launcher app):
+**macOS / Linux — one line** (no npm, no sudo; fetches the sources and, on macOS, builds a launcher app, `~/Applications/Keyflip Menu.app`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hakkisagdic/keyflip/main/install.sh | bash
@@ -109,7 +109,7 @@ Allow”** prompt — approve it.
 
 ## Everyday use
 
-Run `keyflip` (or, on macOS/Windows, open the **“Keyflip”** launcher) and pick an account by number:
+Run `keyflip` (or open the launcher: **“Keyflip Menu”** on macOS, **“Keyflip”** on Windows) and pick an account by number:
 
 ```
         Keyflip (keyflip)
@@ -2400,7 +2400,7 @@ npm global) and removes the right things; it never touches your live Claude logi
 checkout. The shell script still works too:
 
 ```bash
-./uninstall.sh               # macOS/Linux: remove CLI + app, keep saved profiles
+./uninstall.sh               # macOS/Linux: remove CLI + apps, keep saved profiles
 ./uninstall.sh --purge       # also delete saved profiles
 npm uninstall -g keyflip     # if installed via npm (any OS)
 ```
