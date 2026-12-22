@@ -576,6 +576,7 @@ function resumePending(ctx, opts) {
 }
 
 const SEVERAL = 'several-accounts';
+const NOT_SAVED = 'not-saved';
 
 // Can the app's cookie jar hold a claude.ai login? A jar that cannot be read counts as yes.
 function mayHoldLogin(ctx) {
@@ -614,8 +615,22 @@ function outgoingLogin(ctx, opts) {
   return { known: false, why: (det && det.reason) || 'unreadable' };
 }
 
+// Why the login a switch would replace stops it, or null. opts.allowKeychainPrompt marks a switch a person makes: they
+// may leave a login keyflip has not saved; a background switch never takes the only copy of one away.
+function stopFor(ctx, out, opts) {
+  if (!out.known) return out.why;
+  return !out.profile && opts.allowKeychainPrompt !== true && mayHoldLogin(ctx) ? NOT_SAVED : null;
+}
+
 // Why a switch did not happen, and what the person can do about it.
 function unsavedReason(ctx, target, why, opts) {
+  if (why === NOT_SAVED)
+    return (
+      'the desktop app is signed in to an account that keyflip has not saved, so the app was not switched. To keep ' +
+      'that login, save it with `keyflip add <new name> --app`; to switch without it, run `keyflip ' +
+      target +
+      ' --only app`'
+    );
   if (why === SEVERAL)
     return (
       "the desktop app's current login fits several saved accounts of one organization, so it could not be saved " +
@@ -644,8 +659,8 @@ function applyOptsOf(deps) {
 }
 
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
-//   account -> the desktop login of profile `target`. The outgoing login is saved first; when its account cannot
-//   be identified nothing is written ({ ok: false, outgoingUnsaved: true }). opts.rollback puts back the login a
+//   account -> the desktop login of profile `target`. The outgoing login is saved first; when that cannot be
+//   done nothing is written ({ ok: false, outgoingUnsaved: true }). opts.rollback puts back the login a
 //   failed switch replaced: that switch already saved the outgoing one, so an unidentified login does not stop it.
 const KINDS = {
   account: function (ctx, target, opts) {
@@ -653,14 +668,27 @@ const KINDS = {
     // Nothing to restore -> touch nothing (not even the outgoing login's token cache).
     if (!_appauth.hasProfile(ctx, target)) return { ok: false, reason: 'no saved desktop login for this profile' };
     const out = outgoingLogin(ctx, opts);
-    if (!out.known && !opts.rollback)
-      return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, out.why, opts) };
+    const why = opts.rollback ? null : stopFor(ctx, out, opts);
+    if (why) return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
     if (out.known && out.profile && out.profile !== target) {
+      let kept = null;
       try {
-        _appauth.snapshotToProfile(ctx, out.profile, { preserve: true });
-      } catch {
-        /* the account is known; writing its copy is best effort */
+        kept = _appauth.snapshotToProfile(ctx, out.profile, { preserve: true });
+      } catch (e) {
+        kept = { reason: (e && e.code) || 'error' };
       }
+      // Without a session cookie there is no login to lose. A rollback has saved it already.
+      if (!(kept && kept.ok) && !opts.rollback && mayHoldLogin(ctx))
+        return {
+          ok: false,
+          outgoingUnsaved: true,
+          reason:
+            "the desktop app's current login could not be saved to '" +
+            out.profile +
+            "' (" +
+            ((kept && kept.reason) || 'error') +
+            '), so the app was not switched',
+        };
     }
     return _appauth.applyFromProfile(ctx, target);
   },
@@ -674,8 +702,8 @@ function outgoingBlock(ctx, rec, kinds, applyOpts) {
     return x.kind === 'account';
   });
   if (!a || !_appauth.hasProfile(ctx, a.target)) return null;
-  const out = outgoingLogin(ctx, applyOpts);
-  return out.known ? null : unsavedReason(ctx, a.target, out.why, applyOpts);
+  const why = stopFor(ctx, outgoingLogin(ctx, applyOpts), applyOpts);
+  return why ? unsavedReason(ctx, a.target, why, applyOpts) : null;
 }
 
 // Drop a request whose outgoing login cannot be saved and say why: the keyflip log, the ledger and, for a switch

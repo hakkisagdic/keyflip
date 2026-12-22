@@ -231,7 +231,7 @@ function isSupportedPlatform(br, platform) {
 }
 
 // The dry-run view of the leg: per browser, what align() WOULD do. Writes nothing, quits nothing.
-// Returns [{ browser, action: 'already'|'skip'|'sync', reason?, quit? }].
+// Returns [{ browser, action: 'already'|'skip'|'sync', reason?, quit?, extension? }]; extension: extensionOutlook().
 function preview(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -241,8 +241,28 @@ function preview(ctx, name, opts) {
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   return list.map(function (b) {
     const s = inspect(ctx, name, b, wantOrg, br, effOpts);
-    return Object.assign({ browser: b.name }, s.d);
+    const ext = s.d.action === 'skip' ? null : extensionOutlook(ctx, name, b, br, s);
+    return Object.assign({ browser: b.name }, s.d, ext ? { extension: ext } : null);
   });
+}
+
+// What align() would do with the Claude extension of this browser, read from keyflip's own files: 'moves' (its saved
+// sign-in comes back), 'no-snapshot' (it stays as it is, nothing is saved), 'other-account' (it is on another account
+// and stays there while the browser is open), or null (nothing to say).
+function extensionOutlook(ctx, name, b, br, s) {
+  if (typeof br.extensionSnapshotInfo !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
+  try {
+    const present = br.extensionStorePaths(b).length > 0;
+    if (s.d.action === 'already') {
+      const owner = br.extensionOwner(ctx.configDir, b).account;
+      if (!present || !owner || owner === name) return null;
+      if (s.running) return 'other-account';
+    }
+    if (br.extensionSnapshotInfo(ctx.configDir, name, b)) return 'moves';
+    return present ? 'no-snapshot' : null;
+  } catch {
+    return null;
+  }
 }
 
 // The extension part of the leg (FAB-648). Best-effort both ways: the extension never fails a switch.

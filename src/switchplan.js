@@ -154,6 +154,23 @@ function build(facts, opts) {
               facts.target +
               '`',
           );
+        if (b.extension === 'moves')
+          plan.writes.push('the Claude extension in ' + b.browser + ' → its saved sign-in for ' + facts.target);
+        else if (b.extension === 'no-snapshot')
+          push(
+            plan.skips,
+            'the Claude extension in ' +
+              b.browser +
+              ': no saved sign-in for this account — it stays as it is; sign in to it once, quit the browser, then ' +
+              '`keyflip browser capture ' +
+              facts.target +
+              '`',
+          );
+        else if (b.extension === 'other-account')
+          push(
+            plan.skips,
+            'the Claude extension in ' + b.browser + ' is on another account and stays there while the browser is open',
+          );
       });
     } else if (facts.browserCaptured) plan.writes.push('the browser claude.ai session → ' + facts.target);
     else

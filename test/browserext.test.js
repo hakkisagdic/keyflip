@@ -8,6 +8,7 @@ import * as browser from '../src/browser.js';
 import * as bs from '../src/browserswitch.js';
 import * as bp from '../src/browserplan.js';
 import * as cli from '../src/cli.js';
+import * as switchplan from '../src/switchplan.js';
 import { makeCtx } from './helpers.js';
 
 const ID = browser.CLAUDE_EXTENSION_ID;
@@ -553,4 +554,38 @@ test('browser sync (execute) moves the extension also when only the cookies are 
   const r = await bp.execute(w.ctx, 'beta', p, { browser: w.br, run: w.run, sleep: async () => {}, verifyWaitMs: 0 });
   assert.strictEqual(r.extensions[0].extension, 'restored');
   assert.strictEqual(whose(w, LOCAL), 'beta');
+});
+
+test('the dry run says what happens to the extension, as the switch then does it', async function () {
+  const opts = (w) => ({ browser: w.br, run: w.run, restoresTabs: () => true });
+  const dry = (w, name) => bs.preview(w.ctx, name, opts(w))[0];
+  const lines = function (w, name) {
+    const plan = switchplan.build(
+      { target: name, surfaces: { cli: false, app: false, browser: true, only: true }, browsers: [dry(w, name)] },
+      {},
+    );
+    return plan.writes.concat(plan.skips).filter((l) => /extension/.test(l));
+  };
+
+  const w = twoSaved();
+  assert.deepStrictEqual(dry(w, 'beta'), { browser: 'Chrome', action: 'sync', quit: false, extension: 'moves' });
+  assert.deepStrictEqual(lines(w, 'beta'), ['the Claude extension in Chrome → its saved sign-in for beta']);
+  assert.strictEqual(whose(w, LOCAL), 'alpha', 'nothing is written');
+  assert.strictEqual(dry(w, 'alpha').extension, undefined, 'it is on this account already');
+  assert.strictEqual((await align(w, 'beta')).extensions[0].extension, 'restored');
+
+  // The cookies are on alpha again, the extension is still on beta.
+  w.jar = 'alpha';
+  assert.strictEqual(dry(w, 'alpha').extension, 'moves');
+  w.running = true;
+  assert.strictEqual(dry(w, 'alpha').extension, 'other-account');
+  assert.match(lines(w, 'alpha')[0], /on another account and stays there while the browser is open/);
+  assert.strictEqual((await align(w, 'alpha')).extensions[0].extension, 'other-account');
+
+  const none = world({ jar: 'alpha' });
+  put(none, LOCAL, 'alpha');
+  assert.strictEqual(dry(none, 'beta').extension, 'no-snapshot');
+  assert.match(lines(none, 'beta')[0], /no saved sign-in .* stays as it is; .*keyflip browser capture beta/);
+  assert.strictEqual((await align(none, 'beta')).extensions[0].extension, 'no-snapshot');
+  assert.strictEqual(dry(world({ jar: 'alpha' }), 'beta').extension, undefined, 'no extension, no line');
 });

@@ -8,6 +8,7 @@ import fs from 'fs';
 import path from 'path';
 import { makeCtx } from './helpers.js';
 import * as appauth from '../src/appauth.js';
+import * as config from '../src/config.js';
 import * as cli from '../src/cli.js';
 import * as dr from '../src/desktoprestart.js';
 import * as journal from '../src/kfagent/journal.js';
@@ -269,4 +270,50 @@ test('canReadSafeStorage: a key set on the context is the whole answer, also whe
   } finally {
     process.env = env;
   }
+});
+
+// One background pass that wants the app on c, with the app open or closed.
+async function backgroundPass(s, over) {
+  dr.request(s.ctx, { kind: 'account', target: 'c', reason: 'autoswitch' }, { nowMs: 1000 });
+  return await dr.processPending(s.ctx, Object.assign({}, s.deps, { nowMs: 2000, enabled: true }, over));
+}
+
+test('a background switch does not take away a login keyflip has not saved; one by hand may', async function (t) {
+  for (const agent of [false, true])
+    for (const open of [true, false]) {
+      const s = setup(t, { live: 'b', saved: ['a1', 'c'] });
+      if (agent) config.set(s.ctx, 'desktop.agent', true);
+      const told = [];
+      const over = { notify: async (_event, text) => told.push(text) };
+      if (!open) over.isRunning = () => false;
+      const r = await backgroundPass(s, over);
+      const at = 'agent ' + agent + ', open ' + open;
+      assert.strictEqual(r.state, 'apply-failed', at);
+      assert.match(r.reason, /has not saved.*keyflip add <new name> --app.*keyflip c --only app/, at);
+      assert.deepStrictEqual([s.log, s.appOn(), s.changed(), told.length], [[], 'live', [], 1], at);
+      assert.strictEqual((await dr.switchViaAgent(s.ctx, 'c', s.deps)).state, 'restarted', at);
+      assert.strictEqual(s.appOn(), 'c', at);
+    }
+});
+
+test('a signed-out app has no login to keep, so a background switch goes on', async function (t) {
+  const s = setup(t, { live: 'b', saved: ['a1', 'c'] });
+  fs.writeFileSync(appauth.cookiesPath(s.ctx), 'no session here');
+  assert.strictEqual((await backgroundPass(s, { isRunning: () => false })).state, 'applied');
+  assert.strictEqual(s.appOn(), 'c');
+});
+
+test('a login that cannot be written to its account is not replaced', function (t) {
+  const s = setup(t, { live: 'b' });
+  // A folder where the saved copy belongs: the write fails as it does on a full disk.
+  const saved = appauth.profilePath(s.ctx, 'b');
+  fs.rmSync(saved);
+  fs.mkdirSync(path.join(saved, 'x'), { recursive: true });
+  for (const opts of [{}, { allowKeychainPrompt: true }]) {
+    const r = dr.KINDS.account(s.ctx, 'c', opts);
+    assert.deepStrictEqual([r.ok, r.outgoingUnsaved], [false, true]);
+    assert.match(r.reason, /could not be saved to 'b' \(E\w+\)/);
+    assert.strictEqual(s.appOn(), 'live');
+  }
+  assert.strictEqual(dr.KINDS.account(s.ctx, 'c', { rollback: true }).ok, true, 'putting a login back goes on');
 });
