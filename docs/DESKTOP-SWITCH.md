@@ -40,6 +40,8 @@ This is checked before Claude is closed and again at the swap. A refused request
 
 Without the key the app's own quota cannot be followed either. The autoswitch service then says so once a day in a notification (`desktop-unchecked`) and in its log on every pass, if there are at least two saved desktop logins.
 
+"Already on this account" is only said of a login that was read. `keyflip <account>` with the CLI already there and an app it could not read leaves the app alone, says so and exits 1.
+
 `keyflip_switch` (MCP) decides *already active* **per surface**: the CLI being on the account no longer hides a desktop app that is on another one. With `surface: "app"` (or `all` when the app is known to be elsewhere) it records the pending switch; it never closes the app from inside the call, because the agent that calls it may be running inside Desktop.
 
 Not routed through the agent: the all-surfaces switch (`keyflip <account>` with the CLI also moving) and `--instance`. They use the same quit as below, but not the journal.

@@ -28,17 +28,22 @@ function safe(fn, d) {
   }
 }
 
-// The saved profile the desktop app's OWN login currently matches: a login that was read says whose it is, one that
-// was not is known by its organization only. '' means "the app is signed into an account keyflip has never saved" (a
-// real answer); null means "there is no app login to read, or it fits several saved accounts": callers must not act
-// on null.
+// The saved profile the desktop app's OWN login currently matches (appauth.loginOf): a login that was read says whose it
+// is; one that was not is known by its organization only, and `confirmed` is false. profile '' means "the app is
+// signed into an account keyflip has never saved" (a real answer); null means "there is no app login to read, or it
+// fits several saved accounts": callers must not act on null.
+function appLogin(ctx) {
+  const none = { profile: null, confirmed: true, why: null };
+  if (!ctx.appDataDir) return none;
+  return safe(
+    function () {
+      return appauth.loginOf(ctx, appauth.detectAppAccount(ctx));
+    },
+    { profile: null, confirmed: false, why: 'unreadable' },
+  );
+}
 function appActiveProfile(ctx) {
-  if (!ctx.appDataDir) return null;
-  const det = safe(function () {
-    return appauth.detectAppAccount(ctx);
-  }, null);
-  if (!det || !det.org) return null;
-  return det.reason ? appauth.soleProfileOfOrg(ctx, det.org) : appauth.ownerOfLogin(ctx, det);
+  return appLogin(ctx).profile;
 }
 
 async function collect(ctx, name, opts) {
@@ -51,6 +56,7 @@ async function collect(ctx, name, opts) {
     activeCliEmail: null,
     activeCliProfile: null,
     appActiveProfile: null,
+    appUnconfirmed: null, // why the app's account above is only a guess, or null
     appCaptured: false,
     cliCaptured: false,
     appRunning: false,
@@ -73,7 +79,9 @@ async function collect(ctx, name, opts) {
     profiles.list(ctx.configDir).forEach(function (n) {
       if (!f.activeCliProfile && profiles.email(ctx.configDir, n) === f.activeCliEmail) f.activeCliProfile = n;
     });
-  f.appActiveProfile = appActiveProfile(ctx);
+  const app = appLogin(ctx);
+  f.appActiveProfile = app.profile;
+  f.appUnconfirmed = appauth.unconfirmedNote(ctx, app) || null;
   // Running turns with their cached tokens (numbers only): what a switch right now would make them pay again.
   if (!(opts.surfaces && opts.surfaces.cli === false) && f.activeCliProfile !== name)
     f.turns = safe(function () {
@@ -149,4 +157,4 @@ async function collect(ctx, name, opts) {
   return f;
 }
 
-export { collect, appActiveProfile };
+export { collect, appLogin, appActiveProfile };

@@ -597,7 +597,7 @@ test(
       assert.strictEqual(j.steps.quit.status, 'done', 'the agent quit step ran');
       // The fixture has no desktop config.json, so the swap itself fails: nothing claims success.
       assert.notStrictEqual(r.status, 0);
-      assert.ok(!/Switched to/.test(out), out);
+      assert.ok(!/Switched .*to/.test(out), out);
       const logDir = path.join(h.cfg, 'logs');
       const logText = fs
         .readdirSync(logDir)
@@ -634,7 +634,7 @@ test(
       const out = r.stdout + r.stderr;
       assert.notStrictEqual(r.status, 0, out);
       assert.match(out, /did not close, so nothing was changed/);
-      assert.ok(!/Switched to/.test(out), out);
+      assert.ok(!/Switched .*to/.test(out), out);
       assert.strictEqual(
         fs.readFileSync(path.join(h.home, '.claude.json'), 'utf8'),
         before,

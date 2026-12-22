@@ -268,13 +268,18 @@ function hasAppBoundRows(stdout) {
 function readClaudeCookies(b, opts) {
   opts = opts || {};
   const runner = opts.run || run;
+  // null also means "could not look": opts.onUnread is told, so that a caller does not report it as signed out.
+  const unread = function () {
+    if (opts.onUnread) opts.onUnread(b);
+    return null;
+  };
   const key = opts.key || safeKey(b, { run: runner, unprotect: opts.unprotect });
-  if (!key) return null;
+  if (!key) return unread();
   const tmp = path.join(os.tmpdir(), 'keyflip-bck-' + process.pid + '-' + b.id + '.db');
   try {
     fs.copyFileSync(b.cookies, tmp);
   } catch (e) {
-    return null;
+    return unread();
   }
   try {
     const r = runner('sqlite3', [
@@ -283,8 +288,9 @@ function readClaudeCookies(b, opts) {
       sqliteRoArg(tmp),
       "SELECT name,quote(encrypted_value) FROM cookies WHERE host_key LIKE '%claude.ai';",
     ]);
-    if (!r || r.code !== 0) return null;
+    if (!r || r.code !== 0) return unread();
     const parsed = parseCookieRows(r.stdout, key);
+    if (!parsed && String(r.stdout || '').trim()) unread(); // there are cookies, but none could be decrypted
     if (!parsed && opts.onAppBound && hasAppBoundRows(r.stdout)) opts.onAppBound(b);
     return parsed;
   } finally {

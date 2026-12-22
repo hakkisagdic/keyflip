@@ -105,6 +105,10 @@ keyflip doctor               # config + login + endpoint reachability + a real d
 - `doctor`'s **desktop app session** check reads the app's own cookie jar, so a capture
   that claude.ai no longer accepts is reported instead of looking healthy. `list` marks the
   app `(signed out on disk…)`, and `list --json` carries `appSessionLive` / `appSessionExpires`.
+- On a Mac `list` and `status` never open a Keychain dialog. What they could not read they say:
+  the app's account is `(not confirmed: …)` (`activeAppUnconfirmed` in `list --json`,
+  `appUnconfirmed` in `status --json`) and a browser is `not checked` (`browsersUnread`; its
+  `browserSignedIn` stays `false`). `keyflip status --read-keychain` and `keyflip browser status` read them.
 - `usageStatus` sentinels: `ok`, `expired` (re-`add` the account), `throttled`
   (**unknown**, not proof of a rate-limit), `error`, `no-creds`/`no-token`.
 

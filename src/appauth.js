@@ -886,34 +886,6 @@ function sameAccountEmail(a, b) {
   return left.toLowerCase() === right.toLowerCase();
 }
 
-// The saved profile a desktop login (org uuid + the email the app shows) belongs to. A confirmed
-// email decides (case-insensitive); several profiles on one org (a Team plan), or a different email
-// on the org's profile, is not a person we may write to: null. '' = no profile on that org.
-function profileForOrg(ctx, org, email) {
-  const hits = [];
-  profiles.list(ctx.configDir).forEach(function (n) {
-    const m = profiles.read(ctx.configDir, n);
-    if (m && m.oauthAccount && m.oauthAccount.organizationUuid === org) {
-      hits.push({ n: n, email: m.email || '' });
-    }
-  });
-  if (!hits.length) return '';
-  if (email) {
-    const same = hits.filter(function (h) {
-      return sameAccountEmail(h.email, email);
-    });
-    // One saved profile owns this mailbox. Several, or a different email on
-    // the org's profile, is not a person we may refresh.
-    if (same.length === 1) return same[0].n;
-    return null;
-  }
-  // Email not detectable. A single profile on the org cannot be a different
-  // saved person, so keep the historical refresh (including when that profile
-  // already has an email the desktop did not repeat). Several are a guess.
-  if (hits.length === 1) return hits[0].n;
-  return null;
-}
-
 // The saved profile a login that was read from the app belongs to (det: detectAppAccount without a reason).
 // Among the profiles of its organization the account id in its token decides, then the e-mail in its token. An
 // e-mail found in the app's records is only asked when no profile there has an account id: session sharing copies
@@ -958,6 +930,47 @@ function ownerOfLogin(ctx, det) {
   if (byEmail.length === 1) return byEmail[0].name;
   if (!left.length) return '';
   return left.length === 1 && inOrg.length === 1 ? left[0].name : null;
+}
+
+// The saved profile the desktop app is on, and whether that was READ from its login or only guessed. det:
+// detectAppAccount's answer. A partial read (det.reason) names its organization from the app's dated list, which can
+// be another account's: `profile` is then a hint, and nothing may call it the app's account.
+// -> { profile, confirmed, why }
+//    confirmed true:  profile is a saved one, '' (a login that is not saved) or null (the app holds no login).
+//    confirmed false: why = det.reason, or 'several-accounts' (read, but more than one saved account fits it).
+function loginOf(ctx, det) {
+  if (det && det.org && !det.reason) {
+    const owner = ownerOfLogin(ctx, det);
+    return { profile: owner, confirmed: owner !== null, why: owner === null ? 'several-accounts' : null };
+  }
+  if (!mayHoldLogin(ctx)) return { profile: null, confirmed: true, why: null };
+  const guess = det && det.org ? soleProfileOfOrg(ctx, det.org) : null;
+  return { profile: guess, confirmed: false, why: (det && det.reason) || 'unreadable' };
+}
+
+// Why an app login was not confirmed, in a few words for a status line. '' = it was.
+function unconfirmedNote(ctx, login) {
+  if (!login || login.confirmed) return '';
+  if (login.why === 'keychain-locked' && !canReadSafeStorage(ctx))
+    return 'not confirmed: needs Keychain access, run `keyflip status --read-keychain`';
+  const words = {
+    'keychain-locked':
+      ctx && ctx.platform === 'linux' ? 'the system keyring did not give its key' : 'the Keychain did not give its key',
+    'several-accounts': 'it fits several saved accounts',
+  };
+  return 'not confirmed: ' + (words[login.why] || login.why);
+}
+
+// Can the app's cookie jar hold a claude.ai login? A jar that cannot be read counts as yes.
+function mayHoldLogin(ctx) {
+  const jar = cookiesPath(ctx);
+  if (!jar || !fs.existsSync(jar)) return false;
+  try {
+    fs.accessSync(jar, fs.constants.R_OK);
+  } catch {
+    return true;
+  }
+  return jarHasSession(jar);
 }
 
 // The only saved profile of an organization: '' = none is saved, null = several are, so the organization alone names
@@ -1014,8 +1027,10 @@ function readLiveTokenCache(ctx) {
 
 export {
   sameAccountEmail,
-  profileForOrg,
   ownerOfLogin,
+  loginOf,
+  unconfirmedNote,
+  mayHoldLogin,
   soleProfileOfOrg,
   snapshotToProfile,
   applyFromProfile,

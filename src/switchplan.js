@@ -203,17 +203,22 @@ function build(facts, opts) {
     return plan;
   }
 
+  // The app's account was only guessed (its login was not read): the plan says so and never calls it settled.
+  const unread = facts.appUnconfirmed || null;
+  const unreadWords = "the desktop app's account is " + unread;
+
   // --only app: the desktop app moves; the CLI is left where it is.
   if (sf.only && sf.app && !sf.cli) {
     push(plan.skips, 'the CLI login — left out by --only');
     if (!facts.appCaptured) return refuse("no saved desktop-app login for '" + facts.target + "'");
-    if (facts.appActiveProfile === facts.target) {
+    if (facts.appActiveProfile === facts.target && !unread) {
       plan.mode = 'already-active';
       push(plan.skips, 'the desktop app is already on this account');
       browserLines();
       return plan;
     }
     plan.mode = 'app-only';
+    if (unread) push(plan.warns, unreadWords + '. The real switch reads it first and stops when it cannot.');
     plan.writes.push("the Claude desktop app's login → " + facts.target);
     plan.writes.push('consolidated chat pointers');
     if (facts.appRunning) {
@@ -232,7 +237,9 @@ function build(facts, opts) {
     if (appNow === null || appNow === facts.target || !facts.appCaptured) {
       plan.mode = 'already-active';
       push(plan.skips, 'the CLI is already on this account');
-      if (appNow === facts.target) push(plan.skips, 'the desktop app is already on it too');
+      if (unread && facts.appCaptured)
+        push(plan.warns, unreadWords + '. The real switch reads it first and moves an app that is on another account.');
+      else if (appNow === facts.target && !unread) push(plan.skips, 'the desktop app is already on it too');
       if (!facts.appCaptured && appNow !== null && appNow !== facts.target)
         push(plan.skips, "the app is on another account, but no app login is saved for '" + facts.target + "'");
       // "Already active" covers the CLI and the app; the browser can still lag behind them.
@@ -244,7 +251,14 @@ function build(facts, opts) {
     plan.writes.push("the Claude desktop app's login → " + facts.target);
     plan.writes.push('consolidated chat pointers');
     browserLines();
-    if (appNow) push(plan.warns, 'the CLI already reads as this account; only the desktop app is on ' + appNow + '.');
+    if (appNow)
+      push(
+        plan.warns,
+        'the CLI already reads as this account; only the desktop app is on ' +
+          appNow +
+          (unread ? ' (' + unread + ')' : '') +
+          '.',
+      );
     else
       push(
         plan.warns,

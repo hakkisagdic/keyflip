@@ -33,6 +33,18 @@ function delay(ms) {
   });
 }
 
+// The saved account the desktop app is on. The menu never asks for the Keychain, so on a Mac this is often only the
+// guess of appauth.loginOf: `sure` is false then, and the header says so.
+function appOf(ctx) {
+  if (!ctx.appDataDir) return { name: null, sure: true };
+  const login = appauth.loginOf(ctx, appauth.detectAppAccount(ctx));
+  return { name: login.profile || null, sure: login.confirmed };
+}
+function appWords(ctx, app) {
+  if (!app.name) return 'unknown';
+  return (profiles.email(ctx.configDir, app.name) || app.name) + (app.sure ? '' : ' (not confirmed)');
+}
+
 // Serialize menu mutations with any other keyflip process.
 async function withLock(ctx, onErr, fn) {
   let l;
@@ -502,7 +514,7 @@ async function runMenuLine(ctx, io) {
     out.write((s == null ? '' : s) + '\n');
   };
   const style = stylesFor(out, ctx);
-  let appActive = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
+  let appActive = appOf(ctx);
   try {
     for (;;) {
       const cur = core.currentEmail(ctx);
@@ -513,15 +525,13 @@ async function runMenuLine(ctx, io) {
       p(
         '  Claude Code: ' +
           (cur || 'not logged in') +
-          (ctx.appDataDir
-            ? '   ·   Desktop app: ' + (appActive ? profiles.email(ctx.configDir, appActive) || appActive : 'unknown')
-            : ''),
+          (ctx.appDataDir ? '   ·   Desktop app: ' + appWords(ctx, appActive) : ''),
       );
       p('');
       if (!list.length) p('  No saved accounts yet — press [a] to save the current one.');
       else
         list.forEach(function (e) {
-          const now = (e.active ? 'cli' : '') + (e.name === appActive ? (e.active ? '+app' : 'app') : '');
+          const now = (e.active ? 'cli' : '') + (e.name === appActive.name ? (e.active ? '+app' : 'app') : '');
           p('  ' + (now ? '● ' : '  ') + '[' + e.index + '] ' + (e.email || e.name) + (now ? '   (' + now + ')' : ''));
         });
       p('');
@@ -539,7 +549,7 @@ async function runMenuLine(ctx, io) {
       }
       if (c === 'a' || c === 'A') {
         await menuAdd(ctx, rl, p);
-        appActive = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
+        appActive = appOf(ctx);
         continue;
       }
       if (c === 'd' || c === 'D') {
@@ -551,7 +561,7 @@ async function runMenuLine(ctx, io) {
         continue;
       }
       if (c === 'r' || c === 'R') {
-        appActive = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
+        appActive = appOf(ctx);
         continue;
       }
       if (/^[0-9]+$/.test(c)) {
@@ -603,7 +613,7 @@ function runMenuKeys(ctx, io) {
   if (input.resume) input.resume();
 
   let sel = firstNonActiveIndex(ctx);
-  let appActive = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
+  let appActive = appOf(ctx);
 
   return new Promise(function (resolve) {
     let finished = false;
@@ -642,16 +652,14 @@ function runMenuKeys(ctx, io) {
       write(
         '  Claude Code: ' +
           (cur || 'not logged in') +
-          (ctx.appDataDir
-            ? '\n  Desktop app: ' + (appActive ? profiles.email(ctx.configDir, appActive) || appActive : 'unknown')
-            : '') +
+          (ctx.appDataDir ? '\n  Desktop app: ' + appWords(ctx, appActive) : '') +
           '\n\n',
       );
       if (!list.length) {
         write('  No saved accounts yet — press [a] to save the current one.\n');
       } else {
         list.forEach(function (e, i) {
-          const now = (e.active ? 'cli' : '') + (e.name === appActive ? (e.active ? '+app' : 'app') : '');
+          const now = (e.active ? 'cli' : '') + (e.name === appActive.name ? (e.active ? '+app' : 'app') : '');
           const label = ' [' + e.index + '] ' + (e.email || e.name) + (now ? '  ● ' + now : '');
           if (i === sel) write('\x1b[7m❯' + label + '\x1b[0m\n');
           else write('  ' + label + '\n');
@@ -811,7 +819,7 @@ function runMenuKeys(ctx, io) {
         return;
       }
       if (key.name === 'r') {
-        appActive = ctx.appDataDir ? appauth.activeProfileName(ctx) : null;
+        appActive = appOf(ctx);
         render();
         return;
       }
