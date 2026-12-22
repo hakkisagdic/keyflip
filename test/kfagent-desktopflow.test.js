@@ -734,3 +734,38 @@ test('a rollback is confirmed by the organization only when the login names no a
   assert.strictEqual((await back({ org: 'org-team', profile: 'alpha' })).ok, true);
   assert.strictEqual((await back({ org: 'org-team', profile: 'gamma' })).code, 'verify-failed');
 });
+
+test('an organization that several saved accounts share confirms neither a rollback nor a switch', async function () {
+  const save = (ctx, names) =>
+    names.forEach((n) =>
+      fs.writeFileSync(
+        path.join(ctx.configDir, n + '.json'),
+        JSON.stringify({ name: n, email: n + '@example.com', oauthAccount: { organizationUuid: 'org-team' } }),
+      ),
+    );
+  const rec = { target: 'beta', previous: 'alpha', previousOrg: 'org-team', step: 'verify' };
+  const onlyOrg = { detectFn: () => ({ org: 'org-team', profile: null }) };
+  await withTempCtx(async function (ctx) {
+    save(ctx, ['alpha', 'beta']);
+    assert.strictEqual(
+      (await desktopflow.rollbackToPrevious(ctx, rec, makeFakeApp(onlyOrg).deps)).code,
+      'verify-failed',
+    );
+  });
+  await withTempCtx(async function (ctx) {
+    save(ctx, ['alpha']);
+    assert.strictEqual((await desktopflow.rollbackToPrevious(ctx, rec, makeFakeApp(onlyOrg).deps)).ok, true);
+  });
+  await withTempCtx(async function (ctx) {
+    save(ctx, ['beta', 'gamma']);
+    const fake = makeFakeApp({
+      initialOrg: 'org-alpha',
+      initialProfile: 'alpha',
+      target: 'beta',
+      detectFn: (n) => (n === 1 ? { org: 'org-alpha', profile: 'alpha' } : { org: 'org-team', profile: null }),
+    });
+    const r = await desktopflow.runTick(ctx, fake.deps);
+    assert.strictEqual(r.result, 'unverified');
+    assert.match(r.reason, /several saved accounts/);
+  });
+});

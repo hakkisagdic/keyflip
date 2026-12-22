@@ -326,7 +326,9 @@ async function tick(ctx, opts) {
       const spent = spentRow(rows, tool, nowMs, only);
       if (spent && !from && only) {
         // Which account is active is not known: only when every saved one is spent is the active one spent too.
-        const accounts = new Set((rows || []).filter((r) => r && r.tool === tool && only(r)).map((r) => r.account));
+        // A saved one without a reading may be the active one, so it counts as not spent.
+        const accounts = new Set(ad.accounts().map((a) => a.slug));
+        (rows || []).forEach((r) => r && r.tool === tool && only(r) && accounts.add(r.account));
         const allSpent = Array.from(accounts).every((a) =>
           spentRow(rows, tool, nowMs, (r) => only(r) && r.account === a),
         );

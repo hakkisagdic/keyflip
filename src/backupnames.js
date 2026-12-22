@@ -23,6 +23,12 @@ function compareBackupNames(ext) {
   };
 }
 
+/** The same order for names of any kind, folders without an extension too. @param {string} a @param {string} b @returns {number} */
+function compareAnyBackupNames(a, b) {
+  const ext = path.extname(a);
+  return compareBackupNames(!/^\.\d+$/.test(ext) && path.extname(b) === ext ? ext : '')(a, b);
+}
+
 /** @param {string} dir @param {string} stem @param {string} ext @returns {number} */
 function nextBackupSeq(dir, stem, ext) {
   let max = -1;
@@ -60,4 +66,4 @@ function writeNewBackup(dir, stem, ext, data) {
   }
 }
 
-export { compareBackupNames, nextBackupSeq, writeNewBackup };
+export { compareBackupNames, compareAnyBackupNames, nextBackupSeq, writeNewBackup };

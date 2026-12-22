@@ -12,7 +12,7 @@ import * as _exec from './exec.js';
 const START_SLACK_MS = 5000; // the system rounds a start time to the second
 const BOOT_SLACK_MS = 60 * 1000;
 const PS_TIMEOUT_MS = 2000;
-const PS_CACHE_MS = 30 * 1000; // a waiter asks about the same pid many times a second
+const PS_CACHE_MS = 5 * 1000; // a waiter asks about the same pid many times a second, and must notice its end
 const LINUX_TICKS_PER_S = 100; // USER_HZ, the unit of /proc start times on every architecture Node runs on
 
 const psCache = new Map(); // pid -> { at, ms }
@@ -47,7 +47,9 @@ function psStart(pid, look, run) {
   } catch {
     /* unknown */
   }
-  psCache.set(pid, { at: performance.now(), ms: ms });
+  // An end is not remembered: the number is free from now on and may be another program's a moment later.
+  if (ms === Infinity) psCache.delete(pid);
+  else psCache.set(pid, { at: performance.now(), ms: ms });
   return ms;
 }
 

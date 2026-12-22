@@ -75,13 +75,15 @@ function normalizeDetect(raw, ctx, profileForOrgFn) {
   let profile = raw.profile || null;
   // exact: whose login it is was read from the login, so the organization is not asked again (it can have several).
   const exact = raw.exact === true;
+  // shared: only the organization is known and several saved accounts have it, so it names none of them.
+  let shared = false;
   if (!profile && !exact && org && ctx && ctx.configDir) {
-    const mapped = (profileForOrgFn || _sessionage.profileForOrg)(ctx.configDir, org);
-    profile = mapped || null;
+    shared = _appauth.soleProfileOfOrg(ctx, org) === null;
+    profile = shared ? null : (profileForOrgFn || _sessionage.profileForOrg)(ctx.configDir, org) || null;
   }
   const fallback = raw.fallback === true || raw.source === 'allowlist';
   const source = typeof raw.source === 'string' && raw.source ? raw.source : fallback ? 'allowlist' : 'live';
-  return { org: org, profile: profile, source: source, fallback: fallback, exact: exact };
+  return { org: org, profile: profile, source: source, fallback: fallback, exact: exact, shared: shared };
 }
 
 function stepDone(rec, name) {
@@ -824,11 +826,11 @@ async function runTick(ctx, opts) {
       rawDet = null;
     }
     const det = normalizeDetect(rawDet, ctx, opts.profileForOrg);
-    if (det.fallback || (!det.org && !det.profile)) {
+    if (det.fallback || det.shared || (!det.org && !det.profile)) {
       return closeFlow(
         'unverified',
-        det.fallback
-          ? det.exact
+        det.fallback || det.shared
+          ? det.exact || !det.fallback
             ? 'could not verify Desktop account after open (its login fits several saved accounts)'
             : 'could not verify Desktop account after open (only allowlist fallback available)'
           : 'could not verify Desktop account after open',
@@ -1064,6 +1066,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
   const rbDet = normalizeDetect(rawRbDet, ctx, opts.profileForOrg);
   const rbOk =
     !rbDet.fallback &&
+    !rbDet.shared &&
     ((rbDet.profile && rbDet.profile === prev) ||
       (!rbDet.profile && !rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
   if (!rbOk) {

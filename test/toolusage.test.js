@@ -694,6 +694,7 @@ test('toolswitch: antigravity with an unknown active account is moved, or asked 
   const [a] = agySpentRows(nowMs);
   const b = Object.assign({}, a, { account: 'acct-b' });
   assert.strictEqual((await tick([a, Object.assign({}, b, { used: 10 })])).state, 'no-reading');
+  assert.strictEqual((await tick([a])).state, 'no-reading', 'a saved one without a reading may be the active one');
   const both = await tick([a, b]);
   assert.strictEqual(both.state, 'keychain-skipped');
   assert.match(both.reason, /which account is active is not known/);
