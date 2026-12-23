@@ -16,6 +16,7 @@ import * as conversations from '../src/conversations.js';
 import * as gzlines from '../src/gzlines.js';
 import * as archive from '../src/archive.js';
 import * as convverify from '../src/convverify.js';
+import * as config from '../src/config.js';
 import { makeCtx } from './helpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -142,6 +143,8 @@ function env(h) {
     KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
     APPDATA: path.join(h, 'AppData', 'Roaming'),
     CODEX_HOME: path.join(h, '.codex'),
+    // It wins over HOME: a run started inside a keyflip session would read that session's real transcripts.
+    CLAUDE_CONFIG_DIR: path.join(h, '.claude'),
     KEYFLIP_TEST_CLAUDE: 'stopped',
   });
 }
@@ -603,22 +606,149 @@ test('conv verify lists a session that is being written, and is red for the same
   );
 });
 
-test('conv verify lists a session above the size limit with the reason; an archive of it still stops', function () {
+// Lines the conversation does not keep, a little over 1 MB of them.
+const filler = () => (JSON.stringify({ type: 'progress', data: 'x'.repeat(1000) }) + '\n').repeat(1100);
+
+test('a session that grew past the size limit is a gap named with the time it is indexed up to, until the limit is raised', function () {
+  const h = home();
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  const id = 'claude:local:' + SID;
+  const said =
+    /claude:local:abcdef12\S* · indexed up to 2026-03-01 10:00 UTC, nothing later \(.*larger than 1 MB \(conv\.maxSourceMb\)/;
+  index(h);
+  config.set(ctx, 'conv.maxSourceMb', '1');
+  fs.appendFileSync(
+    mainPath(h),
+    filler() + lines([Object.assign(user(6, SID, 'the walrus dial moved'), { timestamp: '2026-03-04T09:30:00.000Z' })]),
+  );
+  rest(mainPath(h));
+  // Every place the owner reads says so, and what was indexed before stays searchable.
+  assert.match(index(h).stdout, said);
+  assert.match(run(h, ['conv', 'status']).stdout, said);
+  assert.strictEqual(json(run(h, ['conv', 'status', '--json'])).scan.tooLarge[0].id, id);
+  assert.ok(json(run(h, ['conv', 'search', 'lighthouse', '--lexical', '--json'])).hits.some((x) => x.id === id));
+  const r = verify(h);
+  assert.strictEqual(r.status, 1, r.stdout);
+  const v = json(r).verify;
+  assert.deepStrictEqual([v.leftOut.length, v.gaps.map((g) => g.id)], [0, [id]]);
+  assert.deepStrictEqual([v.gaps[0].tooLarge, v.gaps[0].indexedTo], [true, T(5)]);
+  assert.match(run(h, ['conv', 'verify']).stdout, /larger than 1 MB.*indexed up to 2026-03-01 10:00 UTC/);
+  assert.strictEqual(archive.archiveSession(ctx, PROJECT, SID, { verify: true }).reason, 'verify-red');
+  // Being written right now is no excuse here: the next run does not pick it up either.
+  fs.utimesSync(mainPath(h), new Date(), new Date());
+  assert.strictEqual(verify(h).status, 1);
+  rest(mainPath(h));
+
+  config.set(ctx, 'conv.maxSourceMb', '2');
+  assert.doesNotMatch(index(h).stdout, /too large/);
+  assert.doesNotMatch(run(h, ['conv', 'status']).stdout, /too large/);
+  assert.ok(json(run(h, ['conv', 'search', 'walrus dial', '--lexical', '--json'])).hits.some((x) => x.id === id));
+  assert.strictEqual(verify(h).status, 0);
+
+  // Over the limit but unchanged since it was indexed: nothing is missing, it only cannot be read again.
+  config.set(ctx, 'conv.maxSourceMb', '1');
+  const deep = verify(h, ['--deep']);
+  assert.strictEqual(deep.status, 0, deep.stdout);
+  assert.deepStrictEqual(
+    json(deep).verify.leftOut.map((g) => [g.reason, g.id]),
+    [['too-large', id]],
+  );
+  assert.strictEqual(archive.archiveSession(ctx, PROJECT, SID, { verify: true }).reason, 'verify-red');
+  assert.ok(fs.existsSync(mainPath(h)));
+});
+
+test('an unchanged session over the size limit is a gap when its images or raw items are incomplete', function () {
+  const h = home();
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  fs.appendFileSync(mainPath(h), filler());
+  rest(mainPath(h));
+  index(h);
+  config.set(ctx, 'conv.maxSourceMb', '1');
+  const id = 'claude:local:' + SID;
+  const check = () => convverify.verify(ctx, { apps: ['claude'], excludeSubagents: true, deep: true });
+  const covered = () => {
+    const v = check();
+    assert.deepStrictEqual([v.ok, v.leftOut.map((g) => [g.reason, g.id])], [true, [['too-large', id]]]);
+  };
+  const gapOf = (kind) => {
+    const v = check();
+    assert.deepStrictEqual([v.ok, v.leftOut.length], [false, 0]);
+    assert.deepStrictEqual(
+      v.gaps.map((g) => [g.id, g.tooLarge, g.kinds]),
+      [[id, true, ['unreadable', kind]]],
+    );
+  };
+  covered();
+  const img = path.join(ctx.configDir, 'images', sha(IMG2) + '.png');
+  fs.renameSync(img, img + '.away');
+  gapOf('image-store');
+  fs.renameSync(img + '.away', img);
+  const refsDir = path.join(ctx.configDir, 'conv-index', 'raw', 'refs');
+  const saved = fs.readdirSync(refsDir).map((n) => [path.join(refsDir, n), fs.readFileSync(path.join(refsDir, n))]);
+  saved.forEach(([f]) => fs.writeFileSync(f, ''));
+  gapOf('raw');
+  saved.forEach(([f, b]) => fs.writeFileSync(f, b));
+  covered();
+});
+
+test('a session over the size limit that was never indexed is a gap, also while it is being written', function () {
   const h = home();
   index(h);
-  // A sparse file: 2 GB and a byte long, a few KB on the disk.
-  fs.truncateSync(mainPath(h), conversations.MAX_STREAM_BYTES + 1);
-  rest(mainPath(h));
-  const r = verify(h);
-  assert.strictEqual(r.status, 0, r.stdout);
-  const v = json(r).verify;
-  assert.strictEqual(v.leftOut.length, 1);
-  assert.strictEqual(v.leftOut[0].reason, 'too-large');
-  assert.strictEqual(v.leftOut[0].error, 'source is larger than 2048 MB');
-  assert.match(run(h, ['conv', 'verify']).stdout, /too large to read.*source is larger than 2048 MB/);
   const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
-  assert.strictEqual(archive.archiveSession(ctx, PROJECT, SID, { verify: true }).ok, false);
-  assert.ok(fs.existsSync(mainPath(h)));
+  config.set(ctx, 'conv.maxSourceMb', '1');
+  config.set(ctx, 'conv.liveSkipMb', '1');
+  fs.writeFileSync(path.join(projDir(h), SID2 + '.jsonl'), otherTranscript() + filler());
+  const r = verify(h);
+  assert.strictEqual(r.status, 1, r.stdout);
+  const v = json(r).verify;
+  assert.deepStrictEqual([v.leftOut.length, v.gaps[0].id, v.gaps[0].tooLarge], [0, 'claude:local:' + SID2, true]);
+  assert.match(index(h).stdout, /too large to read: claude:local:fedcba98\S* · nothing of it is indexed/);
+});
+
+test(
+  'a session file above 2 GB is not archived and stays in place',
+  { skip: process.platform === 'win32' },
+  function () {
+    const h = home();
+    const ctx = makeCtx({ home: h });
+    fs.truncateSync(mainPath(h), 2 ** 31 + 1); // sparse, and refused by its size before a byte is read
+    const r = archive.archiveSession(ctx, PROJECT, SID, { verify: () => ({ ok: true }) });
+    assert.deepStrictEqual([r.ok, r.reason], [false, 'too-large']);
+    assert.strictEqual(fs.statSync(mainPath(h)).size, 2 ** 31 + 1);
+  },
+);
+
+test('a sub-agent transcript with nothing but tool calls is empty for conv verify too; an archive of its session stops', function () {
+  const h = home();
+  // The tail of a resumed agent: tool results, thinking, tool calls, and copies of what was sent to the model.
+  const blob = (role, text) => ({ type: 'api-request-blob', sessionId: SID, message: { role: role, content: text } });
+  const file = path.join(projDir(h), SID, 'subagents', 'agent-b7b7b7.jsonl');
+  fs.writeFileSync(
+    file,
+    lines([
+      user(0, SID, [{ type: 'tool_result', tool_use_id: 'toolu_x0', content: 'Exit code 9', is_error: true }]),
+      { type: 'attachment', timestamp: T(1), attachment: { type: 'total_tokens_reminder', content: 'reminder' } },
+      { type: 'api-request-shape', sessionId: SID, system: [{ type: 'text', text: 'be brief' }], tools: [] },
+      blob('user', [{ type: 'text', text: 'count the acorns' }]),
+      blob('assistant', [{ type: 'text', text: 'Counting the acorns.' }]),
+      assistant(2, SID, [{ type: 'thinking', thinking: 'the acorn list comes first' }]),
+      assistant(3, SID, [{ type: 'tool_use', id: 'toolu_x1', name: 'Bash', input: { command: 'ls acorns' } }]),
+      user(4, SID, [{ type: 'tool_result', tool_use_id: 'toolu_x1', content: 'one.txt' }]),
+    ]),
+  );
+  rest(file);
+  assert.match(index(h).stdout, /1 empty/);
+  for (const extra of [[], ['--deep']]) {
+    const r = verify(h, extra);
+    assert.strictEqual(r.status, 0, r.stdout);
+    const v = json(r).verify;
+    assert.deepStrictEqual([v.ok, v.totals.empty, v.totals.gaps, v.totals.leftOut], [true, 1, 0, 0]);
+  }
+  // Its tool output is in no layer of the index, so its session keeps the live files.
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  const a = archive.archiveSession(ctx, PROJECT, SID, { verify: true });
+  assert.deepStrictEqual([a.reason, a.verify.gaps.map((g) => g.kinds)], ['verify-red', [['not-indexed']]]);
+  assert.ok(fs.existsSync(file) && fs.existsSync(mainPath(h)));
 });
 
 test('K9: conv verify --deep catches same-size content edits with restored mtime', function () {

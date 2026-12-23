@@ -84,3 +84,98 @@ test('archiveSession stores the gz mode 0600; unarchiveSession reports corrupt o
   assert.strictEqual(u.ok, false);
   assert.strictEqual(u.reason, 'corrupt');
 });
+
+// Only a missing live file may be written over: one that cannot be read is not missing.
+test('unarchiveSession stops without a change when a live file cannot be read', function () {
+  const ctx = ctxWithClaude();
+  const live = seed(ctx, '-p', 'ur1', 'OLD\n');
+  const meta = path.join(path.dirname(live), 'ur1.meta.json');
+  fs.writeFileSync(meta, '{"title":"t"}');
+  assert.ok(archive.archiveSession(ctx, '-p', 'ur1').ok);
+  const stopped = function (file, code) {
+    const r = archive.unarchiveSession(ctx, '-p', 'ur1');
+    assert.deepStrictEqual(r, { ok: false, reason: 'live-unreadable', detail: code, file: file });
+    const left = fs.readdirSync(path.join(archive.store(ctx), '-p')).sort();
+    assert.deepStrictEqual(left, ['ur1.jsonl.gz', 'ur1.meta.json.gz']);
+  };
+  // A newer live transcript above Node's limit for one read.
+  fs.writeFileSync(live, 'OLD\nNEWER\n');
+  const real = fs.readFileSync;
+  fs.readFileSync = function (p) {
+    if (p === live) throw Object.assign(new Error('greater than 2 GiB'), { code: 'ERR_FS_FILE_TOO_LARGE' });
+    return real.apply(fs, arguments);
+  };
+  try {
+    stopped('ur1.jsonl', 'ERR_FS_FILE_TOO_LARGE');
+  } finally {
+    fs.readFileSync = real;
+  }
+  assert.strictEqual(fs.readFileSync(live, 'utf8'), 'OLD\nNEWER\n');
+  assert.strictEqual(fs.existsSync(meta), false);
+  // The second file is the unreadable one (a directory): the first is not restored either.
+  fs.rmSync(live);
+  fs.mkdirSync(meta);
+  stopped('ur1.meta.json', 'EISDIR');
+  assert.strictEqual(fs.existsSync(live), false);
+});
+
+test('unarchiveSession never writes over a live file that appears while it works', function () {
+  const ctx = ctxWithClaude();
+  const live = seed(ctx, '-p', 'rc1', 'OLD\n');
+  assert.ok(archive.archiveSession(ctx, '-p', 'rc1').ok);
+  const real = { write: fs.writeFileSync, link: fs.linkSync };
+  const noLinks = function () {
+    throw Object.assign(new Error('no hard links here'), { code: 'ENOTSUP' });
+  };
+  for (const link of [real.link, noLinks]) {
+    // The new session starts after every look at the live file, while the restored copy is being written beside it.
+    fs.writeFileSync = function (p) {
+      real.write.apply(fs, arguments);
+      if (String(p).startsWith(live + '.tmp-')) real.write(live, 'NEW SESSION\n');
+    };
+    fs.linkSync = link;
+    try {
+      const r = archive.unarchiveSession(ctx, '-p', 'rc1');
+      assert.deepStrictEqual(r, { ok: false, reason: 'live-exists', file: 'rc1.jsonl' });
+    } finally {
+      fs.writeFileSync = real.write;
+      fs.linkSync = real.link;
+    }
+    assert.strictEqual(fs.readFileSync(live, 'utf8'), 'NEW SESSION\n');
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(live)), ['rc1.jsonl'], 'no temp file is left');
+    fs.rmSync(live);
+  }
+  fs.linkSync = noLinks;
+  try {
+    assert.ok(archive.unarchiveSession(ctx, '-p', 'rc1').ok);
+  } finally {
+    fs.linkSync = real.link;
+  }
+  assert.strictEqual(fs.readFileSync(live, 'utf8'), 'OLD\n');
+});
+
+test('archiveSession that fails a check puts back the older archived copy it replaced', function () {
+  const ctx = ctxWithClaude();
+  const live = seed(ctx, '-p', 'pv1', 'FIRST\n');
+  assert.ok(archive.archiveSession(ctx, '-p', 'pv1').ok);
+  const gz = path.join(archive.store(ctx), '-p', 'pv1.jsonl.gz');
+  const older = fs.readFileSync(gz);
+  seed(ctx, '-p', 'pv1', 'SECOND\n');
+  const real = fs.readFileSync;
+  fs.readFileSync = function (p) {
+    return p === gz ? zlib.gzipSync('damaged') : real.apply(fs, arguments);
+  };
+  let r;
+  try {
+    r = archive.archiveSession(ctx, '-p', 'pv1');
+  } finally {
+    fs.readFileSync = real;
+  }
+  assert.strictEqual(r.reason, 'hash-mismatch');
+  assert.strictEqual(fs.readFileSync(live, 'utf8'), 'SECOND\n');
+  assert.deepStrictEqual(fs.readFileSync(gz), older);
+  // One that passes replaces it and leaves nothing beside it.
+  assert.ok(archive.archiveSession(ctx, '-p', 'pv1').ok);
+  assert.strictEqual(zlib.gunzipSync(fs.readFileSync(gz)).toString(), 'SECOND\n');
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(gz)), ['pv1.jsonl.gz']);
+});

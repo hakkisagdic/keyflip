@@ -11,7 +11,8 @@
 //      and raw item of it and its sub-agents, and
 //   2. every gz was opened again and its content's sha256 is the original's, and
 //   3. no file changed while it was being archived.
-// Anything short of that keeps every live file and removes only the gz files this call wrote.
+// Anything short of that keeps every live file and removes only the gz files this call wrote (an older archived copy
+// they replaced comes back).
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
@@ -90,6 +91,38 @@ function removeEmptyDirs(ctx, project, sessionId) {
   }
 }
 
+// An older archived copy at dest waits beside it until this call is done. Returns its path, or null when there is none.
+function setAside(dest) {
+  try {
+    if (!fs.lstatSync(dest).isFile()) throw new Error('not a file: ' + path.basename(dest));
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  const prev = dest + '.prev-' + process.pid;
+  fs.renameSync(dest, prev);
+  return prev;
+}
+
+// Write a file that must not be there yet. Unlike a rename, a link never replaces what appeared at dest meanwhile.
+function writeNew(dest, data, st) {
+  const tmp = dest + '.tmp-' + process.pid;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o600 });
+    fs.utimesSync(tmp, st.atime, st.mtime);
+    try {
+      fs.linkSync(tmp, dest);
+    } catch (e) {
+      if (e.code === 'EEXIST') throw e;
+      fs.copyFileSync(tmp, dest, fs.constants.COPYFILE_EXCL); // a disk without hard links
+      fs.utimesSync(dest, st.atime, st.mtime);
+    }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 // gzip a live session into the archive store; remove the live files only when every check passed.
 function archiveSession(ctx, project, sessionId, opts) {
   opts = opts || {};
@@ -124,7 +157,14 @@ function archiveSession(ctx, project, sessionId, opts) {
 
   const written = [];
   const undo = () => {
-    for (const d of written) fs.rmSync(d, { force: true });
+    for (const w of written) {
+      try {
+        fs.rmSync(w.dest, { force: true });
+        if (w.prev) fs.renameSync(w.prev, w.dest);
+      } catch {
+        /* the others are still put back */
+      }
+    }
   };
   let bytes = 0;
   let gzBytes = 0;
@@ -132,17 +172,20 @@ function archiveSession(ctx, project, sessionId, opts) {
     let raw;
     try {
       raw = fs.readFileSync(f.from);
-    } catch {
+    } catch (e) {
       undo();
-      return { ok: false, reason: 'not-found', file: f.rel };
+      // Node reads no file above 2 GB in one piece: such a session can be indexed but stays where it is.
+      const big = e && e.code === 'ERR_FS_FILE_TOO_LARGE';
+      return { ok: false, reason: big ? 'too-large' : 'not-found', file: f.rel };
     }
     if (raw.length !== f.size) {
       undo();
       return { ok: false, reason: 'changed', file: f.rel };
     }
     try {
-      fsutil.atomicWrite(f.dest, zlib.gzipSync(raw), 0o600);
-      written.push(f.dest);
+      const gz = zlib.gzipSync(raw);
+      written.push({ dest: f.dest, prev: setAside(f.dest) });
+      fsutil.atomicWrite(f.dest, gz, 0o600);
       fs.utimesSync(f.dest, f.atime, f.mtime);
     } catch (e) {
       undo();
@@ -179,6 +222,13 @@ function archiveSession(ctx, project, sessionId, opts) {
       return { ok: false, reason: 'changed', file: f.rel };
     }
   }
+  for (const w of written) {
+    try {
+      if (w.prev) fs.rmSync(w.prev, { force: true });
+    } catch {
+      /* the older copy stays beside the new one */
+    }
+  }
   let kept = 0;
   for (const f of files) {
     try {
@@ -203,43 +253,53 @@ function unarchiveSession(ctx, project, sessionId) {
   if (fs.existsSync(path.join(adir, sessionId + '.meta.json.gz'))) rels.push(sessionId + '.meta.json.gz');
   for (const d of SESSION_DIRS) walkFiles(path.join(adir, sessionId, d), adir, rels);
   const pdir = path.join(projectsDir(ctx), project);
-  const restored = [];
-  let bytes = 0;
+  const files = [];
   for (const rel of rels) {
     if (rel.slice(-3) !== '.gz') continue;
-    const from = path.join(adir, rel);
-    const dest = path.join(pdir, rel.slice(0, -3));
-    if (!fsutil.safeDestUnder(projectsDir(ctx), dest).ok) return { ok: false, reason: 'unsafe-path' };
-    let raw;
-    let st;
-    try {
-      st = fs.statSync(from);
-      raw = zlib.gunzipSync(fs.readFileSync(from));
-    } catch {
-      return { ok: false, reason: 'corrupt', file: rel };
-    }
-    // A live file that is already there stays as it is: the same bytes are fine, other bytes stop the restore.
-    let cur = null;
-    try {
-      cur = fs.readFileSync(dest);
-    } catch {
-      cur = null;
-    }
-    if (cur && !cur.equals(raw)) return { ok: false, reason: 'live-exists', file: rel.slice(0, -3) };
-    if (!cur) {
-      try {
-        fsutil.atomicWrite(dest, raw);
-        fs.utimesSync(dest, st.atime, st.mtime);
-      } catch (e) {
-        return { ok: false, reason: 'write-failed', detail: e.message };
-      }
-    }
-    if (rel === rels[0]) bytes = raw.length;
-    restored.push(from);
+    const f = { rel: rel, live: rel.slice(0, -3), from: path.join(adir, rel) };
+    f.dest = path.join(pdir, f.live);
+    if (!fsutil.safeDestUnder(projectsDir(ctx), f.dest).ok) return { ok: false, reason: 'unsafe-path' };
+    files.push(f);
   }
-  for (const from of restored) {
+  const unpack = (f) => {
     try {
-      fs.rmSync(from);
+      f.st = fs.statSync(f.from);
+      const raw = zlib.gunzipSync(fs.readFileSync(f.from));
+      f.bytes = raw.length;
+      return raw;
+    } catch {
+      return null;
+    }
+  };
+  // A live file that is already there stays as it is: the same bytes are fine, other bytes stop the restore, and so
+  // does a file that cannot be read. All of them are looked at before the first write.
+  for (const f of files) {
+    let cur;
+    try {
+      cur = fs.readFileSync(f.dest);
+    } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      return { ok: false, reason: 'live-unreadable', detail: e.code || e.message, file: f.live };
+    }
+    const raw = unpack(f);
+    if (!raw) return { ok: false, reason: 'corrupt', file: f.rel };
+    if (!cur.equals(raw)) return { ok: false, reason: 'live-exists', file: f.live };
+    f.same = true;
+  }
+  for (const f of files) {
+    if (f.same) continue;
+    const raw = unpack(f);
+    if (!raw) return { ok: false, reason: 'corrupt', file: f.rel };
+    try {
+      writeNew(f.dest, raw, f.st);
+    } catch (e) {
+      if (e.code === 'EEXIST') return { ok: false, reason: 'live-exists', file: f.live }; // it appeared meanwhile
+      return { ok: false, reason: 'write-failed', detail: e.message };
+    }
+  }
+  for (const f of files) {
+    try {
+      fs.rmSync(f.from);
     } catch {
       /* ignore */
     }
@@ -264,7 +324,7 @@ function unarchiveSession(ctx, project, sessionId) {
       /* not empty */
     }
   }
-  return { ok: true, bytes: bytes, dest: path.join(pdir, sessionId + '.jsonl'), files: restored.length };
+  return { ok: true, bytes: files[0].bytes, dest: files[0].dest, files: files.length };
 }
 
 // Archived transcripts, newest first: [{ project, sessionId, gzBytes, mtime }].

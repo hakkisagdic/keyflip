@@ -6011,6 +6011,10 @@ const TOOLS = [
       } finally {
         l.release();
       }
+      if (r.reason === 'live-unreadable')
+        throw new Error(
+          'unarchive failed: the live file cannot be read, nothing was changed (' + r.file + ': ' + r.detail + ')',
+        );
       if (!r.ok) throw new Error('unarchive failed: ' + (r.reason || 'unknown'));
       return { unarchived: row.sessionId, dest: r.dest };
     },

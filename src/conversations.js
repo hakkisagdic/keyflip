@@ -40,7 +40,9 @@ import * as _gzlines from './gzlines.js';
 
 const SCHEMA_VERSION = 1;
 const MAX_FILE_BYTES = 160 * 1024 * 1024; // whole-file string/decompression cap
-const MAX_STREAM_BYTES = 2 * 1024 * 1024 * 1024; // streaming JSONL safety cap (2 GB)
+// Default of conv.maxSourceMb, for sources read line by line. Such a read keeps the messages, never the file; what still
+// grows with the file is the time it takes and the raw layer's list of items.
+const MAX_STREAM_BYTES = 16 * 1024 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 1024 * 1024; // 1 MB read buffer for streaming JSONL
 const MAX_LINE_CHARS = 32 * 1024 * 1024; // guard against a single multi-hundred-MB line without newlines
 const MAX_TEXT_BYTES = 256 * 1024 * 1024; // decompressed / accumulated text cap (zstd & memory guard)
@@ -49,10 +51,29 @@ const MAX_MESSAGES = 500000;
 const PER_APP_BUDGET = 25000;
 
 // A source keyflip does not read because of its size: the callers tell it apart from one that is broken.
-function tooLarge(limitBytes) {
-  const e = new Error('source is larger than ' + Math.round(limitBytes / 1048576) + ' MB');
+function tooLarge(limitBytes, setting) {
+  const e = new Error(
+    'source is larger than ' + Math.round(limitBytes / 1048576) + ' MB' + (setting ? ' (' + setting + ')' : ''),
+  );
   e.code = 'CONV_TOO_LARGE';
   return e;
+}
+
+// The size up to which a source is read line by line (Infinity = no limit).
+function streamLimit(ctx, opts) {
+  if (opts && opts.maxStreamBytes > 0) return opts.maxStreamBytes;
+  if (!ctx || !ctx.configDir) return MAX_STREAM_BYTES;
+  const mb = _config.get(ctx, 'conv.maxSourceMb');
+  return mb > 0 ? mb * 1048576 : Infinity;
+}
+
+function limitOf(opts) {
+  return opts && opts.maxStreamBytes > 0 ? opts.maxStreamBytes : MAX_STREAM_BYTES;
+}
+
+function assertStreamable(size, opts) {
+  const limit = limitOf(opts);
+  if (size > limit) throw tooLarge(limit, 'conv.maxSourceMb');
 }
 
 function sourceKey(x) {
@@ -242,12 +263,25 @@ function forEachLine(file, onLine, opts) {
   const onOversized = typeof opts.onOversizedLine === 'function' ? opts.onOversizedLine : null;
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error('not a file');
-  if (st.size > MAX_STREAM_BYTES) throw tooLarge(MAX_STREAM_BYTES);
+  assertStreamable(st.size, opts);
   // An archived transcript (FAB-2914 D4): the same lines, decompressed (see gzlines.js).
   if (_gzlines.isGz(file)) {
-    const lineOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized, memoryBytes: opts.gzMemoryBytes };
-    const plainOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized };
-    _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, plainOpts));
+    const lineOpts = {
+      maxLineChars: maxLineChars,
+      onOversizedLine: onOversized,
+      memoryBytes: opts.gzMemoryBytes,
+      maxBytes: limitOf(opts), // the limit counts the unpacked size
+    };
+    const plainOpts = {
+      maxLineChars: maxLineChars,
+      onOversizedLine: onOversized,
+      maxStreamBytes: opts.maxStreamBytes,
+    };
+    try {
+      _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, plainOpts));
+    } catch (e) {
+      throw e && e.code === 'GZ_TOO_LARGE' ? tooLarge(limitOf(opts), 'conv.maxSourceMb') : e;
+    }
     return;
   }
   const hasEnd = typeof opts.endByte === 'number' && Number.isFinite(opts.endByte) && opts.endByte >= 0;
@@ -336,7 +370,7 @@ function readSourceInput(file, opts, warningsOut) {
   if (/\.zst$/i.test(file)) return readText(file);
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error('not a file');
-  if (st.size > MAX_STREAM_BYTES) throw tooLarge(MAX_STREAM_BYTES);
+  assertStreamable(st.size, opts);
   const maxLineChars = opts && opts.maxLineChars > 0 ? opts.maxLineChars : MAX_LINE_CHARS;
   const endByte =
     !_gzlines.isGz(file) &&
@@ -351,6 +385,7 @@ function readSourceInput(file, opts, warningsOut) {
     forEachLine(file, onLine, {
       maxLineChars: maxLineChars,
       gzMemoryBytes: opts && opts.gzMemoryBytes,
+      maxStreamBytes: opts && opts.maxStreamBytes,
       endByte: endByte,
       onOversizedLine: function () {
         oversizedCount++;
@@ -425,7 +460,7 @@ function cleanMessage(text) {
     .replace(/\r\n/g, '\n')
     .trim();
   if (!s) return '';
-  if (s.length > MAX_MESSAGE_CHARS) s = s.slice(0, MAX_MESSAGE_CHARS) + '\n…[truncated by keyflip]';
+  if (s.length > MAX_MESSAGE_CHARS) s = transcript.cutText(s, MAX_MESSAGE_CHARS) + '\n…[truncated by keyflip]';
   return s;
 }
 
@@ -2001,12 +2036,9 @@ function load(ctx, src, opts) {
     src.kind === 'traycer-chat' ||
     (src.kind === 'foreign' && /\.(jsonl|md)$/i.test(src.path));
   const warnings = [];
-  const streamOpts =
-    opts && opts.endByte !== undefined
-      ? opts
-      : src && typeof src.size === 'number' && src.size > 0
-        ? Object.assign({}, opts, { endByte: src.size })
-        : opts;
+  const streamOpts = Object.assign({}, opts);
+  if (canStream) streamOpts.maxStreamBytes = streamLimit(ctx, opts);
+  if (streamOpts.endByte === undefined && typeof src.size === 'number' && src.size > 0) streamOpts.endByte = src.size;
   const input = canStream ? readSourceInput(src.path, streamOpts, warnings) : readText(src.path);
   let conv;
   if (CLAUDE_KINDS.has(src.kind)) conv = parseClaudeLocal(input, src, opts);
@@ -2154,6 +2186,7 @@ export {
   MAX_STREAM_BYTES,
   MAX_MESSAGE_CHARS,
   PER_APP_BUDGET,
+  streamLimit,
   sourceKey,
   idBeforeRead,
   discover,

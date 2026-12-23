@@ -436,6 +436,13 @@ SCHEMA['conv.maxSourceMinutes'] = {
   max: 1440,
   help: 'Time budget for one conversation inside `conv index`: a source still being classified after this many minutes is deferred, its finished part is kept on disk, and the next run continues it (0 = no budget).',
 };
+SCHEMA['conv.maxSourceMb'] = {
+  type: 'int',
+  default: 16384,
+  min: 0,
+  max: 1048576,
+  help: 'The biggest transcript `conv index` reads line by line (.jsonl), in MB. One above it keeps what the index already has of it, and `conv index`, `conv status` and `conv verify` name it (0 = no limit).',
+};
 SCHEMA['conv.sourceBudget'] = {
   type: 'int',
   default: 0,

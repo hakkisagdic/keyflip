@@ -13,8 +13,11 @@
 // written to the index, the image store or the source). `deep` reads every source again.
 //
 // Checking the whole index (`conv verify`), two kinds of source are listed under `leftOut` with the reason and do not
-// make the result red: one written in the last minutes ('writing': the next run picks it up) and one above the size keyflip reads
-// ('too-large'). A check of named sources, which archiving does before it removes a live file, leaves nothing out.
+// make the result red: one written in the last minutes ('writing': the next run picks it up) and one above the size
+// keyflip reads that has not changed since it was indexed, with the index's own records of it complete ('too-large').
+// Too large and written since is a gap: no later run picks that up. A source with nothing but tool calls and their
+// output counts as empty, as in `conv index`: it gets no row, so neither layer holds it. A check of named sources,
+// which archiving does before it removes a live file, excuses none of these.
 //
 // The result names conversations by id (and the file's base name), counts and short hash prefixes; it never carries text.
 import fs from 'fs';
@@ -199,7 +202,7 @@ function writtenLately(ctx, src, indexedMs, opts) {
 // Why this gap is no fault of the index, or null: 'too-large' or 'writing'.
 function leftOutReason(ctx, src, res, opts) {
   const g = res.gap;
-  if (g.tooLarge) return 'too-large';
+  if (g.tooLarge) return res.intact ? 'too-large' : null;
   // A live transcript was compared up to its indexed end only, and a source that shrank lost what the index had.
   if (res.counted.live || res.shrank || !g.kinds.every((k) => BEHIND_KINDS.has(k))) return null;
   return writtenLately(ctx, src, res.indexedMs, opts) ? 'writing' : null;
@@ -229,12 +232,14 @@ function checkSource(ctx, idx, src, opts) {
   const kinds = [];
   const detail = {};
   let id = row ? row.id : null;
+  let intact = false; // true only once every check was run and passed
   const rr = row && idx.rawMeta ? idx.rawMeta.sources[row.id] || null : null;
   c.inRaw = !!rr;
   const done = () => ({
     id: id || guessId(src),
     counted: c,
     indexedMs: row ? row.mtimeMs : null,
+    intact: intact,
     shrank: !!row && typeof row.size === 'number' && row.size > (src.size || 0),
     gap: kinds.length
       ? Object.assign(
@@ -258,7 +263,8 @@ function checkSource(ctx, idx, src, opts) {
     return done();
   }
   const live = isLive(ctx, src, opts);
-  if (live && !row) {
+  // One over the size limit goes on to the read, which says so: no later run picks it up.
+  if (live && !row && !((src.size || 0) > conversations.streamLimit(ctx, opts))) {
     kinds.push('not-indexed');
     return done();
   }
@@ -274,8 +280,8 @@ function checkSource(ctx, idx, src, opts) {
     row.size === src.size &&
     row.imageScheme === convindex.IMAGE_SCHEME &&
     (!idx.rawOn || rawRowFresh(idx, rr, src, key));
-  if (!opts.deep && !livePrefix && unchanged) {
-    // Checked from the index's own records (they were made from these bytes).
+  // The checks from the index's own records (they were made from these bytes).
+  const checkRecords = () => {
     if (!chunksOk) kinds.push('chunks');
     const want = row.images || 0;
     if (want) {
@@ -302,6 +308,10 @@ function checkSource(ctx, idx, src, opts) {
         detail.raw = { items: rr.items, missing: missing + notStored };
       }
     }
+    intact = !kinds.length;
+  };
+  if (!opts.deep && !livePrefix && unchanged) {
+    checkRecords();
     return done();
   }
   // Read the source again: what it holds now, against what the index keeps.
@@ -324,8 +334,13 @@ function checkSource(ctx, idx, src, opts) {
     }
   } catch (e) {
     c.unreadable = true;
-    kinds.push('unreadable');
-    if (e && e.code === 'CONV_TOO_LARGE') detail.tooLarge = true;
+    if (e && e.code === 'CONV_TOO_LARGE') {
+      if (unchanged) checkRecords(); // all there is to check: it cannot be read again
+      detail.tooLarge = true;
+      detail.bytes = src.size || 0;
+      detail.indexedTo = (row && row.updatedAt) || null;
+    }
+    kinds.unshift('unreadable');
     detail.error = String((e && e.message) || e)
       .split('\n')[0]
       .slice(0, 160);
@@ -337,7 +352,8 @@ function checkSource(ctx, idx, src, opts) {
     .map((im) => im.hash)
     .filter(Boolean);
   const msgs = conv.counts.messages;
-  if (!msgs && !items.length && !srcImages.length) {
+  const nothing = !msgs && !items.length && !srcImages.length;
+  if (nothing || (!row && !Array.isArray(opts.sources) && !convindex.hasChunkText(conv))) {
     c.empty = true;
     return done();
   }
@@ -377,6 +393,7 @@ function checkSource(ctx, idx, src, opts) {
       detail.raw = { items: new Set(items).size, missing: missing.length };
     }
   }
+  intact = !kinds.length && !c.behindBytes;
   if (deferred && kinds.length) kinds.push('deferred');
   return done();
 }

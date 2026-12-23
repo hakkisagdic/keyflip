@@ -30,6 +30,7 @@ function runCli(home, args) {
       KEYFLIP_CONFIG_DIR: path.join(home, '.config', 'keyflip'),
       APPDATA: path.join(home, 'AppData', 'Roaming'),
       CODEX_HOME: path.join(home, '.codex'),
+      CLAUDE_CONFIG_DIR: path.join(home, '.claude'), // it wins over HOME
       KEYFLIP_TEST_CLAUDE: 'stopped',
     }),
   });

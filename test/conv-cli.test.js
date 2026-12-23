@@ -51,6 +51,7 @@ function run(h, args, extraEnv) {
         KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
         APPDATA: path.join(h, 'AppData', 'Roaming'),
         CODEX_HOME: path.join(h, '.codex'),
+        CLAUDE_CONFIG_DIR: path.join(h, '.claude'), // it wins over HOME
         KEYFLIP_TEST_CLAUDE: 'stopped',
       },
       extraEnv || {},
@@ -142,6 +143,7 @@ test('conv index --watch reports changes on stdout as JSON and stays incremental
         KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
         APPDATA: path.join(h, 'AppData', 'Roaming'),
         CODEX_HOME: path.join(h, '.codex'),
+        CLAUDE_CONFIG_DIR: path.join(h, '.claude'), // it wins over HOME
         KEYFLIP_TEST_CLAUDE: 'stopped',
       }),
     });
@@ -239,6 +241,7 @@ test('conv index help and pacing flags (--no-embed, --embed-pause-ms, --embed-ba
             KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
             APPDATA: path.join(h, 'AppData', 'Roaming'),
             CODEX_HOME: path.join(h, '.codex'),
+            CLAUDE_CONFIG_DIR: path.join(h, '.claude'), // it wins over HOME
             KEYFLIP_EMBED_URL: embedUrl,
             KEYFLIP_TEST_CLAUDE: 'stopped',
           }),
@@ -440,6 +443,7 @@ function runAsync(h, args, extraEnv) {
           KEYFLIP_CONFIG_DIR: path.join(h, '.config', 'keyflip'),
           APPDATA: path.join(h, 'AppData', 'Roaming'),
           CODEX_HOME: path.join(h, '.codex'),
+          CLAUDE_CONFIG_DIR: path.join(h, '.claude'), // it wins over HOME
           KEYFLIP_TEST_CLAUDE: 'stopped',
         },
         extraEnv || {},

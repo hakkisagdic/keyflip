@@ -28,6 +28,11 @@ function makeState(opts) {
   };
 }
 
+// The first `max` characters as a string of their own: a plain slice() keeps the whole text it was cut from in memory.
+function cutText(s, max) {
+  return JSON.parse(JSON.stringify(s.slice(0, max)));
+}
+
 function tsOf(j) {
   return typeof j.timestamp === 'string'
     ? j.timestamp
@@ -89,14 +94,14 @@ function feedLine(line, state) {
   const tools = [];
   let images = null;
   if (typeof c === 'string') {
-    text = c.length > maxChars ? c.slice(0, maxChars) : c;
+    text = c.length > maxChars ? cutText(c, maxChars) : c;
   } else if (Array.isArray(c)) {
     c.forEach(function (b) {
       if (!b || typeof b !== 'object') return;
       if (b.type === 'text' && b.text && text.length < maxChars) {
         const piece = (text ? '\n' : '') + b.text;
         const room = maxChars - text.length;
-        text += piece.length > room ? piece.slice(0, room) : piece;
+        text += piece.length > room ? cutText(piece, room) : piece;
       } else if (b.type === 'tool_use' && b.name) {
         tools.push(b.name);
       } else if (!state.rawOnly && (b.type === 'image' || b.type === 'tool_result')) {
@@ -317,4 +322,4 @@ const HTML_STYLE = [
   '@media(max-width:600px){header{padding:12px 14px}header h1{font-size:15px}main{padding:12px 14px;gap:10px}.msg{padding:10px 12px}footer{padding:12px 14px}}',
 ].join('');
 
-export { parse, createParser, toMarkdown, toHtml, mdImages, htmlImages };
+export { parse, createParser, cutText, toMarkdown, toHtml, mdImages, htmlImages };

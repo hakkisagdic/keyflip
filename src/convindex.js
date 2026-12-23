@@ -1468,6 +1468,12 @@ function chunkConversation(conv, opts) {
   return mapped;
 }
 
+// Does anything of this conversation become a chunk? A turn that only calls tools has no text; a conversation made of
+// such turns alone gets no row (the build counts it as empty).
+function hasChunkText(conv) {
+  return (conv.messages || []).some((m) => !!chunkBody(m).text);
+}
+
 function readChunks(file) {
   const out = [];
   let raw;
@@ -3554,6 +3560,7 @@ function pushCapped(arr, item, report, key) {
 //   - the heavy source being parsed is written down first; a run that finds the note of a dead process knows
 //     that source was the one in hand when the run died, moves it to the back and, after KILLED_GIVE_UP deaths
 //     on the same unchanged file, leaves it out until the file changes;
+//   - a source over the size limit (conv.maxSourceMb) keeps its row and is named with the time it is indexed up to;
 //   - every run records how many discovered sources are in the index and why the rest are not.
 const SCAN_STATE_FILE = 'scan-state.json';
 const HEAVY_SOURCE_BYTES = 8 * 1048576;
@@ -3562,7 +3569,7 @@ const CLASSIFY_CACHE_MIN = 1000; // a conversation with this many classified sen
 const CLASSIFY_SAVE_MS = 30 * 1000;
 const PREPARE_WINDOW = 400; // messages per classifier window
 const MAX_DEFERRED_LIST = 200;
-const DEFERRED_REASONS = ['live', 'slow', 'killed'];
+const DEFERRED_REASONS = ['live', 'slow', 'killed', 'too-large'];
 
 class SourceDeferred extends Error {
   constructor(reason, message) {
@@ -4948,6 +4955,8 @@ async function buildRun(ctx, opts, box) {
   }
   // A source put off in this run keeps the row the index already has for it: deferred is not removed.
   function deferSource(src, srcKey, prev, reason, detail) {
+    const id = (prev && prev.id) || conversations.idBeforeRead(src);
+    const indexedTo = (prev && prev.updatedAt) || null;
     report.deferred++;
     report.deferredReasons[reason] = (report.deferredReasons[reason] || 0) + 1;
     if (report.deferredSources.length < MAX_DEFERRED_LIST) {
@@ -4959,6 +4968,8 @@ async function buildRun(ctx, opts, box) {
         reason: reason,
         detail: detail || null,
         hasOlderCopy: !!(prev && prev.id),
+        id: id,
+        indexedTo: indexedTo,
       });
     }
     deferredKeys.add(srcKey);
@@ -4971,6 +4982,9 @@ async function buildRun(ctx, opts, box) {
       at: new Date(clock()).toISOString(),
       attempts: reason === 'slow' ? ((old && old.attempts) || 0) + 1 : (old && old.attempts) || 0,
     };
+    // `conv status` names it from here.
+    if (reason === 'too-large')
+      Object.assign(scanState.deferred[srcKey], { id: id, indexedTo: indexedTo, detail: detail });
     if (prev && prev.id && !next[prev.id] && claimId(prev.id, srcKey) === prev.id) {
       next[prev.id] = Object.assign({}, prev, accounts.fields(prev));
     }
@@ -5477,6 +5491,11 @@ async function buildRun(ctx, opts, box) {
         if (e instanceof SourceDeferred) {
           outcome = 'deferred';
           deferSource(src, srcKey, prev, e.reason, e.message);
+          continue;
+        }
+        if (e && e.code === 'CONV_TOO_LARGE') {
+          outcome = 'deferred';
+          deferSource(src, srcKey, prev, 'too-large', e.message);
           continue;
         }
         report.skipped++;
@@ -9260,8 +9279,17 @@ function scanSummary(ctx) {
   const st = readScanState(ctx);
   if (!st.lastRun && !Object.keys(st.deferred).length) return null;
   const pending = { total: 0 };
+  const tooLarge = [];
   Object.keys(st.deferred).forEach((k) => {
-    const r = st.deferred[k].reason;
+    const d = st.deferred[k];
+    const r = d.reason;
+    if (r === 'too-large')
+      tooLarge.push({
+        id: d.id || path.basename(k),
+        bytes: d.size || 0,
+        detail: d.detail || null,
+        indexedTo: d.indexedTo || null,
+      });
     pending.total++;
     pending[r] = (pending[r] || 0) + 1;
   });
@@ -9286,6 +9314,7 @@ function scanSummary(ctx) {
     byApp: cov.byApp || {},
     deferredReasons: run.deferredReasons || {},
     pending: pending,
+    tooLarge: tooLarge,
   };
 }
 
@@ -12120,6 +12149,7 @@ export {
   tokenPath,
   keyOf,
   chunkConversation,
+  hasChunkText,
   readChunks,
   loadFromIndex,
   forget,

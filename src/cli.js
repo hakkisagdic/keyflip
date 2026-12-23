@@ -9322,6 +9322,10 @@ async function cmdSessionsUnarchive(ctx, rest) {
   await withLock(ctx, function () {
     r = archive.unarchiveSession(ctx, row.project, row.sessionId);
   });
+  if (r.reason === 'live-unreadable')
+    return fail(
+      'unarchive failed: the live file cannot be read, nothing was changed (' + r.file + ': ' + r.detail + ')',
+    );
   if (!r.ok) return fail('unarchive failed: ' + (r.reason || 'unknown'));
   print(style.ok('✅') + ' restored ' + row.sessionId.slice(0, 8) + ' → ' + r.dest);
   jsonOut({ unarchived: row.sessionId });
@@ -10960,7 +10964,7 @@ const CONV_USAGE = [
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
-  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not; a session being written now or too large to read is only listed',
+  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not; a session being written now is only listed',
   CONV_WRITES_USAGE,
   CONV_WHY_USAGE,
 ].join('\n');
@@ -11925,7 +11929,25 @@ const CONV_DEFER_WHY = {
   live: 'still being written (older run)',
   slow: 'over the per-conversation time budget, continues next run',
   killed: 'a run died while reading it',
+  'too-large': 'over the size limit',
 };
+function convIndexedToText(iso) {
+  return iso
+    ? 'indexed up to ' + String(iso).slice(0, 16).replace('T', ' ') + ' UTC, nothing later'
+    : 'nothing of it is indexed';
+}
+function convTooLargeLine(g) {
+  return (
+    'too large to read: ' +
+    (g.id || path.basename(g.path || '')) +
+    ' · ' +
+    convIndexedToText(g.indexedTo) +
+    ' (' +
+    fmtBytes(g.bytes) +
+    (g.detail ? ', ' + g.detail : '') +
+    ')'
+  );
+}
 function convGapText(c) {
   const parts = [];
   if (c.missingDeferred) parts.push(c.missingDeferred + ' deferred');
@@ -12086,6 +12108,9 @@ function convReportText(ctx, r) {
       .map((k) => r.deferredReasons[k] + ' ' + (CONV_DEFER_WHY[k] || k))
       .join(', ');
     line += '\n' + style.dim('Deferred to a later run: ' + r.deferred + ' (' + why + ')');
+    r.deferredSources
+      .filter((g) => g.reason === 'too-large')
+      .forEach((g) => (line += '\n' + style.warn('· ' + convTooLargeLine(g))));
   }
   if (r.coverage && r.coverage.missing) {
     line += '\n' + style.dim('Not in the index yet: ' + convGapText(r.coverage));
@@ -12189,7 +12214,8 @@ const cmdConvWhy = makeCmdConvWhy({
 });
 // `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
 // the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap;
-// a session being written right now and one too large to read are listed with the reason and are no gap.
+// a session being written right now, and one too large to read but unchanged since it was indexed, are listed with the
+// reason and are no gap.
 const VERIFY_GAP_LIST = 40;
 function cmdConvVerify(ctx, args, f) {
   const deep = args.indexOf('--deep') !== -1;
@@ -12227,7 +12253,7 @@ function cmdConvVerify(ctx, args, f) {
   if (r.leftOut.length) {
     const LEFT_OUT = {
       writing: 'written in the last minutes, the next `keyflip conv index` picks it up',
-      'too-large': 'too large to read',
+      'too-large': 'too large to read again, unchanged since it was indexed',
     };
     print('  ' + r.totals.leftOut + ' conversation(s) left out of this check:');
     r.leftOut.slice(0, VERIFY_GAP_LIST).forEach((g) => {
@@ -12263,6 +12289,7 @@ function cmdConvVerify(ctx, args, f) {
     if (g.raw) nums.push('raw items missing ' + g.raw.missing + ' of ' + g.raw.items);
     if (g.deferred) nums.push('deferred: ' + g.deferred);
     if (g.error) nums.push(g.error);
+    if (g.tooLarge) nums.push(convIndexedToText(g.indexedTo));
     print('  ' + g.id + '  ' + g.kinds.join(',') + (nums.length ? style.dim('  (' + nums.join('; ') + ')') : ''));
   });
   const more = r.gaps.length - Math.min(r.gaps.length, VERIFY_GAP_LIST) + r.gapsDropped;
@@ -12389,6 +12416,7 @@ async function cmdConv(ctx, rest) {
           (sc.truncated ? ' · ' + sc.truncated + ' over the discovery budget' : ''),
       );
       if (sc.missing) print('    ' + style.warn('not in the index: ' + convGapText(sc)));
+      sc.tooLarge.forEach((g) => print('    ' + style.warn(convTooLargeLine(g))));
       if (sc.pending.total) {
         print(
           '    ' +
