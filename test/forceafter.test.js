@@ -92,7 +92,8 @@ function switching(ctx, o) {
     },
     kinds: { account: async () => ({ ok: true }) },
     detector: {
-      check: () => (names().length ? { busy: true, reason: 'busy', sessions: [{ hostSessionId: ID }] } : { busy: false }),
+      check: () =>
+        names().length ? { busy: true, reason: 'busy', sessions: [{ hostSessionId: ID }] } : { busy: false },
     },
     sessions: () =>
       names().map((n) =>
