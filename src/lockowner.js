@@ -30,9 +30,9 @@ function linuxStart(pid) {
   }
 }
 
-function psStart(pid, look, run) {
+function psStart(pid, look, run, fresh) {
   const hit = psCache.get(pid);
-  if (hit && performance.now() - hit.at < PS_CACHE_MS) return hit.ms;
+  if (hit && !fresh && performance.now() - hit.at < PS_CACHE_MS) return hit.ms;
   if (!look) return null;
   // A fixed language and time zone, or the date cannot be read back.
   const env = Object.assign({}, process.env, { LC_ALL: 'C', TZ: 'UTC' });
@@ -54,14 +54,15 @@ function psStart(pid, look, run) {
 }
 
 // When the process with this number started (ms since 1970), null when that cannot be told. `look: false` never
-// starts a program: on macOS the answer is then known only if it was looked up a moment ago.
+// starts a program: on macOS the answer is then known only if it was looked up a moment ago. `fresh: true` does not
+// take an answer from a moment ago (before a signal is sent).
 function processStartMs(pid, opts) {
   opts = opts || {};
   const platform = opts.platform || process.platform;
   if (pid === process.pid) return performance.timeOrigin;
   if (platform === 'linux') return linuxStart(pid);
   if (platform === 'win32') return null;
-  return psStart(pid, opts.look !== false, opts.run || _exec.run);
+  return psStart(pid, opts.look !== false, opts.run || _exec.run, opts.fresh === true);
 }
 
 // -> 'alive' (the writer of the lock runs) | 'dead' | 'unknown' (a process has that number, and nothing shows

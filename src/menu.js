@@ -14,6 +14,7 @@ import * as config from './config.js';
 import * as styleModule from './style.js';
 import * as switchgate from './switchgate.js';
 import * as desktophold from './desktophold.js';
+import * as desktoprestart from './desktoprestart.js';
 
 // Styling is bound to the stream the menu actually writes to, so a piped / test output stays plain
 // text (style.make disables color on a non-TTY) and a real terminal gets dim hints. `ui.color=false`
@@ -162,6 +163,11 @@ async function switchInteractive(ctx, name, p, rl) {
     gq = await gateQuit(ctx, name, p);
     if (!gq.ok) {
       p('  Switch stopped, nothing was changed: ' + gq.reason);
+      return false;
+    }
+    const keep = await desktoprestart.keptOpen(ctx, name);
+    if (keep) {
+      p('  Switch stopped, nothing was changed: ' + keep);
       return false;
     }
     p('  Quitting Claude...');
@@ -701,6 +707,11 @@ function runMenuKeys(ctx, io) {
         });
         if (!gq.ok) {
           write('  Switch stopped, nothing was changed: ' + gq.reason + '\n');
+          return false;
+        }
+        const keep = await desktoprestart.keptOpen(ctx, name);
+        if (keep) {
+          write('  Switch stopped, nothing was changed: ' + keep + '\n');
           return false;
         }
         write('  Quitting Claude...\n');

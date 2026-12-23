@@ -13,6 +13,7 @@ A switch of the **desktop app itself** always runs through the journaled flow be
 - `desktop.autoRestart` (`true` default) — allow `keyflip` to quit and reopen Claude Desktop when switching accounts.
 - `desktop.turnWaitSeconds` (`600` default) — bounded wait at `turn_edge` while Desktop-hosted sessions are busy before proceeding to quit.
 - `desktop.exhaustedGraceMinutes` (`3` default, `0`–`60`) — when the app's account is at 100% used (it cannot call the model at all), busy sessions defer the restart only this long; after it the restart proceeds. Below 100% the busy deferral stays unbounded as before.
+- `desktop.forceAfterSeconds` (`0` default, off) — for background switches: how long a working session is waited for before the notification that it will be cut; see [An agent whose turn hangs](#an-agent-whose-turn-hangs---force-after). With it on, a restart that follows a CLI switch also goes through the journaled flow.
 - `desktop.resumeAfterSwitch` (`true` default) — record the Desktop session ids a restart interrupted, so the Desktop scheduled task can offer to resume them (see [Desktop resume after an exhausted-account restart](#desktop-resume-after-an-exhausted-account-restart)).
 - `desktop.ignoreBusyTaskNames` (`['keyflip-desktop-resume']` default) — session names that never count as busy Desktop work. Used as a fallback when a scheduled-task run cannot be told apart by its session record.
 - `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch. A 100%-used app account does not wait for this interval when another account has room: the request is recorded with `exhausted: interval overridden`; below 100% the interval applies unchanged.
@@ -26,6 +27,27 @@ keyflip config set desktop.agent true
 ## What a desktop switch does when it is asked for by hand
 
 `keyflip <account> --only app [--restart]` records a pending switch (`source: desktop-manual`, never retargeted to the CLI account), then runs the flow until it ends or `desktop.turnWaitSeconds` (+ 2 min) is used up. It ignores the minimum switch interval (an explicit request is not an oscillation) and `desktop.autoRestart` (that setting is for restarts nobody asked for). If Claude is running, it asks first unless `--restart` is given. A switch that cannot finish says why, leaves the request pending and the login files untouched; see `keyflip agent status`.
+
+### An agent whose turn hangs (`--force-after`)
+
+`keyflip <account> --force-after[=<seconds>]` (with or without `--only app`) closes Claude like `--restart`, but waits for working sessions only this long (60 s by default). It takes the place of `desktop.turnWaitSeconds` and `desktop.exhaustedGraceMinutes`.
+
+A session works while it runs a turn (`busy`) and while it asks its person something in the middle of one (`waiting`).
+
+1. After that time it names the sessions, with the time each last wrote its transcript, and asks `Cut it and switch? Type y or n`. Only a key pressed after the question is on the screen counts, and an empty line is no answer. If they finish meanwhile, the switch goes on and nothing is cut.
+2. **Yes, or no answer within 60 s:** each working session gets an interrupt (5 s), then an end signal (5 s), then a kill. Only the process that wrote the session file is signalled (its start time is compared), and never one that started this keyflip. The ids of the cut sessions go into the resume record at once, with the account the app is still on; the new account is written there after the switch.
+3. **No:** nothing is cut; the switch comes when the sessions are done. The answer belongs to the target account and holds until the switch is over (done, failed or given up): for sessions that begin later, for any other switch to that account meanwhile (another terminal, `--only app`, the menu), and when the terminal is closed and the background service goes on with it. A background switch that is tried again after a failed quit asks again. Until then every other command that can end a session (`consolidate`, `logout --desktop`, `logout --close`, `reset --logout`, `chat --flush`, `handover --close-old`, `instance kill`, `instance launch` when it closes another copy) closes nothing while a session of the desktop app works; `reset --logout` without `--soft` then resets nothing at all. `keyflip agent abort` takes the "no" back; a switch that still waits asks again. A "no" that comes when the cut has begun is too late, is reported so and is not kept.
+4. **No terminal** (stdin or stderr is none): a notification comes instead of the question and the same minute runs. `keyflip agent wait` is the "no", as long as the question stands. In the background a notification that no channel took is no question: nothing is cut, and `keyflip agent status` says why.
+
+The answer counts only for the turns that the question named (session, process with its start time, place in the transcript) and for the process that asked. The sessions are read again right before the signals: another session, or a new turn of the same one, starts the question over with its own full minute. The question is in `<configDir>/agent/cut/<switch>.json`, the "no" beside it in `<switch>.no`; an answer is written there in the moment it is read.
+
+If the switch has to be taken back (the app landed on the wrong account, `--rollback-on-fail`), a session that began after Claude was opened again was not asked about: the app is then left where it is, and the message says so.
+
+`desktop.forceAfterSeconds` never applies to a switch started on a command line, nor shortens the time given there. A question of the service does not stand for one of a command line that joins the same switch, also when both are notifications. While that keyflip runs, the background service leaves its switch alone; when its terminal is gone, the service goes on with the same time.
+
+With `--instance` there is no question: if a session is still working, the switch stops and changes nothing.
+
+A job in a critical section (`keyflip run`) is not cut by this; the switch gate still waits for it. Without the flag, and with `desktop.forceAfterSeconds` at 0, nobody is asked; the turn edge waits for a session that asks its person something as it does for a busy one. On Windows no signal is sent; the quit ends the sessions.
 
 The login the switch replaces is saved into its own profile first, so its account must be confirmed by a full read of the app's token:
 
@@ -63,7 +85,8 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 ### Inspecting & Aborting an Open Flow
 
 - `keyflip agent status [--json]` — print whether a flow journal is open (`open: false` when idle, or `step`, `stepStatus`, `target`, `ageSeconds` when open), the **wait reason** (`waiting: ...`, e.g. busy sessions at the turn edge), the **last error** (the failed step of the open flow, or how the last closed flow ended when it did not complete) and the pending request(s). Every step of a flow also writes one line to the keyflip log (`keyflip log --grep "desktop agent"`).
-- `keyflip agent abort` — if an open flow has reached or passed `swap`, restore the previous Desktop login using the orchestrator's rollback path (`desktopflow.rollbackToPrevious`) while Desktop is closed, reopen Desktop, and close the journal as `aborted`. When no flow is open, prints a notice and exits `0`.
+- `keyflip agent wait` — the "no" to a switch that asks whether to cut working sessions: it waits until they are done. Prints a notice when nothing asks.
+- `keyflip agent abort` — if an open flow has reached or passed `swap`, restore the previous Desktop login using the orchestrator's rollback path (`desktopflow.rollbackToPrevious`) while Desktop is closed, reopen Desktop, and close the journal as `aborted`. When no flow is open, prints a notice and exits `0`. Either way it takes back a "no" to cutting working sessions that still stands (`takenBack` in `--json`); an abort that fails leaves it.
 
 ## Quitting the app (macOS)
 

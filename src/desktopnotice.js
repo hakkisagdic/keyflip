@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as _config from './config.js';
+import * as _forceafter from './forceafter.js';
 import { atomicWrite } from './fsutil.js';
 import * as _journal from './kfagent/journal.js';
 import * as _selfbin from './selfbin.js';
@@ -76,6 +77,8 @@ function emitNotice(ctx, opts) {
     return { emitted: false, reason: 'no-open-flow', output: null };
   }
   const rec = open[0];
+  // The person chose to wait until the agents are done: there is no countdown to warn about.
+  if (_forceafter.kept(ctx, rec)) return { emitted: false, reason: 'agents-kept', output: null };
   const payload = opts.stdinPayload && typeof opts.stdinPayload === 'object' ? opts.stdinPayload : null;
   const sessionId =
     opts.sessionId || (payload && (payload.session_id || payload.sessionId)) || process.env.CLAUDE_SESSION_ID || null;

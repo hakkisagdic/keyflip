@@ -26,6 +26,7 @@ import * as _core from './core.js';
 import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
+import * as _forceafter from './forceafter.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _usage from './usage.js';
@@ -103,6 +104,39 @@ function exhaustedGraceMinutesOf(ctx, deps) {
       ? deps.exhaustedGraceMinutes
       : cfg(ctx, 'desktop.exhaustedGraceMinutes', 3);
   return Math.min(60, Math.max(0, typeof raw === 'number' && isFinite(raw) ? Math.round(raw) : 3));
+}
+
+// desktop.forceAfterSeconds: how long a switch in the background waits for a working agent, or null (0: as long as the
+// other settings say).
+function forceAfterOf(ctx) {
+  const s = Number(cfg(ctx, 'desktop.forceAfterSeconds', 0));
+  return s > 0 ? s : null;
+}
+
+// The Claude sessions of the desktop app that run a turn now.
+function workingSessions(ctx) {
+  return _desktopflow.readDefaultSessions(ctx).filter((s) => _forceafter.inTurn(s) && !isIgnoredBusySession(ctx, s));
+}
+
+// Before Claude is closed on a way that has no question of its own. target: the account it is closed for, or null.
+// -> null, or why Claude stays open
+async function keptOpen(ctx, target) {
+  const r = await _forceafter.cut(ctx, null, { target: target || null }, () => workingSessions(ctx));
+  return r.again ? _forceafter.KEPT : null;
+}
+
+// The gate before the processes of an instance get a signal (instance kill, and launch when it closes other copies).
+// A session file does not say which copy of Claude hosts it, so a no keeps every copy open while a session works. It is
+// read before the switch gate, which writes down what the quit will cut, and after it, for the gate can wait long.
+async function instanceClose(ctx, tool, gate) {
+  const kept = async function () {
+    const keep = tool === 'claude' ? await keptOpen(ctx, null) : null;
+    return keep && { ok: false, reason: keep };
+  };
+  const no = await kept();
+  if (no) return no;
+  const g = await gate();
+  return (g.ok && (await kept())) || g;
 }
 function deferredOut(ctx, out, nowMs) {
   const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
@@ -186,7 +220,7 @@ function scheduledRunOf(ctx, hostSessionId, opts) {
 }
 function isIgnoredBusySession(ctx, j, opts) {
   if (!j || typeof j !== 'object') return false;
-  if (j.status === 'idle') return false;
+  if (!_forceafter.inTurn(j)) return false;
   const id = hostSessionIdOf(j);
   if (id) {
     const run = scheduledRunOf(ctx, id, opts);
@@ -227,9 +261,7 @@ function sessionsDetector(opts) {
           return;
         }
         if (!j || j.entrypoint !== 'claude-desktop' || !j.pid || !alive(j.pid)) return;
-        // 'busy' = a turn is running; 'waiting' = it is asking the user something. Both would be
-        // cut off by a restart. Only an explicit 'idle' is idle.
-        if (!j.status || j.status === 'idle') return;
+        if (!_forceafter.inTurn(j)) return;
         if (isIgnoredBusySession(ctx, j, opts)) {
           ignored++;
           return;
@@ -402,6 +434,9 @@ function clearPending(ctx) {
   } catch (e) {
     /* none */
   }
+  // The switch that was asked for is done or given up: what its flows knew about the agents is over.
+  const open = _journal.listOpen(ctx)[0];
+  _forceafter.sweep(ctx, open ? open.id : null);
 }
 
 // ---- Desktop sessions interrupted by a restart (FAB-4800) ---------------------------------------
@@ -1553,21 +1588,46 @@ async function processPendingAgent(ctx, deps) {
     deps.signedIn !== undefined ? deps.signedIn : customKinds || deps.isRunning ? undefined : _appsignin.watch;
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
+  // The setting is for switches that nobody started on a command line. One of those keeps the time given there (or
+  // none) when its terminal is gone and this pass goes on with it.
+  const handFlow = !!(flow && flow.force && flow.force.hand);
+  const forceSeconds = deps.hand
+    ? null
+    : !handFlow
+      ? forceAfterOf(ctx)
+      : typeof flow.force.afterMs === 'number'
+        ? flow.force.afterMs / 1000
+        : null;
+  const force =
+    deps.force ||
+    (forceSeconds === null
+      ? undefined
+      : _forceafter.create(ctx, {
+          seconds: forceSeconds,
+          service: true,
+          notify: (message) => notify('desktop-restart', message),
+        }));
   const flowOpts = {
+    hand: deps.hand === true,
+    // What is cut is on record at once, with the account the app is still on; after the switch it gets the new one.
+    onCut: (c) =>
+      writeResumeRecord(ctx, { sessions: c.sessions, skipped: c.skipped, from: c.from, to: c.from }, { nowMs: now }),
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
     exhausted: exhausted,
     exhaustedGraceMinutes: exhaustedGraceMinutes,
-    turnWaitSeconds:
-      deps.turnWaitSeconds !== undefined
+    force: force,
+    // With force the agents have until the end of the question; the notice they get counts down to it.
+    turnWaitSeconds: force
+      ? (force.afterMs + force.answerMs) / 1000
+      : deps.turnWaitSeconds !== undefined
         ? deps.turnWaitSeconds
         : trigger
           ? cfg(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200)
           : undefined,
-    now: function () {
-      return now;
-    },
+    // The clock runs on during the round: preparing it can take longer than half of the minute to answer.
+    now: deps.nowMs !== undefined ? () => now : Date.now,
     isRunning: isRunning,
     quit: quit,
     open: open,
@@ -1659,7 +1719,10 @@ async function processPendingAgent(ctx, deps) {
       out.result === 'quit-failed' &&
       !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE) &&
       out.journal.target === (acctAction && acctAction.target);
-    if (!keep) clearPending(ctx);
+    if (!keep) {
+      clearPending(ctx);
+      _forceafter.forget(ctx, out.journal.id);
+    }
   }
   if (out && out.outgoingUnsaved) {
     const asked =
@@ -1684,6 +1747,8 @@ async function processPendingAgent(ctx, deps) {
     mapped.ownerNotified = !!noticeRes.sent;
   }
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
+  const cut = (out && out.journal && out.journal.force && out.journal.force.cut) || null;
+  if (cut) mapped.cutSessions = cut.count;
   if (
     out &&
     (out.result === 'completed' ||
@@ -1695,13 +1760,13 @@ async function processPendingAgent(ctx, deps) {
     out.journal.steps.quit &&
     out.journal.steps.quit.status === 'done' &&
     Array.isArray(out.journal.busySessions) &&
-    out.journal.busySessions.length
+    (out.journal.busySessions.length || cut)
   ) {
     writeResumeRecord(
       ctx,
       {
         sessions: out.journal.busySessions,
-        skipped: out.journal.busySkipped,
+        skipped: Math.max(0, (out.journal.busySkipped || 0) - (cut ? cut.skipped : 0)), // onCut counted those
         from: out.journal.previous,
         to: out.target || target,
       },
@@ -1743,7 +1808,13 @@ async function processPending(ctx, deps) {
       return isAppSource(a.source);
     })
   );
-  if (cfg(ctx, 'desktop.agent', false) || appRequest || _journal.listOpen(ctx).length) {
+  const follows = !!(pend && Array.isArray(pend.actions) && pend.actions.some((a) => a.kind === 'account'));
+  if (
+    cfg(ctx, 'desktop.agent', false) ||
+    appRequest ||
+    _journal.listOpen(ctx).length ||
+    (follows && forceAfterOf(ctx) !== null)
+  ) {
     return processPendingAgent(ctx, deps);
   }
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -1908,6 +1979,8 @@ async function processPending(ctx, deps) {
   });
   const gateMeta = { tool: 'claude-desktop', surface: 'desktop', account: (acct0 && acct0.target) || null };
   let gateState = null;
+  const keep = await keptOpen(ctx, gateMeta.account);
+  if (keep) return deferredOut(ctx, { state: 'deferred', reason: keep, pending: rec }, now);
   if (gate) {
     const g = await gate.tick(ctx, gateMeta, rec.gate || null, {
       nowMs: now,
@@ -1944,6 +2017,7 @@ async function processPending(ctx, deps) {
     } catch (e) {
       /* best effort */
     }
+    _forceafter.forget(ctx, _forceafter.REQUEST); // the next try is another switch
     const targetName = (acct0 && acct0.target) || what;
     const quitDetail = {
       method:
@@ -2055,7 +2129,9 @@ async function switchViaAgent(ctx, target, deps) {
   // The switch gate may hold the quit for a critical job on top of the turn-edge wait.
   const criticalWait =
     deps.criticalWaitSeconds !== undefined ? deps.criticalWaitSeconds : _switchgate.waitSecondsOf(ctx);
-  const deadline = started + (Math.max(0, turnWait) + Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
+  const asking = deps.force ? deps.force.afterMs + deps.force.answerMs : 0;
+  const deadline =
+    started + Math.max(Math.max(0, turnWait) * 1000, asking) + (Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
   const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
   const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
   // Another desktop switch is already under way: never let it run in this one's name.
@@ -2074,11 +2150,12 @@ async function switchViaAgent(ctx, target, deps) {
   }
   const email = _profiles.email(ctx.configDir, target) || null;
   request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
+  _forceafter.carry(ctx, { id: _forceafter.REQUEST, target: target });
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
   // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
   // consent, and the key is kept for this switch only.
   const tickDeps = Object.assign(
-    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {} },
+    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {}, hand: true },
     deps,
   );
   delete tickDeps.nowFn;
@@ -2086,7 +2163,12 @@ async function switchViaAgent(ctx, target, deps) {
   let out;
   let said = null;
   for (;;) {
-    out = await processPending(ctx, tickDeps);
+    try {
+      out = await processPending(ctx, tickDeps);
+    } catch (e) {
+      if (deps.force) deps.force.asker.close();
+      throw e;
+    }
     if (!out || out.state !== 'deferred') break;
     // Say why it waits (turn edge, switch gate) once per new reason, so a person is not left guessing.
     if (typeof deps.onDeferred === 'function' && out.reason && out.reason !== said) {
@@ -2095,8 +2177,17 @@ async function switchViaAgent(ctx, target, deps) {
     }
     // A keyflip clone (handover) blocks the quit until it is closed; waiting the turn bound does not help.
     if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
-    if (nowFn() >= deadline) break;
+    const open = deps.force && _journal.listOpen(ctx)[0];
+    // A question that is up gets its full minute.
+    if (nowFn() >= deadline && !(open && _forceafter.asking(ctx, open))) break;
     await wait(tickMs);
+  }
+  if (deps.force) {
+    deps.force.asker.close();
+    // From here on the background service goes on with it.
+    const left = _journal.listOpen(ctx)[0];
+    if (left && left.force && left.force.owner && left.force.owner.pid === process.pid)
+      _journal.setForce(ctx, left.id, { owner: null });
   }
   // The flow that ran must be this one's (the open-flow check above makes that so; say it if not).
   if (out && out.flowTarget && out.flowTarget !== target) {
@@ -2144,6 +2235,9 @@ export {
   DESKTOP_MANUAL_SOURCE,
   appSurface,
   switchViaAgent,
+  workingSessions,
+  keptOpen,
+  instanceClose,
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,
