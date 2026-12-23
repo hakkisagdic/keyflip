@@ -30,6 +30,8 @@ MAX_TEXT_TOKENS = 8192
 MAX_BATCH_TEXTS = 256
 PAD_MULTIPLE = 16
 CACHE_LIMIT_BYTES = 2 * 10**9
+# float16 is fast; float32 is for a machine where a text's vector depends on the other texts of its batch.
+PRECISIONS = ("float16", "float32")
 REQUIRED_MODEL_FILES = ("config.json", "model.safetensors", "tokenizer.json")
 # Largest body keyflip sends: at most 512 texts a request (conv.embedBatch and --embed-batch
 # stop at 512, src/config.js and src/cli.js), each cut to 6000 UTF-16 units
@@ -368,7 +370,10 @@ def check_mlx_at_start():
 class MlxBackend:
     """Lazy MLX XLM-RoBERTa encoder loaded from a local model folder."""
 
-    def __init__(self, model_dir, log_fn=None):
+    def __init__(self, model_dir, log_fn=None, precision="float16"):
+        if precision not in PRECISIONS:
+            raise ValueError(f"unknown precision {precision!r}")
+        self.precision = precision
         # Nothing is downloaded: the folder on disk is the only source of weights.
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -461,7 +466,7 @@ class MlxBackend:
             if not (name.endswith(".weight") or name.endswith(".bias")):
                 continue
             try:
-                weights[name] = value.astype(mx.float16)
+                weights[name] = value.astype(getattr(mx, self.precision))
             except Exception as exc:
                 raise RuntimeError(f"model.safetensors weight {name} is not float") from exc
 
@@ -548,11 +553,12 @@ class MlxBackend:
         layers = int(cfg["num_hidden_layers"])
 
         ids = mx.array(ids_rows, dtype=mx.int32)
-        mask_bool = mx.array(mask_rows, dtype=mx.float16)
+        dtype = getattr(mx, self.precision)
+        mask_bool = mx.array(mask_rows, dtype=dtype)
         additive_mask = mx.where(
             mask_bool[:, None, None, :] > 0,
-            mx.array(0.0, dtype=mx.float16),
-            mx.array(-65504.0, dtype=mx.float16),
+            mx.array(0.0, dtype=dtype),
+            mx.array(-65504.0, dtype=dtype),
         )
 
         x = weights["embeddings.word_embeddings.weight"][ids]
@@ -716,6 +722,7 @@ class EmbedService:
             "held": bool(any_hold_file(self.hold_files)),
             "idle_unload_s": self.idle_unload_s,
             "batch_tokens": self.batch_tokens,
+            "precision": getattr(self.backend, "precision", None),
             "max_text_tokens": self.max_text_tokens,
         }
 
@@ -1026,8 +1033,17 @@ def load_verify_texts(path):
     return texts
 
 
+def batch_effect(service, texts, together):
+    """Cosine of every text's vector in its batch to the vector of the same text sent alone.
+
+    Padding is masked out, so all of them must be 1 up to rounding. A lower one means that the
+    arithmetic of this machine lets the other rows of a batch change a row.
+    """
+    return [cosine(vec, service.embed_texts([text])[0]) for text, vec in zip(texts, together)]
+
+
 def run_verify(args, model_dir):
-    backend = MlxBackend(model_dir)
+    backend = MlxBackend(model_dir, precision=args.precision)
     backend.ensure_loaded()
     service = EmbedService(
         backend,
@@ -1045,14 +1061,17 @@ def run_verify(args, model_dir):
         median = scores[count // 2] if count % 2 else (scores[count // 2 - 1] + scores[count // 2]) / 2.0
         minimum = scores[0]
         below = sum(1 for s in scores if s < 0.9999)
+        batch_min = min(batch_effect(service, texts, local))
         result = {
             "count": count,
             "median": round(median, 6),
             "min": round(minimum, 6),
             "below_0.9999": below,
+            "batch_min": round(batch_min, 6),
+            "precision": args.precision,
         }
         print(json.dumps(result))
-        if median < 0.99999 or minimum < 0.9995:
+        if median < 0.99999 or minimum < 0.9995 or batch_min < 0.9995:
             return 1
         return 0
     finally:
@@ -1119,7 +1138,7 @@ class Backend(m.FakeBackend):
         return super().predict(ids_rows, mask_rows)
 
 
-m.MlxBackend = lambda model_dir: Backend(dims=int(dims), delay_s=float(delay))
+m.MlxBackend = lambda model_dir, precision: Backend(dims=int(dims), delay_s=float(delay))
 sys.argv = [path, "--model", model_dir, "--port", "0", "--idle-unload-s", "0"]
 m.main()
 '''
@@ -1636,6 +1655,26 @@ def _st_sigterm_during_only_batch():
             reader.join(5.0)
 
 
+def _st_batch_effect(record_log):
+    """The verify step sees a row that depends on its batch, and sees nothing with a sound backend."""
+
+    class LeakyBackend(FakeBackend):
+        def predict(self, ids_rows, mask_rows):
+            vectors = super().predict(ids_rows, mask_rows)
+            if len(vectors) > 1:
+                vectors[-1] = [x + 0.05 * (i % 2) for i, x in enumerate(vectors[-1])]
+            return vectors
+
+    texts = ["alpha bravo", "charlie delta echo", "golf hotel"]
+    for backend, sound in ((FakeBackend(), True), (LeakyBackend(), False)):
+        svc = EmbedService(backend, idle_unload_s=0.0, log_fn=record_log)
+        try:
+            low = min(batch_effect(svc, texts, svc.embed_texts(texts)))
+        finally:
+            svc.request_stop()
+        assert (low > 0.9999999) == sound, low
+
+
 def run_self_test():
     logs = []
     log_lock = threading.Lock()
@@ -1852,6 +1891,7 @@ def run_self_test():
     _st_start_refuses_missing_mlx()
 
     _st_verify_index()
+    _st_batch_effect(record_log)
     _st_content_length()
 
     # Idle unload: the model leaves memory after --idle-unload-s without work.
@@ -1988,6 +2028,12 @@ def main():
         help="Padded-token budget of one batch (default 16384)",
     )
     parser.add_argument(
+        "--precision",
+        choices=PRECISIONS,
+        default="float16",
+        help="Arithmetic of the encoder; float32 is slower and takes twice the memory (default float16)",
+    )
+    parser.add_argument(
         "--idle-unload-s",
         type=float,
         default=300.0,
@@ -2049,7 +2095,7 @@ def main():
         sys.stderr.write(f"error: {exc}\n")
         sys.exit(1)
 
-    backend = MlxBackend(model_dir)
+    backend = MlxBackend(model_dir, precision=args.precision)
     svc = EmbedService(
         backend,
         model_name=args.model_name,
@@ -2068,7 +2114,7 @@ def main():
     install_sigterm_handler(svc, server)
     sys.stderr.write(
         f"[mlx-embed] listening on {LOOPBACK_HOST}:{server.server_address[1]} "
-        f"model={args.model_name} batch_tokens={args.batch_tokens} "
+        f"model={args.model_name} batch_tokens={args.batch_tokens} precision={args.precision} "
         f"idle_unload_s={args.idle_unload_s}\n"
     )
     sys.stderr.flush()

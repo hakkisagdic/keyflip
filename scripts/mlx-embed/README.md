@@ -79,7 +79,7 @@ Notes:
   releases in `mlx>=0.16,<1` keep them.
 - Per request: tokenize, sort by length, cut into batches of at most `--batch-tokens`
   padded tokens (default `16384`) and `256` texts, pad every text to a multiple of `16`,
-  run in float16, take the first token of the last layer and normalise in float32.
+  run in float16 (`--precision float32` for the other), take the first token of the last layer and normalise in float32.
   Vectors come back in request order.
 - The same text repeated in one request is computed once.
 - The worker asks MLX for a 2 GB buffer cache limit, so freed buffers are reused; without
@@ -127,8 +127,15 @@ same run. Without that flag the run stops and the next one goes on where it stop
 
 It embeds the same 64 built-in invented texts (20 to 900 tokens) through MLX and
 through Ollama, then prints one JSON line with `count`, `median`, `min` and
-`below_0.9999`. Pass `--verify-texts FILE` for one invented text per line instead.
-Exit code `1` when the median is under `0.99999` or any text is under `0.9995`.
+`below_0.9999`, plus `batch_min`: the lowest cosine between a text sent alone and the same
+text among the others. Pass `--verify-texts FILE` for one invented text per line instead.
+Exit code `1` when the median is under `0.99999` or any text is under `0.9995`,
+or when `batch_min` is under `0.9995`.
+
+`batch_min` should be `1.0`: padding is masked, so the other texts of a batch must not
+change a vector. If it is lower, try the same command with `--precision float32` (slower,
+twice the memory) and start the server with the value that passes. `GET /health` names the
+one in use.
 
 Run `--verify-url` once after every change of MLX, of the model folder or of this file;
 the self-test cannot see a wrong vector.
