@@ -107,9 +107,10 @@ test('race: release() reads its own lock, a reclaimer takes it over before the d
   let c = null;
   const restore = aroundFirstRead(file, {
     after: function () {
-      // release() has read its token; now a waiter that judges the lock stuck (staleMs -1: every lock
-      // counts as older than its limit) reclaims it and takes the lock
-      c = lock.acquire(dir, { resource: 'r', timeoutMs: 5000, staleMs: -1 });
+      // release() has read its token; now another process that took the lock for stale reclaims it (as judge() would
+      // let it for a dead owner) and takes the lock
+      lock.removeIfSame(file, fs.readFileSync(file, 'utf8'), 1000, { linkable: true }, 0);
+      c = lock.acquire(dir, { resource: 'r', timeoutMs: 5000 });
     },
   });
   try {

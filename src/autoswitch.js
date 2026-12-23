@@ -884,7 +884,8 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
   const pending = _desktoprestart.readPending(ctx);
   const waiting = pending
     ? pending.actions.find(function (a) {
-        return a.kind === 'account' && inPool(a.target);
+        // A person's request comes first, also when it is for an account this would not choose.
+        return a.kind === 'account' && (inPool(a.target) || !_desktophold.isAutomatic(a));
       })
     : null;
   if (waiting) {
@@ -1444,6 +1445,25 @@ async function tickInner(ctx, opts, out) {
     };
   }
 
+  // Every switch of a tick. It can wait for the lock, and a person can choose an account meanwhile: theirs stays, the
+  // next tick reads the usage of that one.
+  function moveTo(target) {
+    return opts.performSwitch
+      ? opts.performSwitch(target.name, active.name)
+      : switchFrom(ctx, target.name, active.name);
+  }
+  function overtaken(target, did) {
+    return {
+      state: 'deferred',
+      active: active,
+      headroom: h,
+      switchedTo: null,
+      basis: basis,
+      target: target.name,
+      reason: 'Claude Code was moved to ' + did.overtaken + ' while this switch waited',
+    };
+  }
+
   // Automatic switch-back: if we previously auto-switched away from a primary
   // account and that primary account is enabled, healthy, and has recovered
   // with a +10% hysteresis buffer above the threshold, return to it.
@@ -1525,12 +1545,8 @@ async function tickInner(ctx, opts, out) {
       ) {
         const heldBack = heldForTurn(primaryProfile);
         if (heldBack) return heldBack;
-        const doSwitchBack =
-          opts.performSwitch ||
-          function (name) {
-            return core.performSwitch(ctx, name);
-          };
-        const didBack = await doSwitchBack(primaryProfile.name);
+        const didBack = await moveTo(primaryProfile);
+        if (didBack && didBack.overtaken) return overtaken(primaryProfile, didBack);
         if (!didBack || didBack.cli !== false) {
           clearState(ctx);
           history.recordEvent(ctx, {
@@ -1693,12 +1709,8 @@ async function tickInner(ctx, opts, out) {
     const pickedReset = usage.weeklyResetOf(g.effInfos[picked.name]);
     const heldEarly = heldForTurn(picked);
     if (heldEarly) return heldEarly;
-    const doSwitch =
-      opts.performSwitch ||
-      function (name) {
-        return core.performSwitch(ctx, name);
-      };
-    const did = await doSwitch(picked.name);
+    const did = await moveTo(picked);
+    if (did && did.overtaken) return overtaken(picked, did);
     if (did && did.cli === false) return null;
     // Not a "switched away while exhausted" move: nothing to return to, so no switch-back state.
     clearState(ctx);
@@ -2012,12 +2024,8 @@ async function tickInner(ctx, opts, out) {
   if (held) return Object.assign(held, extraOut);
 
   step('switch');
-  const doSwitch =
-    opts.performSwitch ||
-    function (name) {
-      return core.performSwitch(ctx, name);
-    };
-  const did = await doSwitch(picked.name);
+  const did = await moveTo(picked);
+  if (did && did.overtaken) return Object.assign(overtaken(picked, did), extraOut);
   // If nothing actually swapped (no CLI credential), report it rather than
   // claiming a switch — prevents the caller from looping on a phantom success.
   if (did && did.cli === false) return noCandidate(basis ? { basis: basis } : undefined);
@@ -2063,9 +2071,21 @@ async function tickInner(ctx, opts, out) {
   return res;
 }
 
-// One watch iteration. Injectable deps for tests (fetch, nowMs, performSwitch, repairLabel). Returns
+// The switch a tick decided on for the account `from`, made under the general lock by the caller. When Claude Code is
+// on another account by now, nothing is switched. -> { cli } | { cli: false, overtaken: the account now }
+function switchFrom(ctx, name, from) {
+  const now = core.listProfiles(ctx).find(function (e) {
+    return e.active;
+  });
+  if (from && (!now || now.name !== from))
+    return { cli: false, overtaken: now ? now.name : 'an account keyflip has not saved' };
+  return core.performSwitch(ctx, name);
+}
+
+// One watch iteration. Injectable deps for tests (fetch, nowMs, performSwitch(name, from), repairLabel). Returns
 //   { state: 'idle'|'no-active'|'below'|'switched'|'switched-back'|'no-candidate'|'unknown'|
-//            'deferred' (a turn on a warm prompt cache may finish: target, reason, waitUntil)|
+//            'deferred' (a turn on a warm prompt cache may finish: target, reason, waitUntil; without waitUntil: a
+//                        person moved Claude Code while the switch waited for the lock)|
 //            'failover-engaged'|'failover'|'failback'|'failover-degraded'|'failover-lost',
 //     active, headroom, switchedTo, identityRepair?, failoverReleased?, failoverError?,
 //     failoverDeferred?, unknownCandidates?, skippedCandidates?, limitHit?, limitSignalIgnored?,
@@ -2085,7 +2105,7 @@ async function tick(ctx, opts) {
   const r = await tickInner(ctx, opts || {}, side);
   // The wait for a turn is over once nothing is waiting any more. A tick that could not read the usage says
   // nothing about that: the clock keeps running, so unreadable ticks cannot stretch the bound.
-  if (r && r.state !== 'deferred' && r.state !== 'unknown') _warmcache.clear(ctx);
+  if (r && !(r.state === 'deferred' && r.waitUntil) && r.state !== 'unknown') _warmcache.clear(ctx);
   if (side.identityRepair) r.identityRepair = side.identityRepair;
   if (side.gatewayBack) r.gatewayBack = true;
   if (side.limitSignalIgnored) r.limitSignalIgnored = side.limitSignalIgnored;
@@ -2842,6 +2862,7 @@ async function superviseTickProcess(ctx, spec, opts) {
 
 export {
   tick,
+  switchFrom,
   readState,
   clearState,
   recoverAtOf,

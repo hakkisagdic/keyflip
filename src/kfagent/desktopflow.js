@@ -57,12 +57,12 @@ function lockHolder(ctx, opts) {
 const ON_TARGET = ['completed', 'unverified', 'open-failed', 'sign-in-needed'];
 
 // Every end of a flow. Once Claude was quit its working sessions are cut, whatever came after: they are recorded.
-// isRunning: asked when the flow died in the middle of the quit, so that its record cannot tell.
+// isRunning (every caller gives it): asked when the flow died in the middle of the quit, so that its record cannot tell.
 function endFlow(ctx, rec, result, closeOpts, isRunning) {
   const quit = rec.steps && rec.steps.quit;
   const wasQuit = !!(quit && quit.status === 'done');
   const working = Array.isArray(rec.busySessions) && rec.busySessions.length > 0;
-  if (working && (wasQuit || (rec.step === 'quit' && isRunning && !isRunning())))
+  if (working && (wasQuit || (rec.step === 'quit' && !isRunning())))
     writeResumeRecord(
       ctx,
       {
@@ -219,7 +219,9 @@ const QUIT_RETRY_MS = 30 * 60 * 1000;
 function checkCooldown(ctx, target, nowMs, minHours, opts) {
   const minMs = Math.max(0, minHours) * 3600 * 1000;
   if (!minMs) return null;
-  const skipInterval = Boolean(opts && opts.skipInterval === true);
+  // opts.byPerson: a person asked for this switch, so only the pause after a failed quit holds it back.
+  const byPerson = Boolean(opts && opts.byPerson === true);
+  const skipInterval = byPerson || Boolean(opts && opts.skipInterval === true);
   const all = _journal.listAll(ctx);
   for (let i = all.length - 1; i >= 0; i--) {
     const j = all[i];
@@ -229,6 +231,7 @@ function checkCooldown(ctx, target, nowMs, minHours, opts) {
     }
     if (nowMs - j.closedAt >= minMs) continue;
     if (j.result === 'stopped' && j.target === target) {
+      if (byPerson) continue;
       return 'cooldown active after stopped switch for ' + target;
     }
     if (j.result === 'completed') {
@@ -369,10 +372,8 @@ async function runSteps(ctx, opts, hold) {
   // A flow left open at a failed quit (written before quit failures closed the flow) is never resumed
   // straight into another quit: its turn-edge check is stale. Close it; the request starts over below.
   if (rec && rec.step === 'quit' && rec.steps && rec.steps.quit && rec.steps.quit.status === 'failed') {
-    endFlow(ctx, rec, 'quit-failed', {
-      nowMs: now(),
-      reason: rec.reason || 'Claude Desktop did not quit',
-    });
+    const why = rec.reason || 'Claude Desktop did not quit';
+    endFlow(ctx, rec, 'quit-failed', { nowMs: now(), reason: why }, isRunning);
     rec = null;
   }
   if (!rec) {
@@ -383,6 +384,7 @@ async function runSteps(ctx, opts, hold) {
     const skipInterval = opts.exhausted === true;
     const cdReason = checkCooldown(ctx, opts.target, checkNow, minSwitchIntervalHours, {
       skipInterval: skipInterval,
+      byPerson: opts.byPerson === true,
     });
     if (cdReason) {
       return { result: 'deferred', step: 'prepare', reason: cdReason };
@@ -413,7 +415,7 @@ async function runSteps(ctx, opts, hold) {
   async function closeFlow(result, reason, notifyMsg, closeOpts) {
     const cleanReason = reason ? _journal.sanitizeText(reason, ctx && ctx.home) : null;
     if (notifyMsg) await sendNotice(notifyMsg);
-    rec = endFlow(ctx, rec, result, Object.assign({ nowMs: now(), reason: cleanReason }, closeOpts));
+    rec = endFlow(ctx, rec, result, Object.assign({ nowMs: now(), reason: cleanReason }, closeOpts), isRunning);
     return { result: result, step: rec.step, target: rec.target, reason: cleanReason, journal: rec };
   }
 
@@ -428,10 +430,26 @@ async function runSteps(ctx, opts, hold) {
     return { result: 'deferred', step: rec.step, target: rec.target, reason: LOCK_BUSY };
   }
 
-  // A person moved the desktop to another account since this flow began: that is not undone.
+  // A person chose another account for the desktop since this flow began: that is not undone.
   function movedByHand() {
     const to = _desktophold.movedSince(ctx, rec.target, rec.createdAt);
-    return to ? 'the desktop was switched to ' + to + ' by hand meanwhile' : null;
+    return to ? 'a person chose ' + to + ' for the desktop meanwhile' : null;
+  }
+
+  // Take the lock, and end the flow if a person chose another account. -> the answer of this pass, or null: go on, locked.
+  async function lockedOrMoved() {
+    const out = await lockOut();
+    if (out) return out;
+    const moved = stepDone(rec, 'open') ? null : movedByHand();
+    if (!moved) return null;
+    if (stepDone(rec, 'quit') && !isRunning()) await open();
+    return closeFlow('stopped', moved);
+  }
+
+  // Such a flow does not wait for a quiet moment first: the person's own switch may be waiting for it to end.
+  if (!stepDone(rec, 'open') && movedByHand()) {
+    const out = await lockedOrMoved();
+    if (out) return out;
   }
 
   // 1. prepare
@@ -639,13 +657,8 @@ async function runSteps(ctx, opts, hold) {
   // Steps 4 to 6 are one piece of work under the general lock: no other keyflip changes or saves a login while
   // Claude is closed for this one. A flow taken up after a crash takes the lock here.
   if (!stepDone(rec, 'open')) {
-    const out = await lockOut();
+    const out = await lockedOrMoved();
     if (out) return out;
-    const moved = stepDone(rec, 'open') ? null : movedByHand();
-    if (moved) {
-      if (stepDone(rec, 'quit') && !isRunning()) await open();
-      return closeFlow('stopped', moved);
-    }
   }
 
   // 4. quit
@@ -679,7 +692,8 @@ async function runSteps(ctx, opts, hold) {
           });
           const cleanReason = _journal.sanitizeText(g.reason, ctx && ctx.home);
           await sendNotice('Desktop switch to ' + rec.target + ' failed: ' + g.reason);
-          rec = endFlow(ctx, rec, 'critical-timeout', { nowMs: now(), reason: cleanReason, ledger: false });
+          const closeOpts = { nowMs: now(), reason: cleanReason, ledger: false };
+          rec = endFlow(ctx, rec, 'critical-timeout', closeOpts, isRunning);
           return {
             result: 'critical-timeout',
             step: 'gate',
@@ -812,7 +826,7 @@ async function runSteps(ctx, opts, hold) {
         });
         // Nothing was swapped. Close the flow: a retry must start from the notice and the turn edge again,
         // never resume here and press the confirmation while sessions have become busy in the meantime.
-        const closedRec = endFlow(ctx, rec, 'quit-failed', { nowMs: now(), reason: rec.reason });
+        const closedRec = endFlow(ctx, rec, 'quit-failed', { nowMs: now(), reason: rec.reason }, isRunning);
         rec = closedRec;
         return {
           result: 'quit-failed',
@@ -940,6 +954,10 @@ async function runSteps(ctx, opts, hold) {
     hold.release();
     const accepted =
       typeof opts.signedIn === 'function' ? await opts.signedIn(ctx, { since: openedAt, target: rec.target }) : null;
+    // `keyflip agent abort` can have ended the flow meanwhile: its answer stands.
+    const seen = _journal.read(ctx, rec.id);
+    if (seen && seen.status !== 'open')
+      return { result: 'stopped', step: seen.step, target: seen.target, reason: seen.reason, journal: seen };
     const moved = movedByHand();
     if (moved) return closeFlow('stopped', moved);
     if (accepted === false)
@@ -1228,6 +1246,18 @@ async function abortFlow(ctx, opts) {
       reason: LOCK_BUSY + '; nothing was changed, try again in a moment',
     };
   try {
+    // The flow that was meant may have ended while this waited for the lock; one that began since is not stopped for it.
+    const now = _journal.listOpen(ctx)[0];
+    if (flow && now && now.id !== flow.id)
+      return {
+        ok: false,
+        open: true,
+        aborted: false,
+        restored: null,
+        journal: now,
+        reason:
+          'the switch to ' + flow.target + ' ended while this waited; the one to ' + now.target + ' was left alone',
+      };
     return await abortOpen(ctx, opts);
   } finally {
     hold.release();
@@ -1235,6 +1265,12 @@ async function abortFlow(ctx, opts) {
 }
 
 async function abortOpen(ctx, opts) {
+  const isRunning =
+    typeof opts.isRunning === 'function'
+      ? opts.isRunning
+      : function () {
+          return true; // unknown: no session is said to be cut
+        };
   const now =
     typeof opts.now === 'function'
       ? opts.now
@@ -1275,7 +1311,7 @@ async function abortOpen(ctx, opts) {
   const reason = needsRestore
     ? 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '')
     : 'aborted before swap';
-  const closed = endFlow(ctx, rec, 'aborted', { nowMs: now(), reason: reason });
+  const closed = endFlow(ctx, rec, 'aborted', { nowMs: now(), reason: reason }, isRunning);
   return {
     ok: true,
     open: true,

@@ -523,7 +523,7 @@ async function withLock(ctx, fn, resource) {
   if (resource) return await locked(ctx, fn, resource);
   ctx.afterLock = null;
   const r = await locked(ctx, fn);
-  // What waits for a person runs without the lock: it can take minutes, and a lock that old counts as abandoned.
+  // What waits for a person runs without the lock: it can take minutes, and no other keyflip could work meanwhile.
   const later = ctx.afterLock;
   ctx.afterLock = null;
   if (later) await later();
@@ -1749,8 +1749,17 @@ async function cmdSwitch(ctx, rest) {
       return;
     }
     if (!did.cli) return printAppMoved();
-    const what = (appl && !app && appauth.hasProfile(ctx, name)) || signedIn === false ? 'the CLI ' : '';
+    // Without `appl` Claude was left open, so its login was not touched (--force, or an OS where it cannot be closed).
+    const left = !app && appauth.hasProfile(ctx, name) && (!!appl || !appIsOn(name));
+    const what = left || signedIn === false ? 'the CLI ' : '';
     print(style.ok('✅') + ' Switched ' + what + 'to: ' + (em || name) + (tail || ''));
+    if (left && !appl)
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' the desktop app was not switched: Claude is open. Close it, then: ' +
+          style.bold('keyflip ' + name + ' --only app'),
+      );
   }
 
   async function emitSwitched(did, appl, cons) {
@@ -2940,6 +2949,9 @@ async function cmdAutoswitch(ctx, rest) {
           })
           .catch(function () {});
       }
+    } else if (r.state === 'deferred' && !r.waitUntil) {
+      print('[' + at + '] ' + r.active.name + ' → ' + r.target + ' not made: ' + r.reason);
+      logmod.log('autoswitch: ' + r.active.name + ' -> ' + r.target + ' not made: ' + r.reason);
     } else if (r.state === 'deferred') {
       print(
         '[' +
@@ -3050,9 +3062,9 @@ async function cmdAutoswitch(ctx, rest) {
         nowMs: ctx.nowMs,
         timeZone: ctx.timeZone,
         onStep: onStep,
-        performSwitch: function (name) {
+        performSwitch: function (name, from) {
           return withLock(ctx, function () {
-            return core.performSwitch(ctx, name);
+            return autosw.switchFrom(ctx, name, from);
           });
         },
         repairLabel: function () {
@@ -10660,6 +10672,7 @@ async function cmdAgent(ctx, rest) {
     print(
       style.ok('✅') + ' aborted desktop agent flow' + (res.restored ? ' (restored ' + res.restored + ')' : '') + '.',
     );
+    if (res.stillPending) print('  ↳ the requested switch to ' + res.stillPending + ' stays pending.');
     return;
   }
   if (sub === 'ab') {
@@ -18078,19 +18091,19 @@ async function cmdStatus(ctx, rest) {
   }
 }
 
+const NO_APP_LOGIN = 'no saved desktop login for this profile';
 function switchDesktopLogin(ctx, name, opts) {
   opts = opts || {};
   // Only touch config.json while the app is closed.
-  if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false };
-  const a = appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+  const a = appctl.isDesktopAppUp(ctx.platform)
+    ? { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN }
+    : appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
   // A person switched the main app by hand: autoswitch must not undo it (desktophold.js). A rollback
   // only puts back what was there and a clone is another app, so neither sets the hold.
   if (a.ok && !opts.instanceUserDataDir && !opts.rollback) _desktophold.recordManual(ctx, name, { by: 'cli' });
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
-  else if (a.reason && a.reason !== 'no saved desktop login for this profile') {
-    print('  ⚠️ desktop app NOT switched: ' + a.reason);
-  }
+  else if (a.reason !== NO_APP_LOGIN) print('  ⚠️ desktop app NOT switched: ' + (a.reason || 'failed'));
   return a;
 }
 
@@ -22092,10 +22105,15 @@ async function cmdConsolidate(ctx, rest) {
   const interval = ii !== -1 ? Math.max(5, parseInt(rest[ii + 1], 10) || 30) : 30;
   const autoYes = rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
 
+  // Runs under the lock, and looks there whether Claude is open: the keyflip that held the lock may have opened it.
+  function syncNow() {
+    if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false, open: true };
+    return appsessions.consolidate(ctx, { includeInstances: includeInstances });
+  }
   async function syncLocked() {
     const l = await lock.acquire(ctx.configDir, { onWait: sayLockWait });
     try {
-      return appsessions.consolidate(ctx, { includeInstances: includeInstances });
+      return syncNow();
     } finally {
       l.release();
     }
@@ -22202,6 +22220,7 @@ async function cmdConsolidate(ctx, rest) {
   // one-shot
   if (!appctl.isDesktopAppUp(ctx.platform)) {
     const c = await syncLocked();
+    if (c.open) return fail('Claude Desktop was opened meanwhile, so nothing was synced. Close it and re-run.');
     if (c.ok)
       print(
         style.ok('✅') +
@@ -22249,21 +22268,39 @@ async function cmdConsolidate(ctx, rest) {
         return;
       }
     }
-    // Closing Claude to sync is a quit like a switch's: it passes the switch gate.
-    const gq = await gateBeforeQuit(ctx, 'claude-desktop', null);
-    if (!gq.ok) return fail('Claude was not closed, nothing was synced: ' + gq.reason);
-    print('Quitting Claude...');
-    await quitClaudeApp(ctx);
-    await waitForQuit(ctx);
-    const c = await syncLocked();
-    print(style.ok('✅') + ' synced ' + (c.merged || 0) + ' session pointer(s) across accounts.');
-    if (c.skippedRunning)
-      print(
-        style.warn('⚠') + ' skipped ' + c.skippedRunning + ' running clone(s) — quit them and re-run to include them.',
-      );
-    print('Reopening Claude...');
-    appctl.openClaude(ctx.platform);
-    wakeAfterReopen(ctx, gq);
+    let c;
+    // Quit, sync and reopen are one piece of work, like a switch.
+    const l = await lock.acquire(ctx.configDir, { onWait: sayLockWait });
+    try {
+      const up = appctl.isDesktopAppUp(ctx.platform);
+      let gq = null;
+      if (up) {
+        // Closing Claude to sync is a quit like a switch's: it passes the switch gate.
+        gq = await gateBeforeQuit(ctx, 'claude-desktop', null);
+        if (!gq.ok) return fail('Claude was not closed, nothing was synced: ' + gq.reason);
+        print('Quitting Claude...');
+        await quitClaudeApp(ctx);
+        await waitForQuit(ctx);
+      }
+      c = syncNow();
+      if (c.open) return fail('Claude Desktop did not close, so nothing was synced. Quit it with Cmd+Q and re-run.');
+      if (c.ok) print(style.ok('✅') + ' synced ' + (c.merged || 0) + ' session pointer(s) across accounts.');
+      else print(style.warn('·') + ' nothing to sync' + (c.reason ? ' (' + c.reason + ')' : '') + '.');
+      if (c.skippedRunning)
+        print(
+          style.warn('⚠') +
+            ' skipped ' +
+            c.skippedRunning +
+            ' running clone(s) — quit them and re-run to include them.',
+        );
+      if (up) {
+        print('Reopening Claude...');
+        appctl.openClaude(ctx.platform);
+        wakeAfterReopen(ctx, gq);
+      }
+    } finally {
+      l.release();
+    }
     jsonOut({
       consolidated: {
         merged: c.merged || 0,

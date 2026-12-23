@@ -204,6 +204,21 @@ test('a flow whose terminal is gone is closed with a notice, not carried out unc
   assert.strictEqual(again.state, 'restarted', JSON.stringify(again));
 });
 
+test('a flow that ended in the middle of the quit keeps the sessions it cut, also when it is given up (FAB-4800)', async function (t) {
+  const f = fixture(t);
+  const flow = await leftWaiting(f);
+  // Its process was killed after Claude had closed and before it could write that down.
+  const at = journal.advance(f.ctx, flow.id, 'turn_edge', {
+    status: 'done',
+    nextStep: 'quit',
+    busySessions: ['s1'],
+  }).updatedAt;
+  f.app.running = false;
+  await dr.processPending(f.ctx, Object.assign({}, f.deps, { nowMs: at + 10 * 60 * 1000 }));
+  assert.strictEqual(journal.read(f.ctx, flow.id).result, 'not-checked');
+  assert.deepStrictEqual(dr.resumePending(f.ctx, { nowMs: at + 11 * 60 * 1000 }).sessions, ['s1']);
+});
+
 test('a flow that already quit Claude is finished by the background: the app comes back', async function (t) {
   const f = fixture(t);
   const flow = await leftWaiting(f);

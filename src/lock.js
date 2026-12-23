@@ -1,8 +1,8 @@
 // Cross-process advisory lock so two keyflip invocations can't interleave a
 // switch (e.g. double-fired alias, the launcher app racing a terminal). The lock
 // is <configDir>/.lock holding {pid, at, token}. A lock is reclaimed only when
-// its owner is provably gone (dead pid) or absurdly old (a safety net against a
-// crashed process whose pid was later reused).
+// its owner is gone (lockowner.js: a dead pid, or a pid another program has now).
+// Age alone never makes it stale, except where the system cannot tell the two apart.
 //
 // Exclusion rests on two rules:
 // 1. The lock file is only ever CREATED when absent (hard link, or exclusive create) — never overwritten.
@@ -20,7 +20,7 @@ import { pidAlive } from './pid.js';
 import { ownerState } from './lockowner.js';
 
 // A guard is held only for a re-read and a remove (microseconds). One whose owner died is reclaimed at
-// once; one held this long by a live pid is presumed stuck (pid reused), like the lock's own staleMs.
+// once; this is its staleMs (see judge) where the system cannot tell whose pid it is.
 const GUARD_STALE_MS = 5 * 60 * 1000;
 // Guards of guards (a remover that died holding a guard whose own remover died ...) are followed this deep.
 const GUARD_DEPTH = 3;
@@ -81,10 +81,13 @@ function judge(p, raw, staleMs) {
     return { stale: true, info: null }; // non-empty and not JSON: never a whole file we wrote
   }
   if (!info || typeof info !== 'object') return { stale: true, info: null };
-  // Its number may belong to another program by now, or to a program that has ended: neither holds the lock.
-  const dead = !info.pid || ownerState(info.pid, info.at) === 'dead';
+  // Its number may belong to another program by now, or to a program that has ended: neither holds the lock. An owner
+  // that runs keeps it however long it takes: a switch can wait many minutes for a session, or for a person's answer.
+  const owner = info.pid ? ownerState(info.pid, info.at) : 'dead';
+  // Whose number it is cannot be told on Windows, nor without a time in the lock: there age is all there is to go by.
+  const blind = owner === 'unknown' && (process.platform === 'win32' || !(info.at > 0));
   const ancient = Date.now() - (info.at || 0) > staleMs;
-  return { stale: dead || ancient, info: info };
+  return { stale: owner === 'dead' || (blind && ancient), info: info };
 }
 
 // Create `p` holding `content` only if it does not exist. -> true (created) | false (it exists).
@@ -208,9 +211,8 @@ async function acquire(configDir, opts) {
   // CLI switch don't block each other while two CLI switches still can't race.
   const file = path.join(configDir, opts.resource ? '.lock-' + opts.resource : '.lock');
   const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : 10000;
-  // Only reclaim a *live* holder's lock after this long (a stuck/crashed-but-pid-
-  // reused process). Real mutations finish in seconds; 5 min avoids ever stealing
-  // a lock from a legitimately slow switch (app quit/reopen + token refresh).
+  // How old a lock must be to be reclaimed when nobody can tell whether its owner still runs (see judge), and the
+  // longest a patient caller waits in all.
   const staleMs = opts.staleMs !== undefined ? opts.staleMs : 5 * 60 * 1000;
   const st = { linkable: true };
   const start = Date.now();

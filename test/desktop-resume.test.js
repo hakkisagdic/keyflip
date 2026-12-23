@@ -158,6 +158,36 @@ test('sessions cut by a restart whose swap failed are recorded too, with no new 
   }
 });
 
+test('the sessions a restart cuts are written down before Claude quits, and taken back when it stays (FAB-4800)', async function () {
+  const T = 10 * 3600 * 1000;
+  const later = T + 4 * 60 * 1000;
+  for (const quits of [true, false]) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const earlier = { at: T, from: 'x', to: 'old', sessions: ['earlier'], skipped: 1 };
+    fs.writeFileSync(resumePath(ctx), JSON.stringify(earlier));
+    dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+    const a = fakeApp({ busy: true, sessions: ['sess-a'], skipped: 1 });
+    const quit = a.deps.quit;
+    let atQuit = null;
+    a.deps.quit = function () {
+      atQuit = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8')).sessions;
+      if (quits) quit();
+    };
+    const deps = Object.assign({}, a.deps, { desktopAccount: () => 'old' });
+    await dr.processPending(ctx, Object.assign({ nowMs: T }, deps));
+    const done = await dr.processPending(ctx, Object.assign({ nowMs: later }, deps));
+    assert.strictEqual(done.state, quits ? 'restarted' : 'quit-failed');
+    assert.deepStrictEqual(atQuit, ['earlier', 'sess-a'], 'a process killed from here on loses nothing');
+    const got = dr.resumePending(ctx, { nowMs: later });
+    if (quits) assert.deepStrictEqual([got.sessions, got.to, got.skipped], [['earlier', 'sess-a'], 'gmail', 2]);
+    else {
+      const left = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+      assert.deepStrictEqual([left.sessions, left.to, left.skipped], [['earlier'], 'old', 1], 'nothing was cut');
+    }
+    assert.strictEqual(ledgerEvents(ctx).filter((e) => e.kind === 'desktop.resume-pending').length, quits ? 1 : 0);
+  }
+});
+
 test('the template of the resume task is there and holds no path of a machine (FAB-4800)', function () {
   const text = fs.readFileSync(path.join(__dirname, '..', 'docs', 'desktop-resume-task.md'), 'utf8');
   const prompt = text.split('\n').filter((l) => l.startsWith('>'));
@@ -223,7 +253,7 @@ test('resume-pending: switching, ack one/both, 24 h expiry, and a damaged record
   const switching = dr.resumePending(ctx, { nowMs: T + 1000 });
   assert.strictEqual(switching.switching, true);
   assert.deepStrictEqual(switching.sessions, []);
-  dr.clearPending(ctx);
+  dr.clearPending(ctx, dr.readPending(ctx));
 
   assert.deepStrictEqual(
     dr.resumePending(ctx, { nowMs: T + 25 * 3600 * 1000 }).sessions,

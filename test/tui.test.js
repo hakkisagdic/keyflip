@@ -394,6 +394,30 @@ test('run: Enter switches the selected account through the injected onSwitch', a
   assert.ok(out.data.indexOf('Switched to bob') !== -1, 'success message drawn');
 });
 
+test('run: the switch line names only what moved (FAB-4800)', async function () {
+  for (const [did, line] of [
+    [{ cli: true }, 'Switched the CLI to bob; the desktop app: keyflip bob --only app'],
+    [{ cli: false }, 'bob has no saved CLI login: nothing was switched'],
+  ]) {
+    const ctx = makeCtx();
+    writeProfile(ctx, 'alice', 'alice@x.com');
+    writeProfile(ctx, 'bob', 'bob@y.com');
+    fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, 'app', 'bob.json'), '{}');
+    const input = fakeTTY();
+    const out = fakeOut();
+    const done = tui.run(ctx, { input: input, output: out, usage: {}, onSwitch: async () => did });
+    await tick();
+    input.emit('keypress', null, { name: 'down' });
+    input.emit('keypress', '\r', { name: 'return' });
+    await tick(20);
+    input.emit('keypress', 'q', { name: 'q' });
+    await done;
+    assert.ok(out.data.includes(line), line);
+    assert.ok(!out.data.includes('Switched to bob'));
+  }
+});
+
 test('run: r triggers a refresh via the injected onRefresh', async function () {
   const ctx = makeCtx();
   const input = fakeTTY();

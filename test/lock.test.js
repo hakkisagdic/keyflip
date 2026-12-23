@@ -43,7 +43,7 @@ test('a stale lock (dead pid) is reclaimed', async function () {
   l.release();
 });
 
-test('a stale lock (too old) is reclaimed even if pid looks alive', async function () {
+test('a stale lock (older than the process that has its pid now) is reclaimed', async function () {
   const dir = tmpdir();
   fs.writeFileSync(path.join(dir, '.lock'), JSON.stringify({ pid: process.pid, at: Date.now() - 120000 }));
   const l = await lock.acquire(dir, { timeoutMs: 1000, staleMs: 60000 });
@@ -71,9 +71,19 @@ test('a lock held by a LIVE process within staleMs is honored (not reclaimed)', 
   );
 });
 
-test('a lock stuck past staleMs is reclaimed as a deadlock safety net', async function () {
+test('a lock whose owner is alive is never stale, however old it is (FAB-4800)', { skip: !canTell }, async function () {
   const dir = tmpdir();
-  // alive pid but ancient (> staleMs) -> presumed stuck / pid-reused, reclaimable
+  const file = path.join(dir, '.lock');
+  // The oldest lock our parent, a process that runs, can have written.
+  const raw = JSON.stringify({ pid: process.ppid, at: processStartMs(process.ppid) + 1000, token: 'x' });
+  fs.writeFileSync(file, raw);
+  await assert.rejects(lock.acquire(dir, { timeoutMs: 200, staleMs: -1 }), { code: 'ELOCKED' });
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), raw, 'the lock is untouched');
+});
+
+test('a lock past staleMs whose pid was used again is reclaimed as a deadlock safety net', async function () {
+  const dir = tmpdir();
+  // our pid is alive, but this process started after the lock was written
   fs.writeFileSync(
     path.join(dir, '.lock'),
     JSON.stringify({ pid: process.pid, at: Date.now() - 10 * 60 * 1000, token: 'x' }),

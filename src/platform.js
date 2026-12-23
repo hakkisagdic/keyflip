@@ -45,8 +45,8 @@ function testMode() {
 // cli: waitForQuit                                   desktop     waits for the app we asked to quit
 // cli: logoutSurfaces (desktop)                      desktop     quits, signs out and reopens the app
 // menu: consolidateSilent, switchDesktopSilent       desktop     app session stores and login
-// menu: switchInteractive, keysSwitch (full switch)  desktop     only the quit and reopen of the app depends on it
-// menu: switchInteractive, keysSwitch (quit wait)    desktop     waits for the app we asked to quit
+// menu: switchAccount, switchLocked (full switch)    desktop     only the quit and reopen of the app depends on it
+// menu: switchLocked (quit wait)                     desktop     waits for the app we asked to quit
 // mcp: keyflip_switch consolidate suggestion         desktop     merges the app's session stores
 // mcp: keyflip_consolidate_plan appRunning field     desktop     hint that the apply needs the app closed
 // mcp: keyflip_consolidate, keyflip_migrate_import   desktop     merges the app's session stores

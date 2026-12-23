@@ -349,14 +349,10 @@ async function abort(ctx, opts) {
       return _appctl.openClaude(ctx.platform);
     };
   }
+  const asked = Date.now();
   const res = await _desktopflow.abortFlow(ctx, flowOpts);
-  if (res && res.aborted) {
-    try {
-      _desktoprestart.clearPending(ctx);
-    } catch {
-      /* best effort */
-    }
-  }
+  // The request behind the flow goes with it. One for another account, or made since, was not aborted: say that it stays.
+  if (res && res.aborted) res.stillPending = _desktoprestart.dropAborted(ctx, res.journal.target, asked);
   return res;
 }
 

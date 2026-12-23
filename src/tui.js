@@ -11,6 +11,7 @@ import path from 'path';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import * as _core from './core.js';
 import * as _provider from './provider.js';
+import * as _appauth from './appauth.js';
 import _readline from 'readline';
 import * as _commands from './commands.js';
 
@@ -681,9 +682,15 @@ function run(ctx, opts) {
         state.message = 'Switching to ' + eff.name + '…';
         draw();
         try {
-          await onSwitch(eff.name);
+          const did = await onSwitch(eff.name);
           state = mergeNav(buildState(ctx, mergeOpts()));
-          state.message = '✅ Switched to ' + eff.name;
+          // This screen moves the CLI login only.
+          if (did && did.cli === false)
+            state.message = '⚠ ' + eff.name + ' has no saved CLI login: nothing was switched';
+          else if (_appauth.hasProfile(ctx, eff.name))
+            state.message =
+              '✅ Switched the CLI to ' + eff.name + '; the desktop app: keyflip ' + eff.name + ' --only app';
+          else state.message = '✅ Switched to ' + eff.name;
         } catch (e) {
           state.message = '❌ ' + ((e && e.message) || e);
         }

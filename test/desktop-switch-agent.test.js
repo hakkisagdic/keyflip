@@ -105,9 +105,13 @@ test('the manual request is for the APP: revalidate does not retarget it to the 
   assert.strictEqual(rec.actions[0].source, 'desktop-manual');
   const kept = dr.revalidate(ctx, rec, { currentCli: () => 'b', hasDesktopLogin: () => true }, 2);
   assert.strictEqual(kept.actions[0].target, 'a');
+  // an automatic request does not take the place of the person's (FAB-4800)
+  dr.request(ctx, { kind: 'account', target: 'b', reason: 'autoswitch' }, { nowMs: 1 });
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'a');
   // a plain follow-the-CLI request is still retargeted (unchanged behaviour)
-  dr.request(ctx, { kind: 'account', target: 'a', reason: 'autoswitch' }, { nowMs: 1 });
-  const follow = dr.revalidate(ctx, dr.readPending(ctx), { currentCli: () => 'b', hasDesktopLogin: () => true }, 2);
+  const other = twoAccounts();
+  dr.request(other, { kind: 'account', target: 'a', reason: 'autoswitch' }, { nowMs: 1 });
+  const follow = dr.revalidate(other, dr.readPending(other), { currentCli: () => 'b', hasDesktopLogin: () => true }, 2);
   assert.strictEqual(follow.actions[0].target, 'b');
 });
 
@@ -605,6 +609,34 @@ test(
         .join('\n');
       assert.match(logText, /desktop agent: .*prepare/);
       assert.match(logText, /desktop agent: .*quit/);
+    } finally {
+      fs.rmSync(h.home, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  '`keyflip a --force` next to an open app: only the CLI is called switched, and why (FAB-4800)',
+  { skip: process.platform !== 'darwin' },
+  function () {
+    const h = cliHome();
+    try {
+      const r = spawnSync(process.execPath, [BIN, 'a', '--force'], {
+        encoding: 'utf8',
+        timeout: 180000,
+        env: Object.assign({}, process.env, {
+          HOME: h.home,
+          USERPROFILE: h.home,
+          XDG_CONFIG_HOME: path.join(h.home, '.config'),
+          KEYFLIP_CONFIG_DIR: h.cfg,
+          KEYFLIP_TEST_CLAUDE: 'running',
+          KEYFLIP_TEST_OFFLINE: '1',
+        }),
+      });
+      const out = r.stdout + r.stderr;
+      assert.match(out, /Switched the CLI to: a@x\.com/, out);
+      assert.match(out, /the desktop app was not switched: Claude is open/);
+      assert.doesNotMatch(out, /Switched to/);
     } finally {
       fs.rmSync(h.home, { recursive: true, force: true });
     }

@@ -88,9 +88,11 @@ function readResume(ctx, opts) {
     },
   };
 }
-// Write only on a confirmed restart with at least one id. Never throws: a full disk or a bad config
+// Write only for a restart with at least one id. Never throws: a full disk or a bad config
 // must not undo a restart that already happened. A second restart inside 24 h keeps the ids of the
 // first that were not acked yet (a live union, never a replacement that drops work).
+// opts.early: written before the quit, so that a process killed on the way loses nothing. The caller writes it again
+// when the restart is done, or takes it back (takeBackResume) when Claude stayed open.
 function writeResumeRecord(ctx, data, opts) {
   opts = opts || {};
   if (!wanted(ctx)) return null;
@@ -113,6 +115,7 @@ function writeResumeRecord(ctx, data, opts) {
     }
     return null;
   }
+  if (opts.early) return rec;
   _ledger.append(ctx, {
     kind: 'desktop.resume-pending',
     tool: 'claude-desktop',
@@ -127,4 +130,24 @@ function writeResumeRecord(ctx, data, opts) {
   return rec;
 }
 
-export { resumePath, cleanSessionIds, skippedCount, readResume, writeResumeRecord };
+// Undo an early record: Claude did not quit, so nothing was cut. `before` is the record there was before it (or null);
+// what was acked since stays acked.
+function takeBackResume(ctx, before, opts) {
+  const live = readResume(ctx, opts).record;
+  const left = (before && live ? before.sessions : []).filter(function (id) {
+    return live.sessions.indexOf(id) !== -1;
+  });
+  try {
+    if (left.length)
+      atomicWrite(
+        resumePath(ctx),
+        JSON.stringify(Object.assign({}, before, { sessions: left }), null, 2) + '\n',
+        0o600,
+      );
+    else fs.rmSync(resumePath(ctx), { force: true });
+  } catch (e) {
+    _log.log('desktop: could not take back ' + RESUME_FILE + ': ' + ((e && e.message) || e));
+  }
+}
+
+export { resumePath, cleanSessionIds, skippedCount, readResume, writeResumeRecord, takeBackResume };

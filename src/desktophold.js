@@ -62,7 +62,7 @@ function readManual(ctx) {
   }
 }
 
-/** Was the desktop moved by hand to another account than `target` since `sinceMs`? -> that account, or null. */
+/** Did a person choose another account than `target` for the desktop since `sinceMs`? -> that account, or null. */
 function movedSince(ctx, target, sinceMs) {
   const h = readManual(ctx);
   return h && h.target !== target && h.at >= sinceMs ? h.target : null;

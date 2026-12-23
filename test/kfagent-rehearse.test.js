@@ -9,6 +9,7 @@ import * as journal from '../src/kfagent/journal.js';
 import * as desktopflow from '../src/kfagent/desktopflow.js';
 import * as rehearse from '../src/kfagent/rehearse.js';
 import * as desktopnotice from '../src/desktopnotice.js';
+import * as desktoprestart from '../src/desktoprestart.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI_BIN = path.join(ROOT, 'bin', 'keyflip.js');
@@ -284,6 +285,19 @@ test('K6: agent abort on half-done journal at step swap restores previous login 
     assert.strictEqual(idleOut.ok, true);
     assert.strictEqual(idleOut.open, false);
     assert.strictEqual(idleOut.aborted, false);
+  });
+});
+
+test('agent abort keeps the sessions a killed quit had cut, and a request for another account (FAB-4800)', async function () {
+  await withTempCtx(async function (ctx) {
+    const rec = journal.open(ctx, { target: 'beta' });
+    journal.advance(ctx, rec.id, 'turn_edge', { status: 'done', nextStep: 'quit', busySessions: ['made-up'] });
+    desktoprestart.request(ctx, { kind: 'account', target: 'gamma', reason: 'keyflip_switch' }, { nowMs: 1000 });
+    const out = await rehearse.abort(ctx, { isRunning: () => false });
+    assert.strictEqual(out.aborted, true);
+    assert.strictEqual(out.stillPending, 'gamma');
+    assert.strictEqual(desktoprestart.readPending(ctx).actions[0].target, 'gamma');
+    assert.deepStrictEqual(desktoprestart.readResume(ctx).record.sessions, ['made-up']);
   });
 });
 

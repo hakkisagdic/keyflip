@@ -194,6 +194,37 @@ test('no other profile with headroom and a desktop login: no-target, nothing wri
   assert.strictEqual(core.currentEmail(ctx2), 'a@x.com');
 });
 
+test('an account a person chose while the switch waited for the lock stays, and no failover starts (FAB-4800)', async function (t) {
+  const ctx = accounts(t, 'a');
+  const r = await autosw.tick(
+    ctx,
+    opts({
+      desktopAccount: () => null,
+      fetch: usageFetch({ TA: 100, TB: 20, TC: 30 }),
+      performSwitch: function (name, from) {
+        core.performSwitch(ctx, 'c'); // `keyflip c` had the lock until now
+        return autosw.switchFrom(ctx, name, from);
+      },
+      failover: {
+        enabled: true,
+        state: () => null,
+        engage: () => assert.fail('the paid failover must not start'),
+      },
+    }),
+  );
+  assert.deepStrictEqual([r.state, r.target, r.waitUntil], ['deferred', 'b', undefined], JSON.stringify(r));
+  assert.match(r.reason, /moved to c while this switch waited/);
+  assert.strictEqual(core.currentEmail(ctx), 'c@x.com');
+});
+
+test("a person's pending request comes before the app quota, whatever account it is for (FAB-4800)", async function (t) {
+  const ctx = accounts(t, 'a');
+  dr.request(ctx, { kind: 'account', target: 'c', reason: 'keyflip_switch' }, { nowMs: 1 });
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 99 }) })); // c is over the threshold
+  assert.deepStrictEqual([r.desktop.state, r.desktop.target, r.desktop.pending], ['requested', 'c', true]);
+  assert.strictEqual(dr.readPending(ctx).actions[0].target, 'c');
+});
+
 test('an unknown app account, or an unreadable reading, never switches anything', async function (t) {
   const ctx = accounts(t, 'a');
   const none = await autosw.tick(ctx, opts({ desktopAccount: () => null, fetch: usageFetch({ TA: 5, TB: 100 }) }));
@@ -209,7 +240,7 @@ test('autoswitch.appThreshold: default 95 for the app, independent of autoswitch
   const follow = await autosw.tick(ctx, opts({ fetch: fetch }));
   assert.strictEqual(follow.desktop.threshold, 95, 'unset: the app default');
   assert.strictEqual(follow.desktop.state, 'requested');
-  dr.clearPending(ctx);
+  dr.clearPending(ctx, dr.readPending(ctx));
   config.set(ctx, 'autoswitch.threshold', '50');
   const cliOnly = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 80, TC: 20 }) }));
   assert.strictEqual(cliOnly.desktop.threshold, 95, 'the CLI threshold does not move the app threshold');
@@ -218,7 +249,7 @@ test('autoswitch.appThreshold: default 95 for the app, independent of autoswitch
   const atEdge = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 95, TC: 20 }) }));
   assert.strictEqual(atEdge.desktop.state, 'requested', 'app at 95 % with the CLI at 5 % moves the app');
   assert.strictEqual(dr.readPending(ctx).actions.length, 1, 'exactly one pending desktop switch');
-  dr.clearPending(ctx);
+  dr.clearPending(ctx, dr.readPending(ctx));
   config.set(ctx, 'autoswitch.appThreshold', '100');
   const own = await autosw.tick(ctx, opts({ fetch: fetch }));
   assert.strictEqual(own.desktop.threshold, 100);
@@ -328,7 +359,7 @@ test('a switch already in its journaled flow is marked exhausted once the app ac
   assert.strictEqual(fs.readFileSync(pendingFile, 'utf8'), rawBefore);
 
   // Open flow with missing pending record returns requested/inFlight and creates no pending file.
-  dr.clearPending(ctx);
+  dr.clearPending(ctx, dr.readPending(ctx));
   assert.strictEqual(dr.readPending(ctx), null);
   const r6 = await autosw.tick(ctx, opts({ nowMs: 6, fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
   assert.strictEqual(r6.desktop.state, 'requested');
@@ -616,7 +647,7 @@ test('unknownTarget guarded: after move, new account reading 100% or unreadable 
   );
   assert.strictEqual(move1.desktop.state, 'requested');
   assert.strictEqual(move1.desktop.target, 'a');
-  dr.clearPending(ctx1);
+  dr.clearPending(ctx1, dr.readPending(ctx1));
 
   const after100 = await autosw.tick(
     ctx1,
@@ -645,7 +676,7 @@ test('unknownTarget guarded: after move, new account reading 100% or unreadable 
     }),
   );
   assert.strictEqual(move2.desktop.target, 'a');
-  dr.clearPending(ctx2);
+  dr.clearPending(ctx2, dr.readPending(ctx2));
 
   const afterUnreadable = await autosw.tick(
     ctx2,

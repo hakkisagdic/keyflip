@@ -60,6 +60,7 @@ import * as _asplan from './autoswitchplan.js';
 import * as _identity from './identity.js';
 import * as _failover from './failover.js';
 import * as _desktoprestart from './desktoprestart.js';
+import * as _desktophold from './desktophold.js';
 import * as _agents from './agents.js';
 import _path from 'path';
 import * as _pii from './pii.js';
@@ -882,47 +883,86 @@ const TOOLS = [
       const surface = args.surface === undefined ? 'all' : String(args.surface);
       if (surface !== 'all' && surface !== 'cli' && surface !== 'app')
         throw new Error("surface must be 'all', 'cli' or 'app', not '" + surface + "'");
-      const name = core.resolveProfile(ctx, String(args.name));
-      if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
-      const em = profiles.email(ctx.configDir, name);
-      await core.prepareSwitch(ctx); // P2: whose login is live, by its token, before preserving it
-      // "Already active" is per surface. The desktop app keeps its own login, so the CLI being on the
-      // account says nothing about the app (the 11:59 outage: the CLI answered alreadyActive while the
-      // app sat at 94 %).
-      const cliOn = core.isActive(ctx, name);
-      const appState = surface === 'cli' ? null : _desktoprestart.appSurface(ctx, name, deps);
-      if (surface === 'app' && !(appState && appState.hasLogin))
-        throw new Error(
-          "no saved desktop-app login for '" +
-            name +
-            "' — sign in once in Claude, then run: keyflip add " +
-            name +
-            ' --app',
-        );
-      const wantApp = !!(appState && appState.hasLogin);
-      // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
-      const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
-      const cliDone = surface === 'app' || cliOn;
-      if (cliDone && appOn) {
-        const same = { alreadyActive: { name: name, email: em, surface: surface } };
-        if (!wantApp || appState.current !== null) return same;
-        return Object.assign(same, {
-          desktopApp:
-            "unknown: the desktop app's account could not be confirmed, so it was left alone; to move it: keyflip " +
-            name +
-            ' --only app',
-        });
-      }
-      _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
+      let name;
+      let em;
+      let cliDone;
       let did = { cli: false };
-      if (!cliDone) {
-        const l = await lock.acquire(ctx.configDir);
-        try {
+      let desktopRestart = null;
+      let appAsked = false;
+      // Everything the switch depends on is read under the lock: whoever held it may have switched an account.
+      const l = await lock.acquire(ctx.configDir);
+      try {
+        name = core.resolveProfile(ctx, String(args.name));
+        if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
+        em = profiles.email(ctx.configDir, name);
+        await core.prepareSwitch(ctx); // P2: whose login is live, by its token, before preserving it
+        // "Already active" is per surface. The desktop app keeps its own login, so the CLI being on the
+        // account says nothing about the app (the 11:59 outage: the CLI answered alreadyActive while the
+        // app sat at 94 %).
+        const cliOn = core.isActive(ctx, name);
+        const appState = surface === 'cli' ? null : _desktoprestart.appSurface(ctx, name, deps);
+        if (surface === 'app' && !(appState && appState.hasLogin))
+          throw new Error(
+            "no saved desktop-app login for '" +
+              name +
+              "' — sign in once in Claude, then run: keyflip add " +
+              name +
+              ' --app',
+          );
+        const wantApp = !!(appState && appState.hasLogin);
+        // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
+        const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
+        cliDone = surface === 'app' || cliOn;
+        if (cliDone && appOn) {
+          const same = { alreadyActive: { name: name, email: em, surface: surface } };
+          if (!wantApp || appState.current !== null) return same;
+          return Object.assign(same, {
+            desktopApp:
+              "unknown: the desktop app's account could not be confirmed, so it was left alone; to move it: keyflip " +
+              name +
+              ' --only app',
+          });
+        }
+        _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
+        if (!cliDone) {
           did = core.performSwitch(ctx, name);
           logmod.log('mcp switch -> ' + name);
-        } finally {
-          l.release();
         }
+        // P5: the desktop app keeps its old login until it restarts. Record the follow-up; the
+        // autoswitch service takes it when Desktop is idle (never from here — this call may be
+        // running inside Desktop).
+        if (wantApp) {
+          try {
+            // surface=app is a promise to move the APP, so it must not be retargeted to the CLI account.
+            const action = { kind: 'account', target: name, email: em || null, reason: 'keyflip_switch' };
+            if (surface === 'app') action.source = _desktoprestart.DESKTOP_MANUAL_SOURCE;
+            const at = Date.now();
+            _desktoprestart.request(ctx, action, { nowMs: at });
+            // A person agreed to this switch: like one from the CLI, no automatic switch undoes it, and a desktop
+            // switch to another account that is under way gives way to it.
+            _desktophold.recordManual(ctx, name, { nowMs: at, by: 'mcp' });
+            appAsked = true;
+            desktopRestart =
+              'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +
+              name +
+              ' --only app`), at a turn edge, never from inside this call';
+            if (surface === 'app' && !_desktoprestart.canCheckDesktop(ctx, deps))
+              desktopRestart =
+                'pending, waiting for the user: on this Mac the background service may not check which account the app is on, ' +
+                'so it does not switch it. Ask the user to run `keyflip ' +
+                name +
+                ' --only app` in a terminal';
+          } catch (e) {
+            desktopRestart =
+              'failed: the switch of Claude Desktop could not be recorded (' +
+              ((e && e.message) || e) +
+              '), so the desktop app stays where it is. To move it: keyflip ' +
+              name +
+              ' --only app';
+          }
+        }
+      } finally {
+        l.release();
       }
       // Read it back instead of trusting the write: what is now on disk, and which identity the CLI
       // actually holds. Structural only — verify.js never returns a credential value.
@@ -946,37 +986,15 @@ const TOOLS = [
       } catch (e) {
         cliEmail = null;
       }
-      // P5: the desktop app keeps its old login until it restarts. Record the follow-up; the
-      // autoswitch service takes it when Desktop is idle (never from here — this call may be
-      // running inside Desktop).
-      let desktopRestart = null;
-      if (wantApp && (!appOn || !cliDone)) {
-        try {
-          // surface=app is a promise to move the APP, so it must not be retargeted to the CLI account.
-          const action = { kind: 'account', target: name, email: em || null, reason: 'keyflip_switch' };
-          if (surface === 'app') action.source = _desktoprestart.DESKTOP_MANUAL_SOURCE;
-          _desktoprestart.request(ctx, action);
-          desktopRestart =
-            'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +
-            name +
-            ' --only app`), at a turn edge, never from inside this call';
-          if (surface === 'app' && !_desktoprestart.canCheckDesktop(ctx, deps))
-            desktopRestart =
-              'pending, waiting for the user: on this Mac the background service may not check which account the app is on, ' +
-              'so it does not switch it. Ask the user to run `keyflip ' +
-              name +
-              ' --only app` in a terminal';
-        } catch (e) {
-          desktopRestart = null;
-        }
-      }
 
       // Smart suggestions: check what the agent should offer after a switch
       const suggestions = [];
 
       // 1. Chat consolidation — if desktop apps are closed and multiple accounts have chats
       let consolidateRan = false;
+      let syncLock = null;
       try {
+        syncLock = await lock.acquire(ctx.configDir);
         // consolidate writes Claude's own session stores, so only the Claude app must be closed.
         // Other tools' instances do not touch these files.
         const anyAppRunning = appctl.isDesktopAppUp(ctx.platform);
@@ -1030,6 +1048,8 @@ const TOOLS = [
         }
       } catch (_) {
         // Ignore errors in suggestion generation
+      } finally {
+        if (syncLock) syncLock.release();
       }
 
       // 2. Token refresh check — if switching to an account that hasn't been used recently
@@ -1076,7 +1096,8 @@ const TOOLS = [
       }
 
       return {
-        switched: { name: name, email: em || null },
+        // Nothing is called switched when the CLI did not move and no desktop switch was recorded.
+        switched: did.cli || appAsked ? { name: name, email: em || null } : null,
         cliSwitched: did.cli,
         surface: surface,
         verified: verified,
@@ -1664,33 +1685,34 @@ const TOOLS = [
       if (args.confirm !== true) {
         throw new Error('confirmation required: ask the user first, then call again with confirm=true');
       }
-      await core.prepareSwitch(ctx); // P2: the active account by its token
-      const list = core.listProfiles(ctx);
-      if (list.length < 2) throw new Error('need at least 2 saved accounts');
-      let idx = -1;
-      list.forEach(function (e, i) {
-        if (e.active) idx = i;
-      });
-      const candidates = [];
-      for (let k = 1; k <= list.length; k++) {
-        const e = list[(idx + k) % list.length];
-        if (!e.active) candidates.push(e);
-      }
-      let target = candidates[0];
-      if (args.strategy) {
-        const infos = await usage.usageForProfiles(
-          ctx,
-          candidates.map(function (e) {
-            return e.name;
-          }),
-          {},
-        );
-        target = usage.pickByStrategy(candidates, infos, args.strategy);
-        if (!target) throw new Error("no account matches strategy '" + args.strategy + "'");
-      }
-      _policy.enforce(ctx, { cwd: process.cwd(), account: target.name }); // org policy applies to rotation too
+      // "Next" depends on the account Claude Code is on, so it is read and chosen under the lock (like `keyflip next`).
       const l = await lock.acquire(ctx.configDir);
       try {
+        await core.prepareSwitch(ctx); // P2: the active account by its token
+        const list = core.listProfiles(ctx);
+        if (list.length < 2) throw new Error('need at least 2 saved accounts');
+        let idx = -1;
+        list.forEach(function (e, i) {
+          if (e.active) idx = i;
+        });
+        const candidates = [];
+        for (let k = 1; k <= list.length; k++) {
+          const e = list[(idx + k) % list.length];
+          if (!e.active) candidates.push(e);
+        }
+        let target = candidates[0];
+        if (args.strategy) {
+          const infos = await usage.usageForProfiles(
+            ctx,
+            candidates.map(function (e) {
+              return e.name;
+            }),
+            {},
+          );
+          target = usage.pickByStrategy(candidates, infos, args.strategy);
+          if (!target) throw new Error("no account matches strategy '" + args.strategy + "'");
+        }
+        _policy.enforce(ctx, { cwd: process.cwd(), account: target.name }); // org policy applies to rotation too
         const did = core.performSwitch(ctx, target.name);
         logmod.log('mcp next -> ' + target.name);
         return { switched: { name: target.name, email: target.email || null }, cliSwitched: did.cli };
@@ -3317,12 +3339,12 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      if (appctl.isDesktopAppUp(ctx.platform))
-        return { ok: false, reason: 'Claude still running — close the desktop app first' };
       const includeInstances = !args || args.include_instances !== false;
       let r;
       const l = await lock.acquire(ctx.configDir);
       try {
+        if (appctl.isDesktopAppUp(ctx.platform))
+          return { ok: false, reason: 'Claude still running — close the desktop app first' };
         r = appsessions.consolidate(ctx, { includeInstances: includeInstances });
       } finally {
         l.release();
@@ -3540,15 +3562,15 @@ const TOOLS = [
       let res;
       try {
         res = migrate.applyBundle(ctx, obj, { force: !!args.force });
+        if (!args.no_consolidate && !appctl.isDesktopAppUp(ctx.platform)) {
+          try {
+            appsessions.consolidate(ctx);
+          } catch (e) {
+            /* best-effort */
+          }
+        }
       } finally {
         l.release();
-      }
-      if (!args.no_consolidate && !appctl.isDesktopAppUp(ctx.platform)) {
-        try {
-          appsessions.consolidate(ctx);
-        } catch (e) {
-          /* best-effort */
-        }
       }
       logmod.log('mcp migrate import: +' + res.transcripts.added + ' tx');
       return {
@@ -3915,27 +3937,27 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const name = core.resolveProfile(ctx, String(args.name));
-      if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
-      const em = profiles.email(ctx.configDir, name);
-      if (!args.force && ((em && em === core.currentEmail(ctx)) || core.isActive(ctx, name))) {
-        const live = appctl.claudeInstances(ctx.home);
-        if (live.length)
-          throw new Error(
-            "'" +
-              em +
-              "' is the active account " +
-              live.length +
-              ' running Claude session(s) are using — close them first, or set force=true',
-          );
-      }
       const l = await lock.acquire(ctx.configDir);
       try {
+        const name = core.resolveProfile(ctx, String(args.name));
+        if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
+        const em = profiles.email(ctx.configDir, name);
+        if (!args.force && ((em && em === core.currentEmail(ctx)) || core.isActive(ctx, name))) {
+          const live = appctl.claudeInstances(ctx.home);
+          if (live.length)
+            throw new Error(
+              "'" +
+                em +
+                "' is the active account " +
+                live.length +
+                ' running Claude session(s) are using — close them first, or set force=true',
+            );
+        }
         core.removeProfile(ctx, name);
+        return { removed: name };
       } finally {
         l.release();
       }
-      return { removed: name };
     },
   },
   {
@@ -4484,11 +4506,11 @@ const TOOLS = [
       // test injection channel (unset in production -> global fetch).
       const opts = {
         fetch: ctx.fetch,
-        performSwitch: function (name) {
+        performSwitch: function (name, from) {
           return (async function () {
             const l = await lock.acquire(ctx.configDir);
             try {
-              return core.performSwitch(ctx, name);
+              return _autoswitch.switchFrom(ctx, name, from);
             } finally {
               l.release();
             }

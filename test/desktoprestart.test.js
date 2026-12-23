@@ -7,7 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx, writeClaude, assertPrivateMode } from './helpers.js';
+import { makeCtx, writeClaude, assertPrivateMode, slow } from './helpers.js';
 import * as dr from '../src/desktoprestart.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
@@ -199,7 +199,8 @@ for (const mode of [
     } finally {
       held.release();
     }
-    assert.ok(Date.now() - started < 5000, 'it did not wait for the lock');
+    // slow() is at most 8, so the bound stays below the 10 s a waiting acquire() takes.
+    assert.ok(Date.now() - started < 1000 * slow(), 'it did not wait for the lock');
     assert.deepStrictEqual(a.log, []);
     assert.strictEqual(dr.readPending(ctx).actions[0].target, 'gmail', 'the request stays');
 
@@ -302,7 +303,7 @@ test('an account chosen by hand during the agent flow stays (FAB-4800)', async f
     l.release();
     return false;
   });
-  assert.match((await a.tick()).reason, /switched to acct-c by hand/);
+  assert.match((await a.tick()).reason, /a person chose acct-c for the desktop/);
   assert.deepStrictEqual([a.current, a.log], ['acct-c', SWITCHED]);
   assert.strictEqual(dr.readPending(ctx), null);
 
@@ -313,7 +314,7 @@ test('an account chosen by hand during the agent flow stays (FAB-4800)', async f
   assert.strictEqual((await b.tick()).state, 'deferred');
   desktophold.recordManual(early, 'acct-c', { by: 'cli' });
   b.busy = false;
-  assert.match((await b.tick()).reason, /switched to acct-c by hand/);
+  assert.match((await b.tick()).reason, /a person chose acct-c for the desktop/);
   assert.deepStrictEqual(b.log, []);
 });
 
@@ -802,8 +803,9 @@ test('request() keeps only the known source marker on an action', function () {
   const ctx = makeCtx();
   dr.request(ctx, { kind: 'account', target: 'c', source: 'something-else' });
   assert.strictEqual('source' in dr.readPending(ctx).actions[0], false);
-  dr.request(ctx, { kind: 'account', target: 'c', source: 'desktop-quota' });
-  assert.strictEqual(dr.readPending(ctx).actions[0].source, 'desktop-quota');
+  const other = makeCtx();
+  dr.request(other, { kind: 'account', target: 'c', source: 'desktop-quota' });
+  assert.strictEqual(dr.readPending(other).actions[0].source, 'desktop-quota');
 });
 
 test('legacy quit-failed returns structured detail and episode-deduped owner notice', async function () {

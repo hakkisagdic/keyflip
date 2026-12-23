@@ -90,12 +90,88 @@ function wakeOwners(ctx, g) {
   switchgate.afterReopen(ctx, g);
 }
 
+const NO_APP_LOGIN = 'no saved desktop login for this profile';
 function switchDesktopSilent(ctx, name) {
-  if (appctl.isDesktopAppUp(ctx.platform)) return { ok: false };
+  if (appctl.isDesktopAppUp(ctx.platform))
+    return { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN };
   const a = appauth.applyFromProfile(ctx, name);
   // A switch picked in the menu is manual: autoswitch must not undo it (desktophold.js).
   if (a && a.ok) desktophold.recordManual(ctx, name, { by: 'menu' });
   return a;
+}
+
+const OPEN_QUESTION = '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ';
+
+// The switch of both modes. `askYes(question)` -> did the person agree? -> did something move?
+async function switchAccount(ctx, name, p, askYes) {
+  const managed = appctl.canManageApp(ctx.platform);
+  // Asked before the lock is taken: no other keyflip should wait for a person's answer.
+  let agreed = false;
+  if (managed && appctl.isDesktopAppUp(ctx.platform)) {
+    agreed = await askYes(OPEN_QUESTION);
+    if (!agreed) {
+      p('  Cancelled — nothing was changed.');
+      return false;
+    }
+  }
+  const moved = await withLock(ctx, p, function () {
+    return switchLocked(ctx, name, p, agreed);
+  });
+  return moved === true;
+}
+
+// Runs under the lock and looks again whether Claude is open: the keyflip that held the lock until now may have closed
+// or opened it.
+async function switchLocked(ctx, name, p, agreed) {
+  const managed = appctl.canManageApp(ctx.platform);
+  const running = managed && appctl.isDesktopAppUp(ctx.platform);
+  let gq = null;
+  if (running) {
+    if (!agreed) {
+      p('  Claude was opened meanwhile, so nothing was changed. Choose the account again to close Claude and switch.');
+      return false;
+    }
+    gq = await gateQuit(ctx, name, p);
+    if (!gq.ok) {
+      p('  Switch stopped, nothing was changed: ' + gq.reason);
+      return false;
+    }
+    p('  Quitting Claude...');
+    const quit = await claudequit.quitClaude(ctx);
+    if (quit && quit.result !== 'closed') p('  ' + quit.message);
+    for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
+      await delay(500);
+    }
+    // The desktop app is still up after a failed quit: switch nothing (the message above said so).
+    if (quit && quit.result && quit.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) return false;
+  }
+  let did;
+  let appl;
+  try {
+    did = core.performSwitch(ctx, name);
+    if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
+    appl = switchDesktopSilent(ctx, name);
+    if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
+    else if (appl.reason !== NO_APP_LOGIN) p('  ⚠️ desktop app NOT switched: ' + (appl.reason || 'failed'));
+    const cons = consolidateSilent(ctx);
+    if (cons.ok && cons.merged) p('  ↳ shared ' + cons.merged + ' session pointer(s) so every account shows them all.');
+  } finally {
+    if (running) {
+      p('  Reopening Claude...');
+      appctl.openClaude(ctx.platform);
+      wakeOwners(ctx, gq);
+    }
+  }
+  const who = profiles.email(ctx.configDir, name) || name;
+  if (!did.cli && !appl.ok) {
+    p('  ⚠️ Neither the CLI nor the desktop app was switched to: ' + who);
+    return false;
+  }
+  // The success line names only what moved.
+  const what = !did.cli ? 'the desktop app ' : !appl.ok && appauth.hasProfile(ctx, name) ? 'the CLI ' : '';
+  p('  ✅ Switched ' + what + 'to: ' + who);
+  if (!managed) p('  ↪ Restart Claude Code to apply.');
+  return true;
 }
 
 // Default the highlight to the first NON-active account (the one you'd switch to).
@@ -154,57 +230,11 @@ function ask(rl, q) {
   });
 }
 
-async function switchInteractive(ctx, name, p, rl) {
-  const managed = appctl.canManageApp(ctx.platform);
-  const running = managed && appctl.isDesktopAppUp(ctx.platform);
-  let gq = null;
-  if (running) {
-    const ans = await ask(rl, '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
-    if (ans === null || !/^y(es)?$/i.test(ans.trim())) {
-      p('  Cancelled — nothing was changed.');
-      return false;
-    }
-    gq = await gateQuit(ctx, name, p);
-    if (!gq.ok) {
-      p('  Switch stopped, nothing was changed: ' + gq.reason);
-      return false;
-    }
-    p('  Quitting Claude...');
-    const quit = await claudequit.quitClaude(ctx);
-    if (quit && quit.result !== 'closed') p('  ' + quit.message);
-    for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
-      await delay(500);
-    }
-    // The desktop app is still up after a failed quit: switch nothing (the message above said so).
-    if (quit && quit.result && quit.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) return false;
-  }
-  const done = await withLock(ctx, p, async function () {
-    const did = core.performSwitch(ctx, name);
-    if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
-    const appl = switchDesktopSilent(ctx, name);
-    if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
-    else if (appl.reason && appl.reason !== 'no saved desktop login for this profile')
-      p('  ⚠️ desktop app NOT switched: ' + appl.reason);
-    const cons = consolidateSilent(ctx);
-    if (cons.ok && cons.merged) p('  ↳ shared ' + cons.merged + ' session pointer(s) so every account shows them all.');
-    return true;
+function switchInteractive(ctx, name, p, rl) {
+  return switchAccount(ctx, name, p, async function (question) {
+    const ans = await ask(rl, question);
+    return ans !== null && /^y(es)?$/i.test(ans.trim());
   });
-  if (done === null) {
-    if (running) {
-      p('  Reopening Claude...');
-      appctl.openClaude(ctx.platform);
-    }
-    return false;
-  }
-  if (running) {
-    p('  Reopening Claude...');
-    appctl.openClaude(ctx.platform);
-    wakeOwners(ctx, gq);
-  }
-  const em = profiles.email(ctx.configDir, name);
-  p('  ✅ Switched to: ' + (em || name));
-  if (!managed) p('  ↪ Restart Claude Code to apply.');
-  return true;
 }
 
 async function menuAdd(ctx, rl, p) {
@@ -228,6 +258,11 @@ async function menuAdd(ctx, rl, p) {
     return;
   }
   await withLock(ctx, p, async function () {
+    const now = core.currentEmail(ctx);
+    if (now !== cur) {
+      p('  Claude Code is on ' + (now || 'no account') + ' now, so nothing was saved. Choose [a] again to save it.');
+      return;
+    }
     const r = core.addCurrent(ctx, ans === '' ? undefined : ans);
     p(
       r.refreshed
@@ -577,7 +612,7 @@ async function runMenuLine(ctx, io) {
           continue;
         }
         const em = profiles.email(ctx.configDir, name);
-        if (em && em === cur) {
+        if (em && em === core.currentEmail(ctx)) {
           p("  '" + em + "' is already active.");
           continue;
         }
@@ -691,62 +726,6 @@ function runMenuKeys(ctx, io) {
       });
     }
 
-    async function keysSwitch(name) {
-      const managed = appctl.canManageApp(ctx.platform);
-      const running = managed && appctl.isDesktopAppUp(ctx.platform);
-      let gq = null;
-      if (running) {
-        const yes = await askYesNoKey('  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
-        if (!yes) {
-          write('  Cancelled — nothing was changed.\n');
-          return false;
-        }
-        gq = await gateQuit(ctx, name, function (m) {
-          write(m + '\n');
-        });
-        if (!gq.ok) {
-          write('  Switch stopped, nothing was changed: ' + gq.reason + '\n');
-          return false;
-        }
-        write('  Quitting Claude...\n');
-        const quit = await claudequit.quitClaude(ctx);
-        if (quit && quit.result !== 'closed') write('  ' + quit.message + '\n');
-        for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
-          await delay(500);
-        }
-        // The desktop app is still up after a failed quit: switch nothing (the message above said so).
-        if (quit && quit.result && quit.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) return false;
-      }
-      const done = await withLock(
-        ctx,
-        function (m) {
-          write(m + '\n');
-        },
-        async function () {
-          const did = core.performSwitch(ctx, name);
-          if (!did.cli) write("  ↳ CLI login for this profile isn't captured — switching the desktop app only.\n");
-          const appl = switchDesktopSilent(ctx, name);
-          if (appl.ok) write('  ↳ switched the Claude desktop-app login too.\n');
-          else if (appl.reason && appl.reason !== 'no saved desktop login for this profile')
-            write('  ⚠️ desktop app NOT switched: ' + appl.reason + '\n');
-          const cons = consolidateSilent(ctx);
-          if (cons.ok && cons.merged)
-            write('  ↳ shared ' + cons.merged + ' session pointer(s) so every account shows them all.\n');
-          return true;
-        },
-      );
-      if (running) {
-        write('  Reopening Claude...\n');
-        appctl.openClaude(ctx.platform);
-        wakeOwners(ctx, gq);
-      }
-      if (done === null) return false;
-      const em = profiles.email(ctx.configDir, name);
-      write('  ✅ Switched to: ' + (em || name) + '\n');
-      if (!managed) write('  ↪ Restart Claude Code to apply.\n');
-      return true;
-    }
-
     async function switchSel() {
       const list = core.listProfiles(ctx);
       if (!list.length) return;
@@ -757,10 +736,15 @@ function runMenuKeys(ctx, io) {
       }
       input.removeListener('keypress', onKey);
       let ok = false;
+      const said = [];
+      const p = function (m) {
+        said.push(m);
+        write(m + '\n');
+      };
       try {
-        ok = await keysSwitch(e.name);
+        ok = await switchAccount(ctx, e.name, p, askYesNoKey);
       } catch (err) {
-        write('  ❌ ' + (err && err.message ? err.message : err) + '\n');
+        p('  ❌ ' + (err && err.message ? err.message : err));
       }
       if (ok) {
         write('\n  Done — you can close this window.\n');
@@ -768,6 +752,7 @@ function runMenuKeys(ctx, io) {
       } else if (!finished) {
         input.on('keypress', onKey);
         render();
+        write('\n' + said.join('\n') + '\n'); // render() cleared the screen, and with it why nothing was switched
       }
     }
 

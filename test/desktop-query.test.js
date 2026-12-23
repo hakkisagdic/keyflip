@@ -98,7 +98,7 @@ test('CLI running, desktop app not: switchDesktopLogin swaps the app login and c
 test('desktop app running: switchDesktopLogin and consolidateAndReport still refuse', function () {
   withMode('running', function () {
     const s = setup();
-    assert.deepStrictEqual(cli.switchDesktopLogin(s.ctx, 'A', {}), { ok: false });
+    assert.deepStrictEqual(cli.switchDesktopLogin(s.ctx, 'A', {}), { ok: false, reason: 'Claude is open' });
     assert.strictEqual(JSON.parse(fs.readFileSync(s.cfg, 'utf8'))['oauth:tokenCacheV2'], 'TOKEN-B-V2');
     const c = cli.consolidateAndReport(s.ctx);
     assert.strictEqual(c.ok, false);
@@ -149,6 +149,6 @@ test('on win32 a CLI-only test mode never reports the app up, but switchDesktopL
   withMode('running', function () {
     const s = setup();
     s.ctx.platform = 'win32';
-    assert.deepStrictEqual(cli.switchDesktopLogin(s.ctx, 'A', {}), { ok: false });
+    assert.deepStrictEqual(cli.switchDesktopLogin(s.ctx, 'A', {}), { ok: false, reason: 'Claude is open' });
   });
 });
