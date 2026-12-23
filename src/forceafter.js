@@ -7,12 +7,19 @@
 // Only the turn of a session that Claude Desktop hosts is cut. A `keyflip run` job in a critical section (a push, a
 // migration) is still waited for by the switch gate. A cut session keeps its transcript: its id is recorded with the
 // switch, for the resume on the new account.
+//
+// The permission to cut belongs to the running turns that the question named, and to nothing else. The question is on
+// disk: which switch, who asked, when it was shown, and each turn (session, pid, start of the process, place in the
+// transcript). A yes or the silent minute counts for exactly these turns and this asker; the list is read again
+// before any signal, and one other turn in it starts the question over. A no holds for the whole switch. It is a file
+// of its own, so a process that updates the question cannot lose it.
 import fs from 'fs';
 import path from 'path';
 import * as _log from './log.js';
 import { atomicWrite } from './fsutil.js';
 import { pidAlive } from './pid.js';
 import { run as _run } from './exec.js';
+import { ownerLive, ownerState, processStartMs } from './lockowner.js';
 
 const DEFAULT_SECONDS = 60;
 const MAX_SECONDS = 86400;
@@ -44,32 +51,123 @@ function parse(args) {
   return { seconds: seconds, rest: rest };
 }
 
-// What to do about the agents that are still working.
-// state: { startedAt, askedAt?, asker?, answer? }; it is kept by the caller, across processes for the agent's flow.
-// answer: what the person said since the last look (true | false | null).
-// -> 'wait' | 'ask' | 'cut' | 'keep' (the person wants to wait until the agent is done)
-function decide(state, o) {
-  if (state.answer === false || o.answer === false) return 'keep';
-  if (state.answer === true || o.answer === true) return 'cut';
-  if (typeof state.askedAt !== 'number') return o.now - state.startedAt >= o.afterMs ? 'ask' : 'wait';
-  // The terminal that showed the question is gone (Ctrl+C, a closed window): that was no answer.
-  if (state.asker && state.asker !== process.pid && !pidAlive(state.asker)) return 'ask';
-  return o.now - state.askedAt >= (o.answerMs === undefined ? ANSWER_MS : o.answerMs) ? 'cut' : 'wait';
-}
+// ---- which turn a session is in ----------------------------------------------------------------
+const START_SLACK_MS = 2000; // the system tells a start time to the second
+const MAX_READ = 64 * 1024 * 1024;
 
-function lastWroteMs(ctx, s) {
-  if (!s || !s.sessionId || !s.cwd) return null;
-  const file = path.join(
-    ctx.claudeDir || path.join(ctx.home, '.claude'),
-    'projects',
-    String(s.cwd).replace(/[^A-Za-z0-9]/g, '-'),
-    s.sessionId + '.jsonl',
-  );
+const sessionFile = (ctx, s) => path.join(ctx.home, '.claude', 'sessions', s.pid + '.json');
+const idOf = (s) => s.sessionId || s.hostSessionId || null;
+const pidOf = (s) => (s.pid === undefined ? null : s.pid);
+
+function mtimeOf(file) {
   try {
     return fs.statSync(file).mtimeMs;
   } catch {
     return null;
   }
+}
+
+function transcriptOf(ctx, s) {
+  if (!s || !/^[A-Za-z0-9-]+$/.test(String(s.sessionId || ''))) return null;
+  const root = path.join(ctx.claudeDir || path.join(ctx.home, '.claude'), 'projects');
+  const at = (dir) => path.join(root, dir, s.sessionId + '.jsonl');
+  const usual = s.cwd ? at(String(s.cwd).replace(/[^A-Za-z0-9]/g, '-')) : null;
+  if (usual && fs.existsSync(usual)) return usual;
+  try {
+    const dir = fs.readdirSync(root).find((d) => fs.existsSync(at(d)));
+    return dir === undefined ? null : at(dir);
+  } catch {
+    return null;
+  }
+}
+
+// Does this line of a transcript end a turn or begin one? A final answer, an interrupt, a new prompt.
+function isTurnEdge(line) {
+  let o;
+  try {
+    o = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  if (!o || !o.message || o.isSidechain || o.isMeta || o.isCompactSummary) return false;
+  if (o.type === 'assistant') return !!o.isApiErrorMessage || /^(end_turn|stop_sequence)$/.test(o.message.stop_reason);
+  if (o.type !== 'user') return false;
+  const c = o.message.content;
+  return !Array.isArray(c) || !c.some((b) => b && b.type === 'tool_result');
+}
+
+function readBytes(file, from, to) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(to - from);
+    return buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, from));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Where the turn is now: the last full line of the transcript ({ end }). Without a transcript the time of the session
+// file ({ file }), which Claude writes when the status changes: that sees a new turn too, at worst one too many.
+function turnMark(ctx, s) {
+  const file = transcriptOf(ctx, s);
+  try {
+    if (file) {
+      const size = fs.statSync(file).size;
+      for (let n = 65536; ; n *= 4) {
+        const from = Math.max(0, size - n);
+        const nl = readBytes(file, from, size).lastIndexOf(10);
+        if (nl !== -1 || from === 0) return { end: nl === -1 ? 0 : from + nl + 1 };
+      }
+    }
+  } catch {
+    /* unreadable: the session file */
+  }
+  return { file: mtimeOf(sessionFile(ctx, s)) };
+}
+
+function sameTurn(ctx, s, mark) {
+  const file = transcriptOf(ctx, s);
+  if (typeof mark.end !== 'number') return !file && mtimeOf(sessionFile(ctx, s)) === mark.file;
+  try {
+    const size = fs.statSync(file).size;
+    if (size < mark.end || size - mark.end > MAX_READ) return false;
+    return !readBytes(file, mark.end, size).toString('utf8').split('\n').some(isTurnEdge);
+  } catch {
+    return false;
+  }
+}
+
+// When the process of a session started. null: not known, or the process is younger than the session file. That one
+// is somebody else's, which got the pid of a session that crashed. Without a start time nothing is signalled.
+function startOf(ctx, s, opts) {
+  const pid = Number(s.pid);
+  const written = mtimeOf(sessionFile(ctx, s));
+  if (!Number.isInteger(pid) || pid <= 1 || written === null) return null;
+  const start = processStartMs(pid, opts);
+  if (!Number.isFinite(start)) return null;
+  return ownerState(pid, written, { startMs: () => start }) === 'dead' ? null : start;
+}
+
+function identify(ctx, s) {
+  return { session: idOf(s), pid: pidOf(s), start: startOf(ctx, s), turn: turnMark(ctx, s) };
+}
+
+function sameProcess(ctx, s, was, opts) {
+  const start = startOf(ctx, s, opts);
+  return start === null || was.start === null ? start === was.start : Math.abs(start - was.start) <= START_SLACK_MS;
+}
+
+// Is this session still in the turn that the question named?
+function isTurn(ctx, s, was) {
+  return (
+    idOf(s) === was.session && pidOf(s) === was.pid && sameProcess(ctx, s, was) && sameTurn(ctx, s, was.turn || {})
+  );
+}
+const named = (ctx, s, turns) => turns.find((was) => isTurn(ctx, s, was));
+
+function lastWroteMs(ctx, s) {
+  const file = transcriptOf(ctx, s);
+  return file && mtimeOf(file);
 }
 
 function clean(text) {
@@ -111,10 +209,10 @@ function ancestorsOf(pid, run) {
 }
 
 // Stop the turn of each session: first an interrupt, then an end, at last a kill. A session that turns idle is left
-// running; the quit closes it. -> { stopped: n, left: n } (left: not ours to stop, or it did not stop).
-// A pid is only signalled while it still is a Claude process: the file of a dead session can name a pid that is
-// someone else's by now. deps: run, kill, alive, status(session), sleep, steps, platform
-async function stopSessions(ctx, sessions, deps) {
+// running; the quit closes it. turns: what the question named (identify). Before each signal the session must still be
+// the same process in the same turn. -> { stopped: n, left: n, cut: [the sessions that got a signal] } (left: not ours
+// to stop, or it did not stop). deps: run, kill, alive, status(session), sleep, steps
+async function stopSessions(ctx, sessions, turns, deps) {
   deps = deps || {};
   const run = deps.run || _run;
   const kill = deps.kill || process.kill.bind(process);
@@ -124,32 +222,28 @@ async function stopSessions(ctx, sessions, deps) {
     deps.status ||
     function (s) {
       try {
-        const f = path.join(ctx.home, '.claude', 'sessions', s.pid + '.json');
-        return JSON.parse(fs.readFileSync(f, 'utf8')).status || null;
+        return JSON.parse(fs.readFileSync(sessionFile(ctx, s), 'utf8')).status || null;
       } catch {
         return null;
       }
     };
-  const out = { stopped: 0, left: 0 };
+  const out = { stopped: 0, left: 0, cut: [] };
   if (process.platform === 'win32') return Object.assign(out, { left: sessions.length }); // the quit ends them
   const mine = ancestorsOf(process.pid, run);
   await Promise.all(
     sessions.map(async function (s) {
       const pid = Number(s && s.pid);
-      const isClaude = function () {
-        const r = run('ps', ['-o', 'command=', '-p', String(pid)]);
-        return !!r && r.code === 0 && /claude/i.test(String(r.stdout || ''));
-      };
-      const done = () => !alive(pid) || status(s) === 'idle';
-      if (!Number.isInteger(pid) || pid <= 1 || mine.has(pid)) return void out.left++;
+      const was = named(ctx, s, turns);
+      if (!was || was.start === null || mine.has(pid)) return void out.left++;
+      const done = () => !alive(pid) || status(s) === 'idle' || !sameTurn(ctx, s, was.turn);
       for (const [signal, ms] of deps.steps || STOP_STEPS) {
-        if (done()) break;
-        if (!isClaude()) break;
+        if (done() || !sameProcess(ctx, s, was, { fresh: true })) break;
         try {
           kill(pid, signal);
         } catch {
           break;
         }
+        if (out.cut.indexOf(s) === -1) out.cut.push(s);
         for (let waited = 0; waited < ms && !done(); waited += 100) await nap(100);
       }
       if (done()) out.stopped++;
@@ -162,38 +256,95 @@ async function stopSessions(ctx, sessions, deps) {
 
 const YES = /^(y|yes|e|evet)?$/i;
 const NO = /^(n|no|h|hay[ıi]r)$/i;
+const UNASKED = 'nobody could be told that working agents would be cut, so nothing is cut (see: keyflip notify)';
 
-// ---- the open question on disk, so that `keyflip agent wait` can answer it from anywhere ----
-function askedFile(ctx) {
-  return path.join(ctx.configDir, 'agent', 'cut-asked.json');
-}
-function readAsked(ctx) {
+// ---- the question on disk ----------------------------------------------------------------------
+// <id>.json: { id, target, by: 'terminal' | 'notice', asker: pid, at, shown, sessions: [identify], answer?, cutting? }
+// <id>.no: the person wants to wait until the agents are done; it stays until the switch is over (forget).
+// The id is the one of the desktop flow, or run-<pid>-<time> for a switch that lives in one process.
+const RUN_ID = /^run-(\d+)-(\d+)$/;
+
+const dirOf = (ctx) => path.join(ctx.configDir, 'agent', 'cut');
+const questionFile = (ctx, id) => path.join(dirOf(ctx), id + '.json');
+const noFile = (ctx, id) => path.join(dirOf(ctx), id + '.no');
+
+function readJson(file) {
   try {
-    const j = JSON.parse(fs.readFileSync(askedFile(ctx), 'utf8'));
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
     return j && typeof j === 'object' && !Array.isArray(j) ? j : null;
   } catch {
     return null;
   }
 }
-function writeAsked(ctx, rec) {
-  fs.mkdirSync(path.dirname(askedFile(ctx)), { recursive: true, mode: 0o700 });
-  atomicWrite(askedFile(ctx), JSON.stringify(rec) + '\n', 0o600);
+function writeJson(ctx, file, rec) {
+  fs.mkdirSync(dirOf(ctx), { recursive: true, mode: 0o700 });
+  atomicWrite(file, JSON.stringify(rec) + '\n', 0o600);
 }
-function dropAsked(ctx) {
-  fs.rmSync(askedFile(ctx), { force: true });
+function readQuestion(ctx, id) {
+  const q = readJson(questionFile(ctx, id));
+  return q && Array.isArray(q.sessions) && typeof q.at === 'number' ? q : null;
 }
-// The person says no: the switch waits until the agents are done. -> the account of the switch, or null: nothing asks.
-function keepAgents(ctx, now) {
-  const rec = readAsked(ctx);
-  if (!rec || !((now || Date.now()) - rec.at < 2 * ANSWER_MS)) return null;
-  writeAsked(ctx, Object.assign(rec, { keep: true }));
-  return rec.target || '?';
+function writeQuestion(ctx, q) {
+  writeJson(ctx, questionFile(ctx, q.id), q);
 }
-const kept = (ctx) => ((readAsked(ctx) || {}).keep === true ? false : null);
+function dropQuestion(ctx, id) {
+  fs.rmSync(questionFile(ctx, id), { force: true });
+}
+const kept = (ctx, id) => fs.existsSync(noFile(ctx, id));
+function sayNo(ctx, id, target) {
+  writeJson(ctx, noFile(ctx, id), { target: target });
+}
+
+// The switch is done or given up: its question and its no are over.
+function forget(ctx, id) {
+  dropQuestion(ctx, id);
+  fs.rmSync(noFile(ctx, id), { force: true });
+}
+
+function files(ctx) {
+  try {
+    return fs.readdirSync(dirOf(ctx));
+  } catch {
+    return [];
+  }
+}
+
+// A new desktop flow. Only one is open at a time, so what other flows left behind is over; but a request that is tried
+// again after a failed quit (again) is still the same switch, and the no goes with it.
+function adopt(ctx, id, target, again) {
+  files(ctx).forEach(function (f) {
+    const old = f.replace(/\.(json|no)$/, '');
+    if (old === id || RUN_ID.test(old)) return;
+    if (again && f === old + '.no' && (readJson(noFile(ctx, old)) || {}).target === target) sayNo(ctx, id, target);
+    fs.rmSync(path.join(dirOf(ctx), f), { force: true });
+  });
+}
+
+// The person says no (`keyflip agent wait`), from anywhere, as long as the question stands and nothing is cut yet.
+// -> { kept: [account], late: [account] } (late: the cut has begun)
+function keepAgents(ctx) {
+  const out = { kept: [], late: [] };
+  files(ctx).forEach(function (f) {
+    if (!f.endsWith('.json')) return;
+    const id = f.slice(0, -5);
+    const run = RUN_ID.exec(id);
+    if (run && !ownerLive(Number(run[1]), Number(run[2]))) return forget(ctx, id); // that keyflip is gone
+    const q = readQuestion(ctx, id);
+    if (!q) return;
+    const before = kept(ctx, id);
+    if (!before) sayNo(ctx, id, q.target);
+    // The cut says that it begins and then looks for a no; here it is the other way round, so one of them sees it.
+    const now = readQuestion(ctx, id);
+    if (now && !now.cutting) return void out.kept.push(q.target);
+    if (!now && !before) fs.rmSync(noFile(ctx, id), { force: true }); // the switch went on meanwhile
+    out.late.push(q.target);
+  });
+  return out;
+}
 
 // The question on a terminal. It does not block: the switch goes on looking whether the agent has finished.
 // io: { input, output, createInterface }
-function terminalAsker(ctx, io) {
+function terminalAsker(io) {
   let rl = null;
   let answer = null;
   function close() {
@@ -201,11 +352,12 @@ function terminalAsker(ctx, io) {
     rl = null;
   }
   return {
-    pid: process.pid,
-    answer: () => (answer === null ? kept(ctx) : answer),
-    ask: function (text, answerMs, target) {
+    by: 'terminal',
+    answer: () => answer,
+    ask: function (text, answerMs) {
+      if (rl) io.output.write('\n');
       close();
-      writeAsked(ctx, { at: Date.now(), target: target });
+      answer = null; // what was typed before belongs to another question
       rl = io.createInterface({ input: io.input, output: io.output });
       const q = text + '.\nCut it and switch? [Y/n] (no answer in ' + Math.round(answerMs / 1000) + ' s means yes) ';
       const put = function () {
@@ -223,23 +375,23 @@ function terminalAsker(ctx, io) {
         process.kill(process.pid, 'SIGINT');
       });
       put();
+      return true;
     },
     close: function () {
       if (rl) io.output.write('\n');
       close();
-      dropAsked(ctx);
     },
   };
 }
 
-// Nobody at a terminal: a notification names the sessions and the way to keep them.
-function noticeAsker(ctx, notify) {
+// Nobody at a terminal: a notification names the sessions and the way to keep them. notify -> { sent }: a message that
+// reached nobody was no question.
+function noticeAsker(notify) {
   return {
-    pid: null,
-    answer: () => kept(ctx),
+    by: 'notice',
+    answer: () => null,
     ask: async function (text, answerMs, target) {
-      writeAsked(ctx, { at: Date.now(), target: target });
-      await notify(
+      const r = await notify(
         text +
           '. Claude is closed in ' +
           Math.round(answerMs / 1000) +
@@ -247,8 +399,9 @@ function noticeAsker(ctx, notify) {
           target +
           '. To wait until it is done: keyflip agent wait',
       );
+      return !!(r && r.sent === true);
     },
-    close: () => dropAsked(ctx),
+    close: function () {},
   };
 }
 
@@ -258,59 +411,142 @@ function create(ctx, opts) {
   return {
     afterMs: opts.seconds * 1000,
     answerMs: ctx.forceAnswerMs === undefined ? ANSWER_MS : ctx.forceAnswerMs, // tests
-    asker: opts.terminal ? terminalAsker(ctx, opts.terminal) : noticeAsker(ctx, opts.notify),
-    stop: (sessions, deps) => stopSessions(ctx, sessions, deps),
+    asker: opts.terminal ? terminalAsker(opts.terminal) : noticeAsker(opts.notify),
+    stop: (sessions, turns, deps) => stopSessions(ctx, sessions, turns, deps),
   };
 }
 
-// One look at the agents: asks when it is time, and says how it goes on. state is changed in place.
-// -> 'wait' | 'keep' | 'cut'
-async function look(ctx, force, state, sessions, target, now) {
-  const what = decide(state, {
-    now: now,
-    afterMs: force.afterMs,
-    answerMs: force.answerMs,
-    // Before the question there is no answer: a "no" on disk is one that an earlier switch left behind.
-    answer: typeof state.askedAt === 'number' ? force.asker.answer() : null,
-  });
-  if (what === 'ask') {
-    state.askedAt = now;
-    state.asker = force.asker.pid;
-    try {
-      await force.asker.ask(describe(ctx, sessions, now), force.answerMs, target);
-    } catch (e) {
-      _log.log('switch: the question about the working agents could not be shown: ' + ((e && e.message) || e));
-    }
-    return 'wait';
+// A switch that lives in this process only (the one of all surfaces). -> { id, target, startedAt }
+let runs = 0;
+function newRun(target) {
+  const now = Date.now();
+  return { id: 'run-' + process.pid + '-' + (now + runs++), target: target, startedAt: now };
+}
+
+// Was the question put by this asker? The background service is a new process at every round, so a notification counts
+// for whichever round comes next; a question on a terminal belongs to the process that shows it.
+function isMine(force, q) {
+  if (!q || !q.shown) return false;
+  return q.asker === process.pid || (q.by === 'notice' && force.asker.by === 'notice');
+}
+const asking = (ctx, id) => !kept(ctx, id) && !!readQuestion(ctx, id);
+
+// One look at the agents: asks when it is time, and says how it goes on. sw: { id, target, startedAt }.
+// -> 'wait' | 'keep' (the person wants to wait) | 'cut' | 'unasked' (the question reached nobody: nothing is cut)
+async function look(ctx, force, sw, sessions, now) {
+  const q = readQuestion(ctx, sw.id);
+  const mine = isMine(force, q);
+  if (mine && force.asker.answer() === false) sayNo(ctx, sw.id, sw.target);
+  if (kept(ctx, sw.id)) {
+    force.asker.close();
+    return 'keep';
   }
-  if (what === 'wait') return what;
-  state.answer = what === 'cut';
-  force.asker.close();
-  return what;
+  if (mine) {
+    // One that has finished is no longer part of it.
+    const turns = q.sessions.filter((was) => sessions.some((s) => isTurn(ctx, s, was)));
+    if (sessions.every((s) => named(ctx, s, turns))) {
+      const yes = q.answer === true || force.asker.answer() === true || now - q.at >= force.answerMs;
+      if (yes || turns.length < q.sessions.length)
+        writeQuestion(ctx, Object.assign(q, { sessions: turns }, yes ? { answer: true } : null));
+      if (yes) force.asker.close();
+      return yes ? 'cut' : 'wait';
+    }
+  } else if (now - sw.startedAt < force.afterMs) return 'wait';
+  // Asked for the first time, or over again for a turn that the question did not name.
+  const next = {
+    id: sw.id,
+    target: sw.target,
+    by: force.asker.by,
+    asker: process.pid,
+    at: now,
+    shown: false,
+    sessions: sessions.map((s) => identify(ctx, s)),
+  };
+  writeQuestion(ctx, next); // first, so that a quick `keyflip agent wait` finds it
+  const began = Date.now();
+  let shown = false;
+  let why = 'no notification channel took it';
+  try {
+    shown = await force.asker.ask(describe(ctx, sessions, now), force.answerMs, sw.target);
+  } catch (e) {
+    why = (e && e.message) || String(e);
+  }
+  if (!shown) {
+    dropQuestion(ctx, sw.id);
+    _log.log('switch: the question about the working agents could not be shown: ' + why);
+    return 'unasked';
+  }
+  // The minute runs from when it was shown: a slow notification channel takes nothing from it.
+  const took = Date.now() - began;
+  writeQuestion(ctx, Object.assign(next, { shown: true, at: now + (took < 1000 ? 0 : took) }));
+  return 'wait';
+}
+
+// Right before the quit: the list is read again, and only turns that may be cut are. read() -> the working sessions.
+// -> { again: a session works that may not be cut, so Claude may not be closed; all: the sessions that were allowed;
+//      stopped, left, cut: see stopSessions }
+async function cut(ctx, force, sw, read) {
+  const out = { again: false, all: [], stopped: 0, left: 0, cut: [] };
+  const sessions = await read();
+  if (!sessions.length) return out;
+  const q = readQuestion(ctx, sw.id);
+  const may = () => !!force && isMine(force, q) && q.answer === true && !kept(ctx, sw.id);
+  if (!may() || !sessions.every((s) => named(ctx, s, q.sessions))) return Object.assign(out, { again: true });
+  writeQuestion(ctx, Object.assign(q, { cutting: true }));
+  if (!may()) {
+    writeQuestion(ctx, Object.assign(q, { cutting: false }));
+    return Object.assign(out, { again: true });
+  }
+  Object.assign(out, { all: sessions }, await force.stop(sessions, q.sessions));
+  // Stopping takes seconds: a turn that began meanwhile was not asked about.
+  out.again = (await read()).some((s) => !named(ctx, s, q.sessions));
+  return out;
 }
 
 // The switch of all surfaces has no flow of its own: wait here until the agents are done or may be cut.
-// deps: sessions() -> the working ones, sleep, now, onWait(why). -> the sessions to cut ([] when they are done)
-async function hold(ctx, force, target, deps) {
+// deps: sessions() -> the working ones, sleep, now, onWait(why)
+async function hold(ctx, force, sw, deps) {
   const nap = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const now = deps.now || Date.now;
-  const state = { startedAt: now() };
   let said = null;
   for (;;) {
     const sessions = deps.sessions();
     if (!sessions.length) {
       force.asker.close();
-      return [];
+      return dropQuestion(ctx, sw.id);
     }
-    const what = await look(ctx, force, state, sessions, target, now());
-    if (what === 'cut') return sessions;
+    const what = await look(ctx, force, sw, sessions, now());
+    if (what === 'cut') return;
     if (what !== said && deps.onWait)
       deps.onWait(
-        what === 'keep' ? 'waiting until they are done (Ctrl+C stops the switch)' : describe(ctx, sessions, now()),
+        what === 'keep'
+          ? 'waiting until they are done (Ctrl+C stops the switch)'
+          : what === 'unasked'
+            ? UNASKED
+            : describe(ctx, sessions, now()),
       );
     said = what;
     await nap(Math.min(1000, force.answerMs));
   }
 }
 
-export { DEFAULT_SECONDS, ANSWER_MS, parse, decide, describe, stopSessions, keepAgents, create, look, hold };
+export {
+  DEFAULT_SECONDS,
+  ANSWER_MS,
+  UNASKED,
+  parse,
+  describe,
+  identify,
+  stopSessions,
+  keepAgents,
+  create,
+  newRun,
+  look,
+  cut,
+  hold,
+  kept,
+  asking,
+  dropQuestion,
+  forget,
+  adopt,
+};

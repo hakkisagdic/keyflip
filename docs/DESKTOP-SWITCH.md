@@ -33,9 +33,15 @@ keyflip config set desktop.agent true
 `keyflip <account> --force-after[=<seconds>]` (with or without `--only app`) closes Claude like `--restart`, but waits for working sessions only this long (60 s by default). It takes the place of `desktop.turnWaitSeconds` and `desktop.exhaustedGraceMinutes`.
 
 1. After that time it names the sessions, with the time each last wrote its transcript, and asks `Cut it and switch? [Y/n]`. If they finish meanwhile, the switch goes on and nothing is cut.
-2. **Yes, or no answer within 60 s:** each working session gets an interrupt (5 s), then an end signal (5 s), then a kill. Only a process that still is a Claude process is signalled, and never one that started this keyflip. The ids of the cut sessions go into the resume record, as for any restart that interrupts work.
-3. **No:** nothing is cut; the switch comes when the sessions are done. The answer holds for the whole flow, also when the terminal is closed and the background service goes on with it.
-4. **No terminal:** a notification comes instead of the question and the same minute runs. `keyflip agent wait` is the "no".
+2. **Yes, or no answer within 60 s:** each working session gets an interrupt (5 s), then an end signal (5 s), then a kill. Only the process that wrote the session file is signalled (its start time is compared), and never one that started this keyflip. The ids of the cut sessions go into the resume record at once, with the account the app is still on; the new account is written there after the switch.
+3. **No:** nothing is cut; the switch comes when the sessions are done. The answer holds until the switch is done or given up: for sessions that begin later, when the terminal is closed and the background service goes on with it, and when a background switch is tried again after a failed quit.
+4. **No terminal** (stdin or stderr is none): a notification comes instead of the question and the same minute runs. `keyflip agent wait` is the "no", as long as the question stands. In the background a notification that no channel took is no question: nothing is cut, and `keyflip agent status` says why.
+
+The answer counts only for the turns that the question named (session, process with its start time, place in the transcript) and for the process that asked. The sessions are read again right before the signals: another session, or a new turn of the same one, starts the question over with its own full minute. The question is in `<configDir>/agent/cut/<switch>.json`, the "no" beside it in `<switch>.no`.
+
+`desktop.forceAfterSeconds` never applies to a switch started on a command line, nor shortens the time given there. While that keyflip runs, the background service leaves its switch alone; when its terminal is gone, the service goes on with the same time.
+
+With `--instance` there is no question: if a session is still working, the switch stops and changes nothing.
 
 A job in a critical section (`keyflip run`) is not cut by this; the switch gate still waits for it. Without the flag, and with `desktop.forceAfterSeconds` at 0, nothing changes. On Windows no signal is sent; the quit ends the sessions.
 

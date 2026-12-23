@@ -17,6 +17,7 @@ import * as _rules from './rules.js';
 import * as _switchgate from '../switchgate.js';
 import * as _forceafter from '../forceafter.js';
 import * as _log from '../log.js';
+import { ownerLive } from '../lockowner.js';
 import { pidAlive } from '../pid.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
@@ -301,7 +302,25 @@ async function runTick(ctx, opts) {
       ? opts.minSwitchIntervalHours
       : cfg(ctx, 'desktop.minSwitchIntervalHours', 12);
 
+  // A switch from a command line keeps the time given there, whoever goes on with it; with --force-after the process
+  // that waits there is the only one that asks and cuts, as long as it lives.
+  const handForce = () => ({
+    hand: true,
+    afterMs: opts.force ? opts.force.afterMs : null,
+    startedAt: now(),
+    owner: opts.force ? { pid: process.pid, at: Date.now() } : null,
+  });
+
   let rec = _journal.listOpen(ctx)[0] || null;
+  const owner = rec && rec.force && rec.force.owner;
+  if (owner && owner.pid !== process.pid && !stepDone(rec, 'quit') && ownerLive(owner.pid, owner.at))
+    return {
+      result: 'deferred',
+      step: rec.step,
+      target: rec.target,
+      reason: 'another keyflip is making this switch',
+      journal: rec,
+    };
   // A flow left open at a failed quit (written before quit failures closed the flow) is never resumed
   // straight into another quit: its turn-edge check is stale. Close it; the request starts over below.
   if (rec && rec.step === 'quit' && rec.steps && rec.steps.quit && rec.steps.quit.status === 'failed') {
@@ -331,13 +350,56 @@ async function runTick(ctx, opts) {
       nowMs: checkNow,
       trigger: opts.trigger,
       turnWaitSeconds: turnWaitSeconds,
+      force: opts.hand ? handForce() : undefined,
     });
+    _forceafter.adopt(ctx, rec.id, rec.target, !opts.hand);
     if (intervalOverridden) {
       _log.log(
         'desktop: exhausted account — minimum switch interval overridden for ' +
           _journal.sanitizeText(opts.target, ctx && ctx.home).replace(/[\r\n]+/g, ' '),
       );
     }
+  } else if (opts.hand) {
+    const f = rec.force;
+    const known = f && f.hand && (opts.force ? owner && owner.pid === process.pid : f.afterMs === null);
+    if (!known) rec = _journal.setForce(ctx, rec.id, handForce()); // begun by another process
+  }
+
+  // The working sessions as they are now, and what the question about them belongs to.
+  const isWorking = function (s) {
+    const ignored = typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s);
+    const dead = !!(s && opts.pidAlive && s.pid && !opts.pidAlive(s.pid));
+    return !!s && s.entrypoint === 'claude-desktop' && s.status === 'busy' && !dead && !ignored;
+  };
+  const forceSwitch = (since) => ({
+    id: rec.id,
+    target: rec.target,
+    startedAt: rec.force && typeof rec.force.startedAt === 'number' ? rec.force.startedAt : since,
+  });
+
+  // Right before Claude is closed: the agents that may be cut get an interrupt first, so that their transcripts are
+  // complete. Any other one that works now sends the flow back to the turn edge, for the quit would cut it unasked.
+  // -> null, or what the pass returns instead of closing Claude
+  async function cutAgents() {
+    if (!opts.force && !_forceafter.kept(ctx, rec.id)) return null;
+    const r = await _forceafter.cut(ctx, opts.force, forceSwitch(now()), async () =>
+      ((await sessionsFn(ctx)) || []).filter(isWorking),
+    );
+    if (r.cut.length) {
+      const ids = r.cut.map((s) => s.hostSessionId).filter(Boolean);
+      const skipped = r.cut.length - ids.length;
+      const was = (rec.force && rec.force.cut) || { sessions: [], skipped: 0, count: 0 };
+      rec = _journal.setForce(ctx, rec.id, {
+        cut: { sessions: was.sessions.concat(ids), skipped: was.skipped + skipped, count: was.count + r.cut.length },
+      });
+      if (typeof opts.onCut === 'function') opts.onCut({ sessions: ids, skipped: skipped, from: rec.previous });
+    }
+    if (!r.again) return null;
+    const why = 'a session works that was not asked about; checking the turn edge again before quitting';
+    const back = { status: 'waiting', nextStep: 'turn_edge', nowMs: now(), reason: why };
+    if (stepDone(rec, 'quit')) _journal.advance(ctx, rec.id, 'quit', back); // Claude was opened again meanwhile
+    rec = _journal.advance(ctx, rec.id, 'turn_edge', back);
+    return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: why, journal: rec };
   }
 
   async function hook(stepName) {
@@ -522,34 +584,41 @@ async function runTick(ctx, opts) {
       k2.choice = graceExpired ? 'now' : 'wait';
       k2.rule = 'exhausted-grace';
     }
-    // --force-after: the person is asked before a working agent is cut, and an answer holds for the whole flow.
-    const forced = rec.force || opts.force ? Object.assign({ startedAt: waitStart }, rec.force) : undefined;
-    if (forced && busyCount > 0) {
-      let what = forced.answer === false ? 'keep' : null;
-      if (!what && opts.force) {
-        const working = currentSessions.filter((s) => s.status === 'busy');
-        if (!forced.owner) forced.owner = process.pid;
-        what = await _forceafter.look(ctx, opts.force, forced, working, rec.target, tNow);
-      } else if (!what && forced.owner && pidAlive(forced.owner)) what = 'wait'; // that process asks
-      if (what) {
-        k2.choice = what === 'cut' ? 'now' : 'wait';
-        k2.rule = 'force-after-' + what;
+    // --force-after: the person is asked before a working agent is cut, and a no holds for the whole switch.
+    let forced = null;
+    if (busyCount > 0) {
+      if (opts.force)
+        forced = await _forceafter.look(
+          ctx,
+          opts.force,
+          forceSwitch(waitStart),
+          currentSessions.filter((s) => s.status === 'busy'),
+          tNow,
+        );
+      else if (_forceafter.kept(ctx, rec.id)) forced = 'keep';
+      if (forced) {
+        k2.choice = forced === 'cut' ? 'now' : 'wait';
+        k2.rule = 'force-after-' + forced;
       }
-    } else if (opts.force) opts.force.asker.close();
+    } else {
+      if (opts.force) opts.force.asker.close();
+      _forceafter.dropQuestion(ctx, rec.id);
+    }
     if (k2.choice === 'wait') {
       const waitReason =
-        forced && forced.answer === false
+        forced === 'keep'
           ? 'waiting until the ' + busyCount + ' busy session(s) are done, as you chose'
-          : exhausted && busyCount > 0
-            ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
-            : 'waiting at turn edge (' + busyCount + ' busy session(s))';
+          : forced === 'unasked'
+            ? _forceafter.UNASKED
+            : exhausted && busyCount > 0
+              ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
+              : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',
         nextStep: 'turn_edge',
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
         exhaustedGraceStartedAt: graceStartedAt,
-        force: forced,
         decisions: { K2: k2 },
         reason: waitReason,
       });
@@ -560,7 +629,6 @@ async function runTick(ctx, opts) {
       nextStep: 'quit',
       nowMs: tNow,
       turnWaitStartedAt: waitStart,
-      force: forced,
       decisions: { K2: k2 },
       busySessions: busySessions,
       busySkipped: busySkipped,
@@ -641,20 +709,8 @@ async function runTick(ctx, opts) {
           gate: gateState,
         });
       }
-      // The person let the agents be cut: they get an interrupt first, so that their transcripts are complete.
-      if (opts.force && rec.force && rec.force.answer === true) {
-        let live = [];
-        try {
-          live = (await sessionsFn(ctx)) || [];
-        } catch {
-          /* the quit ends them */
-        }
-        const working = live.filter(function (s) {
-          const ignored = typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s);
-          return s && s.entrypoint === 'claude-desktop' && s.status === 'busy' && !ignored;
-        });
-        if (working.length) await opts.force.stop(working);
-      }
+      const back = await cutAgents();
+      if (back) return back;
       const quitRes = await quit();
       // quit() may be the real macOS quit (platform.js): it already waited, pressed Claude's own
       // confirmation and named why it failed. Only a plain quit (no result) needs the poll here.
@@ -769,6 +825,8 @@ async function runTick(ctx, opts) {
   // 5. swap (never apply while Desktop is running)
   if (!stepDone(rec, 'swap')) {
     if (isRunning()) {
+      const back = await cutAgents();
+      if (back) return back;
       const retryQuitRes = await quit();
       const closedNow =
         retryQuitRes && typeof retryQuitRes === 'object' && typeof retryQuitRes.result === 'string'

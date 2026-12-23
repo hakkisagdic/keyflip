@@ -168,8 +168,8 @@ SCHEMA['desktop.forceAfterSeconds'] = {
   max: 86400,
   help:
     'For a desktop switch in the background: after this many seconds a Claude session that is still working is cut, ' +
-    'one minute after a notification that says how to keep it (keyflip agent wait). 0 = off. For a switch by hand ' +
-    'use --force-after.',
+    'one minute after a notification that says how to keep it (keyflip agent wait). With no notification channel on ' +
+    'nothing is cut. 0 = off. A switch started on a command line does not use it: there it is --force-after.',
 };
 SCHEMA['desktop.criticalWaitSeconds'] = {
   type: 'int',

@@ -1286,7 +1286,8 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
   return done;
 }
 
-// held: the second run of a switch with --force-after, once the working agents are done or may be cut.
+// held: a further run of a switch with --force-after, once the working agents are done or may be cut:
+// { appKey, sw: the switch its question belongs to, owners: whose jobs the gate waited for, cut: [sessions cut so far] }
 async function cmdSwitch(ctx, rest, held) {
   const args = rest;
   const forceAfter = _forceafter.parse(rest);
@@ -1310,13 +1311,15 @@ async function cmdSwitch(ctx, rest, held) {
       ? undefined
       : _forceafter.create(ctx, {
           seconds: waitFor,
+          // The question is written to stderr: without a terminal there nobody would see it.
           terminal:
-            process.stdin.isTTY && !JSON_MODE
+            process.stdin.isTTY && process.stderr.isTTY && !JSON_MODE
               ? { input: process.stdin, output: process.stderr, createInterface: _readline.createInterface }
               : null,
-          notify: function (message) {
+          notify: async function (message) {
             print('  ↳ ' + message);
-            return _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
+            await _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
+            return { sent: true }; // it stands in the output of the command that asked for the cut
           },
         });
   // A switch moves EVERY surface by default (CLI login, desktop-app login, browser claude.ai
@@ -1573,11 +1576,15 @@ async function cmdSwitch(ctx, rest, held) {
       return;
     }
     const why = out.reason || out.state;
+    const unchanged = out.cutSessions
+      ? ' No login was changed, but ' + out.cutSessions + ' working session(s) had been cut.'
+      : ' Nothing was changed.';
     if (out.state === 'deferred')
       return fail(
         'The desktop switch is still waiting (' +
           why +
-          '). It stays recorded as pending; see: keyflip agent status. Nothing was changed.',
+          '). It stays recorded as pending; see: keyflip agent status.' +
+          unchanged,
       );
     // The login was swapped in both: only what came after it did not go well.
     if (out.state === 'unverified')
@@ -1601,7 +1608,7 @@ async function cmdSwitch(ctx, rest, held) {
         out.state +
         (out.reason ? ': ' + why : '') +
         ').' +
-        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? ' Nothing was changed.' : ''),
+        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? unchanged : ''),
     );
   }
 
@@ -1636,6 +1643,12 @@ async function cmdSwitch(ctx, rest, held) {
       }
       gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
       if (!gq.ok) return fail('the desktop app was not switched: ' + gq.reason);
+      // This path has no question, so nothing may be cut on it.
+      if (agents && _desktoprestart.workingSessions(ctx).length)
+        return fail(
+          'a Claude session is still working, and --force-after cannot ask about it for an --instance: nothing was ' +
+            'changed. Wait until it is done, or use --restart.',
+        );
       print('Quitting Claude...');
       await quitClaudeApp(ctx);
       await waitForQuit(ctx);
@@ -1751,16 +1764,27 @@ async function cmdSwitch(ctx, rest, held) {
 
   // --force-after: wait for the working agents with the lock released, or no other keyflip could work meanwhile (and
   // after five minutes one would take the lock over). Then the switch starts again from the top.
-  if (running && manage && agents && !held && _desktoprestart.workingSessions(ctx).length) {
+  const sw = agents && ((held && held.sw) || _forceafter.newRun(em || name));
+  let cutAgents = (held && held.cut) || [];
+  function waitForAgents(owners) {
     ctx.afterLock = async function () {
-      await _forceafter.hold(ctx, agents, em || name, {
-        sessions: () => _desktoprestart.workingSessions(ctx),
-        onWait: (why) => print('  ↳ ' + why),
-      });
-      await withLock(ctx, () => cmdSwitch(ctx, args, { appKey: appKey }));
+      try {
+        await _forceafter.hold(ctx, agents, sw, {
+          sessions: () => _desktoprestart.workingSessions(ctx),
+          onWait: (why) => print('  ↳ ' + why),
+        });
+        await withLock(ctx, () => cmdSwitch(ctx, args, { appKey: appKey, sw: sw, owners: owners, cut: cutAgents }));
+      } finally {
+        _forceafter.forget(ctx, sw.id);
+      }
     };
-    return;
   }
+  if (running && manage && agents && !held && _desktoprestart.workingSessions(ctx).length) return waitForAgents([]);
+  // What a switch that stops here has done.
+  const unchanged = () =>
+    cutAgents.length
+      ? 'no login was changed, but ' + cutAgents.length + ' working session(s) had been cut'
+      : 'nothing was changed';
 
   async function refreshIfNeeded() {
     const r = await oauth.refreshAccount(ctx, name, {
@@ -2113,20 +2137,29 @@ async function cmdSwitch(ctx, rest, held) {
       }
     }
     const gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
-    if (!gq.ok) return fail('the switch was stopped, nothing was changed: ' + gq.reason);
-    const cut = held ? _desktoprestart.workingSessions(ctx) : [];
-    if (cut.length) {
-      const r = await agents.stop(cut);
-      const ids = cut.map((s) => s.hostSessionId).filter(Boolean);
+    if (!gq.ok) return fail('the switch was stopped, ' + unchanged() + ': ' + gq.reason);
+    if (held) gq.gate = Object.assign({}, gq.gate, { owners: _switchgate.mergeOwners(held.owners, gq.gate.owners) });
+    // On record at once with the account the app is still on (to), and with the new one when the app has moved.
+    const record = (list, to) =>
       _desktoprestart.writeResumeRecord(ctx, {
-        sessions: ids,
-        skipped: cut.length - ids.length,
+        sessions: list.map((s) => s.hostSessionId).filter(Boolean),
+        skipped: list.filter((s) => !s.hostSessionId).length,
         from: appRead.profile,
-        to: name,
+        to: to,
       });
-      print(
-        '  ↳ cut ' + r.stopped + ' working session(s)' + (r.left ? '; the quit ends ' + r.left + ' more' : '') + '.',
-      );
+    let ended = []; // working, and not reached by a signal: the quit ends them
+    if (agents) {
+      const r = await _forceafter.cut(ctx, agents, sw, () => _desktoprestart.workingSessions(ctx));
+      if (r.cut.length) {
+        cutAgents = cutAgents.concat(r.cut);
+        record(r.cut, appRead.profile);
+      }
+      ended = r.all.filter((s) => r.cut.indexOf(s) === -1);
+      if (r.all.length)
+        print(
+          '  ↳ cut ' + r.stopped + ' working session(s)' + (r.left ? '; the quit ends ' + r.left + ' more' : '') + '.',
+        );
+      if (r.again) return waitForAgents(gq.gate.owners);
     }
     print('Quitting Claude...');
     const quitRes = await quitClaudeApp(ctx);
@@ -2134,13 +2167,14 @@ async function cmdSwitch(ctx, rest, held) {
     // The quit said it failed and the desktop app is still up: its login is locked, and moving the CLI
     // alone would contradict the "nothing was changed" just printed. Stop before touching anything.
     if (quitRes && quitRes.result && quitRes.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) {
-      return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
+      return fail('Claude Desktop did not close, so ' + unchanged() + ' — quit it with Cmd+Q and re-run.');
     }
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
     preserveOutgoingAppLogin(ctx);
     const appl = switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    if (cutAgents.length || ended.length) record(ended, appl && appl.ok ? name : appRead.profile);
     const cons = consolidateAndReport(ctx);
     print('Reopening Claude...');
     appctl.openClaude(ctx.platform);
@@ -10715,10 +10749,12 @@ async function cmdAgent(ctx, rest) {
     return;
   }
   if (sub === 'wait') {
-    const target = _forceafter.keepAgents(ctx);
-    if (JSON_MODE) return jsonOut({ ok: !!target, target: target });
-    if (!target) return print('No switch is asking about a working agent right now.');
-    return print('The switch to ' + target + ' waits until the agents are done.');
+    const r = _forceafter.keepAgents(ctx);
+    if (JSON_MODE) return jsonOut({ ok: r.kept.length > 0, target: r.kept[0] || null, kept: r.kept, late: r.late });
+    r.kept.forEach((target) => print('The switch to ' + target + ' waits until the agents are done.'));
+    r.late.forEach((target) => print('Too late: the switch to ' + target + ' has already begun to cut the agents.'));
+    if (!r.kept.length && !r.late.length) print('No switch is asking about a working agent right now.');
+    return;
   }
   if (sub === 'ab') {
     let logPath = null;

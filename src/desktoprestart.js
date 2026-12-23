@@ -1566,15 +1566,29 @@ async function processPendingAgent(ctx, deps) {
     deps.signedIn !== undefined ? deps.signedIn : customKinds || deps.isRunning ? undefined : _appsignin.watch;
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
+  // The setting is for switches that nobody started on a command line. One of those keeps the time given there (or
+  // none) when its terminal is gone and this pass goes on with it.
+  const handFlow = !!(flow && flow.force && flow.force.hand);
+  const forceSeconds = deps.hand
+    ? null
+    : !handFlow
+      ? forceAfterOf(ctx)
+      : typeof flow.force.afterMs === 'number'
+        ? flow.force.afterMs / 1000
+        : null;
   const force =
     deps.force ||
-    (forceAfterOf(ctx) === null
+    (forceSeconds === null
       ? undefined
       : _forceafter.create(ctx, {
-          seconds: forceAfterOf(ctx),
+          seconds: forceSeconds,
           notify: (message) => notify('desktop-restart', message),
         }));
   const flowOpts = {
+    hand: deps.hand === true,
+    // What is cut is on record at once, with the account the app is still on; after the switch it gets the new one.
+    onCut: (c) =>
+      writeResumeRecord(ctx, { sessions: c.sessions, skipped: c.skipped, from: c.from, to: c.from }, { nowMs: now }),
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
@@ -1683,7 +1697,10 @@ async function processPendingAgent(ctx, deps) {
       out.result === 'quit-failed' &&
       !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE) &&
       out.journal.target === (acctAction && acctAction.target);
-    if (!keep) clearPending(ctx);
+    if (!keep) {
+      clearPending(ctx);
+      _forceafter.forget(ctx, out.journal.id);
+    }
   }
   if (out && out.outgoingUnsaved) {
     const asked =
@@ -1708,6 +1725,8 @@ async function processPendingAgent(ctx, deps) {
     mapped.ownerNotified = !!noticeRes.sent;
   }
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
+  const cut = (out && out.journal && out.journal.force && out.journal.force.cut) || null;
+  if (cut) mapped.cutSessions = cut.count;
   if (
     out &&
     (out.result === 'completed' ||
@@ -1719,13 +1738,13 @@ async function processPendingAgent(ctx, deps) {
     out.journal.steps.quit &&
     out.journal.steps.quit.status === 'done' &&
     Array.isArray(out.journal.busySessions) &&
-    out.journal.busySessions.length
+    (out.journal.busySessions.length || cut)
   ) {
     writeResumeRecord(
       ctx,
       {
         sessions: out.journal.busySessions,
-        skipped: out.journal.busySkipped,
+        skipped: Math.max(0, (out.journal.busySkipped || 0) - (cut ? cut.skipped : 0)), // onCut counted those
         from: out.journal.previous,
         to: out.target || target,
       },
@@ -2110,7 +2129,7 @@ async function switchViaAgent(ctx, target, deps) {
   // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
   // consent, and the key is kept for this switch only.
   const tickDeps = Object.assign(
-    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {} },
+    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {}, hand: true },
     deps,
   );
   delete tickDeps.nowFn;
@@ -2132,10 +2151,18 @@ async function switchViaAgent(ctx, target, deps) {
     }
     // A keyflip clone (handover) blocks the quit until it is closed; waiting the turn bound does not help.
     if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
-    if (nowFn() >= deadline) break;
+    const open = deps.force && _journal.listOpen(ctx)[0];
+    // A question that is up gets its full minute.
+    if (nowFn() >= deadline && !(open && _forceafter.asking(ctx, open.id))) break;
     await wait(tickMs);
   }
-  if (deps.force) deps.force.asker.close();
+  if (deps.force) {
+    deps.force.asker.close();
+    // From here on the background service goes on with it.
+    const left = _journal.listOpen(ctx)[0];
+    if (left && left.force && left.force.owner && left.force.owner.pid === process.pid)
+      _journal.setForce(ctx, left.id, { owner: null });
+  }
   // The flow that ran must be this one's (the open-flow check above makes that so; say it if not).
   if (out && out.flowTarget && out.flowTarget !== target) {
     return {
