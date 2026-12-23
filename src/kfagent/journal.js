@@ -7,6 +7,7 @@ import { atomicWrite } from '../fsutil.js';
 import { redact } from '../redact.js';
 import * as _log from '../log.js';
 import * as _ledger from '../ledger.js';
+import { pidAlive } from '../pid.js';
 
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 let idSeq = 0;
@@ -243,6 +244,19 @@ function stepLog(ctx, rec, step, status, why) {
   );
 }
 
+// This process is looking at the app for the next `ms`: another one must not take the flow up meanwhile.
+function watching(ctx, id, ms) {
+  const rec = read(ctx, id);
+  if (!rec) return;
+  rec.watch = { pid: process.pid, until: Date.now() + ms };
+  writeRecord(ctx, rec);
+}
+// Is another, living process looking at the app for this flow?
+function watchedElsewhere(rec) {
+  const w = rec && rec.watch;
+  return !!(w && w.pid !== process.pid && w.until > Date.now() && pidAlive(w.pid));
+}
+
 function close(ctx, id, result, opts) {
   opts = opts || {};
   const rec = read(ctx, id);
@@ -266,4 +280,16 @@ function close(ctx, id, result, opts) {
   return saved;
 }
 
-export { journalDir, open, read, advance, close, listOpen, listAll, sanitizeText, sanitizeSession };
+export {
+  journalDir,
+  open,
+  read,
+  advance,
+  watching,
+  watchedElsewhere,
+  close,
+  listOpen,
+  listAll,
+  sanitizeText,
+  sanitizeSession,
+};

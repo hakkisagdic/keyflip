@@ -22,6 +22,7 @@ import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
+import * as _appsignin from './appsignin.js';
 import * as _log from './log.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 
@@ -559,6 +560,11 @@ function snapshotToProfile(ctx, name, opts) {
     staged = null;
     cookies = 'missing';
   }
+  // opts.accept(file): is the copy still the sign-in the caller looked at? Nothing is written when it is not.
+  if (typeof opts.accept === 'function' && !opts.accept(staged)) {
+    dropFile(staged);
+    return { ok: false, changed: true, reason: "the desktop app's sign-in changed while it was being saved" };
+  }
   // Never save a cookie-less capture over a saved one: a copy without the sessionKey cookie (the app had
   // not flushed it, or is signed out) never replaces an existing capture of this account, whether or not
   // the saved one still has its cookie. Both halves stay as they were and a warning is logged. (Incident
@@ -944,6 +950,9 @@ function loginOf(ctx, det) {
     return { profile: owner, confirmed: owner !== null, why: owner === null ? 'several-accounts' : null };
   }
   if (!mayHoldLogin(ctx)) return { profile: null, confirmed: true, why: null };
+  // Without the Keychain the cookie still tells: one made at the very moment of a saved account's is that sign-in.
+  const same = det && det.reason === 'keychain-locked' ? _appsignin.sameAs(ctx) : null;
+  if (same) return { profile: same, confirmed: true, why: null };
   const guess = det && det.org ? soleProfileOfOrg(ctx, det.org) : null;
   return { profile: guess, confirmed: false, why: (det && det.reason) || 'unreadable' };
 }

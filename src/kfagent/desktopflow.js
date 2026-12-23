@@ -183,6 +183,9 @@ function checkCooldown(ctx, target, nowMs, minHours, opts) {
   return null;
 }
 
+// Longer than the look at the reopened app takes (appsignin.watch).
+const WATCH_HOLD_MS = 60000;
+
 async function pollUntil(pred, waitMs, pollMs) {
   let waited = 0;
   while (!pred() && waited < waitMs) {
@@ -795,7 +798,10 @@ async function runTick(ctx, opts) {
   }
 
   // 6. open
+  // A flow taken up after a crash: the app was opened when its record says so.
+  let openedAt = (rec.steps && rec.steps.open && rec.steps.open.at) || Date.now() - 60000;
   if (!stepDone(rec, 'open')) {
+    openedAt = Date.now();
     await open();
     const opened = await pollUntil(
       function () {
@@ -827,6 +833,19 @@ async function runTick(ctx, opts) {
 
   // 7. verify (and rollback on mismatch)
   if (!stepDone(rec, 'verify')) {
+    // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
+    if (typeof opts.signedIn === 'function') _journal.watching(ctx, rec.id, WATCH_HOLD_MS);
+    if (
+      typeof opts.signedIn === 'function' &&
+      (await opts.signedIn(ctx, { since: openedAt, target: rec.target })) === false
+    )
+      return closeFlow(
+        'sign-in-needed',
+        'claude.ai refused the saved desktop sign-in of ' + rec.target,
+        'Claude opened on its sign-in screen: the saved sign-in of ' +
+          rec.target +
+          ' is no longer accepted. Sign in once.',
+      );
     let rawDet = null;
     try {
       rawDet = await detectRaw(ctx);

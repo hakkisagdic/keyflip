@@ -16,7 +16,7 @@ import * as policy from './policy.js';
 import * as verifymod from './verify.js';
 import * as _browser from './browser.js';
 import * as _browserswitch from './browserswitch.js';
-import * as _sessionage from './sessionage.js';
+import * as _appsignin from './appsignin.js';
 import * as _dupcred from './dupcred.js';
 import * as _warmcache from './warmcache.js';
 
@@ -107,8 +107,7 @@ async function collect(ctx, name, opts) {
   // cannot be refreshed, so an old one is the "Sign in again" banner waiting to happen.
   if (f.appCaptured)
     f.appSignIn = safe(function () {
-      const t = _sessionage.jarTimes(appauth.profileCookiesPath(ctx, name));
-      return t ? _sessionage.describe(t, { staleAfterDays: _sessionage.staleAfterDays(ctx.configDir) }) : null;
+      return _appsignin.savedAge(ctx, name);
     }, null);
   // Per-browser: what the default browser leg would do (already on it / restore / skip and why).
   // null = not inspected (the browser was left out, or this platform has no browser leg).

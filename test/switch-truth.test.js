@@ -53,6 +53,11 @@ function mac(t, o) {
         asked.push(args.join(' '));
         return o.allow ? { code: 0, stdout: KEY + '\n', stderr: '' } : { code: 128, stdout: '', stderr: 'denied' };
       }
+      // The saved app sign-in's age: its cookie's creation and end (Chromium time, 28 days).
+      if (cmd === 'sqlite3' && o.signInDays !== undefined && /creation_utc/.test(args.join(' '))) {
+        const us = (days) => (Date.now() + days * 86400e3 + 11644473600e3) * 1000;
+        return { code: 0, stdout: us(-o.signInDays) + '\t' + us(28 - o.signInDays) + '\n', stderr: '' };
+      }
       return { code: 1, stdout: '', stderr: '' };
     },
   });
@@ -156,6 +161,22 @@ test('an account with no saved login at all is not "switched"', async function (
   assert.doesNotMatch(r.text, /Switched/);
   assert.match(r.text, /Neither the CLI nor the desktop app was switched/);
   assert.strictEqual((await json(m, ['acct-a'])).switched, null);
+});
+
+test('an old saved app sign-in is told before anything moves, whichever way the app is switched (FAB-4800)', async function (t) {
+  const old = /the saved app sign-in for 'acct-a' is 11 day\(s\) old and may no longer be accepted/;
+  for (const argv of [['acct-a'], ['acct-a', '--only', 'app']]) {
+    const m = mac(t, { cli: 'acct-b', app: 'acct-b', allow: true, signInDays: 11 });
+    const r = await run(m, argv);
+    assert.strictEqual(r.code, 0, r.text);
+    assert.match(r.text, old);
+    assert.match(r.text, /`keyflip add acct-a --app`/);
+    assert.ok(r.text.search(old) < r.text.indexOf('Switched'), 'the warning comes first');
+  }
+  const cliOnly = mac(t, { cli: 'acct-b', app: 'acct-b', allow: true, signInDays: 11 });
+  assert.doesNotMatch((await run(cliOnly, ['acct-a', '--only', 'cli'])).text, /saved app sign-in/);
+  const fresh = mac(t, { cli: 'acct-b', app: 'acct-b', allow: true, signInDays: 3 });
+  assert.doesNotMatch((await run(fresh, ['acct-a'])).text, /saved app sign-in/);
 });
 
 // ---- B: the plan ----

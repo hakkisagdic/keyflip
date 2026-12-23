@@ -162,6 +162,7 @@ import * as attrib from './attrib.js';
 import * as _threads from './threads.js';
 import * as _schedule from './schedule.js';
 import * as _sessionage from './sessionage.js';
+import * as _appsignin from './appsignin.js';
 import * as _settingsmod from './settings.js';
 import * as _apicredits from './apicredits.js';
 import * as _recall from './recall.js';
@@ -519,6 +520,17 @@ function vcsLabel(cmd, rest) {
 // Serialize every mutation across processes (double-fired alias, launcher app
 // racing a terminal, two menus) so a switch can never interleave with another.
 async function withLock(ctx, fn, resource) {
+  if (resource) return await locked(ctx, fn, resource);
+  ctx.afterLock = null;
+  const r = await locked(ctx, fn);
+  // What waits for a person runs without the lock: it can take minutes, and a lock that old counts as abandoned.
+  const later = ctx.afterLock;
+  ctx.afterLock = null;
+  if (later) await later();
+  return r;
+}
+
+async function locked(ctx, fn, resource) {
   const l = await lock.acquire(ctx.configDir, resource ? { resource: resource } : undefined);
   let ok = false;
   // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
@@ -1231,7 +1243,8 @@ async function dryRunReport(ctx, name, em, opts) {
 // way a switch works. Restoring the app login needs Claude closed, so it is quit and reopened — only
 // on a platform where keyflip can do that; otherwise the CLI is restored and the user is told exactly
 // what is left.
-async function rollbackToPrevious(ctx, scope, targetName) {
+// openedAt: when the app was opened with the login that is taken back.
+async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
   const done = { cli: null, app: null, notes: [] };
   if (scope.cli) {
     const emPrev = profiles.email(ctx.configDir, scope.cli);
@@ -1255,6 +1268,9 @@ async function rollbackToPrevious(ctx, scope, targetName) {
       done.notes.push(
         "the desktop app is still on '" + targetName + "' — quit Claude and run: keyflip " + scope.app + ' --restart',
       );
+    } else if (openedAt && _appsignin.isNew(ctx, { since: openedAt })) {
+      // Quitting wrote the app's cookies: a person signed in there meanwhile, and that sign-in is saved nowhere yet.
+      done.notes.push('you signed in in Claude meanwhile, so its login was left as it is');
     } else {
       const a = switchDesktopLogin(ctx, scope.app, { rollback: true });
       if (a && a.ok) {
@@ -1426,8 +1442,58 @@ async function cmdSwitch(ctx, rest) {
   // stale-sign-in watch reads only log lines written after it.
   let appReopened = 0;
 
+  // Did claude.ai accept the saved desktop sign-in after the app was opened with it? null = not checked. A switch
+  // is only called one once this is known.
+  let signedIn = null;
+  async function checkSignIn(appl) {
+    if (!appReopened || !appl || !appl.ok || instanceUserDataDir) return;
+    print('  ↳ ' + style.dim('checking that Claude accepts the saved sign-in (about half a minute)...'));
+    signedIn = await verifyAppRelogin(ctx, { since: appReopened });
+    _appsignin.noteVerdict(ctx, name, signedIn);
+  }
+
+  // The app shows its sign-in screen. The person at the terminal signs in there, and keyflip saves it: the
+  // Keychain key this switch already asked for is used again, so no further window opens.
+  const signInWait = ctx.signInWaitMs !== undefined ? ctx.signInWaitMs : process.stdin.isTTY && !JSON_MODE ? 300000 : 0;
+  // Runs after the switch is over and its lock is released (withLock). `mine`: only the refused sign-in made this
+  // switch exit 1.
+  async function saveManualSignIn(mine) {
+    print('     Waiting until you are signed in there, then keyflip saves it (Ctrl+C stops waiting).');
+    const got = await _appsignin.waitAndSave(ctx, {
+      keyMemo: appKey,
+      since: appReopened,
+      timeoutMs: signInWait,
+      stepMs: ctx.signInStepMs,
+      guard: async function (save) {
+        const l = await lock.acquire(ctx.configDir);
+        try {
+          return save();
+        } finally {
+          l.release();
+        }
+      },
+    });
+    if (got.result === 'refreshed') {
+      _desktoprestart.writeDesktopAccountCache(ctx, got.account);
+      if (mine && got.account === name) process.exitCode = 0;
+      print(
+        style.ok('✅') +
+          ' Signed in, and saved: the desktop app is on ' +
+          emailDomainLabel(got.account, profiles.email(ctx.configDir, got.account)),
+      );
+    } else if (got.result === 'not-saved')
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' You signed in to an account keyflip has not saved. To save it: ' +
+          style.bold('keyflip add <new name> --app'),
+      );
+    else print('     Not saved yet. Once you are signed in: ' + style.bold('keyflip add ' + name + ' --app'));
+  }
+
   // The success line of a move that left the CLI out: which surface moved, and where the CLI still is.
   function printAppMoved() {
+    if (signedIn === false) return;
     const cliNow = core.currentEmail(ctx);
     const stays = em && cliNow && cliNow.toLowerCase() !== em.toLowerCase() ? ' (the CLI stays on ' + cliNow + ')' : '';
     print(style.ok('✅') + ' Switched the desktop app to: ' + (em || name) + stays);
@@ -1461,14 +1527,18 @@ async function cmdSwitch(ctx, rest) {
       jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
       return;
     }
-    if (out.state === 'restarted' || out.state === 'applied') {
-      if (out.state === 'restarted') appReopened = Date.now();
-      if (out.reason) print('  ' + style.warn('⚠') + ' ' + out.reason);
-      print(
-        '  ↳ switched the Claude desktop-app login' +
-          (out.state === 'restarted' ? ' (agent: quit, swap, reopen, verify)' : '') +
-          '.',
-      );
+    if (out.state === 'restarted' || out.state === 'applied' || out.state === 'sign-in-needed') {
+      if (out.state !== 'applied') {
+        appReopened = Date.now() - (_appsignin.WATCH_STEPS + 5) * 1000; // the agent watched the sign-in since then
+        signedIn = out.state === 'restarted';
+      }
+      if (out.reason && signedIn !== false) print('  ' + style.warn('⚠') + ' ' + out.reason);
+      if (signedIn !== false)
+        print(
+          '  ↳ switched the Claude desktop-app login' +
+            (out.state === 'restarted' ? ' (agent: quit, swap, reopen, verify)' : '') +
+            '.',
+        );
       printAppMoved();
       await emitSwitched({ cli: false }, { ok: true }, null);
       return;
@@ -1506,9 +1576,17 @@ async function cmdSwitch(ctx, rest) {
     );
   }
 
+  // An old saved sign-in is told before Claude is closed for it, while the switch can still be left.
+  function warnOldAppSignIn() {
+    if (!surfaces.app || instanceUserDataDir || !appauth.hasProfile(ctx, name) || appIsOn(name)) return;
+    const text = _switchplan.oldSignInText(name, targetAppSignIn(ctx, name));
+    if (text) print('  ' + style.warn('⚠') + ' ' + text);
+  }
+
   // The desktop-app-only move (the CLI is left where it is). Used when the CLI is already on the
   // target, and for `--only app`.
   async function switchAppOnly() {
+    warnOldAppSignIn();
     // The main app goes through the journaled desktop agent (notice -> turn edge -> quit -> swap -> open ->
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
@@ -1551,6 +1629,7 @@ async function cmdSwitch(ctx, rest) {
     if (!lagApp.ok) {
       return fail("the desktop app's login could not be switched (" + (lagApp.reason || 'failed') + ').');
     }
+    await checkSignIn(lagApp);
     printAppMoved();
     await emitSwitched({ cli: false }, lagApp, lagCons);
   }
@@ -1634,6 +1713,7 @@ async function cmdSwitch(ctx, rest) {
     }
   }
   logmod.log('switch requested -> ' + name);
+  warnOldAppSignIn();
 
   const running = appctl.isDesktopAppUp(ctx.platform);
   const manage = appctl.canManageApp(ctx.platform);
@@ -1663,12 +1743,11 @@ async function cmdSwitch(ctx, rest) {
       return;
     }
     if (!did.cli) return printAppMoved();
-    const what = appl && !app && appauth.hasProfile(ctx, name) ? 'the CLI ' : '';
+    const what = (appl && !app && appauth.hasProfile(ctx, name)) || signedIn === false ? 'the CLI ' : '';
     print(style.ok('✅') + ' Switched ' + what + 'to: ' + (em || name) + (tail || ''));
   }
 
   async function emitSwitched(did, appl, cons) {
-    logmod.log('switched -> ' + name + ' (cli=' + !!(did && did.cli) + ', app=' + !!(appl && appl.ok) + ')');
     // By default the browser's claude.ai session (and with it the Claude Chrome extension) moves
     // with the account, from a saved snapshot (browserswitch.js says when it can't and why). When
     // `--only` left the browser out, just WARN on a mismatch — the extension's native-messaging
@@ -1714,22 +1793,43 @@ async function cmdSwitch(ctx, rest) {
     }
     // Did the app come back signed in? A saved session cookie the server has since
     // rotated leaves Claude on its sign-in screen after a switch that looked clean.
-    let relogin = null;
-    if (appReopened && appl && appl.ok) relogin = await verifyAppRelogin(ctx);
+    let relogin = signedIn;
+    if (relogin === null && appReopened && appl && appl.ok)
+      relogin = await verifyAppRelogin(ctx, { since: appReopened });
+    const appOn = !!(appl && appl.ok) && relogin !== false;
+    logmod.log(
+      'switched -> ' +
+        name +
+        ' (cli=' +
+        !!(did && did.cli) +
+        ', app=' +
+        appOn +
+        (relogin === false ? ', sign-in refused' : '') +
+        ')',
+    );
+    let signInOnly = false; // is the refused sign-in all that went wrong?
     if (relogin === false) {
+      const age = targetAppSignIn(ctx, name);
+      // Remembered as an age the server refused, unless it was so young that something else must be the reason.
+      if (age && age.ageDays >= 7)
+        _sessionage.recordStale(ctx.configDir, {
+          at: new Date(appReopened).toISOString(),
+          profile: name,
+          ageDays: age.ageDays,
+        });
       print(
-        '  ' +
-          style.warn('⚠') +
-          " Claude reopened on its SIGN-IN screen: the saved session for '" +
+        style.err('✗') +
+          ' Sign-in needed: Claude opened on its SIGN-IN screen, because claude.ai no longer accepts the saved ' +
+          "desktop sign-in for '" +
           name +
-          "' is no longer accepted by claude.ai.",
+          "'" +
+          (age ? ' (' + Math.round(age.ageDays) + ' day(s) old)' : '') +
+          '.',
       );
-      print(
-        '     Fix: sign in once in Claude as ' +
-          (em || name) +
-          ' — the CLI, browser and captures stay switched — then refresh the capture: ' +
-          style.bold('keyflip add ' + name),
-      );
+      print('     Sign in once in Claude as ' + (em || name) + '. What else was switched stays switched.');
+      if (!signInWait) print('     Once you are signed in, save it: ' + style.bold('keyflip add ' + name + ' --app'));
+      signInOnly = !process.exitCode;
+      if (signInOnly) process.exitCode = 1;
     }
     // The server's OWN verdict on the restored sign-in. A session can be accepted (the jar keeps its
     // cookie) and still be refused as too old for the app's full scope — the "Sign in again" banner,
@@ -1874,21 +1974,27 @@ async function cmdSwitch(ctx, rest) {
     let rolledBack = null;
     if (dec.do) {
       print('  ' + style.warn('↩') + ' rolling back: ' + dec.reason + '.');
-      rolledBack = await rollbackToPrevious(ctx, scope, name);
+      rolledBack = await rollbackToPrevious(ctx, scope, name, appReopened);
       rolledBack.notes.forEach(function (n) {
         print('  ' + style.warn('⚠') + ' ' + n);
       });
       if (!rolledBack.cli && !rolledBack.app) print('  ' + style.err('✗') + ' nothing could be restored.');
       else print('  ' + style.dim('the switch was reverted as far as keyflip can — see the lines above.'));
     } else if (rollbackOnFail && dec.reason) print('  ' + style.warn('⚠') + ' not rolled back: ' + dec.reason + '.');
+    // After a rollback the app is back on the account before: there is nothing to wait for.
+    if (relogin === false && signInWait && !(rolledBack && rolledBack.app))
+      ctx.afterLock = function () {
+        return saveManualSignIn(signInOnly);
+      };
     // Nothing moved at all (no saved login for any surface): that is not a switch, whatever was tried.
     const browserMoved = !!(browserRes && (browserRes.synced || []).concat(browserRes.already || []).length);
-    const landed = !!((did && did.cli) || (appl && appl.ok) || browserMoved);
+    const landed = !!((did && did.cli) || appOn || browserMoved);
     if (!landed && !process.exitCode) process.exitCode = 1;
     jsonOut({
       switched: landed ? { name: name, email: em || null } : null,
       cliSwitched: !!(did && did.cli),
-      appSwitched: !!(appl && appl.ok),
+      appSwitched: appOn,
+      signInNeeded: relogin === false || undefined,
       appSignedIn: relogin === null ? undefined : relogin,
       appStaleRelogin:
         staleVerdict && staleVerdict.stale
@@ -1904,7 +2010,7 @@ async function cmdSwitch(ctx, rest) {
     // event (and a sink). Guarded + secret-stripped inside send(); never block a switch on it.
     if (!landed) return;
     try {
-      await _notify.send(ctx, 'switch', { to: name, cli: !!(did && did.cli), app: !!(appl && appl.ok) });
+      await _notify.send(ctx, 'switch', { to: name, cli: !!(did && did.cli), app: appOn });
     } catch (e) {
       /* notify must never affect the switch */
     }
@@ -1982,6 +2088,7 @@ async function cmdSwitch(ctx, rest) {
     appctl.openClaude(ctx.platform);
     appReopened = Date.now();
     wakeAfterReopen(ctx, gq);
+    await checkSignIn(appl);
     printMoved(did, appl);
     await emitSwitched(did, appl, cons);
     return;
@@ -17980,38 +18087,8 @@ function switchDesktopLogin(ctx, name, opts) {
   return a;
 }
 
-// After a switch reopens Claude, confirm it actually came back signed in.
-//
-// The restore hands the app a saved cookie jar, and the app then calls /authorize WITH
-// that session cookie to re-mint its token cache. If the server rotated or revoked the
-// session since the capture, the app deletes the cookie on boot and sits on its sign-in
-// screen — which looks like a clean switch from here. So poll the jar for a few seconds
-// instead of assuming: true = still signed in, false = the app cleared it (or never got
-// it), null = nothing to check on this platform.
-async function verifyAppRelogin(ctx, opts) {
-  opts = opts || {};
-  if (!ctx.appDataDir) return null;
-  const nap = opts.sleep || sleep;
-  const probe =
-    opts.session ||
-    function () {
-      try {
-        return appauth.liveAppSession(ctx, {}).signedIn;
-      } catch (e) {
-        return null;
-      }
-    };
-  const polls = typeof opts.polls === 'number' ? opts.polls : 4;
-  const stepMs = typeof opts.stepMs === 'number' ? opts.stepMs : 1000;
-  let last = null;
-  for (let i = 0; i < polls; i++) {
-    await nap(stepMs);
-    last = probe();
-    if (last === false) return false; // the app cleared the cookie — that IS the failure
-    if (last === null) continue; // unreadable (locked jar?) — keep trying
-  }
-  return last === true;
-}
+// Did the app come back signed in? See appsignin.watch.
+const verifyAppRelogin = _appsignin.watch;
 
 // After a reopen, watch Claude's log for the server refusing the restored sign-in as too old
 // (session_stale_relogin). Measured: the refusal lands ~2 s after "Starting app", so by the time
@@ -18039,13 +18116,7 @@ async function watchStaleRelogin(ctx, since, opts) {
 
 // The sign-in age of the account's saved desktop-app capture (describe() shape), or null.
 function targetAppSignIn(ctx, name) {
-  try {
-    const t = _sessionage.jarTimes(appauth.profileCookiesPath(ctx, name));
-    if (!t) return null;
-    return _sessionage.describe(t, { staleAfterDays: _sessionage.staleAfterDays(ctx.configDir) });
-  } catch (e) {
-    return null;
-  }
+  return _appsignin.savedAge(ctx, name);
 }
 
 // True when both sides are non-empty addresses for the same mailbox.
@@ -18319,6 +18390,8 @@ function captureApp(ctx, nameArg, opts) {
     });
   const r = appauth.snapshotToProfile(ctx, name);
   if (!r.ok) return { ok: false, reason: r.reason };
+  // The login was read: the record of the app's account follows it (FAB-4800).
+  if (!asSlot && !det.reason) _desktoprestart.writeDesktopAccountCache(ctx, name);
   return { ok: true, name: name, email: email, cookies: r.cookies };
 }
 
@@ -24312,6 +24385,7 @@ async function cmdClaudeProfilesCompat(ctx, rest) {
 }
 
 export {
+  rollbackToPrevious,
   main,
   helpRequested,
   usage,

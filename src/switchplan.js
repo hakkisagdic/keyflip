@@ -21,6 +21,46 @@
 // build() returns { mode, writes[], skips[], warns[], blockers[], wouldQuit, needsConfirm } — data
 // only; the CLI owns the rendering, so a plan can be printed, diffed or asserted on identically.
 
+// Before keyflip has seen claude.ai refuse a sign-in, this age is where it starts to say so: a login about
+// 22 days old was refused on 2026-12-23, and the switch told it only afterwards (FAB-4800).
+const OLD_SIGN_IN_DAYS = 7;
+
+// What to know about the saved desktop sign-in BEFORE the app is closed for it, or null when it is fresh.
+// `age` is sessionage.describe()'s shape.
+function oldSignInText(target, age) {
+  if (!age || !age.state) return null;
+  const words = {
+    expired: 'has EXPIRED — the app will open on its sign-in screen',
+    expiring: 'expires in ' + Math.max(0, Math.round(age.daysLeft || 0)) + ' day(s)',
+    aging: 'is older than a sign-in claude.ai has refused before — expect "Sign in again"',
+  };
+  const old =
+    age.ageDays >= OLD_SIGN_IN_DAYS ? 'may no longer be accepted — the app can open on its sign-in screen' : '';
+  const again = age.usedSince
+    ? 'the app was signed in to this account again after it was saved (' +
+      String(age.usedSince).slice(0, 10) +
+      '), which usually ends the saved one — expect the sign-in screen'
+    : '';
+  const refused = age.refusedAt
+    ? 'was refused by claude.ai on ' + String(age.refusedAt).slice(0, 10) + ' — the app will open on its sign-in screen'
+    : '';
+  const what =
+    refused ||
+    (age.state === 'expired' ? words.expired : again || (age.state === 'fresh' ? old : words[age.state] || age.state));
+  if (!what) return null;
+  return (
+    "the saved app sign-in for '" +
+    target +
+    "' is " +
+    Math.round(age.ageDays) +
+    ' day(s) old and ' +
+    what +
+    ' (sign in once in Claude, then `keyflip add ' +
+    target +
+    ' --app`).'
+  );
+}
+
 // A switch can end up in one of these shapes. Mirrors cmdSwitch's real branches so the plan cannot
 // drift from the code it describes.
 //   'already-active' — nothing to do for the CLI/app (both are already on the target)
@@ -101,26 +141,7 @@ function build(facts, opts) {
   // The saved desktop-app sign-in cannot be refreshed (a claude.ai cookie needs a human), so its AGE
   // is a fact the user should see before relying on it: near its hard 28-day end, or past the age at
   // which the server has refused one before (the "Sign in again" banner).
-  const age = facts.appSignIn;
-  if (sf.app && facts.appCaptured && age && age.state && age.state !== 'fresh') {
-    const words = {
-      expired: 'has EXPIRED — the app will open on its sign-in screen',
-      expiring: 'expires in ' + Math.max(0, Math.round(age.daysLeft || 0)) + ' day(s)',
-      aging: 'is older than a sign-in claude.ai has refused before — expect "Sign in again"',
-    };
-    push(
-      plan.warns,
-      "the saved app sign-in for '" +
-        facts.target +
-        "' is " +
-        Math.round(age.ageDays) +
-        ' day(s) old and ' +
-        (words[age.state] || age.state) +
-        ' (sign in once in Claude, then `keyflip add ' +
-        facts.target +
-        ' --app`).',
-    );
-  }
+  if (sf.app && facts.appCaptured) push(plan.warns, oldSignInText(facts.target, facts.appSignIn));
   const browserLines = function () {
     if (!sf.browser) {
       if (sf.only) push(plan.skips, 'the browser claude.ai session — left out by --only');
@@ -433,4 +454,4 @@ function holdForTurn(input) {
   return { hold: true, reason: turnWords(warm) };
 }
 
-export { build, rollbackScope, shouldRollback, holdForTurn };
+export { oldSignInText, build, rollbackScope, shouldRollback, holdForTurn };
