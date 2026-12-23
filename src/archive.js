@@ -132,9 +132,11 @@ function archiveSession(ctx, project, sessionId, opts) {
     let raw;
     try {
       raw = fs.readFileSync(f.from);
-    } catch {
+    } catch (e) {
       undo();
-      return { ok: false, reason: 'not-found', file: f.rel };
+      // Node reads no file above 2 GB in one piece: such a session can be indexed but stays where it is.
+      const big = e && e.code === 'ERR_FS_FILE_TOO_LARGE';
+      return { ok: false, reason: big ? 'too-large' : 'not-found', file: f.rel };
     }
     if (raw.length !== f.size) {
       undo();

@@ -5,7 +5,11 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import v8 from 'v8';
+import vm from 'vm';
+import zlib from 'zlib';
 import { makeCtx } from './helpers.js';
+import * as config from '../src/config.js';
 import * as conversations from '../src/conversations.js';
 import * as transcript from '../src/transcript.js';
 
@@ -491,6 +495,67 @@ test('forEachLine streams an actual >160 MB JSONL session and UTF-8 across chunk
   } finally {
     fs.rmSync(file, { force: true });
   }
+});
+
+test('a JSONL session above 2 GB is read to its last line', { skip: process.platform === 'win32' }, function () {
+  const ctx = ctxFor();
+  const file = writeClaude(ctx, 'over-2gb', [{ type: 'user', message: { role: 'user', content: 'before the gap' } }]);
+  // A sparse hole of 2 GB takes no disk and counts as one oversized line.
+  fs.truncateSync(file, 2 ** 31);
+  const last = { type: 'assistant', message: { role: 'assistant', content: 'after the gap' } };
+  fs.appendFileSync(file, '\n' + JSON.stringify(last) + '\n');
+  try {
+    const conv = conversations.loadPath(ctx, file, {});
+    assert.deepStrictEqual(
+      conv.messages.map((m) => m.text),
+      ['before the gap', 'after the gap'],
+    );
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+});
+
+test('a message cut at the length cap does not keep the line it came from in memory', function () {
+  v8.setFlagsFromString('--expose-gc');
+  const gc = vm.runInNewContext('gc');
+  const ctx = ctxFor();
+  // 30 messages of 6 MB each: 180 MB in the file, 6 MB kept.
+  const turn = (role, i) => ({ type: role, message: { role: role, content: i + 'x'.repeat(6 * 1048576) } });
+  const claude = writeClaude(ctx, 'long-messages', []);
+  const kiroDir = path.join(ctx.home, '.kiro', 'sessions', 'cli');
+  fs.mkdirSync(kiroDir, { recursive: true });
+  const kiro = path.join(kiroDir, 'long-messages.jsonl');
+  for (let i = 0; i < 30; i++) {
+    fs.appendFileSync(claude, JSON.stringify(turn(i % 2 ? 'assistant' : 'user', i)) + '\n');
+    const data = { content: [{ kind: 'text', data: i + 'y'.repeat(6 * 1048576) }] };
+    fs.appendFileSync(kiro, JSON.stringify({ kind: 'Prompt', data: data }) + '\n');
+  }
+  for (const file of [claude, kiro]) {
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    const conv = conversations.loadPath(ctx, file, {});
+    gc();
+    const kept = (process.memoryUsage().heapUsed - before) / 1048576;
+    assert.strictEqual(conv.counts.messages, 30);
+    assert.ok(kept < 60, path.basename(path.dirname(file)) + ' keeps ' + Math.round(kept) + ' MB');
+    fs.rmSync(file, { force: true });
+  }
+});
+
+test('the size limit of a streamed source comes from the option, then conv.maxSourceMb, and counts an archive unpacked', function () {
+  const ctx = ctxFor();
+  const file = writeClaude(ctx, 'limited', [{ type: 'user', message: { role: 'user', content: 'a'.repeat(5000) } }]);
+  const over = { code: 'CONV_TOO_LARGE' };
+  assert.throws(() => conversations.loadPath(ctx, file, { maxStreamBytes: 4096 }), over);
+  assert.strictEqual(conversations.loadPath(ctx, file, {}).counts.messages, 1);
+  assert.strictEqual(conversations.streamLimit(ctx), conversations.MAX_STREAM_BYTES);
+  config.set(ctx, 'conv.maxSourceMb', '3');
+  assert.strictEqual(conversations.streamLimit(ctx), 3 * 1048576);
+  config.set(ctx, 'conv.maxSourceMb', '0');
+  assert.strictEqual(conversations.streamLimit(ctx), Infinity);
+  const gz = file + '.gz';
+  fs.writeFileSync(gz, zlib.gzipSync(fs.readFileSync(file)));
+  assert.throws(() => conversations.forEachLine(gz, () => {}, { gzMemoryBytes: 1024, maxStreamBytes: 4096 }), over);
 });
 
 test('discover sorts newest-first before capping and distributes a tight budget across apps without starvation', function () {

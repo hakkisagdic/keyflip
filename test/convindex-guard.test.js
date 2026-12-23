@@ -291,6 +291,7 @@ function runCli(ctx, args) {
         KEYFLIP_CONFIG_DIR: ctx.configDir,
         APPDATA: path.join(ctx.home, 'AppData', 'Roaming'),
         CODEX_HOME: path.join(ctx.home, '.codex'),
+        CLAUDE_CONFIG_DIR: path.join(ctx.home, '.claude'), // it wins over HOME
         KEYFLIP_TEST_CLAUDE: 'stopped',
       }),
     });
