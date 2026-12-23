@@ -627,6 +627,7 @@ function writeMeta(ctx, meta, opts) {
               ((diskRow.vec.count || 0) > (memRow.vec.count || 0) || (diskRow.vec.off || 0) > (memRow.vec.off || 0)));
           if (diskVecBetter) {
             memRow.vec = diskRow.vec;
+            delete memRow.oldVec;
           }
         }
       });
@@ -649,7 +650,7 @@ function writeMetaFile(ctx, meta) {
 }
 
 function metaReplacer(k, v) {
-  if (k === '_oldVec' || k === '_oldHashes' || k === '_embeddedChunks') return undefined;
+  if (k === '_embeddedChunks') return undefined;
   return v;
 }
 
@@ -1923,6 +1924,30 @@ function readVectorFile(file, dim, count) {
   }
   if (!dim || buf.length !== dim * count * 4) return null;
   return buf;
+}
+
+// A conversation whose text changed has no current vectors (`vec: null`), but its vector file still
+// holds those of the unchanged chunks. `oldVec` keeps what is needed to use them again, on disk: the
+// text may be committed by a run that embeds nothing (paused, no --embed, stopped), and then a later
+// run must embed only the new chunks (FAB-4935). It names the file's mtime, because a run that died
+// between writing a new vector file and recording it leaves a file these hashes do not describe.
+function keepOldVec(ctx, id, had, oldHashes) {
+  if (!had.vec) return had.oldVec || null;
+  try {
+    return { vec: had.vec, chunkHashes: oldHashes, mtimeMs: fs.statSync(vectorPath(ctx, id)).mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function usableOldVec(ctx, id, entry) {
+  const old = entry.vec ? null : entry.oldVec;
+  if (!old || !old.vec || !Array.isArray(old.chunkHashes)) return null;
+  try {
+    return fs.statSync(vectorPath(ctx, id)).mtimeMs === old.mtimeMs ? old : null;
+  } catch {
+    return null;
+  }
 }
 
 function removePartialFiles(vecFile, metaFile) {
@@ -4172,6 +4197,7 @@ async function runEmbedPhase({
                 entry.hash = null;
                 if (isLegacy) {
                   entry.vec = null;
+                  delete entry.oldVec;
                   try {
                     fs.rmSync(vectorPath(ctx, id), { force: true }); // stale: it described other chunks
                   } catch {
@@ -4194,10 +4220,7 @@ async function runEmbedPhase({
               try {
                 const sRow = isLegacy ? null : spaceRows[id];
                 const prev = isLegacy
-                  ? Object.assign({}, entry, {
-                      vec: entry._oldVec || entry.vec,
-                      chunkHashes: entry._oldHashes || entry.chunkHashes,
-                    })
+                  ? usableOldVec(ctx, id, entry) || entry
                   : {
                       vec: sRow ? { space: space.hash, dim: sRow.dim, count: sRow.count } : null,
                       chunkHashes: sRow ? sRow.chunkHashes : null,
@@ -4257,6 +4280,7 @@ async function runEmbedPhase({
                   }
                   if (isLegacy) {
                     entry.vec = vec;
+                    delete entry.oldVec;
                   } else {
                     const spaceRow = {
                       dim: vec.dim,
@@ -4563,10 +4587,6 @@ async function buildRun(ctx, opts, box) {
           writeScanState(ctx, curScan);
         }
       },
-    });
-    Object.keys(next).forEach((id) => {
-      delete next[id]._oldHashes;
-      delete next[id]._oldVec;
     });
     const built = snapshotMeta();
     if (didEmbedPass && isLegacy) {
@@ -5460,13 +5480,11 @@ async function buildRun(ctx, opts, box) {
           profanitySig: curProfanitySig,
           profanityMasked: maskedChunks,
           profanityModelMasked: modelMaskedChunks,
-          // Changed text invalidates the vector alignment. Keep the OLD vector/hash pair only
-          // so an appended or profanity-masked chat can reuse its unchanged chunks instead of
-          // embedding every chunk again.
+          // Changed text invalidates the vector alignment (see keepOldVec).
           vec: null,
-          _oldVec: sameOwner && space && had.vec && had.vec.space === space.hash ? had.vec : null,
-          _oldHashes: sameOwner && space && had.vec && had.vec.space === space.hash ? oldHashes : null,
         };
+        const oldVec = sameOwner ? keepOldVec(ctx, id, had, oldHashes) : null;
+        if (oldVec) entry.oldVec = oldVec;
         if (conv.parentId) entry.parentId = conv.parentId;
         if (src.subId) entry.subId = src.subId;
         if (conv.capped) entry.capped = true;
@@ -5614,7 +5632,7 @@ async function buildRun(ctx, opts, box) {
       if (s && !fs.existsSync(chunkPath(ctx, id))) {
         report.rechunk = (report.rechunk || 0) + 1;
         pendingBlankIds.push(id);
-        next[id] = Object.assign({}, s, { chunks: 0, chunkHashes: [], hash: null, vec: null });
+        next[id] = Object.assign({}, s, { chunks: 0, chunkHashes: [], hash: null, vec: null, oldVec: undefined });
         return;
       }
       next[id] = s;
@@ -5880,11 +5898,6 @@ async function buildRun(ctx, opts, box) {
     didEmbedPass = embedRes.didEmbedPass;
     embedBaseline = embedRes.embedBaseline;
   }
-  Object.keys(next).forEach((id) => {
-    delete next[id]._oldHashes;
-    delete next[id]._oldVec;
-  });
-
   const built = snapshotMeta();
   if (didEmbedPass && isLegacy) {
     const finalWrote = writeMeta(ctx, built, {
@@ -8870,6 +8883,7 @@ async function rescrub(ctx, opts) {
                   diskRow.chunkBytes = item.newChunkBytes;
                   diskRow.chunkHashes = item.newChunkHashes;
                   diskRow.vec = null;
+                  delete diskRow.oldVec;
                 }
               } else {
                 applyRawRowRescrubMeta(diskRow, item, rawJournals, item.id);
