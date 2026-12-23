@@ -795,7 +795,9 @@ async function runTick(ctx, opts) {
   }
 
   // 6. open
+  let openedAt = Date.now() - 60000; // a flow taken up after a crash: the app was opened a moment ago
   if (!stepDone(rec, 'open')) {
+    openedAt = Date.now();
     await open();
     const opened = await pollUntil(
       function () {
@@ -827,6 +829,15 @@ async function runTick(ctx, opts) {
 
   // 7. verify (and rollback on mismatch)
   if (!stepDone(rec, 'verify')) {
+    // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
+    if (typeof opts.signedIn === 'function' && (await opts.signedIn(ctx, { since: openedAt })) === false)
+      return closeFlow(
+        'sign-in-needed',
+        'claude.ai refused the saved desktop sign-in of ' + rec.target,
+        'Claude opened on its sign-in screen: the saved sign-in of ' +
+          rec.target +
+          ' is no longer accepted. Sign in once.',
+      );
     let rawDet = null;
     try {
       rawDet = await detectRaw(ctx);

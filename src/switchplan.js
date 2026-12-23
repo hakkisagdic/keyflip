@@ -36,7 +36,13 @@ function oldSignInText(target, age) {
   };
   const old =
     age.ageDays >= OLD_SIGN_IN_DAYS ? 'may no longer be accepted — the app can open on its sign-in screen' : '';
-  const what = age.state === 'fresh' ? old : words[age.state] || age.state;
+  const again = age.usedSince
+    ? 'the app was signed in to this account again after it was saved (' +
+      String(age.usedSince).slice(0, 10) +
+      '), which usually ends the saved one — expect the sign-in screen'
+    : '';
+  const what =
+    age.state === 'expired' ? words.expired : again || (age.state === 'fresh' ? old : words[age.state] || age.state);
   if (!what) return null;
   return (
     "the saved app sign-in for '" +

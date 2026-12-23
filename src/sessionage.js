@@ -412,6 +412,8 @@ export {
   describe,
   fmt,
   claudeLogPath,
+  tail,
+  stampMs,
   staleRelogin,
   recordStale,
   staleAfterDays,

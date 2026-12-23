@@ -22,6 +22,7 @@ import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
+import * as _appsignin from './appsignin.js';
 import * as _log from './log.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 
@@ -944,6 +945,9 @@ function loginOf(ctx, det) {
     return { profile: owner, confirmed: owner !== null, why: owner === null ? 'several-accounts' : null };
   }
   if (!mayHoldLogin(ctx)) return { profile: null, confirmed: true, why: null };
+  // Without the Keychain the cookie still tells: one made at the very moment of a saved account's is that sign-in.
+  const same = det && det.reason === 'keychain-locked' ? _appsignin.sameAs(ctx) : null;
+  if (same) return { profile: same, confirmed: true, why: null };
   const guess = det && det.org ? soleProfileOfOrg(ctx, det.org) : null;
   return { profile: guess, confirmed: false, why: (det && det.reason) || 'unreadable' };
 }

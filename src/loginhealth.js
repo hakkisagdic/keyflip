@@ -1221,6 +1221,30 @@ async function recaptureApp(ctx, deps) {
   return { result: r && r.refused ? 'refused' : 'failed', account: name, reason: (r && r.reason) || null };
 }
 
+// Someone signed in in the Claude app and keyflip could not save it by itself: say so once per sign-in, at most
+// once a day (the app also renews its cookie by itself, which looks the same from here).
+async function tellUnsavedSignIn(ctx, made, opts) {
+  const st = readJson(healthPath(ctx)) || {};
+  const nowMs = nowMsOf(ctx, opts);
+  if (st.unsavedSignIn === made.signedInAt || nowMs - (st.unsavedSignInToldAt || 0) < DAY) return;
+  const notify =
+    opts.notify !== undefined
+      ? opts.notify
+      : async function (c, ev, payload) {
+          return (await import('./notify.js')).send(c, ev, payload, { force: true });
+        };
+  if (!notify) return;
+  await notify(ctx, 'login-unsaved', {
+    message:
+      'You signed in in the Claude app, but that sign-in is not saved. Save it, or the next switch back to this ' +
+      'account asks you to sign in again: keyflip add --app',
+  });
+  writeJson(
+    healthPath(ctx),
+    Object.assign(readJson(healthPath(ctx)) || {}, { unsavedSignIn: made.signedInAt, unsavedSignInToldAt: nowMs }),
+  );
+}
+
 // One renewal pass. Every renewal (success or failure) is one ledger event; a failure deletes
 // nothing — a refresh writes only on success, and a capture is replaced only by one that can sign in.
 async function renewTick(ctx, opts) {
@@ -1259,7 +1283,16 @@ async function renewTick(ctx, opts) {
   // 2. The desktop app's saved session copy.
   if (opts.app !== false) {
     try {
-      const r = opts.recaptureApp ? await opts.recaptureApp(ctx) : await recaptureApp(ctx, opts);
+      // A sign-in made by hand in the open app is saved without the Keychain when it is certain whose it is.
+      const saveNew = opts.saveNew || (await import('./appsignin.js')).saveNew;
+      const made = saveNew(ctx);
+      if (made.result === 'unknown' || made.result === 'not-saved') await tellUnsavedSignIn(ctx, made, opts);
+      const r =
+        made.result === 'refreshed'
+          ? made
+          : opts.recaptureApp
+            ? await opts.recaptureApp(ctx)
+            : await recaptureApp(ctx, opts);
       if (r && r.result !== 'skipped' && r.result !== 'unchanged') {
         const ev = {
           kind: 'login-renewal',
