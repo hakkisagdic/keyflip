@@ -1246,8 +1246,9 @@ async function dryRunReport(ctx, name, em, opts) {
 // way a switch works. Restoring the app login needs Claude closed, so it is quit and reopened — only
 // on a platform where keyflip can do that; otherwise the CLI is restored and the user is told exactly
 // what is left.
-// openedAt: when the app was opened with the login that is taken back.
-async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
+// openedAt: when the app was opened with the login that is taken back. asked: { force, sw } of a switch that asks about
+// working agents.
+async function rollbackToPrevious(ctx, scope, targetName, openedAt, asked) {
   const done = { cli: null, app: null, notes: [] };
   if (scope.cli) {
     const emPrev = profiles.email(ctx.configDir, scope.cli);
@@ -1262,6 +1263,18 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
   if (scope.app) {
     let quitForThis = false;
     if (appctl.isDesktopAppUp(ctx.platform) && appctl.canManageApp(ctx.platform)) {
+      const a = asked || { sw: { target: targetName } };
+      const r = await _forceafter.cut(ctx, a.force, a.sw, () => _desktoprestart.workingSessions(ctx));
+      if (r.again) {
+        done.notes.push(
+          "the desktop app is still on '" +
+            targetName +
+            "': a Claude session works there and was not cut. When it is done: keyflip " +
+            scope.app +
+            ' --restart',
+        );
+        return done;
+      }
       print('Quitting Claude to restore its login...');
       await quitClaudeApp(ctx);
       await waitForQuit(ctx);
@@ -1362,6 +1375,7 @@ async function cmdSwitch(ctx, rest, held) {
   const name = core.resolveProfile(ctx, arg);
   if (!name) return fail("no such profile: '" + arg + "' (see: keyflip list)");
   const em = profiles.email(ctx.configDir, name);
+  const sw = (held && held.sw) || _forceafter.newRun(name); // what a question about working agents belongs to
   // P2: learn whose login is live (profile endpoint, once per token) BEFORE the outgoing token is
   // preserved — so it is saved under the account it belongs to, not under the label.
   if (!dryRun) await core.prepareSwitch(ctx);
@@ -1644,10 +1658,13 @@ async function cmdSwitch(ctx, rest, held) {
       gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
       if (!gq.ok) return fail('the desktop app was not switched: ' + gq.reason);
       // This path has no question, so nothing may be cut on it.
-      if (agents && _desktoprestart.workingSessions(ctx).length)
+      const r = await _forceafter.cut(ctx, agents, sw, () => _desktoprestart.workingSessions(ctx));
+      if (r.again)
         return fail(
-          'a Claude session is still working, and --force-after cannot ask about it for an --instance: nothing was ' +
-            'changed. Wait until it is done, or use --restart.',
+          agents
+            ? 'a Claude session is still working, and --force-after cannot ask about it for an --instance: nothing ' +
+                'was changed. Wait until it is done, or use --restart.'
+            : 'the desktop app was not switched: ' + _forceafter.KEPT + '.',
         );
       print('Quitting Claude...');
       await quitClaudeApp(ctx);
@@ -1764,7 +1781,6 @@ async function cmdSwitch(ctx, rest, held) {
 
   // --force-after: wait for the working agents with the lock released, or no other keyflip could work meanwhile (and
   // after five minutes one would take the lock over). Then the switch starts again from the top.
-  const sw = agents && ((held && held.sw) || _forceafter.newRun(em || name));
   let cutAgents = (held && held.cut) || [];
   function waitForAgents(owners) {
     ctx.afterLock = async function () {
@@ -2042,7 +2058,7 @@ async function cmdSwitch(ctx, rest, held) {
     let rolledBack = null;
     if (dec.do) {
       print('  ' + style.warn('↩') + ' rolling back: ' + dec.reason + '.');
-      rolledBack = await rollbackToPrevious(ctx, scope, name, appReopened);
+      rolledBack = await rollbackToPrevious(ctx, scope, name, appReopened, { force: agents, sw: sw });
       rolledBack.notes.forEach(function (n) {
         print('  ' + style.warn('⚠') + ' ' + n);
       });
@@ -2147,20 +2163,18 @@ async function cmdSwitch(ctx, rest, held) {
         from: appRead.profile,
         to: to,
       });
-    let ended = []; // working, and not reached by a signal: the quit ends them
-    if (agents) {
-      const r = await _forceafter.cut(ctx, agents, sw, () => _desktoprestart.workingSessions(ctx));
-      if (r.cut.length) {
-        cutAgents = cutAgents.concat(r.cut);
-        record(r.cut, appRead.profile);
-      }
-      ended = r.all.filter((s) => r.cut.indexOf(s) === -1);
-      if (r.all.length)
-        print(
-          '  ↳ cut ' + r.stopped + ' working session(s)' + (r.left ? '; the quit ends ' + r.left + ' more' : '') + '.',
-        );
-      if (r.again) return waitForAgents(gq.gate.owners);
+    const r = await _forceafter.cut(ctx, agents, sw, () => _desktoprestart.workingSessions(ctx));
+    if (r.cut.length) {
+      cutAgents = cutAgents.concat(r.cut);
+      record(r.cut, appRead.profile);
     }
+    const ended = r.all.filter((s) => r.cut.indexOf(s) === -1); // not reached by a signal: the quit ends them
+    if (r.all.length)
+      print(
+        '  ↳ cut ' + r.stopped + ' working session(s)' + (r.left ? '; the quit ends ' + r.left + ' more' : '') + '.',
+      );
+    if (r.again && !agents) return fail('the switch was stopped, nothing was changed: ' + _forceafter.KEPT + '.');
+    if (r.again) return waitForAgents(gq.gate.owners);
     print('Quitting Claude...');
     const quitRes = await quitClaudeApp(ctx);
     await waitForQuit(ctx);
@@ -8955,6 +8969,8 @@ async function cmdChat(ctx, rest) {
         );
         if (!ok) throw e;
       }
+      const keep = await _desktoprestart.keptOpen(ctx, null);
+      if (keep) return fail('Claude was not closed: ' + keep + '.');
       print('Quitting Claude (so it writes its cookies out)...');
       await quitClaudeApp(ctx);
       await waitForQuit(ctx);
@@ -18508,6 +18524,11 @@ async function repairCookieCapture(ctx, name) {
     "Claude hasn't saved this fresh login to disk yet. Briefly close & reopen it to capture it? [y/N] ",
   );
   if (!ok) return 'incomplete';
+  const keep = await _desktoprestart.keptOpen(ctx, null);
+  if (keep) {
+    print('  ' + style.warn('⚠') + ' Claude was not closed: ' + keep + '.');
+    return 'incomplete';
+  }
   print('Quitting Claude...');
   await quitClaudeApp(ctx);
   await waitForQuit(ctx);
@@ -22349,6 +22370,8 @@ async function cmdConsolidate(ctx, rest) {
     // Closing Claude to sync is a quit like a switch's: it passes the switch gate.
     const gq = await gateBeforeQuit(ctx, 'claude-desktop', null);
     if (!gq.ok) return fail('Claude was not closed, nothing was synced: ' + gq.reason);
+    const keep = await _desktoprestart.keptOpen(ctx, null);
+    if (keep) return fail('Claude was not closed, nothing was synced: ' + keep + '.');
     print('Quitting Claude...');
     await quitClaudeApp(ctx);
     await waitForQuit(ctx);
@@ -22515,8 +22538,12 @@ async function logoutSurfaces(ctx, opts) {
   if (opts.desktop && ctx.appDataDir) {
     const wasRunning = appctl.isDesktopAppUp(ctx.platform);
     if (wasRunning && appctl.canManageApp(ctx.platform)) {
-      await quitClaudeApp(ctx);
-      await waitForQuit(ctx);
+      const keep = await _desktoprestart.keptOpen(ctx, null);
+      if (keep) print('  ' + style.warn('⚠️') + ' Claude was not closed: ' + keep + '.');
+      else {
+        await quitClaudeApp(ctx);
+        await waitForQuit(ctx);
+      }
     }
     if (!appctl.isDesktopAppUp(ctx.platform)) {
       const r = appauth.signOutApp(ctx);

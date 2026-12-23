@@ -11,8 +11,13 @@
 // The permission to cut belongs to the running turns that the question named, and to nothing else. The question is on
 // disk: which switch, who asked, when it was shown, and each turn (session, pid, start of the process, place in the
 // transcript). A yes or the silent minute counts for exactly these turns and this asker; the list is read again
-// before any signal, and one other turn in it starts the question over. A no holds for the whole switch. It is a file
-// of its own, so a process that updates the question cannot lose it.
+// before any signal, and one other turn in it starts the question over.
+//
+// An answer is on disk in the step that reads it. A no belongs to the account that the switch goes to: every switch to
+// that account sees it, whichever process or surface asked, until the switch that has it is done or given up. It is a
+// file of its own, so a process that updates the question cannot lose it.
+//
+// Everything that closes Claude passes cut() first; test/forceafter-quit.test.js lists every such place.
 import fs from 'fs';
 import path from 'path';
 import * as _log from './log.js';
@@ -20,6 +25,7 @@ import { atomicWrite } from './fsutil.js';
 import { pidAlive } from './pid.js';
 import { run as _run } from './exec.js';
 import { ownerLive, ownerState, processStartMs } from './lockowner.js';
+import * as _journal from './kfagent/journal.js';
 
 const DEFAULT_SECONDS = 60;
 const MAX_SECONDS = 86400;
@@ -54,6 +60,10 @@ function parse(args) {
 // ---- which turn a session is in ----------------------------------------------------------------
 const START_SLACK_MS = 2000; // the system tells a start time to the second
 const MAX_READ = 64 * 1024 * 1024;
+
+// Is this session in a turn? 'busy' works; 'waiting' asks the person something in the middle of one. Closing Claude
+// cuts both. Nothing else tests the status of a session.
+const inTurn = (s) => !!s && !!s.status && s.status !== 'idle';
 
 const sessionFile = (ctx, s) => path.join(ctx.home, '.claude', 'sessions', s.pid + '.json');
 const idOf = (s) => s.sessionId || s.hostSessionId || null;
@@ -227,6 +237,11 @@ async function stopSessions(ctx, sessions, turns, deps) {
         return null;
       }
     };
+  // A file that cannot be read says nothing.
+  const ended = function (s) {
+    const now = status(s);
+    return now !== null && !inTurn({ status: now });
+  };
   const out = { stopped: 0, left: 0, cut: [] };
   if (process.platform === 'win32') return Object.assign(out, { left: sessions.length }); // the quit ends them
   const mine = ancestorsOf(process.pid, run);
@@ -235,7 +250,7 @@ async function stopSessions(ctx, sessions, turns, deps) {
       const pid = Number(s && s.pid);
       const was = named(ctx, s, turns);
       if (!was || was.start === null || mine.has(pid)) return void out.left++;
-      const done = () => !alive(pid) || status(s) === 'idle' || !sameTurn(ctx, s, was.turn);
+      const done = () => !alive(pid) || ended(s) || !sameTurn(ctx, s, was.turn);
       for (const [signal, ms] of deps.steps || STOP_STEPS) {
         if (done() || !sameProcess(ctx, s, was, { fresh: true })) break;
         try {
@@ -254,15 +269,19 @@ async function stopSessions(ctx, sessions, turns, deps) {
   return out;
 }
 
-const YES = /^(y|yes|e|evet)?$/i;
+const YES = /^(y|yes|e|evet)$/i;
 const NO = /^(n|no|h|hay[ıi]r)$/i;
+const KEPT = 'a Claude session is still working, and you said no to cutting it';
 const UNASKED = 'nobody could be told that working agents would be cut, so nothing is cut (see: keyflip notify)';
 
 // ---- the question on disk ----------------------------------------------------------------------
-// <id>.json: { id, target, by: 'terminal' | 'notice', asker: pid, at, shown, sessions: [identify], answer?, cutting? }
-// <id>.no: the person wants to wait until the agents are done; it stays until the switch is over (forget).
-// The id is the one of the desktop flow, or run-<pid>-<time> for a switch that lives in one process.
+// <id>.json: { id, target, by: 'terminal' | 'notice', starter: 'hand' | 'service', asker: pid, at, shown,
+//              sessions: [identify], answer?, cutting? }
+// <id>.no: { target }: the person wants to wait until the agents are done. Each switch to that account has a file of
+// its own (carry), so the end of one (forget) does not take the no from another.
+// The id is the one of the desktop flow, run-<pid>-<time> for a switch that lives in one process, or REQUEST.
 const RUN_ID = /^run-(\d+)-(\d+)$/;
+const REQUEST = 'request'; // a recorded desktop switch that has no flow yet
 
 const dirOf = (ctx) => path.join(ctx.configDir, 'agent', 'cut');
 const questionFile = (ctx, id) => path.join(dirOf(ctx), id + '.json');
@@ -290,9 +309,8 @@ function writeQuestion(ctx, q) {
 function dropQuestion(ctx, id) {
   fs.rmSync(questionFile(ctx, id), { force: true });
 }
-const kept = (ctx, id) => fs.existsSync(noFile(ctx, id));
-function sayNo(ctx, id, target) {
-  writeJson(ctx, noFile(ctx, id), { target: target });
+function sayNo(ctx, sw) {
+  writeJson(ctx, noFile(ctx, sw.id), { target: sw.target });
 }
 
 // The switch is done or given up: its question and its no are over.
@@ -309,15 +327,50 @@ function files(ctx) {
   }
 }
 
-// A new desktop flow. Only one is open at a time, so what other flows left behind is over; but a request that is tried
-// again after a failed quit (again) is still the same switch, and the no goes with it.
-function adopt(ctx, id, target, again) {
+// A switch that lives in a process which is gone was given up.
+function gaveUp(id) {
+  const run = RUN_ID.exec(id);
+  return !!run && !ownerLive(Number(run[1]), Number(run[2]));
+}
+
+// Does a no stand for the account of this switch? sw: { id, target }; without a target (Claude is closed for something
+// else than a switch) every no counts.
+function kept(ctx, sw) {
+  return files(ctx).some(function (f) {
+    if (!f.endsWith('.no')) return false;
+    const id = f.slice(0, -3);
+    if (id === sw.id) return true;
+    return !gaveUp(id) && (!sw.target || (readJson(noFile(ctx, id)) || {}).target === sw.target);
+  });
+}
+
+// The same, and this switch has the no from now on, also when the one that got it ends.
+function carry(ctx, sw) {
+  if (!kept(ctx, sw)) return false;
+  if (!fs.existsSync(noFile(ctx, sw.id))) sayNo(ctx, sw);
+  return true;
+}
+
+// Only one desktop switch is recorded at a time: what others than this one left behind is over. A switch that lives in
+// a running process looks after itself.
+function sweep(ctx, id) {
   files(ctx).forEach(function (f) {
     const old = f.replace(/\.(json|no)$/, '');
-    if (old === id || RUN_ID.test(old)) return;
-    if (again && f === old + '.no' && (readJson(noFile(ctx, old)) || {}).target === target) sayNo(ctx, id, target);
+    if (old === id || (RUN_ID.test(old) && !gaveUp(old))) return;
     fs.rmSync(path.join(dirOf(ctx), f), { force: true });
   });
+}
+
+// A new desktop flow. The one before it to the same account (its quit failed) was the same switch: the no goes on.
+function adopt(ctx, sw) {
+  carry(ctx, sw);
+  sweep(ctx, sw.id);
+}
+
+// Is the desktop flow with this id over? One whose quit failed is tried again.
+function isOver(ctx, id) {
+  const rec = RUN_ID.test(id) ? null : _journal.read(ctx, id);
+  return !!rec && rec.status === 'closed' && rec.result !== 'quit-failed';
 }
 
 // The person says no (`keyflip agent wait`), from anywhere, as long as the question stands and nothing is cut yet.
@@ -327,52 +380,71 @@ function keepAgents(ctx) {
   files(ctx).forEach(function (f) {
     if (!f.endsWith('.json')) return;
     const id = f.slice(0, -5);
-    const run = RUN_ID.exec(id);
-    if (run && !ownerLive(Number(run[1]), Number(run[2]))) return forget(ctx, id); // that keyflip is gone
+    if (gaveUp(id)) return forget(ctx, id);
     const q = readQuestion(ctx, id);
     if (!q) return;
-    const before = kept(ctx, id);
-    if (!before) sayNo(ctx, id, q.target);
+    const before = fs.existsSync(noFile(ctx, id));
+    if (!before) sayNo(ctx, { id: id, target: q.target });
     // The cut says that it begins and then looks for a no; here it is the other way round, so one of them sees it.
     const now = readQuestion(ctx, id);
-    if (now && !now.cutting) return void out.kept.push(q.target);
-    if (!now && !before) fs.rmSync(noFile(ctx, id), { force: true }); // the switch went on meanwhile
-    out.late.push(q.target);
+    const over = !now && isOver(ctx, id);
+    if (over && !before) fs.rmSync(noFile(ctx, id), { force: true });
+    // No question any more, but not over: the agents were done just now, and the no is for those that begin later.
+    (over || (now && now.cutting) ? out.late : out.kept).push(q.target);
   });
   return out;
 }
 
+// Throw away what was typed so far. The terminal is raw meanwhile, or a line without its Enter would stay in it.
+// -> was Ctrl+C among it?
+const DISCARD_MS = 50;
+async function discardTyped(input) {
+  let stop = false;
+  const eat = function (chunk) {
+    if (String(chunk).indexOf('\u0003') !== -1) stop = true;
+  };
+  if (input.isTTY) input.setRawMode(true);
+  input.on('data', eat);
+  input.resume();
+  // The immediate comes after a read, however late the timer is.
+  await new Promise((r) => setTimeout(() => setImmediate(r), DISCARD_MS));
+  input.removeListener('data', eat);
+  input.pause();
+  if (input.isTTY) input.setRawMode(false);
+  return stop;
+}
+
 // The question on a terminal. It does not block: the switch goes on looking whether the agent has finished.
-// io: { input, output, createInterface }
+// io: { input, output, createInterface }. said(yes) writes the answer down, in the step that reads it.
 function terminalAsker(io) {
   let rl = null;
-  let answer = null;
   function close() {
     if (rl) rl.close();
     rl = null;
   }
+  // readline takes Ctrl+C for itself; here it stops the switch, as everywhere else.
+  const interrupt = () => process.kill(process.pid, 'SIGINT');
   return {
     by: 'terminal',
-    answer: () => answer,
-    ask: function (text, answerMs) {
+    ask: async function (text, answerMs, _target, said) {
       if (rl) io.output.write('\n');
       close();
-      answer = null; // what was typed before belongs to another question
+      const wait = Math.round(answerMs / 1000);
+      io.output.write(text + '.\nCut it and switch? Type y or n (no answer in ' + wait + ' s means yes).\n');
+      // Only a key pressed after the question was there answers it.
+      if (await discardTyped(io.input)) interrupt();
       rl = io.createInterface({ input: io.input, output: io.output });
-      const q = text + '.\nCut it and switch? [Y/n] (no answer in ' + Math.round(answerMs / 1000) + ' s means yes) ';
       const put = function () {
-        rl.question(q, function (a) {
+        rl.question('[y/n] ', function (a) {
           const t = String(a || '').trim();
-          if (NO.test(t)) answer = false;
-          else if (YES.test(t)) answer = true;
-          else return put();
+          if (!NO.test(t) && !YES.test(t)) return put(); // an empty line is no answer
+          said(YES.test(t));
           close();
         });
       };
-      // readline takes Ctrl+C for itself; here it stops the switch, as everywhere else.
       rl.on('SIGINT', function () {
         close();
-        process.kill(process.pid, 'SIGINT');
+        interrupt();
       });
       put();
       return true;
@@ -389,7 +461,6 @@ function terminalAsker(io) {
 function noticeAsker(notify) {
   return {
     by: 'notice',
-    answer: () => null,
     ask: async function (text, answerMs, target) {
       const r = await notify(
         text +
@@ -406,11 +477,12 @@ function noticeAsker(notify) {
 }
 
 // What a switch gets: opts.seconds, opts.notify, and opts.terminal ({ input, output, createInterface }) when a person
-// is at one.
+// is at one. opts.service: the background service asks, not a command line.
 function create(ctx, opts) {
   return {
     afterMs: opts.seconds * 1000,
     answerMs: ctx.forceAnswerMs === undefined ? ANSWER_MS : ctx.forceAnswerMs, // tests
+    starter: opts.service ? 'service' : 'hand',
     asker: opts.terminal ? terminalAsker(opts.terminal) : noticeAsker(opts.notify),
     stop: (sessions, turns, deps) => stopSessions(ctx, sessions, turns, deps),
   };
@@ -423,21 +495,28 @@ function newRun(target) {
   return { id: 'run-' + process.pid + '-' + (now + runs++), target: target, startedAt: now };
 }
 
-// Was the question put by this asker? The background service is a new process at every round, so a notification counts
-// for whichever round comes next; a question on a terminal belongs to the process that shows it.
+// Was the question put by this asker? The background service is a new process at every round, so its question counts
+// for whichever round comes next; the one of a command line belongs to its process. Neither stands for the other, even
+// if both are notifications: the one that comes later waits its own time and asks for itself.
 function isMine(force, q) {
-  if (!q || !q.shown) return false;
-  return q.asker === process.pid || (q.by === 'notice' && force.asker.by === 'notice');
+  if (!q || !q.shown || q.starter !== force.starter) return false;
+  return q.asker === process.pid || force.starter === 'service';
 }
-const asking = (ctx, id) => !kept(ctx, id) && !!readQuestion(ctx, id);
+const asking = (ctx, sw) => !kept(ctx, sw) && !!readQuestion(ctx, sw.id);
+
+// The person answered the question on the terminal.
+function answered(ctx, force, sw, yes) {
+  if (!yes) return sayNo(ctx, sw);
+  const q = readQuestion(ctx, sw.id);
+  if (isMine(force, q)) writeQuestion(ctx, Object.assign(q, { answer: true }));
+}
 
 // One look at the agents: asks when it is time, and says how it goes on. sw: { id, target, startedAt }.
 // -> 'wait' | 'keep' (the person wants to wait) | 'cut' | 'unasked' (the question reached nobody: nothing is cut)
 async function look(ctx, force, sw, sessions, now) {
   const q = readQuestion(ctx, sw.id);
   const mine = isMine(force, q);
-  if (mine && force.asker.answer() === false) sayNo(ctx, sw.id, sw.target);
-  if (kept(ctx, sw.id)) {
+  if (carry(ctx, sw)) {
     force.asker.close();
     return 'keep';
   }
@@ -445,7 +524,7 @@ async function look(ctx, force, sw, sessions, now) {
     // One that has finished is no longer part of it.
     const turns = q.sessions.filter((was) => sessions.some((s) => isTurn(ctx, s, was)));
     if (sessions.every((s) => named(ctx, s, turns))) {
-      const yes = q.answer === true || force.asker.answer() === true || now - q.at >= force.answerMs;
+      const yes = q.answer === true || now - q.at >= force.answerMs;
       if (yes || turns.length < q.sessions.length)
         writeQuestion(ctx, Object.assign(q, { sessions: turns }, yes ? { answer: true } : null));
       if (yes) force.asker.close();
@@ -457,6 +536,7 @@ async function look(ctx, force, sw, sessions, now) {
     id: sw.id,
     target: sw.target,
     by: force.asker.by,
+    starter: force.starter,
     asker: process.pid,
     at: now,
     shown: false,
@@ -467,7 +547,9 @@ async function look(ctx, force, sw, sessions, now) {
   let shown = false;
   let why = 'no notification channel took it';
   try {
-    shown = await force.asker.ask(describe(ctx, sessions, now), force.answerMs, sw.target);
+    shown = await force.asker.ask(describe(ctx, sessions, now), force.answerMs, sw.target, (yes) =>
+      answered(ctx, force, sw, yes),
+    );
   } catch (e) {
     why = (e && e.message) || String(e);
   }
@@ -482,15 +564,18 @@ async function look(ctx, force, sw, sessions, now) {
   return 'wait';
 }
 
-// Right before the quit: the list is read again, and only turns that may be cut are. read() -> the working sessions.
+// Right before Claude is closed, for whatever reason: the list is read again, and only turns that may be cut are.
+// read() -> the working sessions. Without force nobody is asked here (the switch has its own wait, or the person was
+// asked whether to close Claude); then only a no that stands keeps Claude open.
 // -> { again: a session works that may not be cut, so Claude may not be closed; all: the sessions that were allowed;
 //      stopped, left, cut: see stopSessions }
 async function cut(ctx, force, sw, read) {
   const out = { again: false, all: [], stopped: 0, left: 0, cut: [] };
+  if (!force && !kept(ctx, sw)) return out;
   const sessions = await read();
   if (!sessions.length) return out;
   const q = readQuestion(ctx, sw.id);
-  const may = () => !!force && isMine(force, q) && q.answer === true && !kept(ctx, sw.id);
+  const may = () => !!force && isMine(force, q) && q.answer === true && !kept(ctx, sw);
   if (!may() || !sessions.every((s) => named(ctx, s, q.sessions))) return Object.assign(out, { again: true });
   writeQuestion(ctx, Object.assign(q, { cutting: true }));
   if (!may()) {
@@ -533,7 +618,10 @@ async function hold(ctx, force, sw, deps) {
 export {
   DEFAULT_SECONDS,
   ANSWER_MS,
+  KEPT,
   UNASKED,
+  REQUEST,
+  inTurn,
   parse,
   describe,
   identify,
@@ -545,8 +633,10 @@ export {
   cut,
   hold,
   kept,
+  carry,
   asking,
   dropQuestion,
   forget,
   adopt,
+  sweep,
 };

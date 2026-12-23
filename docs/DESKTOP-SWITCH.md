@@ -32,18 +32,22 @@ keyflip config set desktop.agent true
 
 `keyflip <account> --force-after[=<seconds>]` (with or without `--only app`) closes Claude like `--restart`, but waits for working sessions only this long (60 s by default). It takes the place of `desktop.turnWaitSeconds` and `desktop.exhaustedGraceMinutes`.
 
-1. After that time it names the sessions, with the time each last wrote its transcript, and asks `Cut it and switch? [Y/n]`. If they finish meanwhile, the switch goes on and nothing is cut.
+A session works while it runs a turn (`busy`) and while it asks its person something in the middle of one (`waiting`).
+
+1. After that time it names the sessions, with the time each last wrote its transcript, and asks `Cut it and switch? Type y or n`. Only a key pressed after the question is on the screen counts, and an empty line is no answer. If they finish meanwhile, the switch goes on and nothing is cut.
 2. **Yes, or no answer within 60 s:** each working session gets an interrupt (5 s), then an end signal (5 s), then a kill. Only the process that wrote the session file is signalled (its start time is compared), and never one that started this keyflip. The ids of the cut sessions go into the resume record at once, with the account the app is still on; the new account is written there after the switch.
-3. **No:** nothing is cut; the switch comes when the sessions are done. The answer holds until the switch is done or given up: for sessions that begin later, when the terminal is closed and the background service goes on with it, and when a background switch is tried again after a failed quit.
+3. **No:** nothing is cut; the switch comes when the sessions are done. The answer belongs to the target account and holds until the switch is done or given up: for sessions that begin later, for any other switch to that account meanwhile (another terminal, `--only app`, the menu), when the terminal is closed and the background service goes on with it, and when a background switch is tried again after a failed quit. Until then the other commands that close Claude (`consolidate`, `logout --desktop`, `chat --flush`, `handover --close-old`) leave it open too while a session works.
 4. **No terminal** (stdin or stderr is none): a notification comes instead of the question and the same minute runs. `keyflip agent wait` is the "no", as long as the question stands. In the background a notification that no channel took is no question: nothing is cut, and `keyflip agent status` says why.
 
-The answer counts only for the turns that the question named (session, process with its start time, place in the transcript) and for the process that asked. The sessions are read again right before the signals: another session, or a new turn of the same one, starts the question over with its own full minute. The question is in `<configDir>/agent/cut/<switch>.json`, the "no" beside it in `<switch>.no`.
+The answer counts only for the turns that the question named (session, process with its start time, place in the transcript) and for the process that asked. The sessions are read again right before the signals: another session, or a new turn of the same one, starts the question over with its own full minute. The question is in `<configDir>/agent/cut/<switch>.json`, the "no" beside it in `<switch>.no`; an answer is written there in the moment it is read.
 
-`desktop.forceAfterSeconds` never applies to a switch started on a command line, nor shortens the time given there. While that keyflip runs, the background service leaves its switch alone; when its terminal is gone, the service goes on with the same time.
+If the switch has to be taken back (the app landed on the wrong account, `--rollback-on-fail`), a session that began after Claude was opened again was not asked about: the app is then left where it is, and the message says so.
+
+`desktop.forceAfterSeconds` never applies to a switch started on a command line, nor shortens the time given there. A question of the service does not stand for one of a command line that joins the same switch, also when both are notifications. While that keyflip runs, the background service leaves its switch alone; when its terminal is gone, the service goes on with the same time.
 
 With `--instance` there is no question: if a session is still working, the switch stops and changes nothing.
 
-A job in a critical section (`keyflip run`) is not cut by this; the switch gate still waits for it. Without the flag, and with `desktop.forceAfterSeconds` at 0, nothing changes. On Windows no signal is sent; the quit ends the sessions.
+A job in a critical section (`keyflip run`) is not cut by this; the switch gate still waits for it. Without the flag, and with `desktop.forceAfterSeconds` at 0, nobody is asked; the turn edge waits for a session that asks its person something as it does for a busy one. On Windows no signal is sent; the quit ends the sessions.
 
 The login the switch replaces is saved into its own profile first, so its account must be confirmed by a full read of the app's token:
 

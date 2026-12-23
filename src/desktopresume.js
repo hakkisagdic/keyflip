@@ -5,6 +5,7 @@ import path from 'path';
 import * as _appsessions from './appsessions.js';
 import * as _guard from './kfagent/guard.js';
 import * as _journal from './kfagent/journal.js';
+import { inTurn } from './forceafter.js';
 import { pidAlive } from './pid.js';
 
 const RESUME_TEXT_KEY = 'resume_prompt';
@@ -232,15 +233,15 @@ async function pollForBusy(ctx, session, opts) {
 
   let elapsed = 0;
   let lastStatus = await readStatus(ctx, session);
-  if (lastStatus === 'busy') return { busy: true, status: 'busy' };
   if (lastStatus === 'unknown') return { busy: false, status: 'unknown' };
+  if (inTurn({ status: lastStatus })) return { busy: true, status: lastStatus };
 
   while (elapsed < timeoutMs) {
     await sleep(intervalMs);
     elapsed += intervalMs;
     lastStatus = await readStatus(ctx, session);
-    if (lastStatus === 'busy') return { busy: true, status: 'busy' };
     if (lastStatus === 'unknown') return { busy: false, status: 'unknown' };
+    if (inTurn({ status: lastStatus })) return { busy: true, status: lastStatus };
   }
   return { busy: false, status: lastStatus || 'unknown' };
 }

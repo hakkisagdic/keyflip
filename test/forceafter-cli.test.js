@@ -121,6 +121,35 @@ test('the switch of every surface asks too, and records what it cut', posix, asy
   assert.strictEqual(question(ctx), null);
 });
 
+test('a session that waits for its person is asked about and recorded too', posix, async function (t) {
+  const ctx = machine(t);
+  const a = await session(t, ctx, 'report');
+  a.set('waiting');
+  const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
+  await c.done;
+  assert.match(c.text(), /1 Claude session is still working: report/);
+  assert.ok(!alive(a.process));
+  assert.strictEqual(userOf(ctx), 'u-work');
+  assert.deepStrictEqual(desktoprestart.readResume(ctx).record.sessions, [idOf('report')]);
+});
+
+test('while a no stands, another switch to that account does not close Claude either', posix, async function (t) {
+  const ctx = machine(t);
+  const a = await session(t, ctx, 'report');
+  a.set('busy');
+  const asked = fa.newRun('work');
+  const force = fa.create(ctx, { seconds: 0, notify: async () => ({ sent: true }) });
+  await fa.look(ctx, force, asked, [{ name: 'x' }], asked.startedAt);
+  assert.deepStrictEqual(fa.keepAgents(ctx).kept, ['work']);
+  const c = command(t, ctx, ['work', '--restart', '--no-verify']);
+  await c.done;
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(c.text(), /the switch was stopped, nothing was changed: a Claude session is still working/);
+  assert.doesNotMatch(c.text(), /Quitting Claude/);
+  assert.ok(alive(a.process));
+  assert.strictEqual(userOf(ctx), 'u-home');
+});
+
 test('a session that begins after the wait is asked about before it is cut', posix, async function (t) {
   const ctx = machine(t);
   const a = await session(t, ctx, 'report');

@@ -115,7 +115,14 @@ function forceAfterOf(ctx) {
 
 // The Claude sessions of the desktop app that run a turn now.
 function workingSessions(ctx) {
-  return _desktopflow.readDefaultSessions(ctx).filter((s) => s.status === 'busy' && !isIgnoredBusySession(ctx, s));
+  return _desktopflow.readDefaultSessions(ctx).filter((s) => _forceafter.inTurn(s) && !isIgnoredBusySession(ctx, s));
+}
+
+// Before Claude is closed on a way that has no question of its own. target: the account it is closed for, or null.
+// -> null, or why Claude stays open
+async function keptOpen(ctx, target) {
+  const r = await _forceafter.cut(ctx, null, { target: target || null }, () => workingSessions(ctx));
+  return r.again ? _forceafter.KEPT : null;
 }
 function deferredOut(ctx, out, nowMs) {
   const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
@@ -199,7 +206,7 @@ function scheduledRunOf(ctx, hostSessionId, opts) {
 }
 function isIgnoredBusySession(ctx, j, opts) {
   if (!j || typeof j !== 'object') return false;
-  if (j.status === 'idle') return false;
+  if (!_forceafter.inTurn(j)) return false;
   const id = hostSessionIdOf(j);
   if (id) {
     const run = scheduledRunOf(ctx, id, opts);
@@ -240,9 +247,7 @@ function sessionsDetector(opts) {
           return;
         }
         if (!j || j.entrypoint !== 'claude-desktop' || !j.pid || !alive(j.pid)) return;
-        // 'busy' = a turn is running; 'waiting' = it is asking the user something. Both would be
-        // cut off by a restart. Only an explicit 'idle' is idle.
-        if (!j.status || j.status === 'idle') return;
+        if (!_forceafter.inTurn(j)) return;
         if (isIgnoredBusySession(ctx, j, opts)) {
           ignored++;
           return;
@@ -415,6 +420,9 @@ function clearPending(ctx) {
   } catch (e) {
     /* none */
   }
+  // The switch that was asked for is done or given up: what its flows knew about the agents is over.
+  const open = _journal.listOpen(ctx)[0];
+  _forceafter.sweep(ctx, open ? open.id : null);
 }
 
 // ---- Desktop sessions interrupted by a restart (FAB-4800) ---------------------------------------
@@ -1582,6 +1590,7 @@ async function processPendingAgent(ctx, deps) {
       ? undefined
       : _forceafter.create(ctx, {
           seconds: forceSeconds,
+          service: true,
           notify: (message) => notify('desktop-restart', message),
         }));
   const flowOpts = {
@@ -1603,9 +1612,8 @@ async function processPendingAgent(ctx, deps) {
         : trigger
           ? cfg(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200)
           : undefined,
-    now: function () {
-      return now;
-    },
+    // The clock runs on during the round: preparing it can take longer than half of the minute to answer.
+    now: deps.nowMs !== undefined ? () => now : Date.now,
     isRunning: isRunning,
     quit: quit,
     open: open,
@@ -1957,6 +1965,8 @@ async function processPending(ctx, deps) {
   });
   const gateMeta = { tool: 'claude-desktop', surface: 'desktop', account: (acct0 && acct0.target) || null };
   let gateState = null;
+  const keep = await keptOpen(ctx, gateMeta.account);
+  if (keep) return deferredOut(ctx, { state: 'deferred', reason: keep, pending: rec }, now);
   if (gate) {
     const g = await gate.tick(ctx, gateMeta, rec.gate || null, {
       nowMs: now,
@@ -2125,6 +2135,7 @@ async function switchViaAgent(ctx, target, deps) {
   }
   const email = _profiles.email(ctx.configDir, target) || null;
   request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
+  _forceafter.carry(ctx, { id: _forceafter.REQUEST, target: target });
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
   // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
   // consent, and the key is kept for this switch only.
@@ -2153,7 +2164,7 @@ async function switchViaAgent(ctx, target, deps) {
     if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
     const open = deps.force && _journal.listOpen(ctx)[0];
     // A question that is up gets its full minute.
-    if (nowFn() >= deadline && !(open && _forceafter.asking(ctx, open.id))) break;
+    if (nowFn() >= deadline && !(open && _forceafter.asking(ctx, open))) break;
     await wait(tickMs);
   }
   if (deps.force) {
@@ -2210,6 +2221,7 @@ export {
   appSurface,
   switchViaAgent,
   workingSessions,
+  keptOpen,
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,

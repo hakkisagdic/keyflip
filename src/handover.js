@@ -201,6 +201,8 @@ async function closeOldWhenIdle(ctx, opts, deps) {
   }
   const pids = mainPids();
   if (!pids || !pids.length) return { closed: true, reason: 'the main app was not running.' };
+  const keep = await _desktoprestart.keptOpen(ctx, null);
+  if (keep) return { closed: false, reason: keep + '; it was left open.' };
   const quit =
     deps.quit ||
     function (_platform, quitOpts) {

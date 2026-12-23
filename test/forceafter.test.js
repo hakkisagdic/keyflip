@@ -14,6 +14,7 @@ import { emitNotice } from '../src/desktopnotice.js';
 import * as config from '../src/config.js';
 import * as desktoprestart from '../src/desktoprestart.js';
 import * as fa from '../src/forceafter.js';
+import * as desktopflow from '../src/kfagent/desktopflow.js';
 import * as journal from '../src/kfagent/journal.js';
 
 const MIN = 60000;
@@ -43,6 +44,7 @@ function switching(ctx, o) {
   let running = true;
   let now = T;
   let askedAt = null;
+  let said = null;
   const ended = new Set();
   const min = () => Math.round(((now - T) / MIN) * 100) / 100;
   const names = function () {
@@ -54,10 +56,10 @@ function switching(ctx, o) {
     answerMs: MIN,
     asker: {
       by: 'terminal',
-      answer: () => (o.said && askedAt !== null && askedAt <= o.said[0] && min() >= o.said[0] ? o.said[1] : null),
-      ask: function (text) {
+      ask: function (text, _ms, _target, answer) {
         const who = / still working: (.*)$/.exec(text)[1].replace(/ \([^)]*\)/g, '');
         askedAt = min();
+        said = answer;
         log.push('ask ' + min() + (who === 'report' ? '' : ' ' + who));
         return true;
       },
@@ -99,7 +101,7 @@ function switching(ctx, o) {
       names().map((n) =>
         Object.assign(
           { entrypoint: 'claude-desktop', status: 'busy', name: n, hostSessionId: n === 'report' ? ID : 'local_' + n },
-          o.session,
+          typeof o.session === 'function' ? o.session(min()) : o.session,
         ),
       ),
     gate: gate,
@@ -118,6 +120,10 @@ function switching(ctx, o) {
       for (let i = 0; i <= Math.round(minutes / step); i++) {
         now = T + Math.round(i * step * MIN);
         if (at) await at(min());
+        if (o.said && said && askedAt <= o.said[0] && min() >= o.said[0]) {
+          said(o.said[1]);
+          said = null;
+        }
         const out = await desktoprestart.processPending(ctx, Object.assign({}, deps, { nowMs: now }));
         if (out.state !== 'deferred' && !(o.retry && out.state === 'quit-failed')) return out;
       }
@@ -211,8 +217,11 @@ test('a no that an earlier switch left behind does not count', async function (t
   assert.deepStrictEqual(fa.keepAgents(ctx), { kept: ['work'], late: [] });
   assert.deepStrictEqual(fa.keepAgents(ctx), { kept: ['work'], late: [] }, 'said twice');
   assert.strictEqual(await fa.look(ctx, force, one, sessions, T + 9 * MIN), 'keep');
-  fa.adopt(ctx, 'flow-2', 'work', false);
+  fa.forget(ctx, 'flow-1');
+  // One of a keyflip that is gone was given up with it.
+  fs.writeFileSync(path.join(cutDir(ctx), 'run-' + (2 ** 22 + 7) + '-1.no'), JSON.stringify({ target: 'work' }));
   const two = { id: 'flow-2', target: 'work', startedAt: T };
+  fa.adopt(ctx, two);
   assert.strictEqual(await fa.look(ctx, force, two, sessions, T + 1), 'wait');
   assert.strictEqual(await fa.look(ctx, force, two, sessions, T + MIN), 'wait');
   assert.strictEqual(await fa.look(ctx, force, two, sessions, T + 2 * MIN + 5000), 'cut');
@@ -333,19 +342,51 @@ test('the service does not shorten the time of a command line, and asks for itse
 test('the question of the service is not the one of a terminal that joins the flow', async function (t) {
   const ctx = machine(t);
   const sessions = [{ name: 'report', hostSessionId: ID }];
-  const service = fa.create(ctx, { seconds: 60, notify: told });
-  await fa.look(ctx, service, { id: 'flow', target: 'work', startedAt: T }, sessions, T + MIN);
-  const file = path.join(cutDir(ctx), 'flow.json');
-  fs.writeFileSync(file, JSON.stringify(Object.assign(JSON.parse(fs.readFileSync(file, 'utf8')), { asker: 1 })));
-  let asked = 0;
-  const asker = { by: 'terminal', answer: () => null, close: () => {}, ask: () => ++asked > 0 };
-  const terminal = { afterMs: 10 * MIN, answerMs: MIN, asker: asker };
-  const sw = { id: 'flow', target: 'work', startedAt: T + 2 * MIN };
-  assert.strictEqual(await fa.look(ctx, terminal, sw, sessions, T + 11 * MIN), 'wait');
-  assert.strictEqual(asked, 0);
-  assert.strictEqual(await fa.look(ctx, terminal, sw, sessions, T + 12 * MIN), 'wait');
-  assert.strictEqual(asked, 1);
-  assert.strictEqual(await fa.look(ctx, terminal, sw, sessions, T + 13 * MIN + 5000), 'cut');
+  // The command joins in the last second of the question of the service. Without a terminal both ask by notification.
+  for (const by of ['terminal', 'notice']) {
+    fa.forget(ctx, 'flow');
+    const service = fa.create(ctx, { seconds: 60, notify: told, service: true });
+    await fa.look(ctx, service, { id: 'flow', target: 'work', startedAt: T }, sessions, T + MIN);
+    let asked = 0;
+    const asker = { by: by, close: () => {}, ask: () => ++asked > 0 };
+    const command = { afterMs: 60 * MIN, answerMs: MIN, starter: 'hand', asker: asker };
+    const sw = { id: 'flow', target: 'work', startedAt: T + 2 * MIN - 1000 };
+    assert.strictEqual(await fa.look(ctx, command, sw, sessions, T + 2 * MIN), 'wait', by);
+    assert.strictEqual((await fa.cut(ctx, command, sw, () => sessions)).again, true, by);
+    assert.strictEqual(await fa.look(ctx, command, sw, sessions, T + 61 * MIN), 'wait', by);
+    assert.strictEqual(asked, 0, by);
+    assert.strictEqual(await fa.look(ctx, command, sw, sessions, T + 62 * MIN), 'wait', by);
+    assert.strictEqual(asked, 1, by);
+    // Nor does the service take the question of the command for its own.
+    assert.strictEqual((await fa.cut(ctx, service, sw, () => sessions)).again, true, by);
+    assert.strictEqual(await fa.look(ctx, command, sw, sessions, T + 63 * MIN + 5000), 'cut', by);
+  }
+});
+
+test('a command without a terminal joins the switch of the service: its longer time counts', async function (t) {
+  const ctx = machine(t);
+  config.set(ctx, 'desktop.forceAfterSeconds', '60');
+  auto(ctx);
+  const service = switching(ctx, {});
+  assert.strictEqual((await service.run(1)).state, 'deferred');
+  assert.match(service.log[0], /still working: report/);
+  const force = fa.create(ctx, { seconds: 3600, notify: told });
+  force.stop = () => assert.fail('cut');
+  for (const m of [1.9, 2.1, 30]) {
+    const out = await desktoprestart.processPending(ctx, {
+      isRunning: () => true,
+      quit: () => assert.fail('quit'),
+      notify: told,
+      sessions: () => [{ entrypoint: 'claude-desktop', status: 'busy', name: 'report', hostSessionId: ID }],
+      gate: false,
+      detect: () => null,
+      hasDesktopLogin: () => true,
+      force: force,
+      hand: true,
+      nowMs: T + m * MIN,
+    });
+    assert.strictEqual(out.state, 'deferred');
+  }
 });
 
 test('the setting is not for a switch by hand without the flag, whoever goes on with it', async function (t) {
@@ -415,9 +456,9 @@ test('a question whose terminal is gone was not answered: it is asked again', as
   const ctx = machine(t);
   const sessions = [{ name: 'report', hostSessionId: ID }];
   const sw = { id: 'flow', target: 'work', startedAt: T };
-  const force = fa.create(ctx, { seconds: 60, notify: told });
   const file = path.join(cutDir(ctx), 'flow.json');
-  const as = async function (change) {
+  const as = async function (change, service) {
+    const force = fa.create(ctx, { seconds: 60, notify: told, service: service });
     fa.dropQuestion(ctx, 'flow');
     await fa.look(ctx, force, sw, sessions, T + MIN);
     fs.writeFileSync(file, JSON.stringify(Object.assign(JSON.parse(fs.readFileSync(file, 'utf8')), change)));
@@ -425,7 +466,8 @@ test('a question whose terminal is gone was not answered: it is asked again', as
   };
   assert.strictEqual(await as({ by: 'terminal', asker: 2 ** 22 + 7 }), 'wait');
   assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).asker, process.pid);
-  assert.strictEqual(await as({ asker: 2 ** 22 + 7 }), 'cut', 'a notification');
+  assert.strictEqual(await as({ asker: 2 ** 22 + 7 }), 'wait', 'a command line without a terminal');
+  assert.strictEqual(await as({ asker: 2 ** 22 + 7 }, true), 'cut', 'the service is a new process at every round');
   assert.strictEqual(await as({ shown: false }), 'wait', 'keyflip ended before it was shown');
 });
 
@@ -459,36 +501,277 @@ test('the setting off: the restart that follows a CLI switch waits as before', a
   assert.strictEqual(journal.listOpen(ctx).length, 0);
 });
 
-test('the question on a terminal: yes, no, Enter, and a slip of the pen', async function (t) {
+const typing = () => new Promise((r) => setTimeout(r, 20));
+function terminal(ctx, seconds) {
+  const io = { input: new PassThrough(), output: new PassThrough(), createInterface: createInterface };
+  return Object.assign(io, { force: fa.create(ctx, { seconds: seconds, terminal: io }) });
+}
+
+test('the question on a terminal: a letter answers it, an empty line does not', async function (t) {
   const ctx = machine(t);
   for (const [typed, want] of [
-    ['y\n', true],
-    ['evet\n', true],
-    ['\n', true],
-    ['n\n', false],
-    ['HAYIR\n', false],
-    ['x\nhayır\n', false],
-    ['', null],
+    ['y\n', [true]],
+    ['evet\n', [true]],
+    ['\n', []],
+    ['\n\ny\n', [true]],
+    ['n\n', [false]],
+    ['HAYIR\n', [false]],
+    ['x\nhayır\n', [false]],
+    ['', []],
   ]) {
-    const input = new PassThrough();
-    const output = new PassThrough();
-    const force = fa.create(ctx, {
-      seconds: 60,
-      terminal: { input: input, output: output, createInterface: createInterface },
-    });
-    force.asker.ask('1 Claude session is still working: report', 60000, 'work');
-    assert.strictEqual(force.asker.answer(), null);
+    const { input, output, force } = terminal(ctx, 60);
+    const said = [];
+    await force.asker.ask('1 Claude session is still working: report', 60000, 'work', (yes) => said.push(yes));
+    assert.deepStrictEqual(said, []);
     input.write(typed);
-    await new Promise((r) => setTimeout(r, 20));
-    assert.strictEqual(force.asker.answer(), want, JSON.stringify(typed));
+    await typing();
+    assert.deepStrictEqual(said, want, JSON.stringify(typed));
     assert.match(
       String(output.read()),
-      /still working: report\.\nCut it and switch\? \[Y\/n\] \(no answer in 60 s means yes\)/,
+      /still working: report\.\nCut it and switch\? Type y or n \(no answer in 60 s means yes\)\.\n\[y\/n\] /,
     );
-    force.asker.ask('another question', 60000, 'work');
-    assert.strictEqual(force.asker.answer(), null, 'an answer belongs to its question');
     force.asker.close();
   }
+});
+
+test('a key pressed before the question is on the screen answers nothing, nor does one for the question before', async function (t) {
+  const ctx = machine(t);
+  for (const early of ['\n', 'y\n', 'n\n', 'y']) {
+    const { input, output, force } = terminal(ctx, 60);
+    // Like a terminal: what was typed stays there until somebody reads it.
+    const modes = [];
+    input.isTTY = true;
+    input.setRawMode = (on) => void modes.push(on);
+    const said = [];
+    input.write(early);
+    await force.asker.ask('the first question', 60000, 'work', (yes) => said.push(['first', yes]));
+    await typing();
+    input.pause();
+    input.write(early); // for the first question, and nobody has read it when the second one comes
+    await force.asker.ask('the second question', 60000, 'work', (yes) => said.push(['second', yes]));
+    await typing();
+    assert.deepStrictEqual(said, [], JSON.stringify(early));
+    assert.strictEqual(modes[0], true, 'raw, or a line without its Enter would stay in the terminal');
+    input.write('n\n');
+    await typing();
+    assert.deepStrictEqual(said, [['second', false]], JSON.stringify(early));
+    assert.match(String(output.read()), /the second question/);
+    force.asker.close();
+  }
+});
+
+// ---- the answer is on disk, for every switch to that account -----------------------------------
+
+test('a no is on disk in the step that reads it: the agent that finishes right after it does not take it away', async function (t) {
+  const ctx = machine(t);
+  const sw = fa.newRun('work');
+  const { input, force } = terminal(ctx, 0);
+  const a = [{ name: 'a', hostSessionId: 'local_a' }];
+  const b = [{ name: 'b', hostSessionId: 'local_b' }];
+  assert.strictEqual(await fa.look(ctx, force, sw, a, sw.startedAt), 'wait');
+  input.write('n\n');
+  await typing();
+  assert.deepStrictEqual(inCutDir(ctx).sort(), [sw.id + '.json', sw.id + '.no'], 'before anybody looks again');
+  await fa.hold(ctx, force, sw, { sessions: () => [] });
+  assert.strictEqual(await fa.look(ctx, force, sw, b, sw.startedAt + 9 * MIN), 'keep');
+  assert.strictEqual((await fa.cut(ctx, force, sw, () => b)).again, true);
+});
+
+test('a yes is on disk as well, and belongs to its question', async function (t) {
+  const ctx = machine(t);
+  const sw = fa.newRun('work');
+  const { input, force } = terminal(ctx, 0);
+  const a = [{ name: 'a', hostSessionId: 'local_a' }];
+  await fa.look(ctx, force, sw, a, sw.startedAt);
+  input.write('y\n');
+  await typing();
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(cutDir(ctx), sw.id + '.json'), 'utf8')).answer, true);
+  assert.strictEqual(await fa.look(ctx, force, sw, a, sw.startedAt + 1000), 'cut');
+});
+
+test('a no typed in the switch of the app is not lost when the agent is done or the terminal closed before the next look', async function (t) {
+  const ctx = machine(t);
+  byHand(ctx);
+  const working = (m) => (m < 1.4 ? ['report'] : m >= 1.8 && m < 30 ? ['b'] : []);
+  const s = switching(ctx, { force: true, gateUntil: 2, said: [1.4, false], working: working });
+  assert.strictEqual((await s.run(60)).state, 'restarted');
+  assert.deepStrictEqual(s.log, ['ask 1', 'quit 30']);
+});
+
+test('a no said in the switch of all surfaces holds in the desktop switch that goes on with it', async function (t) {
+  const ctx = machine(t);
+  const run = fa.newRun('work');
+  const force = fa.create(ctx, { seconds: 0, notify: told });
+  await fa.look(ctx, force, run, [{ name: 'a' }], run.startedAt);
+  assert.deepStrictEqual(fa.keepAgents(ctx).kept, ['work']);
+  assert.strictEqual(fa.kept(ctx, { id: 'other', target: 'home' }), false, 'only for its account');
+  byHand(ctx);
+  const s = switching(ctx, { force: true, hand: true, idleAt: 30 });
+  assert.strictEqual((await s.run(5)).state, 'deferred');
+  // The first switch is over; the flow has the no from now on.
+  fa.forget(ctx, run.id);
+  assert.strictEqual((await s.run(40)).state, 'restarted');
+  assert.deepStrictEqual(s.log, ['quit 30']);
+  assert.deepStrictEqual(inCutDir(ctx), []);
+});
+
+test('the no goes on with a recorded switch that has no flow yet, and ends when the switch is given up', async function (t) {
+  const ctx = machine(t);
+  const run = fa.newRun('work');
+  await fa.look(ctx, fa.create(ctx, { seconds: 0, notify: told }), run, [{ name: 'a' }], run.startedAt);
+  fa.keepAgents(ctx);
+  const out = await desktoprestart.switchViaAgent(ctx, 'work', {
+    isRunning: () => true,
+    quit: () => assert.fail('quit'),
+    notify: told,
+    detect: () => null,
+    runningInstances: () => [1],
+  });
+  assert.strictEqual(out.state, 'deferred');
+  assert.strictEqual(journal.listOpen(ctx).length, 0);
+  fa.forget(ctx, run.id);
+  assert.strictEqual(fa.kept(ctx, { id: 'later', target: 'work' }), true);
+  desktoprestart.clearPending(ctx);
+  assert.deepStrictEqual(inCutDir(ctx), []);
+});
+
+test('`keyflip agent wait` in the moment in which the agents are done still counts for those that begin later', async function (t) {
+  const ctx = machine(t);
+  const sw = { id: 'flow', target: 'work', startedAt: 0 };
+  const force = fa.create(ctx, { seconds: 0, notify: told });
+  await fa.look(ctx, force, sw, [{ name: 'a' }], T);
+  // The question goes away right after the no is written.
+  const rename = fs.renameSync;
+  fs.renameSync = function (from, to) {
+    rename(from, to);
+    if (String(to).endsWith('.no')) fa.dropQuestion(ctx, 'flow');
+  };
+  try {
+    assert.deepStrictEqual(fa.keepAgents(ctx), { kept: ['work'], late: [] });
+  } finally {
+    fs.renameSync = rename;
+  }
+  assert.strictEqual(await fa.look(ctx, force, sw, [{ name: 'b' }], T + MIN), 'keep');
+});
+
+// ---- a session that asks its person something is in a turn --------------------------------------
+
+test('in a turn: busy and waiting, not idle and not unknown', function () {
+  assert.deepStrictEqual(
+    ['busy', 'waiting', 'idle', '', undefined, null].map((status) => fa.inTurn({ status: status })),
+    [true, true, false, false, false, false],
+  );
+  assert.strictEqual(fa.inTurn(null), false);
+});
+
+test('a session that waits for its person is asked about, and recorded for the resume', async function (t) {
+  const ctx = machine(t);
+  byHand(ctx);
+  const s = switching(ctx, { force: true, session: { status: 'waiting' } });
+  assert.strictEqual((await s.run(20)).state, 'restarted');
+  assert.deepStrictEqual(s.log, ['ask 1', 'cut report', 'quit 2']);
+  assert.deepStrictEqual(desktoprestart.readResume(ctx).record.sessions, [ID]);
+});
+
+test('after a no the turn that asks for a permission is still the one to keep', async function (t) {
+  const ctx = machine(t);
+  byHand(ctx);
+  const status = (m) => ({ status: m < 2 ? 'busy' : 'waiting' });
+  const s = switching(ctx, { force: true, said: [1.5, false], session: status, idleAt: 20 });
+  assert.strictEqual((await s.run(30)).state, 'restarted');
+  assert.deepStrictEqual(s.log, ['ask 1', 'quit 20']);
+});
+
+test('with the setting on, the restart that follows the CLI does not close Claude over a waiting session', async function (t) {
+  const ctx = machine(t);
+  config.set(ctx, 'desktop.forceAfterSeconds', '60');
+  auto(ctx);
+  const s = switching(ctx, { session: { status: 'waiting' } });
+  assert.strictEqual((await s.run(1.5)).state, 'deferred');
+  assert.match(s.log.join(), /still working: report/);
+  assert.doesNotMatch(s.log.join(), /quit/);
+});
+
+// ---- the minute, and the way back ---------------------------------------------------------------
+
+test('a slow start of the round takes nothing from the minute', async function (t) {
+  const ctx = machine(t);
+  byHand(ctx);
+  let asked = null;
+  const asker = { by: 'terminal', close: () => {}, ask: () => ((asked = Date.now()), true) };
+  await desktoprestart.processPending(ctx, {
+    isRunning: () => true,
+    quit: () => assert.fail('quit'),
+    notify: told,
+    notice: () => new Promise((r) => setTimeout(r, 400)),
+    sessions: () => [{ entrypoint: 'claude-desktop', status: 'busy', name: 'report', hostSessionId: ID }],
+    gate: false,
+    detect: () => null,
+    hasDesktopLogin: () => true,
+    force: { afterMs: 0, answerMs: MIN, starter: 'hand', asker: asker },
+    hand: true,
+  });
+  const q = inCutDir(ctx).find((f) => f.endsWith('.json'));
+  const at = JSON.parse(fs.readFileSync(path.join(cutDir(ctx), q), 'utf8')).at;
+  assert.ok(asked - at < 200, 'counted from ' + (asked - at) + ' ms before it was shown');
+});
+
+test('the way back to the account before does not cut a session that began after Claude was opened again', async function (t) {
+  const ctx = machine(t);
+  const quits = [];
+  let running = true;
+  const deps = {
+    isRunning: () => running,
+    quit: async () => void quits.push((running = false)),
+    open: () => void (running = true),
+    apply: async () => ({ ok: true }),
+    detect: () => ({ profile: 'home' }),
+    working: async () => [{ entrypoint: 'claude-desktop', status: 'waiting', name: 'b' }],
+    pollMs: 1,
+    waitMs: 1,
+    openWaitMs: 1,
+  };
+  const rec = { id: 'flow', target: 'work', previous: 'home' };
+  const back = (more) => desktopflow.rollbackToPrevious(ctx, rec, Object.assign({}, deps, more));
+  const force = fa.create(ctx, { seconds: 0, notify: told });
+  const asked = await back({ force: force });
+  assert.strictEqual(asked.code, 'agents-working');
+  assert.match(asked.reason, /not rolled back to home, because a Claude session is working/);
+  await fa.look(ctx, force, rec, [{ name: 'a' }], T);
+  fa.keepAgents(ctx);
+  assert.strictEqual((await back()).code, 'agents-working', 'a no, and nobody who asks');
+  assert.deepStrictEqual(quits, []);
+  assert.strictEqual((await back({ working: async () => [] })).ok, true, 'nothing works');
+  fa.forget(ctx, 'flow');
+  assert.strictEqual((await back()).ok, true, 'a switch without --force-after goes back as before');
+  assert.strictEqual(quits.length, 2);
+});
+
+test('a wrong account after the switch: the flow stops and says so instead of cutting', async function (t) {
+  const ctx = machine(t);
+  byHand(ctx);
+  const s = switching(ctx, { force: true, working: (m) => (m < 1.5 ? ['report'] : []) });
+  let opened = false;
+  let quits = 0;
+  const out = await desktoprestart.processPending(ctx, {
+    isRunning: () => quits === 0 || opened,
+    quit: async () => void quits++,
+    open: () => void (opened = true),
+    notify: async (_e, m) => (s.log.push(m), { sent: true }),
+    kinds: { account: async () => ({ ok: true }) },
+    detect: () => ({ profile: 'home' }),
+    sessions: () => (opened ? [{ entrypoint: 'claude-desktop', status: 'busy', name: 'b' }] : []),
+    gate: false,
+    pollMs: 1,
+    waitMs: 1,
+    openWaitMs: 1,
+    force: fa.create(ctx, { seconds: 60, notify: told }),
+    hand: true,
+    nowMs: T,
+  });
+  assert.strictEqual(quits, 1);
+  assert.match(out.reason, /wrong account after open; not rolled back to home/);
+  assert.match(s.log.join('\n'), /landed on wrong account; not rolled back to home/);
 });
 
 // ---- the signals -------------------------------------------------------------------------------
