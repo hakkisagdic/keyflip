@@ -1,4 +1,5 @@
 // Tests for J3's settings dot-path helpers (src/settings.js getPath/setPath).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as settings from '../src/settings.js';

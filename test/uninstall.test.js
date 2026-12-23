@@ -2,6 +2,7 @@
 // stops keyflip's own state files (breakers.json, proxy.json, …) being counted as
 // accounts. Unit tests exercise the pure planner; integration tests spawn the CLI
 // against a temp HOME (mirrors cli.test.js).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

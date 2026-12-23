@@ -1,4 +1,5 @@
 // FAB-1904: one member of a JSONC document changes, comments and trailing commas stay.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as jsonc from '../src/jsoncedit.js';

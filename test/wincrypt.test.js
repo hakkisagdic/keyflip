@@ -1,6 +1,7 @@
 // Tests for the Windows app-auth & Chromium cookie crypto primitives (src/wincrypt.js).
 // The DPAPI call is injected (no Windows needed); AES-256-GCM value & cookie decryption
 // are round-tripped against blobs encrypted the exact way Electron/Chromium does on Windows.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

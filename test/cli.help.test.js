@@ -1,6 +1,7 @@
 // `keyflip <command> --help` / `-h` must print help and change nothing: no lock, no state repo commit,
 // no log line, no credential store write. Every name in the dispatcher's switch is run, in a temp HOME,
 // with a before/after snapshot of the whole tree (path, size, mtime).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

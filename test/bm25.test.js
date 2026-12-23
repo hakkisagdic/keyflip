@@ -1,5 +1,6 @@
 // One BM25 implementation shared by recall and the conversation index. The stemmer only has
 // to be CONSISTENT between query and document, not linguistically perfect.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as bm25 from '../src/bm25.js';

@@ -1,5 +1,6 @@
 // `keyflip conv` end to end: dispatch, JSON contract, auto-build on first search, Obsidian
 // export and a handoff bundle. A tiny synthetic transcript; no real data or network.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

@@ -1,5 +1,6 @@
 // The MLX embedding worker must be usable on a machine without MLX: every check here runs
 // against the Python script with no model and no GPU, and only the self-test starts servers.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';

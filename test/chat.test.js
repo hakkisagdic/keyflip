@@ -2,6 +2,7 @@
 // snapshot), the "app hasn't flushed its cookies yet" guard, and id resolution
 // (listings print an 8-char prefix, the API needs the full uuid). No Keychain and no
 // network here: the safeStorage password is injected and fetch is stubbed.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

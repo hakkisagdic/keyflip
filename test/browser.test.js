@@ -2,6 +2,7 @@
 // claude.ai calls and real Cookies-DB writes can't be unit-tested, so we cover
 // the browser catalog, Keychain key read, the v10 cookie decrypt/parse (with an
 // encrypt fixture), and the destructive-op guards.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

@@ -5,6 +5,7 @@
 // list), the live app DB when it has a session, the browser fallback when it does not, and
 // the guidance when nothing holds one. No Keychain and no network: the browser cookie key
 // and fetch are injected.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

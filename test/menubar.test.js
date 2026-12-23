@@ -1,5 +1,6 @@
 // Tests for G4: the xbar/SwiftBar menu-bar plugin output (src/menubar.js). render() is pure
 // given a state + exec, so we inject both and assert the emitted plugin format.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as menubar from '../src/menubar.js';

@@ -1,5 +1,6 @@
 // Social card: public/og-image.png is a real 1200×630 PNG, and every page head
 // points og:image / twitter:image at an absolute URL taken from Astro's site.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

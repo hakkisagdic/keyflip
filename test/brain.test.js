@@ -3,6 +3,7 @@
 // PROPOSE ONLY (never execute), NEVER leak the API key, and defensively validate
 // UNTRUSTED model output against the real command CATALOG.
 
+import './setup.js';
 import { test } from 'node:test';
 import assert from 'node:assert';
 import * as brain from '../src/brain.js';

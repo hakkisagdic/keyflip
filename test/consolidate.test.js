@@ -3,6 +3,7 @@
 // against a temp HOME with the desktop app reported stopped. Cross-platform: with a
 // Claude data dir (macOS/Windows) it returns a `consolidated` object; without one
 // (Linux) it refuses with a clear platform message.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

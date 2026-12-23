@@ -3,6 +3,7 @@
 // keyflip's own config history (`$HOME/.config/keyflip/.git`: commit messages and reflog), also
 // when a command is refused because the key was pasted where the path belongs. Spawned like
 // test/llm-cli.test.js (temp HOME + FileStore).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

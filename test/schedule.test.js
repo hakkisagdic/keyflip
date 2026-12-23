@@ -1,6 +1,7 @@
 // Tests for C2: scheduling the nightly `keyflip dream` (src/schedule.js). All system calls
 // (launchctl/crontab) go through an injected runner and a temp home, so nothing touches the
 // real machine.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

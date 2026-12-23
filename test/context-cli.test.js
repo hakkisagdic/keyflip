@@ -2,6 +2,7 @@
 //   - `context decision/task add` must not grab a preceding flag's VALUE as the title.
 //   - `checkpoint create` must not fold the --tasks-file path (or its value) into the summary.
 // These run the real CLI in a throwaway project dir so `.keyflip/` is created in tmp, never the repo.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

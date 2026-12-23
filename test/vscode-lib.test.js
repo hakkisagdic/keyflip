@@ -1,6 +1,7 @@
 // Tests for the VS Code extension's pure core (vscode-keyflip/lib.js) — parsing + view-model
 // shaping. The vscode glue in extension.js is not unit-tested (needs the extension host), so
 // keeping the real logic here means it IS covered by `node --test`.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import lib from '../vscode-keyflip/lib.js';

@@ -1,5 +1,6 @@
 // Tests for src/browserplan.js: target resolution, the sync plan, execution and read-back
 // verification, with a fake browser. No real Chromium, Keychain or cookie jar is touched.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

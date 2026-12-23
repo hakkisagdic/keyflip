@@ -1,4 +1,5 @@
 // Epic F: normalize other agents' session logs into keyflip's unified shape (src/foreign.js).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as foreign from '../src/foreign.js';

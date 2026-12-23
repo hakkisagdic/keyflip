@@ -1,5 +1,6 @@
 // End-to-end CLI acceptance tests for K1 (cap fix + fair multi-app budget + truncated count)
 // and K5 (all 5 new readers searchable via `conv index --no-embed` -> `conv search` -> `conv show`).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import cp from 'child_process';

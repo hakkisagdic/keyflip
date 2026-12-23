@@ -2,6 +2,7 @@
 // server's "too old" verdict (session_stale_relogin) read from Claude's log. Everything runs on
 // fixtures — fake sqlite runners, literal log text, a temp config dir — so no real jar, log or
 // cookie value is ever touched.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

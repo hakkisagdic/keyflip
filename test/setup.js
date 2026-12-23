@@ -1,4 +1,5 @@
-// Preloaded into every test process (`node --import ./test/setup.js --test`, see package.json).
+// Preloaded into every test process (`node --import ./test/setup.js --test`, see package.json), and imported by every
+// test file (test/helpers.js does it for most), so a plain `node --test test/one.test.js` gets the same temp root.
 //
 // The suite creates a fresh temp home per test — ~14k directories per run across ~50 call sites —
 // and nothing removed them, so they piled up in the OS temp dir run after run. Rather than add a
@@ -9,12 +10,15 @@ import fs from 'fs';
 import { spawnSync } from 'child_process';
 import os from 'os';
 import path from 'path';
+import { ownedPrefix } from './tempsweep.js';
 
 // realpath: on macOS os.tmpdir() is a symlinked path (/var → /private/var); code that resolves
 // paths would otherwise disagree with the temp home it was handed.
 // Same name in test/final-no-real-spawns.js.
 const NO_KEYCHAIN_MARKER = 'no-throwaway-keychain';
-const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-testrun-'));
+// The owner's pid is in the name: a run that was killed outright leaves its root, and the next `npm test` removes it
+// (test/tempsweep.js).
+const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), ownedPrefix('keyflip-testrun-')));
 process.env.TMPDIR = root; // POSIX
 process.env.TEMP = root; // Windows
 process.env.TMP = root;
@@ -66,10 +70,21 @@ if (process.platform === 'darwin' && !process.env.KEYFLIP_KEYCHAIN_FILE) {
   }
 }
 
-process.on('exit', function () {
+function removeRoot() {
   try {
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 2 });
   } catch {
     /* best effort — a file still held open on Windows is not worth failing the run for */
   }
+}
+process.on('exit', removeRoot);
+// 'exit' does not run when a signal ends the process (a stopped run, a file past its time limit). Only when nobody else
+// listens: code under test installs its own handlers and goes on.
+['SIGTERM', 'SIGINT', 'SIGHUP'].forEach(function (sig) {
+  process.on(sig, function onSignal() {
+    if (process.listenerCount(sig) > 1) return;
+    removeRoot();
+    process.removeListener(sig, onSignal);
+    process.kill(process.pid, sig);
+  });
 });

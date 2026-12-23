@@ -1,5 +1,6 @@
 // FAB-3890 round 5: at most one Kiro login read waits on the whole machine, an unanswered one stops the next
 // ones, a switch is called rolled back only after the login was read back, and no call out of time leaves a child.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

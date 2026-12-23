@@ -1,3 +1,4 @@
+import './setup.js'; // first: every temp folder below lands in this process's own root
 import assert from 'node:assert';
 import os from 'os';
 import fs from 'fs';

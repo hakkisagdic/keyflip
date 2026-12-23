@@ -2,6 +2,7 @@
 // must work on a throwaway keychain file it creates (`create-keychain`). Such a call without one would reach
 // the login Keychain and could make macOS ask for the owner's password during `npm test` (the runtime guard in
 // src/spawnguard.js cannot see a test's own execFileSync). This test turns red at the first offender.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';

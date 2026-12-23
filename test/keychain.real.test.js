@@ -1,6 +1,7 @@
 // REAL-keychain end-to-end test against a throwaway keychain. Opt-in only:
 // runs when KEYFLIP_REAL_KEYCHAIN=1 on macOS (a dedicated CI job sets it), so
 // local `npm test` never touches any keychain.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import os from 'os';

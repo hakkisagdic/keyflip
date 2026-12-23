@@ -6,6 +6,7 @@
 //   2. HAND-BUILT fixtures (a local WAL writer that computes the SAME running checksum) for the
 //      cases sqlite3 won't hand us on demand: last-write-wins, uncommitted trailing frames, salt
 //      mismatch, corrupt frames, big-endian checksums, file growth, and hostile/garbage input.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

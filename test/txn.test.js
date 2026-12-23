@@ -1,6 +1,7 @@
 // withRollback / withRollbackAsync: readable files are restored, files created
 // inside the transaction are removed, and a path that exists but cannot be read
 // is never deleted or overwritten by the rollback.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

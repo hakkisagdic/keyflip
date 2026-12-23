@@ -1,5 +1,6 @@
 // Minimal styler + the config ui.color=false hard-disable (make(stream, {color:false})).
 // Env (NO_COLOR/FORCE_COLOR/TERM) is neutralized so the assertions are deterministic in any CI.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as style from '../src/style.js';

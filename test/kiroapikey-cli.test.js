@@ -4,6 +4,7 @@
 // script. The default keychain and the search list are not touched (checked before/after). darwin only.
 // Items made by another program are only ever read with --no-length here: reading their length would make
 // macOS ask for permission, even in a throwaway keychain.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

@@ -2,6 +2,7 @@
 // IDE's files can't be exercised here, so the runner is faked: `security` reads
 // from an in-memory map, the helper writes to it (value on stdin), and whoami
 // maps the stored access token back to an account.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

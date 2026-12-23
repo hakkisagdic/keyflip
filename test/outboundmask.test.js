@@ -1,5 +1,6 @@
 // FAB-4805: the wide masking for text that leaves this machine. Every secret here is made up; keys are built at run
 // time from random characters.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

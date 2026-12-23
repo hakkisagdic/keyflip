@@ -1,4 +1,5 @@
 // FAB-1904: one [mcp_servers.<name>] table changes, every other byte of Codex's config.toml stays.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as toml from '../src/tomlmcp.js';

@@ -1,6 +1,7 @@
 // Git-bound checkpoints (src/checkpoint.js): create/list/latest/get + READ-ONLY restore, the
 // parent chain, canonical content hashing, and — critically — that NO secret ever reaches a
 // checkpoint file (summary prose, provider, or nested task fields).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

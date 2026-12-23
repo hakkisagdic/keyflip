@@ -1,4 +1,5 @@
 // Instance integration tests - real CLI invocations, not mocked contexts
+import './setup.js';
 import { strict as assert } from 'assert';
 import { spawnSync } from 'child_process';
 import fs from 'fs';

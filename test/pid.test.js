@@ -1,5 +1,6 @@
 // pidAlive: the one liveness probe. Numbers and decimal-integer strings are probed; everything else,
 // including pid 0 and negative values (which process.kill would treat as process groups), is dead.
+import './setup.js';
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';

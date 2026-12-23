@@ -1,5 +1,6 @@
 // Contract tests for KeychainStore using an injected runner — asserts the exact
 // security invocations (argv/stdin) without touching a real keychain.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import KeychainStore from '../src/stores/keychain.js';
