@@ -10,6 +10,7 @@
 //              or 'waiting', pid alive) — the strongest signal there is
 //   activity — files under the app's agent-session dirs written in the last quietMs
 //   cpu      — the app's process tree above cpuBusyPct (a claude.ai chat streams in the renderer)
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { run as _run } from './exec.js';
@@ -63,20 +64,37 @@ const _memoryEpisodeNotifies = new WeakMap();
 // While the reason a restart is waiting does not change, the service log gets one line per change and
 // then at most one every this long — never the same line every poll.
 const DEFERRAL_LOG_REPEAT_MS = 10 * 60 * 1000;
+// Kept on disk: the service is a new process every tick. The reason is stored as a hash, because it can name
+// the user's sessions and this folder is versioned and backed up.
+const DEFERRAL_LOG_FILE = '.desktop-deferral.json';
 const _deferralLogs = new WeakMap();
+function readDeferralLog(ctx) {
+  if (!ctx.configDir) return _deferralLogs.get(ctx) || null;
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, DEFERRAL_LOG_FILE), 'utf8'));
+    return j && typeof j === 'object' && Number.isFinite(j.at) ? j : null;
+  } catch {
+    return null; // missing or corrupt: the next line is logged
+  }
+}
+function writeDeferralLog(ctx, seen) {
+  if (!ctx.configDir) {
+    _deferralLogs.set(ctx, seen);
+    return;
+  }
+  try {
+    atomicWrite(path.join(ctx.configDir, DEFERRAL_LOG_FILE), JSON.stringify(seen) + '\n', 0o600);
+  } catch {
+    /* best effort */
+  }
+}
 function deferralLogAllowed(ctx, reason, nowMs) {
   if (!ctx || typeof ctx !== 'object') return true;
-  let seen = _deferralLogs.get(ctx);
-  if (!seen) {
-    seen = { reason: null, at: 0 };
-    _deferralLogs.set(ctx, seen);
-  }
-  if (seen.reason !== reason || nowMs - seen.at >= DEFERRAL_LOG_REPEAT_MS) {
-    seen.reason = reason;
-    seen.at = nowMs;
-    return true;
-  }
-  return false;
+  const hash = crypto.createHash('sha256').update(String(reason), 'utf8').digest('hex');
+  const seen = readDeferralLog(ctx);
+  if (seen && seen.reasonSha256 === hash && nowMs >= seen.at && nowMs - seen.at < DEFERRAL_LOG_REPEAT_MS) return false;
+  writeDeferralLog(ctx, { reasonSha256: hash, at: nowMs });
+  return true;
 }
 function exhaustedGraceMinutesOf(ctx, deps) {
   const raw =
@@ -324,7 +342,14 @@ function composite(detectors) {
           // A detector that cannot read its signal must not green-light a restart.
           r = { busy: true, reason: detectors[i].name + ' check failed: ' + ((e && e.message) || e) };
         }
-        if (r && r.busy) return { busy: true, reason: r.reason, by: detectors[i].name };
+        if (r && r.busy)
+          return {
+            busy: true,
+            reason: r.reason,
+            by: detectors[i].name,
+            sessions: r.sessions || [],
+            skipped: r.skipped || 0,
+          };
         if (r && r.reason) reasons.push(r.reason);
       }
       return { busy: false, reason: reasons.join('; ') };

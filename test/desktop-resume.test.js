@@ -115,6 +115,32 @@ test('a legacy restart records the busy session ids it interrupted, once, mode 0
   assert.strictEqual(events[0].account, 'gmail');
 });
 
+test('the DEFAULT detector passes the interrupted session ids on to the record (FAB-4800)', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const T = 10 * 3600 * 1000;
+  // two pids that are alive: this test and its parent
+  sessionFile(ctx, process.pid, { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'local_real' });
+  sessionFile(ctx, process.ppid, { entrypoint: 'claude-desktop', status: 'busy' });
+  dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+  const a = fakeApp();
+  delete a.deps.detector;
+  const run = () => assert.fail('a busy session answers first: no program is started');
+  const deps = Object.assign({}, a.deps, { nowMs: T, desktopAccount: () => 'old', run: run });
+  assert.strictEqual((await dr.processPending(ctx, deps)).state, 'deferred');
+  assert.strictEqual(fs.existsSync(resumePath(ctx)), false);
+  const done = await dr.processPending(ctx, Object.assign({}, deps, { nowMs: T + 4 * 60 * 1000 }));
+  assert.strictEqual(done.state, 'restarted');
+  const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+  assert.deepStrictEqual(rec.sessions, ['local_real']);
+  assert.strictEqual(rec.skipped, 1);
+});
+
+test('the guide of the resume task is there and names no home folder (FAB-4800)', function () {
+  const text = fs.readFileSync(path.join(__dirname, '..', 'docs', 'desktop-resume-task.md'), 'utf8');
+  assert.ok(text.includes('keyflip desktop resume-pending'));
+  assert.doesNotMatch(text, /\/Users\/|\/home\//);
+});
+
 test('no record on a busy deferral, a failed quit, or desktop.resumeAfterSwitch=false', async function () {
   const ctx = makeCtx({ platform: 'darwin' });
   const T = 10 * 3600 * 1000;
