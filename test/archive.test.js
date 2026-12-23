@@ -119,6 +119,41 @@ test('unarchiveSession stops without a change when a live file cannot be read', 
   assert.strictEqual(fs.existsSync(live), false);
 });
 
+test('unarchiveSession never writes over a live file that appears while it works', function () {
+  const ctx = ctxWithClaude();
+  const live = seed(ctx, '-p', 'rc1', 'OLD\n');
+  assert.ok(archive.archiveSession(ctx, '-p', 'rc1').ok);
+  const real = { write: fs.writeFileSync, link: fs.linkSync };
+  const noLinks = function () {
+    throw Object.assign(new Error('no hard links here'), { code: 'ENOTSUP' });
+  };
+  for (const link of [real.link, noLinks]) {
+    // The new session starts after every look at the live file, while the restored copy is being written beside it.
+    fs.writeFileSync = function (p) {
+      real.write.apply(fs, arguments);
+      if (String(p).startsWith(live + '.tmp-')) real.write(live, 'NEW SESSION\n');
+    };
+    fs.linkSync = link;
+    try {
+      const r = archive.unarchiveSession(ctx, '-p', 'rc1');
+      assert.deepStrictEqual(r, { ok: false, reason: 'live-exists', file: 'rc1.jsonl' });
+    } finally {
+      fs.writeFileSync = real.write;
+      fs.linkSync = real.link;
+    }
+    assert.strictEqual(fs.readFileSync(live, 'utf8'), 'NEW SESSION\n');
+    assert.deepStrictEqual(fs.readdirSync(path.dirname(live)), ['rc1.jsonl'], 'no temp file is left');
+    fs.rmSync(live);
+  }
+  fs.linkSync = noLinks;
+  try {
+    assert.ok(archive.unarchiveSession(ctx, '-p', 'rc1').ok);
+  } finally {
+    fs.linkSync = real.link;
+  }
+  assert.strictEqual(fs.readFileSync(live, 'utf8'), 'OLD\n');
+});
+
 test('archiveSession that fails a check puts back the older archived copy it replaced', function () {
   const ctx = ctxWithClaude();
   const live = seed(ctx, '-p', 'pv1', 'FIRST\n');

@@ -104,6 +104,25 @@ function setAside(dest) {
   return prev;
 }
 
+// Write a file that must not be there yet. Unlike a rename, a link never replaces what appeared at dest meanwhile.
+function writeNew(dest, data, st) {
+  const tmp = dest + '.tmp-' + process.pid;
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  try {
+    fs.writeFileSync(tmp, data, { mode: 0o600 });
+    fs.utimesSync(tmp, st.atime, st.mtime);
+    try {
+      fs.linkSync(tmp, dest);
+    } catch (e) {
+      if (e.code === 'EEXIST') throw e;
+      fs.copyFileSync(tmp, dest, fs.constants.COPYFILE_EXCL); // a disk without hard links
+      fs.utimesSync(dest, st.atime, st.mtime);
+    }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 // gzip a live session into the archive store; remove the live files only when every check passed.
 function archiveSession(ctx, project, sessionId, opts) {
   opts = opts || {};
@@ -139,8 +158,12 @@ function archiveSession(ctx, project, sessionId, opts) {
   const written = [];
   const undo = () => {
     for (const w of written) {
-      fs.rmSync(w.dest, { force: true });
-      if (w.prev) fs.renameSync(w.prev, w.dest);
+      try {
+        fs.rmSync(w.dest, { force: true });
+        if (w.prev) fs.renameSync(w.prev, w.dest);
+      } catch {
+        /* the others are still put back */
+      }
     }
   };
   let bytes = 0;
@@ -267,11 +290,10 @@ function unarchiveSession(ctx, project, sessionId) {
     if (f.same) continue;
     const raw = unpack(f);
     if (!raw) return { ok: false, reason: 'corrupt', file: f.rel };
-    if (fs.existsSync(f.dest)) return { ok: false, reason: 'live-exists', file: f.live }; // it appeared meanwhile
     try {
-      fsutil.atomicWrite(f.dest, raw);
-      fs.utimesSync(f.dest, f.st.atime, f.st.mtime);
+      writeNew(f.dest, raw, f.st);
     } catch (e) {
+      if (e.code === 'EEXIST') return { ok: false, reason: 'live-exists', file: f.live }; // it appeared meanwhile
       return { ok: false, reason: 'write-failed', detail: e.message };
     }
   }
