@@ -929,13 +929,101 @@ test('FAB-3513: a login removed before the switch does not stop it', function ()
   assert.ok(!t.writes().some((c) => c.args.includes(kiro.CLI_REG_SVC)));
 });
 
+// Gives a saved account other names for the Keychain items. -> the names it had
+function setNames(ctx, slug, names, updatedAt) {
+  const file = path.join(kiro.accountDir(ctx, slug), 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const over = Object.assign({ cliAccounts: names }, updatedAt ? { updatedAt: updatedAt } : {});
+  fs.writeFileSync(file, JSON.stringify(Object.assign({}, meta, over)));
+  return meta.cliAccounts;
+}
+
+test('FAB-3513: a login saved without the item names is used too, with the names of the account saved last', function () {
+  const NAMES = { token: 'owner', registration: 'owner' }; // the only ones the fake takes
+  const OLD = { token: 'old', registration: 'old' };
+  const c = fixture('c@example.com');
+  const setup = function (mode) {
+    const t = loggedOut(null);
+    seedLive(t.ctx, t.state, c);
+    kiro.captureAccount(t.ctx, t.deps());
+    delete t.state.kv[kiro.CLI_TOKEN_SVC]; // as kiro-cli leaves it: the registration stays
+    setNames(t.ctx, 'a', OLD, '2026-10-01T00:00:00.000Z');
+    setNames(t.ctx, 'b', undefined);
+    setNames(t.ctx, 'c', NAMES, '2026-10-02T00:00:00.000Z');
+    t.w.mode = mode;
+    return t;
+  };
+  let t = setup(null);
+  const r = kiro.switchAccount(t.ctx, 'b', t.deps());
+  assert.deepStrictEqual([r.target, r.verified], ['b', true]);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
+  assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.b.cliReg);
+
+  // The saved login does not work: said so, held, and nothing of it stays in place.
+  t = setup(dropped(kiro.CLI_TOKEN_SVC));
+  assert.throws(
+    () => kiro.switchAccount(t.ctx, 'b', t.deps()),
+    (e) => e.code === 'KIRO_LOGIN_REFUSED' && e.rolledBack === true && /there is none now/.test(e.message),
+  );
+  assert.deepStrictEqual(t.state.kv, { [kiro.CLI_REG_SVC]: c.cliReg });
+  assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1));
+
+  // Its own names go before those of another account.
+  t = setup(null);
+  setNames(t.ctx, 'b', NAMES);
+  setNames(t.ctx, 'c', OLD);
+  assert.strictEqual(kiro.switchAccount(t.ctx, 'b', t.deps()).verified, true);
+});
+
+test('FAB-3513: a login in place whose registration was removed before the switch does not stop it when it is saved', function () {
+  const setup = function (over) {
+    const t = refusing(() => NOT_IN);
+    const live = renewed(t.b.cliToken, over || {});
+    t.state.kv[kiro.CLI_TOKEN_SVC] = live; // b is in place, its registration ran out
+    delete t.state.kv[kiro.CLI_REG_SVC];
+    const writes = () => t.state.calls.filter((x) => x.args[0] === '-i' || x.args[0] === 'delete-generic-password');
+    return Object.assign(t, { live: live, writes: writes });
+  };
+  // The token as it was saved, and one renewed since: that one is saved first.
+  for (const over of [{}, { access_token: 'AT-b@example.com-2' }]) {
+    const t = setup(over);
+    assert.strictEqual(kiro.switchAccount(t.ctx, 'a', t.deps({ dryRun: true })).dryRun, true);
+    assert.deepStrictEqual(t.writes(), []);
+    const r = kiro.switchAccount(t.ctx, 'a', t.deps());
+    assert.deepStrictEqual([r.target, r.verified, r.capturedOutgoing], ['a', true, 'b']);
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken);
+    assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.a.cliReg);
+    assert.strictEqual(t.bToken(), t.live);
+    assert.strictEqual(kiro.loadBundle(t.ctx, 'b').cli.registration, t.b.cliReg);
+    assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1), 'no automatic switch goes back to it');
+  }
+  // The saved login is refused as well: the one of before is back.
+  let t = setup();
+  const both = (cmd, args, input) =>
+    cmd === '/fake/kiro-cli' ? dropped(kiro.CLI_REG_SVC)(t.state.kv) : t.state.run(cmd, args, input);
+  assert.throws(
+    () => kiro.switchAccount(t.ctx, 'a', t.deps({ run: both })),
+    (e) => e.code === 'KIRO_LOGIN_REFUSED' && e.rolledBack === true && /previous login \(b\) is back/.test(e.message),
+  );
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.live);
+  // It still answers: replaced, but not called refused.
+  t = setup();
+  t.w.mode = null;
+  assert.strictEqual(kiro.switchAccount(t.ctx, 'a', t.deps()).verified, true);
+  assert.strictEqual(kiro.loginFailed(t.ctx, 'b', T0 + 1), null);
+  // Another login of the same account is in no saved copy: it is not replaced.
+  t = setup({ access_token: 'AT-b@example.com-3', refresh_token: 'RT-b@example.com-3' });
+  for (const dryRun of [true, false])
+    assert.throws(() => kiro.switchAccount(t.ctx, 'a', t.deps({ dryRun: dryRun })), untouched);
+  assert.deepStrictEqual(t.writes(), []);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.live);
+});
+
 test('FAB-3513: with no login in place the switch still stops without usable saved names, or when a login appears', function () {
   for (const names of [undefined, null, { token: 'owner' }, { token: 'owner\nx', registration: 'owner' }]) {
     const t = loggedOut(null);
-    const file = path.join(kiro.accountDir(t.ctx, 'b'), 'meta.json');
-    const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.deepStrictEqual(meta.cliAccounts, { token: 'owner', registration: 'owner' });
-    fs.writeFileSync(file, JSON.stringify(Object.assign(meta, { cliAccounts: names })));
+    for (const slug of ['a', 'b'])
+      assert.deepStrictEqual(setNames(t.ctx, slug, names), { token: 'owner', registration: 'owner' });
     assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), /no Keychain item kirocli:odic:token to replace/);
     assert.deepStrictEqual(t.writes(), []);
   }
