@@ -14,6 +14,8 @@ import * as config from './config.js';
 import * as styleModule from './style.js';
 import * as switchgate from './switchgate.js';
 import * as desktophold from './desktophold.js';
+import * as desktopguard from './desktopguard.js';
+import { isIgnoredBusySession } from './desktoprestart.js';
 
 // Styling is bound to the stream the menu actually writes to, so a piped / test output stays plain
 // text (style.make disables color on a non-TTY) and a real terminal gets dim hints. `ui.color=false`
@@ -91,13 +93,17 @@ function wakeOwners(ctx, g) {
 }
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
-function switchDesktopSilent(ctx, name) {
-  if (appctl.isDesktopAppUp(ctx.platform))
+// `choice`: what the guard is asked about a switch to the picked account (switchAccount).
+async function switchDesktopSilent(ctx, name, choice) {
+  const put = await desktopguard.guarded(ctx, Object.assign({}, choice, { closed: true }), function () {
+    return appauth.applyFromProfile(ctx, name);
+  });
+  if (put.answer === 'stop') return { ok: false, reason: put.reason };
+  if (put.answer === 'ask')
     return { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN };
-  const a = appauth.applyFromProfile(ctx, name);
   // A switch picked in the menu is manual: autoswitch must not undo it (desktophold.js).
-  if (a && a.ok) desktophold.recordManual(ctx, name, { by: 'menu' });
-  return a;
+  if (put.value && put.value.ok) desktophold.recordManual(ctx, name, { by: 'menu', asked: choice.asked });
+  return put.value;
 }
 
 const OPEN_QUESTION = '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ';
@@ -105,9 +111,20 @@ const OPEN_QUESTION = '  Claude / Claude Code is open and will be closed to swit
 // The switch of both modes. `askYes(question)` -> did the person agree? -> did something move?
 async function switchAccount(ctx, name, p, askYes) {
   const managed = appctl.canManageApp(ctx.platform);
+  const choice = {
+    target: name,
+    asked: Date.now(),
+    isRunning: function () {
+      return appctl.isDesktopAppUp(ctx.platform);
+    },
+    isIgnored: function (s) {
+      return isIgnoredBusySession(ctx, s);
+    },
+  };
   // Asked before the lock is taken: no other keyflip should wait for a person's answer.
   let agreed = false;
   if (managed && appctl.isDesktopAppUp(ctx.platform)) {
+    choice.seen = await desktopguard.turnsNow(ctx, choice); // the yes is for these
     agreed = await askYes(OPEN_QUESTION);
     if (!agreed) {
       p('  Cancelled — nothing was changed.');
@@ -115,14 +132,20 @@ async function switchAccount(ctx, name, p, askYes) {
     }
   }
   const moved = await withLock(ctx, p, function () {
-    return switchLocked(ctx, name, p, agreed);
+    return switchLocked(ctx, name, p, agreed, choice);
   });
   return moved === true;
 }
 
 // Runs under the lock and looks again whether Claude is open: the keyflip that held the lock until now may have closed
 // or opened it.
-async function switchLocked(ctx, name, p, agreed) {
+async function switchLocked(ctx, name, p, agreed, choice) {
+  const heldBack = function (g) {
+    p('  ' + g.reason + ', so nothing was changed. Choose the account again to switch.');
+    return false;
+  };
+  const other = desktopguard.newerChoice(ctx, choice); // before the CLI login moves
+  if (other) return heldBack(other);
   const managed = appctl.canManageApp(ctx.platform);
   const running = managed && appctl.isDesktopAppUp(ctx.platform);
   let gq = null;
@@ -136,8 +159,12 @@ async function switchLocked(ctx, name, p, agreed) {
       p('  Switch stopped, nothing was changed: ' + gq.reason);
       return false;
     }
-    p('  Quitting Claude...');
-    const quit = await claudequit.quitClaude(ctx);
+    const shut = await desktopguard.guarded(ctx, choice, function () {
+      p('  Quitting Claude...');
+      return claudequit.quitClaude(ctx);
+    });
+    if (shut.answer !== 'go') return heldBack(shut);
+    const quit = shut.value;
     if (quit && quit.result !== 'closed') p('  ' + quit.message);
     for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {
       await delay(500);
@@ -150,7 +177,7 @@ async function switchLocked(ctx, name, p, agreed) {
   try {
     did = core.performSwitch(ctx, name);
     if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
-    appl = switchDesktopSilent(ctx, name);
+    appl = await switchDesktopSilent(ctx, name, choice);
     if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
     else if (appl.reason !== NO_APP_LOGIN) p('  ⚠️ desktop app NOT switched: ' + (appl.reason || 'failed'));
     const cons = consolidateSilent(ctx);

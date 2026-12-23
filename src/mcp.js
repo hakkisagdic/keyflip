@@ -61,6 +61,7 @@ import * as _identity from './identity.js';
 import * as _failover from './failover.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _desktophold from './desktophold.js';
+import * as _guard from './desktopguard.js';
 import * as _agents from './agents.js';
 import _path from 'path';
 import * as _pii from './pii.js';
@@ -890,10 +891,13 @@ const TOOLS = [
       let desktopRestart = null;
       let appAsked = false;
       // Everything the switch depends on is read under the lock: whoever held it may have switched an account.
+      const asked = Date.now();
       const l = await lock.acquire(ctx.configDir);
       try {
         name = core.resolveProfile(ctx, String(args.name));
         if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
+        const other = surface === 'cli' ? null : _guard.newerChoice(ctx, { target: name, asked: asked });
+        if (other) throw new Error(other.reason + ', so nothing was changed; ask the user which account they want');
         em = profiles.email(ctx.configDir, name);
         await core.prepareSwitch(ctx); // P2: whose login is live, by its token, before preserving it
         // "Already active" is per surface. The desktop app keeps its own login, so the CLI being on the
@@ -915,6 +919,8 @@ const TOOLS = [
         cliDone = surface === 'app' || cliOn;
         if (cliDone && appOn) {
           const same = { alreadyActive: { name: name, email: em, surface: surface } };
+          // The app is there, and the person wants it there: a switch to another account under way gives way to it.
+          if (wantApp && appState.on) _desktophold.recordManual(ctx, name, { by: 'mcp', asked: asked });
           if (!wantApp || appState.current !== null) return same;
           return Object.assign(same, {
             desktopApp:
@@ -940,7 +946,7 @@ const TOOLS = [
             _desktoprestart.request(ctx, action, { nowMs: at });
             // A person agreed to this switch: like one from the CLI, no automatic switch undoes it, and a desktop
             // switch to another account that is under way gives way to it.
-            _desktophold.recordManual(ctx, name, { nowMs: at, by: 'mcp' });
+            _desktophold.recordManual(ctx, name, { nowMs: at, by: 'mcp', asked: asked });
             appAsked = true;
             desktopRestart =
               'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +

@@ -211,6 +211,7 @@ import * as _kfstate from './kfstate.js';
 import { fmtLoopStats } from './runnerloopstats.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
+import * as _guard from './desktopguard.js';
 import * as _pacecli from './pacecli.js';
 import * as _limitcli from './limitcli.js';
 import * as _daemoncli from './daemoncli.js';
@@ -521,6 +522,7 @@ function vcsLabel(cmd, rest) {
 // racing a terminal, two menus) so a switch can never interleave with another.
 async function withLock(ctx, fn, resource) {
   if (resource) return await locked(ctx, fn, resource);
+  ctx.askedAt = Date.now(); // when this command was given: it can wait long for the lock (desktopguard.js)
   ctx.afterLock = null;
   const r = await locked(ctx, fn);
   // What waits for a person runs without the lock: it can take minutes, and no other keyflip could work meanwhile.
@@ -1266,9 +1268,12 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
     let quitForThis = false;
     if (appctl.isDesktopAppUp(ctx.platform) && appctl.canManageApp(ctx.platform)) {
       print('Quitting Claude to restore its login...');
-      await quitClaudeApp(ctx);
-      await waitForQuit(ctx);
-      quitForThis = true;
+      const quitRes = await quitClaudeApp(ctx, { target: scope.app });
+      if (quitRes && quitRes.held) done.notes.push(quitRes.message);
+      else {
+        await waitForQuit(ctx);
+        quitForThis = true;
+      }
     }
     if (appctl.isDesktopAppUp(ctx.platform)) {
       done.notes.push(
@@ -1278,7 +1283,7 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
       // Quitting wrote the app's cookies: a person signed in there meanwhile, and that sign-in is saved nowhere yet.
       done.notes.push('you signed in in Claude meanwhile, so its login was left as it is');
     } else {
-      const a = switchDesktopLogin(ctx, scope.app, { rollback: true });
+      const a = await switchDesktopLogin(ctx, scope.app, { rollback: true });
       if (a && a.ok) {
         done.app = scope.app;
         print('  ↳ rolled the desktop app login back to ' + scope.app + '.');
@@ -1364,6 +1369,11 @@ async function cmdSwitch(ctx, rest) {
       surfaces: surfaces,
     });
 
+  // This command waited for the lock, and the person chose another account for the app after they gave it.
+  const other =
+    surfaces.app && !instanceUserDataDir ? _guard.newerChoice(ctx, { target: name, asked: ctx.askedAt }) : null;
+  if (other) return fail(other.reason + ', so nothing was changed. To switch anyway, run the command again.');
+
   // Which account the app is on, read once for the whole switch (a dry run asks for no Keychain access). Unless it
   // is confirmed it is a guess: good enough to go and switch, never to say that the app is already there.
   const appKey = {}; // the Keychain key of this switch, so that one answered dialog is enough
@@ -1371,6 +1381,10 @@ async function cmdSwitch(ctx, rest) {
   const prevApp = appRead.profile;
   const appIsOn = function (n) {
     return appRead.confirmed && appRead.profile === n;
+  };
+  // "Already there" is a choice too: a switch of the app to another account that is under way gives way to it.
+  const staysHere = function () {
+    if (appIsOn(name) && !instanceUserDataDir) _desktophold.recordManual(ctx, name, { by: 'cli', asked: ctx.askedAt });
   };
 
   // The browser leg, shared by every branch below (see browserswitch.js).
@@ -1523,6 +1537,7 @@ async function cmdSwitch(ctx, rest) {
     }
     const out = await _desktoprestart.switchViaAgent(ctx, name, {
       keyMemo: appKey,
+      asked: ctx.askedAt,
       onDeferred: function (why) {
         print('  ↳ ' + why);
       },
@@ -1602,6 +1617,7 @@ async function cmdSwitch(ctx, rest) {
     if (appRunning) {
       if (!appctl.canManageApp(ctx.platform))
         return fail('Claude is open — close it first (it cannot be auto-closed on this OS), or --force.');
+      const agreed = await turnsAgreed(ctx, autoYes);
       if (!autoYes) {
         if (!process.stdin.isTTY)
           return fail('Claude is open. Re-run with --restart to close & reopen it, or quit it yourself first.');
@@ -1614,7 +1630,8 @@ async function cmdSwitch(ctx, rest) {
       gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
       if (!gq.ok) return fail('the desktop app was not switched: ' + gq.reason);
       print('Quitting Claude...');
-      await quitClaudeApp(ctx);
+      const quitRes = await quitClaudeApp(ctx, agreed);
+      if (quitRes && quitRes.held) return fail(quitRes.message + '. Nothing was changed; run it again.');
       await waitForQuit(ctx);
       // waitForQuit can time out while the desktop app is still up. If the app itself is
       // still alive, its login files are locked — say so instead of failing with a bare
@@ -1624,7 +1641,7 @@ async function cmdSwitch(ctx, rest) {
       }
     }
     preserveOutgoingAppLogin(ctx);
-    const lagApp = switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     const lagCons = consolidateAndReport(ctx);
     if (appRunning) {
       print('Reopening Claude...');
@@ -1651,6 +1668,7 @@ async function cmdSwitch(ctx, rest) {
           ' --app`.',
       );
     if (appIsOn(name) && !instanceUserDataDir) {
+      staysHere();
       print("The desktop app is already on '" + (em || name) + "'.");
       const res = surfaces.browser ? await browserLeg() : null;
       jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
@@ -1678,6 +1696,7 @@ async function cmdSwitch(ctx, rest) {
     const unconfirmed = appRead.note;
     if (!instanceUserDataDir && (appNow === null || appNow === name || !appSaved)) {
       const both = appIsOn(name);
+      staysHere();
       print("'" + em + "' is already active" + (both ? ' (CLI + desktop app).' : ' (CLI).'));
       // The app could be moved, but nobody knows where it is: that is not "already active".
       const unknown = !!unconfirmed && appSaved;
@@ -2070,6 +2089,7 @@ async function cmdSwitch(ctx, rest) {
   }
   // App is open and we can close it: confirm, then close -> switch -> reopen.
   if (running && manage) {
+    const agreed = await turnsAgreed(ctx, autoYes);
     if (!autoYes) {
       if (!process.stdin.isTTY) {
         return fail(
@@ -2086,7 +2106,8 @@ async function cmdSwitch(ctx, rest) {
     const gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
     if (!gq.ok) return fail('the switch was stopped, nothing was changed: ' + gq.reason);
     print('Quitting Claude...');
-    const quitRes = await quitClaudeApp(ctx);
+    const quitRes = await quitClaudeApp(ctx, Object.assign(instanceUserDataDir ? {} : { target: name }, agreed));
+    if (quitRes && quitRes.held) return fail(quitRes.message + '. Nothing was changed; run it again.');
     await waitForQuit(ctx);
     // The quit said it failed and the desktop app is still up: its login is locked, and moving the CLI
     // alone would contradict the "nothing was changed" just printed. Stop before touching anything.
@@ -2097,7 +2118,7 @@ async function cmdSwitch(ctx, rest) {
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
     preserveOutgoingAppLogin(ctx);
-    const appl = switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     const cons = consolidateAndReport(ctx);
     print('Reopening Claude...');
     appctl.openClaude(ctx.platform);
@@ -2126,7 +2147,7 @@ async function cmdSwitch(ctx, rest) {
   const did = core.performSwitch(ctx, name);
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
   preserveOutgoingAppLogin(ctx);
-  const appl = switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+  const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
   const cons = consolidateAndReport(ctx);
   printMoved(did, appl, manage ? '' : '. Restart Claude Code to apply.');
   await emitSwitched(did, appl, cons);
@@ -8873,6 +8894,7 @@ async function cmdChat(ctx, rest) {
         (e && (e.code === 'cookies-not-flushed' || e.code === 'no-session')) || /403/.test(String(e && e.message));
       if (!flushable || as || !appctl.canManageApp(ctx.platform)) throw e;
       if (!appctl.isDesktopAppUp(ctx.platform)) throw e;
+      const agreed = await turnsAgreed(ctx, flushFirst);
       if (!flushFirst) {
         if (!process.stdin.isTTY)
           throw new Error(e.message + ' (or re-run with --flush to let keyflip close and reopen the app for you)');
@@ -8881,23 +8903,30 @@ async function cmdChat(ctx, rest) {
         );
         if (!ok) throw e;
       }
-      print('Quitting Claude (so it writes its cookies out)...');
-      await quitClaudeApp(ctx);
-      await waitForQuit(ctx);
-      if (appctl.isDesktopAppRunning(ctx.platform)) {
-        return fail('Claude did not close, so nothing was changed — quit it with Cmd+Q and retry.');
-      }
-      let out = null,
-        err = null;
+      // Quit, read and reopen are one piece of work: no other keyflip writes the login of the app in between.
+      const l = await lock.acquire(ctx.configDir, { onWait: sayLockWait });
       try {
-        out = await read();
-      } catch (e2) {
-        err = e2;
+        print('Quitting Claude (so it writes its cookies out)...');
+        const quitRes = await quitClaudeApp(ctx, agreed);
+        if (quitRes && quitRes.held) return fail(quitRes.message + '. Nothing was changed; run it again.');
+        await waitForQuit(ctx);
+        if (appctl.isDesktopAppRunning(ctx.platform)) {
+          return fail('Claude did not close, so nothing was changed — quit it with Cmd+Q and retry.');
+        }
+        let out = null,
+          err = null;
+        try {
+          out = await read();
+        } catch (e2) {
+          err = e2;
+        }
+        print('Reopening Claude...');
+        appctl.openClaude(ctx.platform);
+        if (err) throw err;
+        return out;
+      } finally {
+        l.release();
       }
-      print('Reopening Claude...');
-      appctl.openClaude(ctx.platform);
-      if (err) throw err;
-      return out;
     }
   }
 
@@ -10656,7 +10685,8 @@ async function cmdAgent(ctx, rest) {
     return;
   }
   if (sub === 'abort') {
-    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait });
+    const cut = rest.indexOf('--yes') !== -1 || rest.indexOf('-y') !== -1;
+    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait, cut: cut });
     if (JSON_MODE) {
       jsonOut(res);
       if (!res.ok) process.exitCode = 1;
@@ -10667,11 +10697,17 @@ async function cmdAgent(ctx, rest) {
       return;
     }
     if (!res.ok) {
-      return fail(res.reason || 'could not abort open desktop agent flow');
+      return fail(
+        (res.reason || 'could not abort open desktop agent flow') +
+          (res.inTurn
+            ? '; the switch was not aborted. Try again when it is done, or close Claude anyway: keyflip agent abort --yes'
+            : ''),
+      );
     }
     print(
       style.ok('✅') + ' aborted desktop agent flow' + (res.restored ? ' (restored ' + res.restored + ')' : '') + '.',
     );
+    if (res.kept) print('  ↳ the desktop app stays on ' + res.kept + ': you chose it after that switch began.');
     if (res.stillPending) print('  ↳ the requested switch to ' + res.stillPending + ' stays pending.');
     return;
   }
@@ -10765,7 +10801,8 @@ async function cmdAgent(ctx, rest) {
     print('Usage:');
     print('  keyflip agent status [--json]                  Show open Desktop agent flow state');
     print('  keyflip agent rehearse --to <acct> [--dry-run] Run (or plan) end-to-end Desktop switch rehearsal');
-    print('  keyflip agent abort                            Roll back (if swapped) and close open Desktop agent flow');
+    print('  keyflip agent abort [--yes]                    Roll back (if swapped) and close open Desktop agent flow');
+    print('                                                 (--yes: also while a Claude session is in a turn)');
     print(
       '  keyflip agent run [--once]                     The supervision loop: health, renewals, quota, pace, desktop advice',
     );
@@ -18092,15 +18129,20 @@ async function cmdStatus(ctx, rest) {
 }
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
-function switchDesktopLogin(ctx, name, opts) {
+async function switchDesktopLogin(ctx, name, opts) {
   opts = opts || {};
   // Only touch config.json while the app is closed.
-  const a = appctl.isDesktopAppUp(ctx.platform)
-    ? { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN }
-    : appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+  const ask = Object.assign(guardOf(ctx), { closed: true }, opts.instanceUserDataDir ? null : { target: name });
+  const put = await _guard.guarded(ctx, ask, function () {
+    return appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+  });
+  let a = put.value;
+  if (put.answer === 'stop') a = { ok: false, reason: put.reason };
+  if (put.answer === 'ask') a = { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN };
   // A person switched the main app by hand: autoswitch must not undo it (desktophold.js). A rollback
   // only puts back what was there and a clone is another app, so neither sets the hold.
-  if (a.ok && !opts.instanceUserDataDir && !opts.rollback) _desktophold.recordManual(ctx, name, { by: 'cli' });
+  if (a.ok && !opts.instanceUserDataDir && !opts.rollback)
+    _desktophold.recordManual(ctx, name, { by: 'cli', asked: ctx.askedAt });
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
   else if (a.reason !== NO_APP_LOGIN) print('  ⚠️ desktop app NOT switched: ' + (a.reason || 'failed'));
@@ -18420,12 +18462,17 @@ function captureApp(ctx, nameArg, opts) {
 async function repairCookieCapture(ctx, name) {
   if (!appctl.canManageApp(ctx.platform) || !appctl.isDesktopAppUp(ctx.platform)) return 'incomplete';
   if (!process.stdin.isTTY) return 'incomplete';
+  const agreed = await turnsAgreed(ctx, false);
   const ok = await confirm(
     "Claude hasn't saved this fresh login to disk yet. Briefly close & reopen it to capture it? [y/N] ",
   );
   if (!ok) return 'incomplete';
   print('Quitting Claude...');
-  await quitClaudeApp(ctx);
+  const quitRes = await quitClaudeApp(ctx, agreed);
+  if (quitRes && quitRes.held) {
+    print('  ' + style.warn('⚠') + ' ' + quitRes.message);
+    return 'incomplete';
+  }
   await waitForQuit(ctx);
   let status = 'incomplete';
   if (!appctl.isDesktopAppUp(ctx.platform)) {
@@ -22261,6 +22308,7 @@ async function cmdConsolidate(ctx, rest) {
   }
   // App is open — its session store is locked. Offer to bounce it, else defer.
   if (appctl.canManageApp(ctx.platform) && (autoYes || process.stdin.isTTY)) {
+    const agreed = await turnsAgreed(ctx, autoYes);
     if (!autoYes) {
       const ok = await confirm('Claude Desktop is open — close it to sync chats, then reopen it? [y/N] ');
       if (!ok) {
@@ -22279,7 +22327,8 @@ async function cmdConsolidate(ctx, rest) {
         gq = await gateBeforeQuit(ctx, 'claude-desktop', null);
         if (!gq.ok) return fail('Claude was not closed, nothing was synced: ' + gq.reason);
         print('Quitting Claude...');
-        await quitClaudeApp(ctx);
+        const quitRes = await quitClaudeApp(ctx, agreed);
+        if (quitRes && quitRes.held) return fail(quitRes.message + '. Nothing was synced; run it again.');
         await waitForQuit(ctx);
       }
       c = syncNow();
@@ -22345,8 +22394,33 @@ function wakeAfterReopen(ctx, g) {
   _switchgate.afterReopen(ctx, g);
 }
 
-async function quitClaudeApp(ctx) {
-  const r = await _claudequit.quitClaude(ctx);
+// What the guard (desktopguard.js) is asked for a command of a person.
+function guardOf(ctx) {
+  return {
+    asked: ctx.askedAt,
+    isRunning: function () {
+      return appctl.isDesktopAppUp(ctx.platform);
+    },
+    isIgnored: function (s) {
+      return _desktoprestart.isIgnoredBusySession(ctx, s);
+    },
+  };
+}
+
+// What a yes to closing Claude covers: with a flag (`sure`) whatever Claude does, else the sessions that are in a turn
+// now, when the question is asked. For quitClaudeApp.
+async function turnsAgreed(ctx, sure) {
+  return sure ? { cut: true } : { seen: await _guard.turnsNow(ctx, guardOf(ctx)) };
+}
+
+// `ask`: target, seen or cut, see desktopguard.look. -> platform.js's answer, or { held: true, message } when the guard
+// did not let it close Claude.
+async function quitClaudeApp(ctx, ask) {
+  const shut = await _guard.guarded(ctx, Object.assign(guardOf(ctx), ask), function () {
+    return _claudequit.quitClaude(ctx);
+  });
+  if (shut.answer !== 'go') return { held: true, message: 'Claude was not closed: ' + shut.reason };
+  const r = shut.value;
   if (r && r.result && r.result !== 'closed') print(style.warn('⚠️') + ' ' + r.message);
   else if (r && r.pressed) print(style.dim('  ' + r.message));
   return r;
@@ -22454,17 +22528,30 @@ async function logoutSurfaces(ctx, opts) {
   // Desktop app: quit it, sign it out, and — for a full close — leave it CLOSED.
   if (opts.desktop && ctx.appDataDir) {
     const wasRunning = appctl.isDesktopAppUp(ctx.platform);
+    // The person agreed to closing it: opts.agreed (turnsAgreed), or, without it, whatever it does.
+    const ask = Object.assign({ target: _guard.SIGNED_OUT }, opts.agreed || { cut: true });
+    let held = null;
     if (wasRunning && appctl.canManageApp(ctx.platform)) {
-      await quitClaudeApp(ctx);
-      await waitForQuit(ctx);
+      const quitRes = await quitClaudeApp(ctx, ask);
+      if (quitRes && quitRes.held) held = quitRes.message;
+      else await waitForQuit(ctx);
     }
-    if (!appctl.isDesktopAppUp(ctx.platform)) {
-      const r = appauth.signOutApp(ctx);
+    const signedOut = held
+      ? null
+      : await _guard.guarded(ctx, Object.assign(guardOf(ctx), ask, { closed: true }), function () {
+          return appauth.signOutApp(ctx);
+        });
+    if (signedOut && signedOut.answer === 'go') {
+      const r = signedOut.value;
       if (r.ok) {
         print('  ' + style.ok('✓') + ' ' + (closeApps ? 'closed and ' : '') + 'signed out of the Claude desktop app.');
         out.push('desktop');
       }
       if (!closeApps && wasRunning && appctl.canManageApp(ctx.platform)) appctl.openClaude(ctx.platform);
+    } else if (held || signedOut.answer === 'stop') {
+      print(
+        '  ' + style.warn('⚠️') + ' The Claude desktop app was not signed out. ' + (held || signedOut.reason) + '.',
+      );
     } else {
       print('  ' + style.warn('⚠️') + ' Close the Claude desktop app, then re-run to sign it out.');
     }
@@ -22482,6 +22569,7 @@ async function cmdLogout(ctx, rest) {
   const names = ['Claude Code (CLI)']
     .concat(browser ? ['browser claude.ai'] : [])
     .concat(desktop ? ['desktop app'] : []);
+  const agreed = desktop ? await turnsAgreed(ctx, forced || JSON_MODE) : null;
   if (!forced && !JSON_MODE) {
     if (!process.stdin.isTTY) return fail('refusing to log out non-interactively — pass -y.');
     print(
@@ -22495,7 +22583,13 @@ async function cmdLogout(ctx, rest) {
     }
   }
   const out = await withLock(ctx, function () {
-    return logoutSurfaces(ctx, { cli: true, browser: browser, desktop: desktop, closeApps: closeApps });
+    return logoutSurfaces(ctx, {
+      cli: true,
+      browser: browser,
+      desktop: desktop,
+      closeApps: closeApps,
+      agreed: agreed,
+    });
   });
   if (JSON_MODE) {
     jsonOut({ loggedOut: out });

@@ -587,6 +587,21 @@ test('a rollback leaves a sign-in made by hand meanwhile where it is', async fun
   assert.strictEqual(fs.readFileSync(m.live, 'utf8'), jar(at));
 });
 
+test('"already on this account" is the choice of a person: a switch under way gives way to it', async function (t) {
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const there = { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: NOW - DAY, allow: true };
+  for (const [argv, said] of [
+    [['acct-b', '--only', 'app'], /desktop app is already on/],
+    [['acct-b', '--only', 'cli,app'], /is already active \(CLI \+ desktop app\)/],
+  ]) {
+    const m = mac(t, Object.assign({}, byHand, there));
+    const flow = journal.open(m.ctx, { target: 'acct-a' });
+    assert.match((await run(m, argv)).text, said);
+    assert.strictEqual(desktophold.movedSince(m.ctx, 'acct-a', flow.createdAt), 'acct-b', argv.join(' '));
+  }
+});
+
 // ---- a refused sign-in is not tried again by itself ----
 
 test('the automatic switch leaves a refused account alone until a new sign-in is saved', async function (t) {

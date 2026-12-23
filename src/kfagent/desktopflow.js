@@ -6,8 +6,6 @@
 // flow as critical-timeout with nothing changed), records the processes the quit will cut, and after the
 // resume wakes every owner that waited or was cut. opts.gate === false turns the gate off (tests of the
 // other steps); opts.gate may also be an object with the switchgate functions to fake.
-import fs from 'fs';
-import path from 'path';
 import * as _appauth from '../appauth.js';
 import * as _sessionage from '../sessionage.js';
 import * as _appsessions from '../appsessions.js';
@@ -17,9 +15,8 @@ import * as _rules from './rules.js';
 import * as _switchgate from '../switchgate.js';
 import * as _log from '../log.js';
 import * as _lock from '../lock.js';
-import * as _desktophold from '../desktophold.js';
+import * as _guard from '../desktopguard.js';
 import { writeResumeRecord } from '../resumerecord.js';
-import { pidAlive } from '../pid.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
 
@@ -56,23 +53,23 @@ function lockHolder(ctx, opts) {
 // The results that leave the app on the target's login; after any other the resume record names no new account.
 const ON_TARGET = ['completed', 'unverified', 'open-failed', 'sign-in-needed'];
 
+function recordCut(ctx, rec, to, nowMs) {
+  writeResumeRecord(
+    ctx,
+    { sessions: rec.busySessions, skipped: rec.busySkipped, from: rec.previous, to: to },
+    { nowMs: nowMs },
+  );
+}
+
 // Every end of a flow. Once Claude was quit its working sessions are cut, whatever came after: they are recorded.
 // isRunning (every caller gives it): asked when the flow died in the middle of the quit, so that its record cannot tell.
 function endFlow(ctx, rec, result, closeOpts, isRunning) {
+  rec = _journal.read(ctx, rec.id) || rec; // the way back adds the sessions it cut (addCut)
   const quit = rec.steps && rec.steps.quit;
   const wasQuit = !!(quit && quit.status === 'done');
   const working = Array.isArray(rec.busySessions) && rec.busySessions.length > 0;
   if (working && (wasQuit || (rec.step === 'quit' && !isRunning())))
-    writeResumeRecord(
-      ctx,
-      {
-        sessions: rec.busySessions,
-        skipped: rec.busySkipped,
-        from: rec.previous,
-        to: ON_TARGET.indexOf(result) !== -1 ? rec.target : null,
-      },
-      { nowMs: closeOpts.nowMs },
-    );
+    recordCut(ctx, rec, ON_TARGET.indexOf(result) !== -1 ? rec.target : null, closeOpts.nowMs);
   return _journal.close(ctx, rec.id, result, closeOpts);
 }
 
@@ -89,30 +86,6 @@ function sleep(ms) {
   return new Promise(function (resolve) {
     setTimeout(resolve, ms);
   });
-}
-
-function readDefaultSessions(ctx, aliveFn) {
-  const alive = aliveFn || pidAlive;
-  const dir = path.join(ctx.home, '.claude', 'sessions');
-  let files;
-  try {
-    files = fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-  const out = [];
-  files.forEach(function (f) {
-    if (!/^[0-9]+\.json$/.test(f)) return;
-    let j;
-    try {
-      j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
-    } catch {
-      return;
-    }
-    if (!j || j.entrypoint !== 'claude-desktop' || !j.pid || !alive(j.pid)) return;
-    out.push(j);
-  });
-  return out;
 }
 
 function defaultDetect(ctx) {
@@ -313,7 +286,7 @@ async function runSteps(ctx, opts, hold) {
     typeof opts.sessions === 'function'
       ? opts.sessions
       : function (c) {
-          return readDefaultSessions(c);
+          return _guard.readDefaultSessions(c);
         };
   const notifyRaw = typeof opts.notify === 'function' ? opts.notify : async function () {};
   const sendNotice = async function (msg) {
@@ -432,8 +405,8 @@ async function runSteps(ctx, opts, hold) {
 
   // A person chose another account for the desktop since this flow began: that is not undone.
   function movedByHand() {
-    const to = _desktophold.movedSince(ctx, rec.target, rec.createdAt);
-    return to ? 'a person chose ' + to + ' for the desktop meanwhile' : null;
+    const other = _guard.newerChoice(ctx, { target: rec.target, since: rec.createdAt });
+    return other && other.reason;
   }
 
   // Take the lock, and end the flow if a person chose another account. -> the answer of this pass, or null: go on, locked.
@@ -441,9 +414,45 @@ async function runSteps(ctx, opts, hold) {
     const out = await lockOut();
     if (out) return out;
     const moved = stepDone(rec, 'open') ? null : movedByHand();
-    if (!moved) return null;
+    return moved ? await stopForPerson(moved) : null;
+  }
+
+  async function stopForPerson(why) {
     if (stepDone(rec, 'quit') && !isRunning()) await open();
-    return closeFlow('stopped', moved);
+    return closeFlow('stopped', why);
+  }
+
+  const turns = { sessions: sessionsFn, isIgnored: opts.isIgnoredSession, pidAlive: opts.pidAlive };
+
+  // Every quit and every write of the login in this flow goes through here (desktopguard.js).
+  function guarded(o, act) {
+    return _guard.guarded(
+      ctx,
+      Object.assign({ target: rec.target, since: rec.createdAt, isRunning: isRunning }, turns, o),
+      act,
+    );
+  }
+
+  // The guard did not say go. -> the answer of this pass
+  async function heldBack(g) {
+    if (g.answer === 'stop') return await stopForPerson(g.reason);
+    // The turn edge is decided again. Claude was closed for this flow and is open again: what that quit cut is written
+    // down now, because the new answer takes its place, and the flow goes on from the turn edge.
+    if (stepDone(rec, 'quit')) {
+      if ((rec.busySessions || []).length) recordCut(ctx, rec, null, now());
+      rec = _journal.advance(ctx, rec.id, 'quit', { status: 'waiting', nextStep: 'turn_edge', nowMs: now() });
+    }
+    const why = g.reason + '; checking the turn edge again before quitting';
+    rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+      status: 'waiting',
+      nextStep: 'turn_edge',
+      nowMs: now(),
+      turnWaitStartedAt: now(),
+      busySessions: [],
+      busySkipped: 0,
+      reason: why,
+    });
+    return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: why, journal: rec };
   }
 
   // Such a flow does not wait for a quiet moment first: the person's own switch may be waiting for it to end.
@@ -542,39 +551,9 @@ async function runSteps(ctx, opts, hold) {
 
   // 3. turn_edge
   if (!stepDone(rec, 'turn_edge')) {
-    let currentSessions;
-    try {
-      const raw = await sessionsFn(ctx);
-      currentSessions = Array.isArray(raw)
-        ? raw.filter(function (s) {
-            return (
-              s &&
-              s.entrypoint === 'claude-desktop' &&
-              (!opts.pidAlive || !s.pid || opts.pidAlive(s.pid)) &&
-              !(typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s))
-            );
-          })
-        : [];
-    } catch {
-      currentSessions = [];
-    }
-    const busyCount = currentSessions.filter(function (s) {
-      return s.status === 'busy';
-    }).length;
-    // What a quit now would cut: the ids Desktop's session messages accept, and how many working
-    // sessions had none to record. Kept on the journal when the flow proceeds (not while it waits).
-    const busySessions = [];
-    let busySkipped = 0;
-    currentSessions.forEach(function (s) {
-      // Same rule as sessionsDetector: only a set status that is not 'idle' is working.
-      if (!s || !s.status || s.status === 'idle') return;
-      const id = typeof s.hostSessionId === 'string' && s.hostSessionId ? s.hostSessionId : null;
-      if (id) {
-        if (busySessions.indexOf(id) === -1) busySessions.push(id);
-      } else {
-        busySkipped++;
-      }
-    });
+    // What a quit now would cut. Kept on the journal when the flow proceeds (not while it waits).
+    const working = await _guard.turnsNow(ctx, turns);
+    const busyCount = working.count;
     const tNow = now();
     const waitStart = typeof rec.turnWaitStartedAt === 'number' ? rec.turnWaitStartedAt : tNow;
     const elapsedMs = Math.max(0, tNow - waitStart);
@@ -637,7 +616,8 @@ async function runSteps(ctx, opts, hold) {
       });
       return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: waitReason, journal: rec };
     }
-    // Before the answer is written down: while the lock is busy the next pass looks at the sessions again.
+    // Before the answer is written down: while the lock is busy the next pass looks at the sessions again. A turn that
+    // began while this pass waited for the lock is seen by the guard of the quit.
     const out = await lockOut();
     if (out) return out;
     if (!stepDone(rec, 'turn_edge')) {
@@ -647,8 +627,8 @@ async function runSteps(ctx, opts, hold) {
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
         decisions: { K2: k2 },
-        busySessions: busySessions,
-        busySkipped: busySkipped,
+        busySessions: working.ids,
+        busySkipped: working.skipped,
       });
       await hook('turn_edge');
     }
@@ -664,6 +644,7 @@ async function runSteps(ctx, opts, hold) {
   // 4. quit
   if (!stepDone(rec, 'quit')) {
     if (isRunning()) {
+      let clear = function () {};
       // 4a. the switch gate: never quit Claude while one of its jobs is in a critical section.
       if (gate) {
         const meta = { tool: 'claude-desktop', surface: 'desktop', account: rec.target };
@@ -723,19 +704,36 @@ async function runSteps(ctx, opts, hold) {
           return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: why, journal: rec };
         }
         // Clear: record what the quit will cut, and remember whose jobs waited or are cut (woken after the resume).
-        gate.recordQuit(ctx, meta, g.check ? g.check.atRisk : [], { nowMs: now() });
-        const gateState = Object.assign({}, g.gate, {
-          owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)),
-          blocking: [],
-        });
-        rec = _journal.advance(ctx, rec.id, 'gate', {
-          status: 'done',
-          nextStep: 'quit',
-          nowMs: now(),
-          gate: gateState,
-        });
+        clear = function () {
+          gate.recordQuit(ctx, meta, g.check ? g.check.atRisk : [], { nowMs: now() });
+          const gateState = Object.assign({}, g.gate, {
+            owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)),
+            blocking: [],
+          });
+          rec = _journal.advance(ctx, rec.id, 'gate', {
+            status: 'done',
+            nextStep: 'quit',
+            nowMs: now(),
+            gate: gateState,
+          });
+        };
       }
-      const quitRes = await quit();
+      const seen = { ids: rec.busySessions || [], skipped: rec.busySkipped || 0 };
+      const shut = await guarded({ seen: seen }, async function (found) {
+        // Some may have finished since the turn edge: only what is cut now is written down.
+        if (found.working.ids.length !== seen.ids.length || found.working.skipped !== seen.skipped)
+          rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+            status: 'done',
+            nextStep: 'quit',
+            nowMs: now(),
+            busySessions: found.working.ids,
+            busySkipped: found.working.skipped,
+          });
+        clear();
+        return await quit();
+      });
+      if (shut.answer !== 'go') return await heldBack(shut);
+      const quitRes = shut.value;
       // quit() may be the real macOS quit (platform.js): it already waited, pressed Claude's own
       // confirmation and named why it failed. Only a plain quit (no result) needs the poll here.
       const quitSaid = quitRes && typeof quitRes === 'object' && typeof quitRes.result === 'string';
@@ -849,7 +847,12 @@ async function runSteps(ctx, opts, hold) {
   // 5. swap (never apply while Desktop is running)
   if (!stepDone(rec, 'swap')) {
     if (isRunning()) {
-      const retryQuitRes = await quit();
+      // Opened again after the quit: what works in it now was not there when the turn edge was decided.
+      const again = await guarded({}, function () {
+        return quit();
+      });
+      if (again.answer !== 'go') return await heldBack(again);
+      const retryQuitRes = again.value;
       const closedNow =
         retryQuitRes && typeof retryQuitRes === 'object' && typeof retryQuitRes.result === 'string'
           ? !isRunning()
@@ -874,12 +877,15 @@ async function runSteps(ctx, opts, hold) {
         };
       }
     }
-    let applyRes;
-    try {
-      applyRes = await apply(ctx, rec.target);
-    } catch (e) {
-      applyRes = { ok: false, reason: (e && e.message) || String(e) };
-    }
+    const put = await guarded({ closed: true }, async function () {
+      try {
+        return await apply(ctx, rec.target);
+      } catch (e) {
+        return { ok: false, reason: (e && e.message) || String(e) };
+      }
+    });
+    if (put.answer !== 'go') return await heldBack(put);
+    const applyRes = put.value;
     if (applyRes && applyRes.ok === false) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
@@ -999,9 +1005,36 @@ async function runSteps(ctx, opts, hold) {
       // Wrong org: roll back (quit -> apply previous while closed -> open), under the lock like the switch itself
       const out = await lockOut();
       if (out) return out;
-      const movedNow = movedByHand();
-      if (movedNow) return closeFlow('stopped', movedNow);
+      // Claude is open, maybe for many passes: who works in it now gets the same bounded wait as before the first quit.
+      const waitStart = typeof rec.restoreWaitStartedAt === 'number' ? rec.restoreWaitStartedAt : now();
+      const waitForTurns = function (why) {
+        rec = _journal.advance(ctx, rec.id, 'verify', {
+          status: 'waiting',
+          nextStep: 'verify',
+          nowMs: now(),
+          restoreWaitStartedAt: waitStart,
+          reason: why,
+        });
+        return { result: 'deferred', step: 'verify', target: rec.target, reason: why, journal: rec };
+      };
+      const working = isRunning() ? await _guard.turnsNow(ctx, turns) : null;
+      if (working && working.count > 0 && rec.previous) {
+        const k2 = await decideFn('K2', {
+          busyCount: working.count,
+          elapsedMs: Math.max(0, now() - waitStart),
+          turnWaitMs: Math.max(0, turnWaitSeconds) * 1000,
+          target: rec.previous,
+        });
+        if (k2.choice === 'wait')
+          return waitForTurns(
+            'wrong account after open; the way back waits at the turn edge (' + working.count + ' busy session(s))',
+          );
+      }
       const rb = await rollbackToPrevious(ctx, rec, {
+        seen: working,
+        sessions: sessionsFn,
+        isIgnoredSession: opts.isIgnoredSession,
+        pidAlive: opts.pidAlive,
         isRunning: isRunning,
         quit: quit,
         open: open,
@@ -1013,6 +1046,8 @@ async function runSteps(ctx, opts, hold) {
         pollMs: pollMs,
       });
       if (!rb.ok) {
+        if (rb.code === 'stop') return closeFlow('stopped', rb.reason);
+        if (rb.code === 'ask') return waitForTurns(rb.reason);
         if (rb.code === 'no-previous') {
           return closeFlow(
             'stopped',
@@ -1145,9 +1180,27 @@ async function runSteps(ctx, opts, hold) {
 
 const NOT_REOPENED = 'Claude Desktop did not reopen';
 
+// The way back cut these too: the end of the flow writes them down with the others.
+function addCut(ctx, id, working) {
+  const rec = _journal.read(ctx, id);
+  if (!rec) return;
+  const before = rec.busySessions || [];
+  const more = working.ids.filter(function (s) {
+    return before.indexOf(s) === -1;
+  });
+  _journal.advance(ctx, id, 'verify', {
+    status: 'waiting',
+    nextStep: 'verify',
+    busySessions: before.concat(more),
+    busySkipped: (rec.busySkipped || 0) + working.skipped,
+  });
+}
+
 /**
  * Restore the previous Desktop login stored in a flow journal: quit if running,
  * apply previous profile while closed, reopen, and verify the restored login.
+ * opts.seen / opts.cut: which sessions in a turn may be cut for it (desktopguard.look). When the guard does not say go,
+ * nothing more is changed: code 'stop' (`chosen`: the account a person chose since the flow began) or 'ask'.
  */
 async function rollbackToPrevious(ctx, rec, opts) {
   opts = opts || {};
@@ -1179,8 +1232,21 @@ async function rollbackToPrevious(ctx, rec, opts) {
   const openWaitMs = opts.openWaitMs !== undefined ? opts.openWaitMs : 15000;
   const pollMs = opts.pollMs !== undefined ? opts.pollMs : 500;
 
+  const guarded = function (o, act) {
+    // After the flow began, not in the same moment: the choice the flow was made for is no newer one.
+    const base = { target: prev, since: rec.createdAt + 1, isRunning: isRunning };
+    return _guard.guarded(ctx, Object.assign(base, o), act);
+  };
+  const heldBack = function (g) {
+    return { ok: false, code: g.answer, reason: g.reason, chosen: g.chosen || null };
+  };
+
   if (isRunning()) {
-    await quit();
+    const who = { sessions: opts.sessions, isIgnored: opts.isIgnoredSession, pidAlive: opts.pidAlive };
+    const shut = await guarded(Object.assign(who, { seen: opts.seen, cut: opts.cut === true }), function () {
+      return quit();
+    });
+    if (shut.answer !== 'go') return heldBack(shut);
     const rbClosed = await pollUntil(
       function () {
         return !isRunning();
@@ -1191,14 +1257,18 @@ async function rollbackToPrevious(ctx, rec, opts) {
     if (!rbClosed) {
       return { ok: false, code: 'quit-failed', reason: 'rollback failed: Desktop did not quit' };
     }
+    if (shut.working.count) addCut(ctx, rec.id, shut.working);
   }
 
-  let rbApply;
-  try {
-    rbApply = await apply(ctx, prev, { rollback: true });
-  } catch (e) {
-    rbApply = { ok: false, reason: (e && e.message) || String(e) };
-  }
+  const put = await guarded({ closed: true }, async function () {
+    try {
+      return await apply(ctx, prev, { rollback: true });
+    } catch (e) {
+      return { ok: false, reason: (e && e.message) || String(e) };
+    }
+  });
+  if (put.answer !== 'go') return heldBack(put);
+  const rbApply = put.value;
   await open();
   const reopened = await pollUntil(
     function () {
@@ -1294,10 +1364,12 @@ async function abortOpen(ctx, opts) {
     rec.previous && (rec.step === 'swap' || stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1),
   );
   let notReopened = false;
+  let kept = null; // the account a person chose since the flow began: it stays, only the flow ends
   if (needsRestore) {
     const rb = await rollbackToPrevious(ctx, rec, opts);
     notReopened = !!rb.ok && !rb.reopened;
-    if (!rb.ok) {
+    kept = rb.code === 'stop' ? rb.chosen : null;
+    if (!rb.ok && !kept) {
       return {
         ok: false,
         open: true,
@@ -1305,23 +1377,26 @@ async function abortOpen(ctx, opts) {
         restored: null,
         journal: rec,
         reason: rb.reason,
+        inTurn: rb.code === 'ask',
       };
     }
   }
-  const reason = needsRestore
-    ? 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '')
-    : 'aborted before swap';
+  let reason = 'aborted before swap';
+  if (kept) reason = 'aborted; ' + kept + ' stays: a person chose it for the desktop meanwhile';
+  else if (needsRestore) reason = 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '');
   const closed = endFlow(ctx, rec, 'aborted', { nowMs: now(), reason: reason }, isRunning);
   return {
     ok: true,
     open: true,
     aborted: true,
-    restored: needsRestore ? rec.previous : null,
+    restored: needsRestore && !kept ? rec.previous : null,
+    kept: kept,
     journal: closed,
     reason: reason,
   };
 }
 
+export { readDefaultSessions } from '../desktopguard.js';
 export {
   STEPS,
   LOCK_USE,
@@ -1330,7 +1405,6 @@ export {
   QUIT_RETRY_MS,
   runTick,
   checkCooldown,
-  readDefaultSessions,
   defaultDetect,
   rollbackToPrevious,
   abortFlow,

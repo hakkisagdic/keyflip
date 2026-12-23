@@ -38,12 +38,16 @@ function minHoursOf(ctx, opts) {
   }
 }
 
-/** Record that the desktop was switched to `target` by hand (never throws). */
+/**
+ * Record that the desktop was switched to `target` by hand (never throws). opts.asked: when the person said so, which can
+ * be long before it was done (the command waited for the lock).
+ */
 function recordManual(ctx, target, opts) {
   opts = opts || {};
   if (!ctx || !ctx.configDir || !target) return null;
   const at = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   const rec = { target: String(target), at: at, by: opts.by || 'manual' };
+  if (typeof opts.asked === 'number') rec.asked = opts.asked;
   try {
     fs.mkdirSync(ctx.configDir, { recursive: true });
     atomicWrite(holdPath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
@@ -66,6 +70,12 @@ function readManual(ctx) {
 function movedSince(ctx, target, sinceMs) {
   const h = readManual(ctx);
   return h && h.target !== target && h.at >= sinceMs ? h.target : null;
+}
+
+/** The same between two commands of a person, by when each was given: the newest one wins. */
+function askedAfter(ctx, target, ms) {
+  const h = readManual(ctx);
+  return h && h.target !== target && (typeof h.asked === 'number' ? h.asked : h.at) > ms ? h.target : null;
 }
 
 /** The manual hold in force now, or null. -> { target, at, until, minHours } */
@@ -144,4 +154,15 @@ function refuseAuto(ctx, target, opts) {
   return null;
 }
 
-export { FILE, AUTO_REASONS, recordManual, readManual, movedSince, activeHold, isAutomatic, refuseAuto, holdPath };
+export {
+  FILE,
+  AUTO_REASONS,
+  recordManual,
+  readManual,
+  movedSince,
+  askedAfter,
+  activeHold,
+  isAutomatic,
+  refuseAuto,
+  holdPath,
+};

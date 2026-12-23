@@ -190,6 +190,7 @@ function advance(ctx, id, step, update) {
   if (update.previous !== undefined) rec.previous = update.previous;
   if (update.previousOrg !== undefined) rec.previousOrg = update.previousOrg;
   if (update.turnWaitStartedAt !== undefined) rec.turnWaitStartedAt = update.turnWaitStartedAt;
+  if (update.restoreWaitStartedAt !== undefined) rec.restoreWaitStartedAt = update.restoreWaitStartedAt;
   if (update.exhaustedGraceStartedAt !== undefined) rec.exhaustedGraceStartedAt = update.exhaustedGraceStartedAt;
   // The switch gate's memory between ticks (switchgate.tick): when it started, which jobs it saw, whose.
   if (update.gate !== undefined) rec.gate = update.gate;

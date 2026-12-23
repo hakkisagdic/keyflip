@@ -11,6 +11,8 @@ import * as _instances from './instances.js';
 import * as _appauth from './appauth.js';
 import * as _claudequit from './claudequit.js';
 import * as _desktoprestart from './desktoprestart.js';
+import * as _guard from './desktopguard.js';
+import * as _lock from './lock.js';
 import * as _config from './config.js';
 import * as _log from './log.js';
 import { run as _run } from './exec.js';
@@ -115,9 +117,16 @@ async function handover(ctx, name, opts, deps) {
       : function (c, n, dir) {
           return _appauth.applyFromProfile(c, n, { instanceUserDataDir: dir });
         };
+    const cloneRuns = function () {
+      const i = inst.getInstance(TOOL, name, ctx.instancesBase);
+      return !!(i && i.running);
+    };
     let a;
     try {
-      a = await apply(ctx, name, instance.userDataDir);
+      const put = await _guard.guarded(ctx, { closed: true, isRunning: cloneRuns }, function () {
+        return apply(ctx, name, instance.userDataDir);
+      });
+      a = put.answer === 'go' ? put.value : { ok: false, reason: put.reason };
     } catch (e) {
       a = { ok: false, reason: (e && e.message) || String(e) };
     }
@@ -206,17 +215,41 @@ async function closeOldWhenIdle(ctx, opts, deps) {
     function (_platform, quitOpts) {
       return _claudequit.quitClaude(ctx, quitOpts);
     };
-  // The main app is addressed by its bundle PATH and its own pids, never by the name "Claude": two
-  // processes carry that name now, and the new window must survive.
-  const q = await quit(ctx.platform, {
-    appPath: deps.mainAppPath || '/Applications/Claude.app',
-    pids: pids,
-    isRunning: function () {
-      const p = mainPids();
-      return !!(p && p.length);
-    },
-    run: deps.run,
-  });
+  const isRunning = function () {
+    const p = mainPids();
+    return !!(p && p.length);
+  };
+  // Not while another keyflip changes the login of the app, and only if it is still idle then.
+  let held;
+  try {
+    held = await _lock.acquire(ctx.configDir);
+  } catch (e) {
+    if (!_lock.isBusy(e)) throw e;
+    return { closed: false, reason: _lock.busyMessage('keyflip', e, { action: 'closed' }) + '.' };
+  }
+  let shut;
+  try {
+    const idle = {
+      isRunning: isRunning,
+      sessions: function () {
+        return _desktoprestart.detectedSessions(detector.check(ctx));
+      },
+    };
+    shut = await _guard.guarded(ctx, idle, function () {
+      // The main app is addressed by its bundle PATH and its own pids, never by the name "Claude": two
+      // processes carry that name now, and the new window must survive.
+      return quit(ctx.platform, {
+        appPath: deps.mainAppPath || '/Applications/Claude.app',
+        pids: pids,
+        isRunning: isRunning,
+        run: deps.run,
+      });
+    });
+  } finally {
+    held.release();
+  }
+  if (shut.answer !== 'go') return { closed: false, reason: shut.reason + '; the main app was left open.' };
+  const q = shut.value;
   const ok = q && q.result === 'closed';
   return { closed: !!ok, reason: ok ? 'the main app was closed while idle.' : (q && q.message) || 'it did not close.' };
 }

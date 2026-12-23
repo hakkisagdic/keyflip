@@ -344,10 +344,14 @@ function spentApp(ctx, over) {
           return { ok: true };
         },
       },
-      sessions: async () => [
-        { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'cut-a', pid: 1 },
-        { entrypoint: 'claude-desktop', status: 'busy', pid: 2 },
-      ],
+      // They work until Claude is closed; nobody has started them again after it.
+      sessions: async () =>
+        s.log.length
+          ? []
+          : [
+              { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'cut-a', pid: 1 },
+              { entrypoint: 'claude-desktop', status: 'busy', pid: 2 },
+            ],
       gate: false,
       waitMs: 20,
       openWaitMs: 20,

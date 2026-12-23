@@ -246,6 +246,7 @@ async function rehearse(ctx, opts) {
     dryRun: false,
     target: opts.target,
     flowResult: report.flowResult,
+    reason: report.flowReason,
     stepDurations: durations.steps,
     totalDurationMs: durations.totalDurationMs,
     identityChecks: identityChecks,
@@ -329,7 +330,8 @@ function status(ctx, opts) {
 
 /**
  * Abort any open Desktop agent flow, restoring the previous login through the
- * orchestrator's rollback path when a swap has started/completed.
+ * orchestrator's rollback path when a swap has started/completed. While a session is in a turn that way back would cut
+ * it: nothing is changed then ({ ok: false, inTurn: true }), unless opts.cut says that the person agreed.
  */
 async function abort(ctx, opts) {
   opts = opts || {};
@@ -347,6 +349,11 @@ async function abort(ctx, opts) {
   if (typeof flowOpts.open !== 'function') {
     flowOpts.open = function () {
       return _appctl.openClaude(ctx.platform);
+    };
+  }
+  if (typeof flowOpts.isIgnoredSession !== 'function') {
+    flowOpts.isIgnoredSession = function (s) {
+      return _desktoprestart.isIgnoredBusySession(ctx, s);
     };
   }
   const asked = Date.now();
