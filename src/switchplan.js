@@ -21,8 +21,8 @@
 // build() returns { mode, writes[], skips[], warns[], blockers[], wouldQuit, needsConfirm } — data
 // only; the CLI owns the rendering, so a plan can be printed, diffed or asserted on identically.
 
-// Before keyflip has seen claude.ai refuse a sign-in, this age is where it starts to say so: a login saved
-// 11 days earlier was refused on 2026-12-23, and the switch told it only afterwards (FAB-4800).
+// Before keyflip has seen claude.ai refuse a sign-in, this age is where it starts to say so: a login about
+// 22 days old was refused on 2026-12-23, and the switch told it only afterwards (FAB-4800).
 const OLD_SIGN_IN_DAYS = 7;
 
 // What to know about the saved desktop sign-in BEFORE the app is closed for it, or null when it is fresh.
@@ -41,8 +41,12 @@ function oldSignInText(target, age) {
       String(age.usedSince).slice(0, 10) +
       '), which usually ends the saved one — expect the sign-in screen'
     : '';
+  const refused = age.refusedAt
+    ? 'was refused by claude.ai on ' + String(age.refusedAt).slice(0, 10) + ' — the app will open on its sign-in screen'
+    : '';
   const what =
-    age.state === 'expired' ? words.expired : again || (age.state === 'fresh' ? old : words[age.state] || age.state);
+    refused ||
+    (age.state === 'expired' ? words.expired : again || (age.state === 'fresh' ? old : words[age.state] || age.state));
   if (!what) return null;
   return (
     "the saved app sign-in for '" +

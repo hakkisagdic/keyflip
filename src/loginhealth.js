@@ -1286,14 +1286,19 @@ async function renewTick(ctx, opts) {
       // A sign-in made by hand in the open app is saved without the Keychain when it is certain whose it is.
       const saveNew = opts.saveNew || (await import('./appsignin.js')).saveNew;
       const made = saveNew(ctx);
-      if (made.result === 'unknown' || made.result === 'not-saved') await tellUnsavedSignIn(ctx, made, opts);
+      // Not certain yet: a later pass looks again. The pass below goes by config.json, which can still hold the
+      // login before this one, so it runs only when the log says nothing against it.
+      const wait = made.result === 'not-saved' || (made.result === 'unknown' && made.reason !== 'no-line');
       const r =
-        made.result === 'refreshed'
+        made.result === 'refreshed' || wait
           ? made
           : opts.recaptureApp
             ? await opts.recaptureApp(ctx)
             : await recaptureApp(ctx, opts);
-      if (r && r.result !== 'skipped' && r.result !== 'unchanged') {
+      const kept = !!r && (r.result === 'refreshed' || r.result === 'unchanged');
+      if (made.result === 'not-saved' || (made.result === 'unknown' && made.reason !== 'settling' && !kept))
+        await tellUnsavedSignIn(ctx, made, opts);
+      if (r && !wait && r.result !== 'skipped' && r.result !== 'unchanged') {
         const ev = {
           kind: 'login-renewal',
           provider: 'claude-app',

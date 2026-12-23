@@ -10,7 +10,9 @@ import { makeCtx, writeClaude } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as appsignin from '../src/appsignin.js';
 import * as cli from '../src/cli.js';
+import * as desktophold from '../src/desktophold.js';
 import * as desktoprestart from '../src/desktoprestart.js';
+import * as journal from '../src/kfagent/journal.js';
 import * as loginhealth from '../src/loginhealth.js';
 import * as profiles from '../src/profiles.js';
 
@@ -145,7 +147,33 @@ const noSecrets = function (text) {
 
 // ---- was the saved sign-in refused? ----
 
-test('the log says refused only when the account and its organizations were both refused after the start', function (t) {
+// The lines the app writes, word for word, with made-up ids.
+const REFUSED = [
+  '[info] [signin] api call with no page named (account) was answered with 403',
+  '[info] [signin] api call by the page (organizations) was answered with 403',
+  '[info] [signin] window 1 at the logout page (involuntary=1: yes; allSessions: no)',
+  '[info] [signin] cookie sessionKey removed: cause expired-overwrite; it had 149 h left; still in the cookie store: neither session cookie',
+  '[info] [signin] window 1 at the login page (stepUp: no; reauth=1: yes; from=logout: yes)',
+];
+const lines = (ms, list) => list.map((l) => stamp(ms) + ' ' + l + '\n').join('');
+const signedInLines = (from, to, org) => [
+  '[info] [account] Login-state transition (loggedOut: true \u2192 false, uuid: ' +
+    (from ? IDS[from].account : 'null') +
+    ' \u2192 ' +
+    (IDS[to] ? IDS[to].account : to) +
+    '), clearing oauth cache',
+  '[info] [LocalSessionManager] Initialization succeeded \u2014 accountId=' +
+    (IDS[to] ? IDS[to].account : to) +
+    ', orgId=' +
+    (org || IDS[to].org) +
+    ', existingSessions=0',
+];
+const appLog = (m, text) => fs.appendFileSync(m.ctx.claudeLogPath, text);
+// config.json as the app writes it for this account.
+const appConfig = (m, name) =>
+  fs.writeFileSync(path.join(m.ctx.appDataDir, 'config.json'), JSON.stringify({ 'oauth:tokenCacheV2': tokenOf(name) }));
+
+test('the log says refused when the app dropped its cookie or came to the login page after the start', function (t) {
   const m = mac(t, {
     cli: 'acct-b',
     app: 'acct-b',
@@ -153,16 +181,18 @@ test('the log says refused only when the account and its organizations were both
     used: { 'acct-a': 1, 'acct-b': 0 },
     live: NOW,
   });
-  const at = (ms, text) => stamp(ms) + ' [error] ' + text;
-  const both = (ms) => at(ms, 'GET /api/account 403') + '\n' + at(ms, 'GET /api/organizations status=403');
   const said = (log) => appsignin.refusedInLog(m.ctx, NOW, { log: log });
-  assert.strictEqual(said(both(NOW + 2000)), true);
-  assert.strictEqual(said(both(NOW - 60000)), false, 'an earlier start');
-  assert.strictEqual(said(at(NOW + 2000, 'GET /api/account 403')), false, 'one refusal can be a hiccup');
+  assert.strictEqual(said(lines(NOW + 2000, REFUSED)), true);
+  assert.strictEqual(said(lines(NOW + 2000, [REFUSED[3]])), true);
+  assert.strictEqual(said(lines(NOW + 2000, [REFUSED[4]])), true);
+  assert.strictEqual(said(lines(NOW - 60000, REFUSED)), false, 'an earlier start');
+  assert.strictEqual(said(lines(NOW + 2000, REFUSED.slice(0, 2))), false, 'refused requests alone can be a hiccup');
   assert.strictEqual(
-    said(at(NOW + 2000, 'GET /api/account 200') + '\n' + at(NOW, 'GET /api/organizations 200')),
+    said(lines(NOW + 2000, [REFUSED[3].replace('expired-overwrite', 'overwrite'), REFUSED[4].replace('no', 'yes')])),
     false,
+    'a renewed cookie, and the page that asks a signed-in person again',
   );
+  assert.strictEqual(said(lines(NOW + 2000, signedInLines('acct-a', 'acct-b'))), false);
   assert.strictEqual(said(''), false);
 });
 
@@ -175,15 +205,13 @@ test('watch: a cookie dropped late, or a refusal in the log, is not a clean swit
     live: NOW,
   });
   let n = 0;
-  const o = { polls: 35, stepMs: 0, sleep: async () => void n++ };
+  const o = { polls: 35, stepMs: 0, sleep: async () => void n++, since: NOW };
   const late = await appsignin.watch(m.ctx, Object.assign({ session: () => n < 30 }, o));
   assert.strictEqual(late, false);
   assert.strictEqual(n, 30, 'the jar is written up to 30 s later');
-  fs.writeFileSync(
-    m.ctx.claudeLogPath,
-    stamp(NOW + 1000) + ' x /api/account 403\n' + stamp(NOW + 1000) + ' x /api/organizations 403\n',
-  );
-  assert.strictEqual(await appsignin.watch(m.ctx, Object.assign({ since: NOW }, o)), false);
+  // 23 Dec 2026: refused, and signed in by hand 24 seconds later. The jar on disk never showed it.
+  appLog(m, lines(NOW + 2000, REFUSED) + lines(NOW + 26000, signedInLines('acct-a', 'acct-b')));
+  assert.strictEqual(await appsignin.watch(m.ctx, Object.assign({ session: () => true }, o)), false);
 });
 
 // The reopened app drops the cookie it was given.
@@ -276,14 +304,25 @@ test('after a refusal the sign-in made by hand is saved to its account, and the 
     stepMs: 1,
     timeoutMs: 50,
     sleep: async function () {
-      if (++n === 1) fs.writeFileSync(m.live, SIGNED_OUT);
-      if (n === 3) fs.writeFileSync(m.live, jar(NOW + 5000));
+      n++;
+      if (n === 1) fs.writeFileSync(m.live, SIGNED_OUT);
+      // The cookie is there first; config.json holds the login before it for a while.
+      if (n === 3) {
+        appConfig(m, 'acct-b');
+        fs.writeFileSync(m.live, jar(NOW + 5000));
+        appLog(m, lines(NOW + 5000, signedInLines('acct-b', 'acct-a')));
+      }
+      if (n === 6) assert.strictEqual(m.saved('acct-b'), jar(NOW - DAY), 'not saved to the account before it');
+      if (n === 6) assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY), 'nor with the login before it');
+      if (n === 7) appConfig(m, 'acct-a');
     },
   });
   // The person refused the Keychain window of this switch: it is not opened again while waiting.
-  assert.strictEqual((await appsignin.waitAndSave(m.ctx, steps({}))).result, 'unknown');
+  const refused = await appsignin.waitAndSave(m.ctx, steps({}));
+  assert.strictEqual(refused.reason, 'settling');
   assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
   n = 0;
+  fs.rmSync(m.ctx.claudeLogPath);
   const got = await appsignin.waitAndSave(m.ctx, steps({ key: KEY }));
   assert.deepStrictEqual(got, { result: 'refreshed', account: 'acct-a' });
   assert.strictEqual(m.saved('acct-a'), jar(NOW + 5000));
@@ -292,55 +331,184 @@ test('after a refusal the sign-in made by hand is saved to its account, and the 
   assert.strictEqual(appsignin.saveNew(m.ctx).result, 'unchanged');
 });
 
-test('the background pass saves it without the Keychain only when it is certain whose it is', async function (t) {
-  const made = NOW - 3600e3;
+const made = NOW - 3600e3;
+const byHand = {
+  cli: 'acct-b',
+  app: 'acct-a',
+  age: { 'acct-a': 22, 'acct-b': 1 },
+  used: { 'acct-a': 0, 'acct-b': 0.5 },
+  live: made,
+};
+
+test('the background pass saves it without the Keychain only when the log says whose it is', async function (t) {
   const told = [];
+  let recaptured = 0;
   const pass = (m) =>
     loginhealth.renewTick(m.ctx, {
       now: NOW,
       refreshDue: async () => ({ results: [] }),
-      recaptureApp: async () => ({ result: 'skipped' }),
+      recaptureApp: async () => (recaptured++, { result: 'skipped' }),
       collect: { sessionReport: null },
       notify: async (_c, ev, p) => void (ev === 'login-unsaved' && told.push(p.message)),
     });
-  // The dated list was touched for acct-a after the sign-in, and for nobody else.
-  const sure = mac(t, {
-    cli: 'acct-b',
-    app: 'acct-a',
-    age: { 'acct-a': 22, 'acct-b': 1 },
-    used: { 'acct-a': 0, 'acct-b': 0.5 },
-    live: made,
-  });
+  const untouched = function (m, why) {
+    assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY), why);
+    assert.strictEqual(m.saved('acct-b'), jar(NOW - DAY), why);
+  };
+  const sure = mac(t, byHand);
+  // While the account before it was signed out, the app wrote its id next to the new organization.
+  appLog(sure, lines(made - 1000, [signedInLines(null, 'acct-b', IDS['acct-a'].org)[1]]));
+  appLog(sure, lines(made, signedInLines('acct-b', 'acct-a')));
   await pass(sure);
   assert.strictEqual(sure.saved('acct-a'), jar(made));
+  assert.strictEqual(sure.saved('acct-b'), jar(NOW - DAY));
   assert.strictEqual(told.length, 0);
 
-  // The list still names the account before this one (23 Dec 2026): nothing is written, and it is said once.
-  const stale = mac(t, {
-    cli: 'acct-b',
-    app: 'acct-a',
-    age: { 'acct-a': 22, 'acct-b': 1 },
-    used: { 'acct-a': 22, 'acct-b': 0.1 },
-    live: made,
-  });
-  await pass(stale);
-  await pass(stale);
-  assert.strictEqual(stale.saved('acct-a'), jar(NOW - 22 * DAY));
-  assert.strictEqual(stale.saved('acct-b'), jar(NOW - DAY));
+  // No line: the dated list alone (it names acct-a) is no proof. Said once.
+  const quiet = mac(t, byHand);
+  await pass(quiet);
+  await pass(quiet);
+  untouched(quiet, 'nothing is written');
   assert.strictEqual(told.length, 1);
   assert.match(told[0], /keyflip add --app/);
 
-  // Two organizations since then: not certain either. The app's log counts too.
-  const two = mac(t, {
-    cli: 'acct-b',
-    app: 'acct-a',
-    age: { 'acct-a': 22, 'acct-b': 1 },
-    used: { 'acct-a': 0, 'acct-b': 0.5 },
-    live: made,
-  });
-  fs.writeFileSync(two.ctx.claudeLogPath, stamp(NOW) + ' x orgId=' + IDS['acct-b'].org + '\n');
-  assert.strictEqual(appsignin.saveNew(two.ctx).result, 'unknown');
-  assert.strictEqual(sure.asked.length + stale.asked.length + two.asked.length, 0, 'no Keychain window');
+  // Another person of the same organization, whom keyflip has not saved.
+  const other = mac(t, byHand);
+  const stranger = 'cccccccc-2222-4222-8222-222222222222';
+  appLog(other, lines(made, signedInLines('acct-b', stranger, IDS['acct-a'].org)));
+  recaptured = 0;
+  await pass(other);
+  untouched(other, 'the saved account of that organization is not overwritten');
+  assert.strictEqual(appsignin.saveNew(other.ctx).result, 'not-saved');
+  assert.strictEqual(recaptured, 0, 'and config.json is not asked either');
+
+  // Two sign-ins since then.
+  const two = mac(t, byHand);
+  appLog(two, lines(made, signedInLines('acct-b', 'acct-a')) + lines(made + 9000, signedInLines('acct-a', 'acct-b')));
+  await pass(two);
+  untouched(two, 'two answers are none');
+
+  // The known account in an organization it is not saved with.
+  const elsewhere = mac(t, byHand);
+  appLog(elsewhere, lines(made, signedInLines('acct-b', 'acct-a', stranger)));
+  await pass(elsewhere);
+  untouched(elsewhere, 'the ids must fit the saved account');
+  const all = [sure, quiet, other, two, elsewhere];
+  assert.strictEqual(all.map((m) => m.asked.length).join(''), '00000', 'no Keychain window');
+});
+
+test('a sign-in that changes while it is being copied is not saved', function (t) {
+  const m = mac(t, byHand);
+  appLog(m, lines(made, signedInLines('acct-b', 'acct-a')));
+  const own = m.ctx.run;
+  m.ctx.run = function (cmd, args) {
+    if (cmd === 'sqlite3' && /\.new-\d+/.test(args.join(' '))) fs.writeFileSync(m.live, jar(NOW));
+    return own(cmd, args);
+  };
+  assert.strictEqual(appsignin.saveNew(m.ctx).result, 'unknown');
+  assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+  assert.deepStrictEqual(
+    fs.readdirSync(path.join(m.ctx.configDir, 'app')).filter((f) => /new-/.test(f)),
+    [],
+  );
+});
+
+test('the wait for a sign-in by hand holds no lock and ends the switch well', async function (t) {
+  const m = mac(
+    t,
+    Object.assign({}, byHand, { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: NOW - DAY, allow: true }),
+  );
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  dropsCookie(m);
+  m.ctx.signInWaitMs = 20000;
+  m.ctx.signInStepMs = 10;
+  let free = null;
+  const logFile = path.join(m.ctx.configDir, 'logs', 'keyflip.log');
+  const person = setInterval(function () {
+    if (!fs.existsSync(logFile) || !/sign-in refused/.test(fs.readFileSync(logFile, 'utf8'))) return;
+    if (fs.existsSync(path.join(m.ctx.configDir, '.lock'))) return;
+    free = true;
+    clearInterval(person);
+    const at = Date.now() + 1000;
+    appConfig(m, 'acct-a');
+    appLog(m, lines(at, signedInLines('acct-b', 'acct-a')));
+    fs.writeFileSync(m.live, jar(at));
+  }, 5);
+  t.after(() => clearInterval(person));
+  const r = await run(m, ['acct-a', '--restart', '--no-verify']);
+  assert.strictEqual(free, true, 'the lock was free while it waited');
+  assert.match(r.text, /Signed in, and saved: the desktop app is on /);
+  assert.strictEqual(r.code, 0, r.text);
+  assert.match(m.saved('acct-a'), /made=/);
+  assert.notStrictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+  const log = fs.readFileSync(logFile, 'utf8');
+  assert.match(log, /switched -> acct-a \(cli=true, app=false, sign-in refused\)/);
+  noSecrets(r.text + log);
+});
+
+test('a rollback leaves a sign-in made by hand meanwhile where it is', async function (t) {
+  const m = mac(
+    t,
+    Object.assign({}, byHand, { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: NOW - DAY, allow: true }),
+  );
+  process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const at = Date.now() + 1000;
+  fs.writeFileSync(m.live, jar(at));
+  const back = await cli.rollbackToPrevious(m.ctx, { cli: null, app: 'acct-b' }, 'acct-a', at - 500);
+  assert.strictEqual(back.app, null);
+  assert.match(back.notes.join(' '), /you signed in in Claude meanwhile/);
+  assert.strictEqual(fs.readFileSync(m.live, 'utf8'), jar(at));
+});
+
+// ---- a refused sign-in is not tried again by itself ----
+
+test('the automatic switch leaves a refused account alone until a new sign-in is saved', async function (t) {
+  const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW - DAY }));
+  assert.strictEqual(desktophold.refuseAuto(m.ctx, 'acct-a', { nowMs: NOW }), null);
+  appsignin.noteVerdict(m.ctx, 'acct-a', null);
+  assert.strictEqual(appsignin.refusedAt(m.ctx, 'acct-a'), null, 'not checked says nothing');
+  appsignin.noteVerdict(m.ctx, 'acct-a', false);
+  assert.match(desktophold.refuseAuto(m.ctx, 'acct-a', { nowMs: NOW }), /refused the saved desktop sign-in of acct-a/);
+  assert.strictEqual(desktophold.refuseAuto(m.ctx, 'acct-b', { nowMs: NOW }), null);
+  assert.ok(appsignin.savedAge(m.ctx, 'acct-a').refusedAt, 'a switch by hand is only warned');
+
+  // A request recorded before: dropped, and Claude stays open.
+  const quits = [];
+  const deps = {
+    isRunning: () => true,
+    quit: async () => void quits.push(1),
+    notify: async () => {},
+    desktopAccount: () => 'acct-b',
+    gate: false,
+  };
+  desktoprestart.request(m.ctx, { kind: 'account', target: 'acct-a', reason: 'app quota', source: 'desktop-quota' });
+  assert.strictEqual((await desktoprestart.processPending(m.ctx, deps)).state, 'none');
+  assert.strictEqual(quits.length, 0);
+
+  fs.writeFileSync(appauth.profileCookiesPath(m.ctx, 'acct-a'), jar(NOW));
+  assert.strictEqual(desktophold.refuseAuto(m.ctx, 'acct-a', { nowMs: NOW }), null, 'a new one is saved');
+});
+
+test('a switch another process is watching is not taken up', async function (t) {
+  const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW - DAY }));
+  const flow = journal.open(m.ctx, { target: 'acct-a' });
+  for (const step of ['prepare', 'quit', 'swap', 'open']) journal.advance(m.ctx, flow.id, step, {});
+  const watching = function (pid) {
+    journal.watching(m.ctx, flow.id, 60000);
+    const f = path.join(journal.journalDir(m.ctx), flow.id + '.json');
+    const rec = JSON.parse(fs.readFileSync(f, 'utf8'));
+    rec.watch.pid = pid;
+    fs.writeFileSync(f, JSON.stringify(rec));
+    return journal.watchedElsewhere(journal.read(m.ctx, flow.id));
+  };
+  assert.strictEqual(watching(process.pid), false, 'its own');
+  assert.strictEqual(watching(2 ** 22 + 5), false, 'that process is gone');
+  assert.strictEqual(watching(process.ppid), true);
+  const out = await desktoprestart.processPending(m.ctx, { isRunning: () => true, notify: async () => {} });
+  assert.strictEqual(out.state, 'deferred', JSON.stringify(out));
+  assert.strictEqual(journal.read(m.ctx, flow.id).status, 'open');
 });
 
 // ---- before the switch ----

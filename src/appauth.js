@@ -560,6 +560,11 @@ function snapshotToProfile(ctx, name, opts) {
     staged = null;
     cookies = 'missing';
   }
+  // opts.accept(file): is the copy still the sign-in the caller looked at? Nothing is written when it is not.
+  if (typeof opts.accept === 'function' && !opts.accept(staged)) {
+    dropFile(staged);
+    return { ok: false, changed: true, reason: "the desktop app's sign-in changed while it was being saved" };
+  }
   // Never save a cookie-less capture over a saved one: a copy without the sessionKey cookie (the app had
   // not flushed it, or is signed out) never replaces an existing capture of this account, whether or not
   // the saved one still has its cookie. Both halves stay as they were and a warning is logged. (Incident

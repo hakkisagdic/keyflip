@@ -1379,6 +1379,14 @@ async function processPendingAgent(ctx, deps) {
   migratePendingGateway(ctx, { isRunning: deps.isRunning || deps.isDesktopRunning, run: deps.run });
   const openFlows = _journal.listOpen(ctx);
   let rec = readPending(ctx);
+  // Claude was reopened a moment ago and another process still looks whether it stayed signed in.
+  if (_journal.watchedElsewhere(openFlows[0]))
+    return {
+      state: 'deferred',
+      reason: 'another keyflip is making this switch',
+      pending: rec || undefined,
+      quiet: true,
+    };
   let dropped = false;
   if (rec) {
     rec = revalidate(ctx, rec, deps, now);
@@ -1540,6 +1548,9 @@ async function processPendingAgent(ctx, deps) {
   const exhausted = !!(acctAction && acctAction.exhausted);
   const exhaustedGraceMinutes = exhaustedGraceMinutesOf(ctx, deps);
 
+  // An injected app is no real one to watch.
+  const watchSignIn =
+    deps.signedIn !== undefined ? deps.signedIn : customKinds || deps.isRunning ? undefined : _appsignin.watch;
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   const flowOpts = {
@@ -1585,9 +1596,13 @@ async function processPendingAgent(ctx, deps) {
       return _appauth.hasProfile(c, t);
     },
     reportsUnsaved: true,
-    // An injected app is no real one to watch.
-    signedIn:
-      deps.signedIn !== undefined ? deps.signedIn : customKinds || deps.isRunning ? undefined : _appsignin.watch,
+    signedIn: watchSignIn
+      ? async function (c, o) {
+          const ok = await watchSignIn(c, o);
+          _appsignin.noteVerdict(c, o.target, ok);
+          return ok;
+        }
+      : undefined,
     apply: async function (c, t, o) {
       const fn = kinds.account;
       if (!fn) return { ok: false, reason: 'unknown restart action account' };

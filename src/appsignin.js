@@ -6,16 +6,20 @@
 //   watch()    did the app keep the sign-in it was opened with, or was it refused?
 //   sameAs()   which saved account is this sign-in, when it is one keyflip saved or put there itself?
 //   saveNew()  a sign-in made by hand since then: save it to its account, when it is certain whose it is.
-// Read: cookie names and times, the app's dated organization list, status codes and organization ids of its
+// Read: cookie names and times, the app's dated organization list, and the sign-in lines and account ids of its
 // log. Never read or printed: a cookie value or a token.
 import fs from 'fs';
+import path from 'path';
 import * as appauth from './appauth.js';
+import { atomicWrite } from './fsutil.js';
 import * as profiles from './profiles.js';
 import * as sessionage from './sessionage.js';
 
 // Chromium writes a dropped cookie to disk up to 30 s later.
 const WATCH_STEPS = 35;
 const STEP_MS = 1000;
+// The app writes its files this long after a sign-in, without a word about which one is done.
+const SETTLE_MS = 60000;
 const LOG_BYTES = 2 * 1024 * 1024;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
@@ -39,16 +43,15 @@ function logLines(ctx, since, opts) {
     });
 }
 
-// Did the server refuse the session itself? One refused request can be a hiccup; the account AND its
-// organizations refused means that the app is about to show its sign-in screen.
+// Did the app drop the sign-in it was opened with? It writes a "[signin]" line when its session cookie is removed and
+// one when a window reaches the login page. A single refused request is no such line, and neither is a cookie that is
+// replaced by a newer one, or the page that asks a signed-in person to confirm who they are (stepUp).
 function refusedInLog(ctx, since, opts) {
-  const seen = {};
-  logLines(ctx, since, opts).forEach(function (line) {
-    if (!/\b40[13]\b/.test(line)) return;
-    const m = /\/api\/(account|organizations)\b/.exec(line);
-    if (m) seen[m[1]] = true;
+  return logLines(ctx, since, opts).some(function (line) {
+    const m = /\[signin\] (?:cookie sessionKey removed\b(.*)|window \d+ at the login page\b(.*))/.exec(line);
+    if (!m) return false;
+    return m[1] !== undefined ? !/\bcause overwrite\b/.test(m[1]) : !/\bstepUp: yes\b/.test(m[2]);
   });
-  return !!(seen.account && seen.organizations);
 }
 
 // Watch the app after it was opened. true = it kept its sign-in, false = refused, null = nothing to check.
@@ -131,63 +134,125 @@ function usedSinceSaved(ctx, name) {
 }
 
 // How old the account's saved desktop sign-in is (sessionage.describe()), with `usedSince` when the app was
-// signed in to the account again after it was saved. null = none saved, or not readable.
+// signed in to the account again after it was saved, and `refusedAt` when claude.ai refused it before. null = none saved, or not readable.
 function savedAge(ctx, name) {
   try {
     const t = savedTimes(ctx, name);
     if (!t) return null;
     const age = sessionage.describe(t, { staleAfterDays: sessionage.staleAfterDays(ctx.configDir) });
     const used = usedSinceSaved(ctx, name);
-    return used === null ? age : Object.assign({}, age, { usedSince: new Date(used).toISOString() });
+    const refused = refusedAt(ctx, name);
+    return Object.assign(
+      {},
+      age,
+      used === null ? null : { usedSince: new Date(used).toISOString() },
+      refused === null ? null : { refusedAt: refused },
+    );
   } catch {
     return null;
   }
 }
 
-// Whose sign-in is it, without the Keychain? Every organization the app used SINCE it was made, in its dated
-// list and in its log, must be the same one, and exactly one saved account may have it. Older dates say nothing:
-// they can name the account before this one.
-function ownerByUse(ctx, signedInAt, opts) {
-  const orgs = new Set();
-  const dates = orgDates(ctx);
-  Object.keys(dates).forEach(function (org) {
-    if (Date.parse(dates[org]) >= signedInAt) orgs.add(org.toLowerCase());
-  });
-  const re = new RegExp('(?:orgId=|/api/organizations/)(' + UUID + ')', 'gi');
+// Whose sign-in is it? Only what the app logged AFTER it was made counts: the dated list and config.json can still
+// name the account before it. -> { account, org } (org may be null), { clash: true } when two lines disagree, or null
+// when no line says it.
+function loggedAccount(ctx, signedInAt, opts) {
+  const at = new RegExp(
+    '\\[account\\] Login-state transition \\(loggedOut: \\w+ \\S+ (true|false), uuid: \\S+ \\S+ ([^)\\s]+)\\)',
+  );
+  const init = new RegExp('Initialization succeeded\\b.*\\baccountId=(' + UUID + '), orgId=(' + UUID + ')', 'i');
+  let who = null;
+  let clash = false;
   logLines(ctx, signedInAt, opts).forEach(function (line) {
-    for (const m of line.matchAll(re)) orgs.add(m[1].toLowerCase());
+    let m = at.exec(line);
+    if (m) {
+      const id = m[1] === 'false' && new RegExp('^' + UUID + '$', 'i').test(m[2]) ? m[2].toLowerCase() : null;
+      if (who && who.account !== id) clash = true;
+      if (!who && id) who = { account: id, org: null };
+      return;
+    }
+    m = who && init.exec(line); // one before the transition still belongs to the account before it
+    if (!m) return;
+    if (m[1].toLowerCase() !== who.account || (who.org && who.org !== m[2].toLowerCase())) clash = true;
+    who.org = m[2].toLowerCase();
   });
-  if (orgs.size !== 1) return null;
-  return appauth.soleProfileOfOrg(ctx, Array.from(orgs)[0]) || null;
+  return clash ? { clash: true } : who;
+}
+
+// The saved account a logged one is. '' = keyflip has not saved it, null = not certain.
+function ownerOfLogged(ctx, who) {
+  let unknownId = false;
+  const hits = profiles.list(ctx.configDir).filter(function (n) {
+    const oa = (profiles.read(ctx.configDir, n) || {}).oauthAccount || {};
+    if (!oa.accountUuid) unknownId = true;
+    return String(oa.accountUuid || '').toLowerCase() === who.account && (!who.org || oa.organizationUuid === who.org);
+  });
+  if (hits.length === 1) return hits[0];
+  return hits.length || unknownId ? null : '';
+}
+
+// Has a person signed in in the app since then, to something that is not saved yet?
+function isNew(ctx, opts) {
+  const live = ctx.appDataDir ? liveTimes(ctx) : null;
+  return !!live && !((opts && opts.since) > live.signedInAt) && !sameAs(ctx);
 }
 
 // Save a sign-in a person made in the app. Nothing happens for one that is saved already.
 // -> { result: 'none' | 'unchanged' | 'unknown' | 'not-saved' | 'refreshed' | 'incomplete' | 'refused' | 'failed',
 //      account?, signedInAt?, reason? }
-//   unknown: it is not certain whose it is (nothing was written); not-saved: an account keyflip does not have.
+//   unknown: it is not certain whose it is (nothing was written). reason 'no-line': the app's log does not say it;
+//   'conflict': it says two things;
+//   'other-login': the app's files still hold another account's login; 'settling': made less than a minute ago.
+//   not-saved: an account keyflip does not have.
 function saveNew(ctx, opts) {
   opts = opts || {};
   const live = ctx.appDataDir ? liveTimes(ctx) : null;
   if (!live || (opts.since && live.signedInAt < opts.since)) return { result: 'none' };
   if (sameAs(ctx)) return { result: 'unchanged' };
+  const unsure = (reason) => ({ result: 'unknown', signedInAt: live.signedInAt, reason: reason });
+  const who = loggedAccount(ctx, live.signedInAt, opts);
+  if (who && who.clash) return unsure('conflict');
+  let written = 0;
+  try {
+    written = fs.statSync(appauth.configPath(ctx)).mtimeMs;
+  } catch {
+    /* no file */
+  }
+  const settling = (opts.now || Date.now()) - live.signedInAt < SETTLE_MS || written < live.signedInAt;
+  if (!who) return unsure(settling ? 'settling' : 'no-line');
+  const name = ownerOfLogged(ctx, who);
+  if (name === '') return { result: 'not-saved', signedInAt: live.signedInAt };
+  if (!name) return unsure('conflict');
+  // The cookie is the new one, but config.json is written by itself and can still hold the login before it.
   let det = null;
   try {
     det = appauth.detectAppAccount(ctx);
   } catch {
     det = null;
   }
-  const read = !!(det && det.org && !det.reason);
-  const name = read ? appauth.ownerOfLogin(ctx, det) : ownerByUse(ctx, live.signedInAt, opts);
-  if (!name) return { result: read && name === '' ? 'not-saved' : 'unknown', signedInAt: live.signedInAt };
+  if (det && det.org && !det.reason) {
+    if (appauth.ownerOfLogin(ctx, det) !== name && !(det.tokenUuids || []).includes(who.account))
+      return unsure('other-login');
+  } else if (settling) return unsure('settling');
   const saved = savedTimes(ctx, name);
   if (saved && saved.signedInAt >= live.signedInAt) return { result: 'unchanged', account: name };
-  const r = appauth.snapshotToProfile(ctx, name, { run: ctx.run });
+  const r = appauth.snapshotToProfile(ctx, name, {
+    run: ctx.run,
+    // The copy must hold the very sign-in that was looked at: another one may have been made meanwhile.
+    accept: function (file) {
+      const t = file && sessionage.jarTimes(file, { run: ctx.run });
+      return !!t && t.signedInAt === live.signedInAt;
+    },
+  });
   if (r && r.ok) return { result: r.cookies === 'ok' ? 'refreshed' : 'incomplete', account: name };
+  if (r && r.changed) return unsure('settling');
   return { result: r && r.refused ? 'refused' : 'failed', account: name, reason: (r && r.reason) || null };
 }
 
 // Wait until a person has signed in in the app, then save it. opts.keyMemo: the Keychain key this command
-// already asked for. Without one (the person refused) it goes on as the background pass does: it never asks here. -> saveNew()'s answer, or 'none' at the end.
+// already asked for. Without one (the person refused) it goes on as the background pass does: it never asks here.
+// opts.guard(fn): runs the save under keyflip's lock, which is not held while waiting.
+// -> saveNew()'s answer, or 'none' at the end.
 async function waitAndSave(ctx, opts) {
   opts = opts || {};
   if (opts.keyMemo && opts.keyMemo.key)
@@ -197,11 +262,69 @@ async function waitAndSave(ctx, opts) {
   let left = Math.ceil((opts.timeoutMs || 300000) / stepMs);
   let out = { result: 'none' };
   for (; left > 0; left--) {
-    out = saveNew(ctx, opts);
-    if (out.result !== 'none' && out.result !== 'unknown' && out.result !== 'incomplete') return out;
+    if (isNew(ctx, opts)) {
+      try {
+        const save = () => saveNew(ctx, opts);
+        out = opts.guard ? await opts.guard(save) : save();
+      } catch {
+        out = { result: 'none' }; // another keyflip is at work: try again
+      }
+      if (out.result !== 'none' && out.result !== 'unknown' && out.result !== 'incomplete') return out;
+    }
     await sleep(stepMs);
   }
   return out;
 }
 
-export { savedAge, watch, refusedInLog, sameAs, usedSinceSaved, ownerByUse, saveNew, waitAndSave, WATCH_STEPS };
+// ---- a saved sign-in that was refused ----
+// Remembered by the moment it was made (no secret), so that it stops counting as soon as a newer one is saved. The
+// automatic switch leaves such an account alone: it would close Claude for a sign-in screen again and again.
+function refusedFile(ctx) {
+  return path.join(ctx.configDir, 'freshness', 'app-refused.json');
+}
+function readRefused(ctx) {
+  try {
+    const j = JSON.parse(fs.readFileSync(refusedFile(ctx), 'utf8'));
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch {
+    return {};
+  }
+}
+// ok: what watch() said about the sign-in the app was opened with.
+function noteVerdict(ctx, name, ok) {
+  if (ok !== true && ok !== false) return;
+  const all = readRefused(ctx);
+  const t = ok ? null : savedTimes(ctx, name);
+  if (!t && !Object.hasOwn(all, name)) return;
+  if (t) all[name] = { signedInAt: t.signedInAt, at: new Date().toISOString() };
+  else if (ok) delete all[name];
+  try {
+    fs.mkdirSync(path.dirname(refusedFile(ctx)), { recursive: true });
+    atomicWrite(refusedFile(ctx), JSON.stringify(all, null, 2) + '\n', 0o600);
+  } catch {
+    /* best effort */
+  }
+}
+// When claude.ai refused the account's saved sign-in (ISO time), or null: never, or a newer one is saved.
+function refusedAt(ctx, name) {
+  const all = readRefused(ctx);
+  const r = Object.hasOwn(all, name) ? all[name] : null;
+  if (!r || typeof r.signedInAt !== 'number') return null;
+  const t = savedTimes(ctx, name);
+  return t && t.signedInAt !== r.signedInAt ? null : r.at || null;
+}
+
+export {
+  savedAge,
+  watch,
+  refusedInLog,
+  sameAs,
+  usedSinceSaved,
+  loggedAccount,
+  isNew,
+  saveNew,
+  waitAndSave,
+  noteVerdict,
+  refusedAt,
+  WATCH_STEPS,
+};

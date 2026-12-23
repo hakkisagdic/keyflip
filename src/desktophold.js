@@ -7,12 +7,16 @@
 //    the desktop is on now is refused. Unknown readings never block (the threshold logic already decides
 //    with what it has); only two known readings that point the wrong way do.
 //
+// 3. Never go back to an account whose saved desktop sign-in claude.ai refused, until a new one is saved (FAB-4800):
+//    each try would close Claude for its sign-in screen.
+//
 // Incident 1 Dec 2026: a manual desktop switch was followed, 33 minutes later, by autoswitch moving the
 // desktop back to an account at 96 %.
 import fs from 'fs';
 import path from 'path';
 import * as _config from './config.js';
 import { atomicWrite } from './fsutil.js';
+import { refusedAt } from './appsignin.js';
 
 const FILE = 'desktop-manual.json';
 
@@ -83,6 +87,15 @@ function isAutomatic(action) {
  */
 function refuseAuto(ctx, target, opts) {
   opts = opts || {};
+  const refused = refusedAt(ctx, target);
+  if (refused)
+    return (
+      'claude.ai refused the saved desktop sign-in of ' +
+      target +
+      ' at ' +
+      refused +
+      '; an automatic switch leaves it alone until a new one is saved'
+    );
   const hold = activeHold(ctx, opts);
   if (hold && hold.target !== target) {
     return (

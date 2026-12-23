@@ -121,6 +121,18 @@ test('app account at 100%, CLI at 5%: a pending desktop switch to the best other
   assert.strictEqual(core.currentEmail(ctx), 'a@x.com', 'the CLI active profile is unchanged');
 });
 
+test('an account whose saved desktop sign-in claude.ai refused is not picked: the next best is', async function (t) {
+  const ctx = accounts(t, 'a');
+  fs.mkdirSync(path.join(ctx.configDir, 'freshness'), { recursive: true });
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'freshness', 'app-refused.json'),
+    JSON.stringify({ a: { signedInAt: 5, at: '2026-12-23T15:47:48.000Z' } }),
+  );
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.strictEqual(r.desktop.state, 'requested');
+  assert.strictEqual(r.desktop.target, 'c');
+});
+
 test('next-available picks the next profile in rotation order after the app account', async function (t) {
   const ctx = accounts(t, 'a');
   const r = await autosw.tick(ctx, opts({ strategy: 'next-available', fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));

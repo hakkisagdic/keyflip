@@ -21,6 +21,7 @@ import * as _fosurface from './fosurface.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _appauth from './appauth.js';
+import * as _appsignin from './appsignin.js';
 import * as _resetread from './resetread.js';
 import * as _log from './log.js';
 import * as _exec from './exec.js';
@@ -734,7 +735,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     } catch (err) {
       wrong = null;
     }
-    if (!wrong && !deadLoginOf(ctx, e.name, opts)) candidates.push(e);
+    if (!wrong && !deadLoginOf(ctx, e.name, opts) && !_appsignin.refusedAt(ctx, e.name)) candidates.push(e);
   }
   if (opts.group) candidates = _groups.filterProfiles(ctx, candidates, opts.group);
   const names = candidates.map(function (e) {
