@@ -436,8 +436,14 @@ function heldCall(ctx, what, deps, cmd, args, input, timeoutMs, person) {
   return { r: g.result };
 }
 
+// Attributes only: no permission window.
+function keychainAttributes(ctx, service, deps) {
+  return heldCall(ctx, 'attributes', deps, SECURITY, ['find-generic-password', '-s', service], undefined, 5000);
+}
+
+// For showing only: a failed look counts as "not there". Before a write ask loginAbsent.
 function keychainExists(ctx, service, deps) {
-  const g = heldCall(ctx, 'attributes', deps, SECURITY, ['find-generic-password', '-s', service], undefined, 5000);
+  const g = keychainAttributes(ctx, service, deps);
   return !!(g.r && g.r.code === 0);
 }
 
@@ -800,7 +806,7 @@ function savedExactly(ctx, slug, kind, live) {
 // The account name the item carries now: it must stay the same, or kiro-cli would not find its own item. Read
 // before the first delete (attributes only: no permission window).
 function itemAccount(ctx, service, deps) {
-  const at = heldCall(ctx, 'attributes', deps, SECURITY, ['find-generic-password', '-s', service], undefined, 5000);
+  const at = keychainAttributes(ctx, service, deps);
   if (at.held) throw err('Kiro was not switched, nothing was changed: ' + at.held, 'KIRO_HELD');
   const m = /"acct"<blob>="((?:[^"\\]|\\.)*)"/.exec(String((at.r && at.r.stdout) || ''));
   if (!at.r || at.r.code !== 0 || !m)
@@ -823,8 +829,20 @@ function savedAccounts(meta) {
   return a && ok(a.token) && ok(a.registration) ? { token: a.token, registration: a.registration } : null;
 }
 
+// Is there really no login? Only "not found" (44) says so: after any other failure one may be there, in no saved copy.
+function loginAbsent(ctx, deps) {
+  const at = keychainAttributes(ctx, CLI_TOKEN_SVC, deps);
+  if (at.held) throw err('Kiro was not switched, nothing was changed: ' + at.held, 'KIRO_HELD');
+  if (!at.r || (at.r.code !== 0 && at.r.code !== 44))
+    throw err(
+      'Kiro was not switched, nothing was changed: the Keychain did not say whether a Kiro login is in place',
+      'KIRO_UNREADABLE',
+    );
+  return at.r.code === 44;
+}
+
 // kiro-cli deletes a refused token and leaves its registration: that one is replaced too, so it must be in hand.
-// -> its text, or null when there is none.
+// -> { value, account: the name its own item carries }, or null when there is none.
 function leftRegistration(ctx, deps) {
   const r = keychainRead(ctx, CLI_REG_SVC, deps);
   if (r.held) throw err('Kiro was not switched, nothing was changed: ' + r.held, 'KIRO_HELD');
@@ -833,7 +851,7 @@ function leftRegistration(ctx, deps) {
       'Kiro was not switched, nothing was changed: the Kiro device registration in place could not be read',
       'KIRO_UNREADABLE',
     );
-  return r.ok ? r.value : null;
+  return r.ok ? { value: r.value, account: itemAccount(ctx, CLI_REG_SVC, deps) } : null;
 }
 
 // Did kiro-cli delete the login, or its registration, when it was asked about it? See refusedWhy.
@@ -1211,12 +1229,18 @@ function rollbackAll(ctx, snap, deps, wrote) {
       value ? replaceItem(ctx, service, account, value, deps) : deleteItem(ctx, service, deps);
     try {
       if (undo.token) putBack(CLI_TOKEN_SVC, snap.accounts.token, snap.cli.token);
-      if (undo.registration) putBack(CLI_REG_SVC, snap.accounts.registration, snap.cli.registration);
+      if (undo.registration)
+        putBack(CLI_REG_SVC, snap.cli.registrationAccount || snap.accounts.registration, snap.cli.registration);
       // "Rolled back" is said only after the login was read back the way kiro-cli reads it.
       const back = readCliRaw(ctx, deps);
       if (back.held) failures.push('CLI: the restored login could not be read back: ' + back.held);
       else if (!snap.cli.token) {
         if (!back.missing) failures.push('CLI: the login this switch wrote is still there');
+        // Without a token readCliRaw does not look at the registration.
+        const reg = undo.registration ? keychainRead(ctx, CLI_REG_SVC, deps) : null;
+        if (reg && reg.held) failures.push('CLI: the device registration could not be read back: ' + reg.held);
+        else if (reg && !(snap.cli.registration ? reg.ok && reg.value === snap.cli.registration : reg.missing))
+          failures.push('CLI: the device registration is not as it was before the switch');
       } else if (!back.present || back.token !== snap.cli.token || back.registration !== snap.cli.registration)
         failures.push('CLI: the restored login did not read back identically');
     } catch (e) {
@@ -1375,12 +1399,18 @@ function switchAccount(ctx, target, opts) {
     // No login in place: the names saved with the login stand in for those of the items. One that appeared since it
     // was looked for is not replaced: snap.cli stays empty, which stops the switch below.
     const saved = liveCli.missing ? savedAccounts(bundle.meta) : null;
-    if (saved && !keychainExists(ctx, CLI_TOKEN_SVC, deps))
-      snap.cli = { token: null, registration: leftRegistration(ctx, deps) };
+    if (saved && loginAbsent(ctx, deps)) {
+      const left = leftRegistration(ctx, deps);
+      snap.cli = {
+        token: null,
+        registration: left && left.value,
+        registrationAccount: left && left.account, // it goes back under its own name, not that of the new login
+      };
+    }
     const acct = removed ? askedAccounts : saved || cliAccounts(ctx, deps);
     const fits = (x) =>
       fitsStdin(CLI_TOKEN_SVC, acct.token, x.token || '') &&
-      fitsStdin(CLI_REG_SVC, acct.registration, x.registration || '');
+      fitsStdin(CLI_REG_SVC, x.registrationAccount || acct.registration, x.registration || '');
     if (![bundle.cli, snap.cli].filter(Boolean).every(fits))
       throw err(
         'the Kiro login is too long to be written without showing it on a command line; nothing was changed. ' +
