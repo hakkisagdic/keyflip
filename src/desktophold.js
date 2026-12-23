@@ -62,6 +62,12 @@ function readManual(ctx) {
   }
 }
 
+/** Was the desktop moved by hand to another account than `target` since `sinceMs`? -> that account, or null. */
+function movedSince(ctx, target, sinceMs) {
+  const h = readManual(ctx);
+  return h && h.target !== target && h.at >= sinceMs ? h.target : null;
+}
+
 /** The manual hold in force now, or null. -> { target, at, until, minHours } */
 function activeHold(ctx, opts) {
   opts = opts || {};
@@ -138,4 +144,4 @@ function refuseAuto(ctx, target, opts) {
   return null;
 }
 
-export { FILE, AUTO_REASONS, recordManual, readManual, activeHold, isAutomatic, refuseAuto, holdPath };
+export { FILE, AUTO_REASONS, recordManual, readManual, movedSince, activeHold, isAutomatic, refuseAuto, holdPath };

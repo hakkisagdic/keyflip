@@ -530,8 +530,14 @@ async function withLock(ctx, fn, resource) {
   return r;
 }
 
+// The lock is held by a switch of the desktop app: say why this command does not start yet. On stderr, because the
+// output of the command itself may be read by a program.
+function sayLockWait(what) {
+  process.stderr.write('⏳ ' + lock.waitLine(what) + '\n');
+}
+
 async function locked(ctx, fn, resource) {
-  const l = await lock.acquire(ctx.configDir, resource ? { resource: resource } : undefined);
+  const l = await lock.acquire(ctx.configDir, { resource: resource, onWait: sayLockWait });
   let ok = false;
   // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
   // no history, so the exit code is watched for THIS call only and the caller's own is kept.
@@ -10618,7 +10624,7 @@ async function cmdAgent(ctx, rest) {
     if (!dryRun && !target) {
       return fail('usage: keyflip agent rehearse --to <account> [--dry-run]');
     }
-    const res = await _kfrehearse.rehearse(ctx, { target: target, dryRun: dryRun });
+    const res = await _kfrehearse.rehearse(ctx, { target: target, dryRun: dryRun, onLockWait: sayLockWait });
     if (JSON_MODE) {
       jsonOut(res);
       if (!res.ok) process.exitCode = 1;
@@ -10638,7 +10644,7 @@ async function cmdAgent(ctx, rest) {
     return;
   }
   if (sub === 'abort') {
-    const res = await _kfrehearse.abort(ctx);
+    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait });
     if (JSON_MODE) {
       jsonOut(res);
       if (!res.ok) process.exitCode = 1;
@@ -17601,7 +17607,7 @@ async function cmdRun(ctx, rest) {
   let dir;
   let prepLock;
   try {
-    prepLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
+    prepLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs, onWait: sayLockWait });
   } catch (e) {
     if (lock.isBusy(e)) {
       fail(lock.busyMessage('parallel session', e, { waitedMs: waitMs }));
@@ -17634,7 +17640,7 @@ async function cmdRun(ctx, rest) {
   const r = spawnClaude(ctx, bin, fwd, se.env, mcpFlag.set);
   let syncLock = null;
   try {
-    syncLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs });
+    syncLock = await lock.acquire(ctx.configDir, { timeoutMs: waitMs, onWait: sayLockWait });
   } catch (e) {
     if (lock.isBusy(e)) {
       process.stderr.write(
@@ -22087,7 +22093,7 @@ async function cmdConsolidate(ctx, rest) {
   const autoYes = rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
 
   async function syncLocked() {
-    const l = await lock.acquire(ctx.configDir);
+    const l = await lock.acquire(ctx.configDir, { onWait: sayLockWait });
     try {
       return appsessions.consolidate(ctx, { includeInstances: includeInstances });
     } finally {

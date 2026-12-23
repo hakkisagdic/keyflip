@@ -36,6 +36,7 @@ import * as _journal from './kfagent/journal.js';
 import * as _ui from './kfagent/ui.js';
 import * as _desktopnotice from './desktopnotice.js';
 import * as _desktopresume from './desktopresume.js';
+import { resumePath, cleanSessionIds, skippedCount, readResume, writeResumeRecord } from './resumerecord.js';
 import { pidAlive } from './pid.js';
 
 const PENDING_FILE = '.desktop-restart.json';
@@ -422,25 +423,7 @@ function clearPending(ctx) {
   }
 }
 
-// ---- Desktop sessions interrupted by a restart (FAB-4800) ---------------------------------------
-// One small record next to the pending switch. A Desktop scheduled task run (see
-// docs/desktop-resume-task.md) reads it and offers to resume those sessions; nobody else consumes it.
-const RESUME_FILE = 'desktop-resume.json';
-const RESUME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const RESUME_MAX_SESSIONS = 100;
-
-function resumePath(ctx) {
-  return path.join(ctx.configDir, RESUME_FILE);
-}
-function cleanSessionIds(list) {
-  const out = [];
-  (Array.isArray(list) ? list : []).forEach(function (v) {
-    const id = typeof v === 'string' ? v.trim() : '';
-    if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return;
-    if (out.indexOf(id) === -1) out.push(id);
-  });
-  return out.slice(0, RESUME_MAX_SESSIONS);
-}
+// ---- Desktop sessions interrupted by a restart (resumerecord.js) --------------------------------
 function interruptedSessionIds(d) {
   const list = d && Array.isArray(d.sessions) ? d.sessions : [];
   return cleanSessionIds(
@@ -448,99 +431,6 @@ function interruptedSessionIds(d) {
       return typeof s === 'string' ? s : s && s.hostSessionId;
     }),
   );
-}
-function skippedCount(d) {
-  const n = d && d.skipped;
-  return typeof n === 'number' && isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-// -> { record } | { damaged: true }. A record older than 24 h is removed on read: a resume offer for
-// yesterday's sessions is noise, and stale ids could even collide with new ones. Any read error but
-// ENOENT means the record exists but cannot be trusted, so it is never reported as "no sessions".
-function readResume(ctx, opts) {
-  opts = opts || {};
-  const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  let raw;
-  try {
-    raw = fs.readFileSync(resumePath(ctx), 'utf8');
-  } catch (e) {
-    if (e && e.code === 'ENOENT') return { record: null };
-    return { damaged: true };
-  }
-  let rec;
-  try {
-    rec = JSON.parse(raw);
-  } catch (e) {
-    return { damaged: true };
-  }
-  const shapeOk =
-    rec &&
-    typeof rec === 'object' &&
-    !Array.isArray(rec) &&
-    typeof rec.at === 'number' &&
-    isFinite(rec.at) &&
-    Array.isArray(rec.sessions) &&
-    rec.sessions.every(function (s) {
-      return typeof s === 'string' && s.length > 0;
-    }) &&
-    (rec.skipped === undefined || (typeof rec.skipped === 'number' && isFinite(rec.skipped) && rec.skipped >= 0)) &&
-    (rec.from === undefined || rec.from === null || typeof rec.from === 'string') &&
-    (rec.to === undefined || rec.to === null || typeof rec.to === 'string');
-  if (!shapeOk) return { damaged: true };
-  if (now - rec.at > RESUME_MAX_AGE_MS) {
-    try {
-      fs.unlinkSync(resumePath(ctx));
-    } catch (e) {
-      /* raced */
-    }
-    return { record: null };
-  }
-  return {
-    record: {
-      at: rec.at,
-      from: rec.from === undefined ? null : rec.from,
-      to: rec.to === undefined ? null : rec.to,
-      sessions: rec.sessions.slice(),
-      skipped: rec.skipped === undefined ? 0 : Math.floor(rec.skipped),
-    },
-  };
-}
-// Write only on a confirmed restart with at least one id. Never throws: a full disk or a bad config
-// must not undo a restart that already happened. A second restart inside 24 h keeps the ids of the
-// first that were not acked yet (a live union, never a replacement that drops work).
-function writeResumeRecord(ctx, data, opts) {
-  opts = opts || {};
-  if (cfg(ctx, 'desktop.resumeAfterSwitch', true) !== true) return null;
-  const at = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  const prev = readResume(ctx, { nowMs: at });
-  const previous = prev.record ? cleanSessionIds(prev.record.sessions) : [];
-  const ids = cleanSessionIds(previous.concat(data && data.sessions ? data.sessions : []));
-  if (!ids.length) return null;
-  const skipped = (prev.record ? prev.record.skipped || 0 : 0) + skippedCount(data);
-  const to = data && typeof data.to === 'string' && data.to ? data.to : null;
-  const from = data && typeof data.from === 'string' && data.from ? data.from : null;
-  const rec = { at: at, from: from, to: to, sessions: ids, skipped: skipped };
-  try {
-    atomicWrite(resumePath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
-  } catch (e) {
-    try {
-      _log.log('desktop: could not write ' + RESUME_FILE + ': ' + ((e && e.message) || e));
-    } catch {
-      /* logging is best effort */
-    }
-    return null;
-  }
-  _ledger.append(ctx, {
-    kind: 'desktop.resume-pending',
-    tool: 'claude-desktop',
-    surface: 'desktop',
-    account: to,
-    result: 'pending',
-    reason:
-      ids.length +
-      ' session(s) interrupted by the restart' +
-      (skipped ? ' (' + skipped + ' without a host session id)' : ''),
-  });
-  return rec;
 }
 // Read + optional ack in one place, so the CLI can never print and ack from different snapshots.
 // -> { damaged } | { switching, sessions, at?, from?, to? }. `switching` is true while a restart or a
@@ -1395,10 +1285,10 @@ async function underLock(ctx, deps, rec, now, fn) {
   if (deps.lockHeld === true) return await fn();
   let held;
   try {
-    held = await _lock.acquire(ctx.configDir, { timeoutMs: 0 });
+    held = await _lock.acquire(ctx.configDir, Object.assign({ timeoutMs: 0 }, _desktopflow.LOCK_USE));
   } catch (e) {
     if (!_lock.isBusy(e)) throw e;
-    return deferredOut(ctx, { state: 'deferred', reason: 'another keyflip is at work', pending: rec }, now);
+    return deferredOut(ctx, { state: 'deferred', reason: _desktopflow.LOCK_BUSY, pending: rec }, now);
   }
   try {
     return await fn();
@@ -1562,7 +1452,7 @@ async function processPendingAgent(ctx, deps) {
         quiet: true,
       };
     const why = uncheckedReason(target);
-    if (flow) _journal.close(ctx, flow.id, 'not-checked', { nowMs: now, reason: why, ledger: false });
+    if (flow) _desktopflow.endFlow(ctx, flow, 'not-checked', { nowMs: now, reason: why, ledger: false });
     const asked = acctAction || { kind: 'account', target: target, reason: 'autoswitch' };
     return await refuseUnsaved(ctx, { actions: [asked] }, why, notify, applyOpts, now);
   }
@@ -1595,6 +1485,8 @@ async function processPendingAgent(ctx, deps) {
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   const flowOpts = {
+    lockHeld: deps.lockHeld === true,
+    lockWaitMs: 0, // a tick waits for nobody: the next one tries again
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
@@ -1640,7 +1532,8 @@ async function processPendingAgent(ctx, deps) {
     signedIn: watchSignIn
       ? async function (c, o) {
           const ok = await watchSignIn(c, o);
-          _appsignin.noteVerdict(c, o.target, ok);
+          // Another account was put in place by hand meanwhile: what was seen says nothing about this one.
+          if (!_desktophold.movedSince(c, o.target, o.since)) _appsignin.noteVerdict(c, o.target, ok);
           return ok;
         }
       : undefined,
@@ -1725,30 +1618,6 @@ async function processPendingAgent(ctx, deps) {
     mapped.ownerNotified = !!noticeRes.sent;
   }
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
-  if (
-    out &&
-    (out.result === 'completed' ||
-      out.result === 'unverified' ||
-      out.result === 'open-failed' ||
-      out.result === 'sign-in-needed') &&
-    out.journal &&
-    out.journal.steps &&
-    out.journal.steps.quit &&
-    out.journal.steps.quit.status === 'done' &&
-    Array.isArray(out.journal.busySessions) &&
-    out.journal.busySessions.length
-  ) {
-    writeResumeRecord(
-      ctx,
-      {
-        sessions: out.journal.busySessions,
-        skipped: out.journal.busySkipped,
-        from: out.journal.previous,
-        to: out.target || target,
-      },
-      { nowMs: now },
-    );
-  }
   const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   if (out && out.result === 'completed' && out.target) {
     writeDesktopAccountCache(ctx, out.target, cacheOpts);

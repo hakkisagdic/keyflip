@@ -13,6 +13,7 @@ import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as failover from '../src/failover.js';
 import * as lock from '../src/lock.js';
+import * as desktophold from '../src/desktophold.js';
 import * as _mcp from '../src/mcp.js';
 
 function app(opts) {
@@ -175,6 +176,8 @@ for (const mode of [
   { name: 'desktop.agent off, app open', running: true },
   { name: 'desktop.agent off, app closed', running: false },
   { name: 'desktop.agent on, app closed', running: false, agent: true },
+  { name: 'desktop.agent on, app open', running: true, agent: true },
+  { name: "the app's own quota, app open", running: true, source: dr.DESKTOP_QUOTA_SOURCE },
 ])
   test('while another keyflip holds the lock nothing is touched, and nothing waits: ' + mode.name, async function () {
     const ctx = makeCtx();
@@ -186,7 +189,7 @@ for (const mode of [
       locked = fs.existsSync(lockFile(ctx));
       return apply(c, target);
     };
-    dr.request(ctx, { kind: 'account', target: 'gmail' });
+    dr.request(ctx, { kind: 'account', target: 'gmail', source: mode.source });
     const held = await lock.acquire(ctx.configDir);
     const started = Date.now();
     try {
@@ -206,14 +209,112 @@ for (const mode of [
     assert.strictEqual(fs.existsSync(lockFile(ctx)), false, 'and the lock is free again');
   });
 
-test('two ticks at the same moment restart the app once (FAB-4800)', async function () {
+for (const source of [undefined, dr.DESKTOP_QUOTA_SOURCE])
+  test('two ticks at once restart the app once (FAB-4800): ' + (source || 'follows the CLI'), async function () {
+    const ctx = makeCtx();
+    const a = app();
+    dr.request(ctx, { kind: 'account', target: 'gmail', source: source });
+    const both = await Promise.all([dr.processPending(ctx, a.deps), dr.processPending(ctx, a.deps)]);
+    assert.deepStrictEqual(both.map((r) => r.state).sort(), ['deferred', 'restarted']);
+    assert.strictEqual(a.log.filter((l) => l === 'quit').length, 1);
+    assert.strictEqual((await dr.processPending(ctx, a.deps)).state, 'none');
+  });
+
+// The agent moves the app from acct-a to acct-b, and the app comes up on `lands`. `log` says for each step whether
+// the general lock was held; `look` runs while the agent watches the open app.
+function agentApp(ctx, lands, look) {
+  const s = { running: true, current: 'acct-a', busy: false, log: [] };
+  const step = (name) => s.log.push(name + (fs.existsSync(lockFile(ctx)) ? ' locked' : ' free'));
+  s.deps = {
+    isRunning: () => s.running,
+    quit: async () => {
+      step('quit');
+      s.running = false;
+    },
+    open: () => {
+      step('open');
+      s.running = true;
+    },
+    notify: async () => {},
+    hasDesktopLogin: () => true,
+    desktopAccount: () => s.current,
+    kinds: {
+      account: (c, target) => {
+        step('apply ' + target);
+        s.current = target === 'acct-b' ? lands : target;
+        return { ok: true };
+      },
+    },
+    signedIn: async () => {
+      step('look');
+      return look ? await look(s) : true;
+    },
+    sessions: async () =>
+      s.busy ? [{ entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'made-up', pid: 1 }] : [],
+    gate: false,
+    waitMs: 20,
+    openWaitMs: 20,
+    pollMs: 2,
+  };
+  dr.request(ctx, { kind: 'account', target: 'acct-b', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE });
+  s.tick = () => dr.processPending(ctx, s.deps);
+  return s;
+}
+const SWITCHED = ['quit locked', 'apply acct-b locked', 'open locked', 'look free'];
+const BACK = ['quit locked', 'apply acct-a locked', 'open locked'];
+
+test('the agent quits, swaps, opens and rolls back under the lock, and looks at the open app without it (FAB-4800)', async function () {
+  const good = makeCtx();
+  const a = agentApp(good, 'acct-b');
+  assert.strictEqual((await a.tick()).state, 'restarted');
+  assert.deepStrictEqual(a.log, SWITCHED);
+  assert.strictEqual(fs.existsSync(lockFile(good)), false);
+
+  const wrong = makeCtx();
+  const b = agentApp(wrong, 'acct-x');
+  assert.match((await b.tick()).reason, /rolled back to acct-a/);
+  assert.deepStrictEqual(b.log, SWITCHED.concat(BACK));
+  assert.strictEqual(fs.existsSync(lockFile(wrong)), false);
+});
+
+test('a rollback that finds the lock busy is made by the next tick (FAB-4800)', async function () {
   const ctx = makeCtx();
-  const a = app();
-  dr.request(ctx, { kind: 'account', target: 'gmail' });
-  const both = await Promise.all([dr.processPending(ctx, a.deps), dr.processPending(ctx, a.deps)]);
-  assert.deepStrictEqual(both.map((r) => r.state).sort(), ['deferred', 'restarted']);
-  assert.strictEqual(a.log.filter((l) => l === 'quit').length, 1);
-  assert.strictEqual((await dr.processPending(ctx, a.deps)).state, 'none');
+  let held = null;
+  const a = agentApp(ctx, 'acct-x', async function () {
+    if (!held) held = await lock.acquire(ctx.configDir, { timeoutMs: 0 });
+    return true;
+  });
+  const r = await a.tick();
+  assert.deepStrictEqual([r.state, r.reason], ['deferred', 'another keyflip is at work']);
+  assert.deepStrictEqual(a.log, SWITCHED);
+  held.release();
+  assert.match((await a.tick()).reason, /rolled back to acct-a/);
+  assert.deepStrictEqual(a.log, SWITCHED.concat(['look free'], BACK));
+});
+
+test('an account chosen by hand during the agent flow stays (FAB-4800)', async function () {
+  // While the agent looks at the open app: `keyflip acct-c` had waited for the lock and runs now.
+  const ctx = makeCtx();
+  const a = agentApp(ctx, 'acct-b', async function (s) {
+    const l = await lock.acquire(ctx.configDir, { timeoutMs: 0 });
+    s.current = 'acct-c';
+    desktophold.recordManual(ctx, 'acct-c', { by: 'cli' });
+    l.release();
+    return false;
+  });
+  assert.match((await a.tick()).reason, /switched to acct-c by hand/);
+  assert.deepStrictEqual([a.current, a.log], ['acct-c', SWITCHED]);
+  assert.strictEqual(dr.readPending(ctx), null);
+
+  // While the flow still waits for a working session: Claude is not closed at all.
+  const early = makeCtx();
+  const b = agentApp(early, 'acct-b');
+  b.busy = true;
+  assert.strictEqual((await b.tick()).state, 'deferred');
+  desktophold.recordManual(early, 'acct-c', { by: 'cli' });
+  b.busy = false;
+  assert.match((await b.tick()).reason, /switched to acct-c by hand/);
+  assert.deepStrictEqual(b.log, []);
 });
 
 test('the lock is free again after a restart that threw (FAB-4800)', async function () {

@@ -2421,7 +2421,11 @@ function closePreSwapJournalsOnTimeout(ctx, reason, nowMs) {
   openList.forEach(function (j) {
     if (j.step && PRE_SWAP_STEPS.indexOf(j.step) === -1) return;
     try {
-      closed.push(_journal.close(ctx, j.id, 'tick-timeout', { nowMs: nowMs, reason: reason }));
+      closed.push(
+        _desktopflow.endFlow(ctx, j, 'tick-timeout', { nowMs: nowMs, reason: reason }, function () {
+          return _desktoprestart.isMainAppRunning(ctx, ctx.run);
+        }),
+      );
     } catch {
       /* best effort */
     }

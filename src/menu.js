@@ -50,7 +50,12 @@ function appWords(ctx, app) {
 async function withLock(ctx, onErr, fn) {
   let l;
   try {
-    l = await lock.acquire(ctx.configDir, { timeoutMs: 5000 });
+    l = await lock.acquire(ctx.configDir, {
+      timeoutMs: 5000,
+      onWait: function (what) {
+        onErr('  ⏳ ' + lock.waitLine(what));
+      },
+    });
   } catch (e) {
     onErr('  ❌ ' + e.message);
     return null;

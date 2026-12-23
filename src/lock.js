@@ -35,8 +35,11 @@ function makeToken() {
   return process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
 }
 
-function holderContent() {
-  return JSON.stringify({ pid: process.pid, at: Date.now(), token: makeToken() });
+// A holder that needs longer than the usual few seconds says what it does and for how long at most (what, forMs).
+function holderContent(opts) {
+  const c = { pid: process.pid, at: Date.now(), token: makeToken() };
+  if (opts && opts.what && opts.forMs > 0) Object.assign(c, { what: opts.what, forMs: opts.forMs });
+  return JSON.stringify(c);
 }
 
 // The file's content, or null when there is no file. Any other error is real and is thrown.
@@ -185,8 +188,19 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
   return 'busy';
 }
 
+// Is this the lock of a holder that asked for more time (holderContent) and still has some left?
+function stillBusy(info) {
+  return !!(info && info.forMs > 0 && Date.now() < info.at + info.forMs);
+}
+
+function waitLine(what) {
+  return 'another keyflip is ' + what + '; this command waits until that is done';
+}
+
 // Acquire the mutation lock. Resolves to { release() }. Throws Error with
 // code 'ELOCKED' if another live keyflip holds it past timeoutMs.
+// opts.what + opts.forMs: this holder needs that long. A caller without a timeoutMs of its own, or with
+// opts.onWait(what) (called once), does not count that time: its timeoutMs starts when it is over.
 async function acquire(configDir, opts) {
   opts = opts || {};
   // Per-resource locking: distinct resources (claude-cli, claude-desktop,
@@ -200,6 +214,9 @@ async function acquire(configDir, opts) {
   const staleMs = opts.staleMs !== undefined ? opts.staleMs : 5 * 60 * 1000;
   const st = { linkable: true };
   const start = Date.now();
+  const patient = opts.timeoutMs === undefined || typeof opts.onWait === 'function';
+  let until = start + timeoutMs;
+  let told = false;
   fs.mkdirSync(configDir, { recursive: true });
   let held = null;
 
@@ -217,7 +234,7 @@ async function acquire(configDir, opts) {
   }
 
   for (;;) {
-    const content = holderContent();
+    const content = holderContent(opts);
     if (createExclusive(file, content, st)) {
       held = content;
       return { release: released };
@@ -228,7 +245,13 @@ async function acquire(configDir, opts) {
     const v = judge(file, raw, staleMs);
     if (v.gone) continue;
     if (v.stale && removeIfSame(file, raw, staleMs, st, 0) !== 'busy') continue;
-    if (Date.now() - start >= timeoutMs) {
+    // Never past staleMs in all: a row of such holders must not keep a command for ever.
+    if (patient && stillBusy(v.info)) {
+      until = Math.max(until, Math.min(Date.now() + timeoutMs, start + staleMs));
+      if (!told && opts.onWait) opts.onWait(String(v.info.what));
+      told = true;
+    }
+    if (Date.now() >= until) {
       const err = new Error(
         'another keyflip is running (lock held by pid ' + (v.info && v.info.pid) + ') — try again in a moment',
       );
@@ -271,6 +294,7 @@ export {
   EXIT_TEMPFAIL,
   isBusy,
   busyMessage,
+  waitLine,
   createExclusive,
   removeIfSame,
   readRaw,
