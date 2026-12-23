@@ -26,6 +26,7 @@ import * as _core from './core.js';
 import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
+import * as _forceafter from './forceafter.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _usage from './usage.js';
@@ -103,6 +104,18 @@ function exhaustedGraceMinutesOf(ctx, deps) {
       ? deps.exhaustedGraceMinutes
       : cfg(ctx, 'desktop.exhaustedGraceMinutes', 3);
   return Math.min(60, Math.max(0, typeof raw === 'number' && isFinite(raw) ? Math.round(raw) : 3));
+}
+
+// desktop.forceAfterSeconds: how long a switch in the background waits for a working agent, or null (0: as long as the
+// other settings say).
+function forceAfterOf(ctx) {
+  const s = Number(cfg(ctx, 'desktop.forceAfterSeconds', 0));
+  return s > 0 ? s : null;
+}
+
+// The Claude sessions of the desktop app that run a turn now.
+function workingSessions(ctx) {
+  return _desktopflow.readDefaultSessions(ctx).filter((s) => s.status === 'busy' && !isIgnoredBusySession(ctx, s));
 }
 function deferredOut(ctx, out, nowMs) {
   const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
@@ -1553,14 +1566,25 @@ async function processPendingAgent(ctx, deps) {
     deps.signedIn !== undefined ? deps.signedIn : customKinds || deps.isRunning ? undefined : _appsignin.watch;
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
+  const force =
+    deps.force ||
+    (forceAfterOf(ctx) === null
+      ? undefined
+      : _forceafter.create(ctx, {
+          seconds: forceAfterOf(ctx),
+          notify: (message) => notify('desktop-restart', message),
+        }));
   const flowOpts = {
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
     exhausted: exhausted,
     exhaustedGraceMinutes: exhaustedGraceMinutes,
-    turnWaitSeconds:
-      deps.turnWaitSeconds !== undefined
+    force: force,
+    // With force the agents have until the end of the question; the notice they get counts down to it.
+    turnWaitSeconds: force
+      ? (force.afterMs + force.answerMs) / 1000
+      : deps.turnWaitSeconds !== undefined
         ? deps.turnWaitSeconds
         : trigger
           ? cfg(ctx, 'autoswitch.desktopTurnWaitSeconds', 1200)
@@ -1743,7 +1767,13 @@ async function processPending(ctx, deps) {
       return isAppSource(a.source);
     })
   );
-  if (cfg(ctx, 'desktop.agent', false) || appRequest || _journal.listOpen(ctx).length) {
+  const follows = !!(pend && Array.isArray(pend.actions) && pend.actions.some((a) => a.kind === 'account'));
+  if (
+    cfg(ctx, 'desktop.agent', false) ||
+    appRequest ||
+    _journal.listOpen(ctx).length ||
+    (follows && forceAfterOf(ctx) !== null)
+  ) {
     return processPendingAgent(ctx, deps);
   }
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -2055,7 +2085,9 @@ async function switchViaAgent(ctx, target, deps) {
   // The switch gate may hold the quit for a critical job on top of the turn-edge wait.
   const criticalWait =
     deps.criticalWaitSeconds !== undefined ? deps.criticalWaitSeconds : _switchgate.waitSecondsOf(ctx);
-  const deadline = started + (Math.max(0, turnWait) + Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
+  const asking = deps.force ? deps.force.afterMs + deps.force.answerMs : 0;
+  const deadline =
+    started + Math.max(Math.max(0, turnWait) * 1000, asking) + (Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
   const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
   const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
   // Another desktop switch is already under way: never let it run in this one's name.
@@ -2086,7 +2118,12 @@ async function switchViaAgent(ctx, target, deps) {
   let out;
   let said = null;
   for (;;) {
-    out = await processPending(ctx, tickDeps);
+    try {
+      out = await processPending(ctx, tickDeps);
+    } catch (e) {
+      if (deps.force) deps.force.asker.close();
+      throw e;
+    }
     if (!out || out.state !== 'deferred') break;
     // Say why it waits (turn edge, switch gate) once per new reason, so a person is not left guessing.
     if (typeof deps.onDeferred === 'function' && out.reason && out.reason !== said) {
@@ -2098,6 +2135,7 @@ async function switchViaAgent(ctx, target, deps) {
     if (nowFn() >= deadline) break;
     await wait(tickMs);
   }
+  if (deps.force) deps.force.asker.close();
   // The flow that ran must be this one's (the open-flow check above makes that so; say it if not).
   if (out && out.flowTarget && out.flowTarget !== target) {
     return {
@@ -2144,6 +2182,7 @@ export {
   DESKTOP_MANUAL_SOURCE,
   appSurface,
   switchViaAgent,
+  workingSessions,
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,

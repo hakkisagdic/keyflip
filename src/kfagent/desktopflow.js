@@ -15,6 +15,7 @@ import * as _config from '../config.js';
 import * as _journal from './journal.js';
 import * as _rules from './rules.js';
 import * as _switchgate from '../switchgate.js';
+import * as _forceafter from '../forceafter.js';
 import * as _log from '../log.js';
 import { pidAlive } from '../pid.js';
 
@@ -521,17 +522,34 @@ async function runTick(ctx, opts) {
       k2.choice = graceExpired ? 'now' : 'wait';
       k2.rule = 'exhausted-grace';
     }
+    // --force-after: the person is asked before a working agent is cut, and an answer holds for the whole flow.
+    const forced = rec.force || opts.force ? Object.assign({ startedAt: waitStart }, rec.force) : undefined;
+    if (forced && busyCount > 0) {
+      let what = forced.answer === false ? 'keep' : null;
+      if (!what && opts.force) {
+        const working = currentSessions.filter((s) => s.status === 'busy');
+        if (!forced.owner) forced.owner = process.pid;
+        what = await _forceafter.look(ctx, opts.force, forced, working, rec.target, tNow);
+      } else if (!what && forced.owner && pidAlive(forced.owner)) what = 'wait'; // that process asks
+      if (what) {
+        k2.choice = what === 'cut' ? 'now' : 'wait';
+        k2.rule = 'force-after-' + what;
+      }
+    } else if (opts.force) opts.force.asker.close();
     if (k2.choice === 'wait') {
       const waitReason =
-        exhausted && busyCount > 0
-          ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
-          : 'waiting at turn edge (' + busyCount + ' busy session(s))';
+        forced && forced.answer === false
+          ? 'waiting until the ' + busyCount + ' busy session(s) are done, as you chose'
+          : exhausted && busyCount > 0
+            ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
+            : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',
         nextStep: 'turn_edge',
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
         exhaustedGraceStartedAt: graceStartedAt,
+        force: forced,
         decisions: { K2: k2 },
         reason: waitReason,
       });
@@ -542,6 +560,7 @@ async function runTick(ctx, opts) {
       nextStep: 'quit',
       nowMs: tNow,
       turnWaitStartedAt: waitStart,
+      force: forced,
       decisions: { K2: k2 },
       busySessions: busySessions,
       busySkipped: busySkipped,
@@ -621,6 +640,20 @@ async function runTick(ctx, opts) {
           nowMs: now(),
           gate: gateState,
         });
+      }
+      // The person let the agents be cut: they get an interrupt first, so that their transcripts are complete.
+      if (opts.force && rec.force && rec.force.answer === true) {
+        let live = [];
+        try {
+          live = (await sessionsFn(ctx)) || [];
+        } catch {
+          /* the quit ends them */
+        }
+        const working = live.filter(function (s) {
+          const ignored = typeof opts.isIgnoredSession === 'function' && opts.isIgnoredSession(s);
+          return s && s.entrypoint === 'claude-desktop' && s.status === 'busy' && !ignored;
+        });
+        if (working.length) await opts.force.stop(working);
       }
       const quitRes = await quit();
       // quit() may be the real macOS quit (platform.js): it already waited, pressed Claude's own

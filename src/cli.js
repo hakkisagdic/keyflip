@@ -209,6 +209,7 @@ import * as _runnercli from './runnercli.js';
 import * as _callcount from './callcount.js';
 import * as _kfstate from './kfstate.js';
 import { fmtLoopStats } from './runnerloopstats.js';
+import * as _forceafter from './forceafter.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
 import * as _pacecli from './pacecli.js';
@@ -443,7 +444,7 @@ const VCS_SUBCOMMANDS = {
   proxy: new Set(['start', 'stop', 'status', 'stats', 'routes', 'explain']),
   cooldown: new Set(['clear', 'reset']),
   hook: new Set(['desktop-notice', 'install', 'uninstall', 'remove']),
-  agent: new Set(['status', 'rehearse', 'abort', 'ab']),
+  agent: new Set(['status', 'rehearse', 'abort', 'wait', 'ab']),
   mcp: new Set(['call', 'passwd', 'token']),
   autoswitch: new Set(['plan', 'service', 'install', 'uninstall', 'status']),
   failover: new Set(['setup', 'status', 'on', 'off', 'run', 'resume', 'verify']),
@@ -652,6 +653,8 @@ function usage() {
   print('  keyflip <name|number>         switch EVERY surface to that account: CLI, desktop app');
   print("                                 and the browser's claude.ai session (asks before closing");
   print('                                 Claude; --restart = no prompt, --force = swap without closing,');
+  print('                                 --force-after[=<seconds>] = wait for a working agent this long');
+  print('                                 (60), then ask whether to cut it; no answer in 1 min = yes,');
   print('                                 --only cli|app|browser = just those surfaces; a browser that');
   print('                                 would lose its tabs is skipped unless --only browser/--browser,');
   print('                                 --instance tool/slug = restore the app login into an isolated');
@@ -1284,13 +1287,36 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
 }
 
 async function cmdSwitch(ctx, rest) {
+  const forceAfter = _forceafter.parse(rest);
+  if (forceAfter.error) return fail(forceAfter.error);
+  rest = forceAfter.rest;
   const arg = rest[0];
   if (!arg)
     return fail(
-      'usage: keyflip <name|number> [--restart|--force] [--only cli|app|browser] [--browser] [--instance tool/slug] [--dry-run] [--no-verify] [--rollback-on-fail]',
+      'usage: keyflip <name|number> [--restart|--force|--force-after[=<seconds>]] [--only cli|app|browser] [--browser] [--instance tool/slug] [--dry-run] [--no-verify] [--rollback-on-fail]',
     );
-  const autoYes = rest.indexOf('--restart') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
   const force = rest.indexOf('--force') !== -1;
+  // --force-after: Claude is closed, and a working agent is waited for only so long. The question whether to cut it
+  // is the one that matters, so there is no other one before it.
+  const waitFor = forceAfter.seconds;
+  if (waitFor !== null && force)
+    return fail('--force leaves Claude open and --force-after closes it: give only one of them.');
+  const autoYes =
+    waitFor !== null || rest.indexOf('--restart') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
+  const agents =
+    waitFor === null
+      ? undefined
+      : _forceafter.create(ctx, {
+          seconds: waitFor,
+          terminal:
+            process.stdin.isTTY && !JSON_MODE
+              ? { input: process.stdin, output: process.stderr, createInterface: _readline.createInterface }
+              : null,
+          notify: function (message) {
+            print('  ↳ ' + message);
+            return _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
+          },
+        });
   // A switch moves EVERY surface by default (CLI login, desktop-app login, browser claude.ai
   // session); `--only` narrows it on purpose. `--browser` predates that default and now means "the
   // browser too, even if closing it loses its tabs" — the explicit consent the default leg lacks.
@@ -1517,6 +1543,7 @@ async function cmdSwitch(ctx, rest) {
     }
     const out = await _desktoprestart.switchViaAgent(ctx, name, {
       keyMemo: appKey,
+      force: agents,
       onDeferred: function (why) {
         print('  ↳ ' + why);
       },
@@ -2068,8 +2095,28 @@ async function cmdSwitch(ctx, rest) {
         return;
       }
     }
+    let cut = [];
+    if (agents)
+      cut = await _forceafter.hold(ctx, agents, em || name, {
+        sessions: () => _desktoprestart.workingSessions(ctx),
+        onWait: (why) => print('  ↳ ' + why),
+      });
     const gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
     if (!gq.ok) return fail('the switch was stopped, nothing was changed: ' + gq.reason);
+    if (cut.length) cut = _desktoprestart.workingSessions(ctx); // the gate can hold for long
+    if (cut.length) {
+      const r = await agents.stop(cut);
+      const ids = cut.map((s) => s.hostSessionId).filter(Boolean);
+      _desktoprestart.writeResumeRecord(ctx, {
+        sessions: ids,
+        skipped: cut.length - ids.length,
+        from: appRead.profile,
+        to: name,
+      });
+      print(
+        '  ↳ cut ' + r.stopped + ' working session(s)' + (r.left ? '; the quit ends ' + r.left + ' more' : '') + '.',
+      );
+    }
     print('Quitting Claude...');
     const quitRes = await quitClaudeApp(ctx);
     await waitForQuit(ctx);
@@ -2190,6 +2237,7 @@ async function cmdNext(ctx, rest) {
   const SWITCH_FLAGS = ['-y', '--yes', '--restart', '--force'];
   const forward = rest.filter(function (a, i) {
     if (rest[i - 1] === '--group') return false; // the group NAME value, not a flag
+    if (rest[i - 1] === '--force-after' && /^\d+$/.test(a)) return true;
     return SWITCH_FLAGS.indexOf(a) !== -1 || (a.indexOf('--') === 0 && a !== '--strategy' && a !== '--group');
   });
   return cmdSwitch(ctx, [target.name].concat(forward));
@@ -10655,6 +10703,12 @@ async function cmdAgent(ctx, rest) {
     );
     return;
   }
+  if (sub === 'wait') {
+    const target = _forceafter.keepAgents(ctx);
+    if (JSON_MODE) return jsonOut({ ok: !!target, target: target });
+    if (!target) return print('No switch is asking about a working agent right now.');
+    return print('The switch to ' + target + ' waits until the agents are done.');
+  }
   if (sub === 'ab') {
     let logPath = null;
     let armsRaw = 'A,B,C,D';
@@ -10747,6 +10801,9 @@ async function cmdAgent(ctx, rest) {
     print('  keyflip agent rehearse --to <acct> [--dry-run] Run (or plan) end-to-end Desktop switch rehearsal');
     print('  keyflip agent abort                            Roll back (if swapped) and close open Desktop agent flow');
     print(
+      '  keyflip agent wait                             Do not cut the working agents a switch asks about: wait for them',
+    );
+    print(
       '  keyflip agent run [--once]                     The supervision loop: health, renewals, quota, pace, desktop advice',
     );
     print('  keyflip agent install | uninstall              The launchd agent dev.keyflip.agent for that loop');
@@ -10757,7 +10814,7 @@ async function cmdAgent(ctx, rest) {
     return;
   }
   return fail(
-    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | ab | run [--once] | install | uninstall | supervisor>',
+    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | wait | ab | run [--once] | install | uninstall | supervisor>',
   );
 }
 

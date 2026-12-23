@@ -76,6 +76,8 @@ function emitNotice(ctx, opts) {
     return { emitted: false, reason: 'no-open-flow', output: null };
   }
   const rec = open[0];
+  // The person chose to wait until the agents are done: there is no countdown to warn about.
+  if (rec.force && rec.force.answer === false) return { emitted: false, reason: 'agents-kept', output: null };
   const payload = opts.stdinPayload && typeof opts.stdinPayload === 'object' ? opts.stdinPayload : null;
   const sessionId =
     opts.sessionId || (payload && (payload.session_id || payload.sessionId)) || process.env.CLAUDE_SESSION_ID || null;

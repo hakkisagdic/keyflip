@@ -161,6 +161,16 @@ SCHEMA['desktop.turnWaitSeconds'] = {
   max: 86400,
   help: 'Maximum seconds the desktop agent waits at a busy turn edge before proceeding to quit.',
 };
+SCHEMA['desktop.forceAfterSeconds'] = {
+  type: 'int',
+  default: 0,
+  min: 0,
+  max: 86400,
+  help:
+    'For a desktop switch in the background: after this many seconds a Claude session that is still working is cut, ' +
+    'one minute after a notification that says how to keep it (keyflip agent wait). 0 = off. For a switch by hand ' +
+    'use --force-after.',
+};
 SCHEMA['desktop.criticalWaitSeconds'] = {
   type: 'int',
   default: 1800,

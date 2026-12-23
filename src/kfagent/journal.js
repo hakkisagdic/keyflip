@@ -189,6 +189,8 @@ function advance(ctx, id, step, update) {
   if (update.exhaustedGraceStartedAt !== undefined) rec.exhaustedGraceStartedAt = update.exhaustedGraceStartedAt;
   // The switch gate's memory between ticks (switchgate.tick): when it started, which jobs it saw, whose.
   if (update.gate !== undefined) rec.gate = update.gate;
+  // --force-after: since when the agents were asked about, by which process, and the answer.
+  if (update.force !== undefined) rec.force = update.force;
   if (update.notified !== undefined) rec.notified = !!update.notified;
   if (update.reason !== undefined) {
     rec.reason = update.reason === null ? null : sanitizeText(update.reason, home);
