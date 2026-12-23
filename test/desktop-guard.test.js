@@ -6,9 +6,11 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { Linter } from 'eslint';
 import * as appauth from '../src/appauth.js';
+import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as desktophold from '../src/desktophold.js';
 import * as dr from '../src/desktoprestart.js';
@@ -18,6 +20,8 @@ import * as lock from '../src/lock.js';
 import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
 import * as platform from '../src/platform.js';
+import * as profiles from '../src/profiles.js';
+import * as runner from '../src/runner.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as rehearse from '../src/kfagent/rehearse.js';
 import { main } from '../src/cli.js';
@@ -151,6 +155,160 @@ test('the scan sees a quit and a write outside the guard', function () {
   assert.strictEqual(bad('guarded(quit(), act);'), 1, 'called before the question');
   assert.strictEqual(bad('_guard.guarded(c, o, function () { return quit(); });'), 0);
   assert.strictEqual(bad('const o = { quit: () => _claudequit.quitClaude(c) };'), 0);
+});
+
+// ---- every signal in src, and the lock around what the guard lets through ----
+
+// What gives a function it is handed to run the lock, and what takes the lock for the rest of a function.
+const UNDER = ['withLock', 'underLock'];
+const TAKES = ['acquire', 'take'];
+const isFn = (n) => /Function/.test(n.type);
+function treeOf(code, file) {
+  const linter = new Linter();
+  const errors = linter.verify(code, { linterOptions: { reportUnusedDisableDirectives: 'off' } });
+  const fatal = errors.find((e) => e.fatal);
+  if (fatal) throw new Error(file + ': ' + fatal.message);
+  const nodes = [];
+  const walk = function (n, parent) {
+    if (!n || typeof n.type !== 'string') return;
+    n.parent = parent;
+    nodes.push(n);
+    for (const k of linter.getSourceCode().visitorKeys[n.type] || []) [].concat(n[k]).forEach((c) => walk(c, n));
+  };
+  walk(linter.getSourceCode().ast, null);
+  return nodes;
+}
+// Does the code at `node` run while its flow holds the lock? Either it is in what withLock/underLock is given to run, or
+// the lock was taken before it in a function around it, or every call of the function it is in runs under the lock.
+function underLock(nodes, node, seen) {
+  seen = seen || [];
+  for (let n = node; n.parent; n = n.parent) {
+    const p = n.parent;
+    if (p.type === 'CallExpression' && p.arguments.indexOf(n) !== -1 && UNDER.indexOf(nameOf(p.callee)) !== -1)
+      return true;
+    if (!isFn(n)) continue;
+    const taken = nodes.some(
+      (c) =>
+        c.type === 'CallExpression' &&
+        TAKES.indexOf(nameOf(c.callee)) !== -1 &&
+        c.range[0] > n.range[0] &&
+        c.range[1] < node.range[0],
+    );
+    if (taken) return true;
+    const name = functionName(n);
+    if (!name) continue;
+    if (seen.indexOf(name) !== -1) return true; // it calls itself: its other callers decide
+    const calls = nodes.filter((c) => c.type === 'CallExpression' && nameOf(c.callee) === name);
+    if (calls.length) return calls.every((c) => underLock(nodes, c, seen.concat(name)));
+  }
+  return false;
+}
+// The acts behind guarded(): a quit, a write of the login or a signal. A function named after an act is looked at where
+// it is called.
+function actsOf(code, file) {
+  const nodes = treeOf(code, file);
+  const acts = ACTS.concat('quitClaudeApp');
+  return nodes
+    .filter(function (n) {
+      if (n.type !== 'CallExpression') return false;
+      const what = nameOf(n.callee);
+      const on = n.callee.type === 'MemberExpression' ? nameOf(n.callee.object) : null;
+      if (what === 'apply' ? on : what === 'quit' && BROWSER.indexOf(on) !== -1) return false;
+      if (acts.indexOf(what) === -1 && !(on === 'process' && what === 'kill' && behind(n))) return false;
+      for (let p = n.parent; p; p = p.parent)
+        if (isFn(p) && acts.concat('account').indexOf(functionName(p)) !== -1) return false;
+      return true;
+    })
+    .map((n) => ({ at: file + ':' + n.loc.start.line, ok: underLock(nodes, n) }));
+}
+// Every call that signals a process; `kill(pid, 0)` only asks whether it lives.
+function signalsOf(code, file) {
+  return treeOf(code, file)
+    .filter(function (n) {
+      if (n.type !== 'CallExpression' || !/^(kill|signalPid$)/.test(nameOf(n.callee) || '')) return false;
+      return !n.arguments.some((a, i) => i > 0 && a.type === 'Literal' && a.value === 0);
+    })
+    .map((n) => ({ at: file + ':' + n.loc.start.line, ok: behind(n) }));
+}
+const sources = () =>
+  fs
+    .readdirSync(SRC, { recursive: true })
+    .map((f) => String(f).split(path.sep).join('/'))
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => ({ name: f, code: fs.readFileSync(path.join(SRC, f), 'utf8') }));
+
+// Who may signal without the guard, and whom. A new signal has to be added here, with the process it ends.
+const SIGNALS = {
+  'agyusage.js': [3, 'the agy it started'],
+  'autoswitch.js': [7, 'the command it runs and starts again'],
+  // Left as it is (review of FAB-4800, point 7), here and in instances.js and mcp.js: `keyflip instance launch` and
+  // `instance kill` end the clones the person named, whatever they are doing.
+  'cli.js': [1, 'instance kill'],
+  'convindex.js': [2, 'the command it started'],
+  'exec.js': [4, 'the command it started'],
+  'fosurface.js': [2, 'the command it started'],
+  'instances.js': [4, 'instance launch and kill'],
+  'keyflipd.js': [4, 'its own children'],
+  'kiroexec.js': [1, 'the command it started'],
+  'mcp.js': [5, 'instance kill, its own children and itself'],
+  'mcpstale.js': [6, 'the MCP server it started to ask it'],
+  'pools.js': [1, 'the command it started'],
+  'proxy.js': [1, "keyflip's own proxy"],
+  'proxyroutes.js': [1, 'the command it started'],
+  'runner.js': [2, 'the process group of a keyflip job'],
+  'runnercli.js': [1, 'the command it started'],
+};
+
+test('a signal in src is behind the guard, or goes to a process that is no Claude session', function () {
+  const found = {};
+  let guarded = 0;
+  sources()
+    .filter((f) => /\bkill|signalPid/.test(f.code))
+    .flatMap((f) => signalsOf(f.code, f.name))
+    .forEach(function (s) {
+      const file = s.at.split(':')[0];
+      if (s.ok) guarded++;
+      else found[file] = (found[file] || []).concat(s.at);
+    });
+  assert.strictEqual(guarded, 1, 'logout --close and reset --logout');
+  const expected = Object.fromEntries(Object.entries(SIGNALS).map(([f, [n]]) => [f, n]));
+  assert.deepStrictEqual(
+    Object.fromEntries(Object.entries(found).map(([f, list]) => [f, list.length])),
+    expected,
+    JSON.stringify(found),
+  );
+  // The pids of Claude's sessions are signalled in one place; the others only show or count them.
+  const lists = sources().filter((f) => /\bclaudeInstances\(/.test(f.code) && f.name !== 'platform.js');
+  assert.deepStrictEqual(lists.map((f) => f.name).sort(), ['cli.js', 'mcp.js']);
+});
+
+test('what the guard lets through runs under the lock', function () {
+  const acts = sources()
+    .filter((f) => /\b(quitClaude|applyFromProfile|signOutApp|applyActions)\b/.test(f.code))
+    .filter((f) => f.name !== 'platform.js' && f.name !== 'claudequit.js' && f.name !== 'appauth.js')
+    .flatMap((f) => actsOf(f.code, f.name));
+  assert.deepStrictEqual(
+    acts.filter((s) => !s.ok).map((s) => s.at),
+    [],
+    'the lock is not held there',
+  );
+  assert.ok(acts.length >= 15, 'the scan finds them: ' + acts.length);
+});
+
+test('the scan sees a signal outside the guard and an act without the lock', function () {
+  const signal = (code) => signalsOf(code, 'x.js').filter((s) => !s.ok).length;
+  assert.strictEqual(signal('list.forEach(function (i) { process.kill(i.pid, "SIGTERM"); });'), 1);
+  assert.strictEqual(signal('process.kill(pid, 0);'), 0, 'a question, no signal');
+  assert.strictEqual(signal('_guard.guarded(c, o, function () { process.kill(p, "SIGTERM"); });'), 0);
+  const free = (code) => actsOf(code, 'x.js').filter((s) => !s.ok).length;
+  const act = '_guard.guarded(c, o, function () { return quitClaude(c); });';
+  assert.strictEqual(free('async function f() { ' + act + ' }'), 1);
+  assert.strictEqual(free('async function f() { ' + act + ' const l = await lock.acquire(d); }'), 1, 'taken too late');
+  assert.strictEqual(free('async function f() { const l = await lock.acquire(d); ' + act + ' }'), 0);
+  assert.strictEqual(free('function f() { ' + act + ' } withLock(c, function () { return f(); });'), 0);
+  assert.strictEqual(free('function f() { ' + act + ' } withLock(c, function () { return f(); }); f();'), 1);
+  assert.strictEqual(free('withLock(c, function () { _guard.guarded(c, o, () => process.kill(p, "SIGTERM")); });'), 0);
+  assert.strictEqual(free('function f() { _guard.guarded(c, o, () => process.kill(p, "SIGTERM")); }'), 1);
 });
 
 // ---- the question itself ----
@@ -509,16 +667,54 @@ async function lineMenu(ctx, answers) {
   await done;
   return out;
 }
-async function cli(ctx, argv) {
+// text: all it said; out: what went to stdout.
+async function cli(ctx, argv, onText) {
   const said = [];
+  const out = [];
   const was = [process.stdout.write, process.stderr.write, process.exitCode];
-  process.stderr.write = (s) => said.push(String(s));
+  const take = (stream, own, lists) =>
+    function (c, enc, cb) {
+      if (typeof c !== 'string') return own.call(stream, c, enc, cb); // the reports of the test runner
+      lists.forEach((l) => l.push(c));
+      if (onText) onText(c, said.join(''));
+      const done = typeof enc === 'function' ? enc : cb;
+      if (done) done();
+      return true;
+    };
+  process.stdout.write = take(process.stdout, was[0], [said, out]);
+  process.stderr.write = take(process.stderr, was[1], [said]);
+  process.exitCode = undefined;
   try {
     await main(argv, ctx);
-    return { text: said.join(''), code: process.exitCode };
+    return { text: said.join(''), out: out.join(''), code: process.exitCode };
   } finally {
+    process.stdout.write = was[0];
     process.stderr.write = was[1];
     process.exitCode = was[2];
+  }
+}
+// The same with a person at the terminal, who answers each [y/N], or what `asks(text)` takes for a question, with what
+// `answer` (all it said so far) returns.
+async function person(ctx, argv, answer, asks) {
+  const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: function () {} });
+  Object.defineProperty(process, 'stdin', { value: input, configurable: true });
+  let wrong = null;
+  try {
+    const r = await cli(ctx, argv, async function (s, all) {
+      if (asks ? !asks(s) : !/\[y\/N\] $/.test(s)) return;
+      let a = 'n';
+      try {
+        a = await answer(all);
+      } catch (e) {
+        wrong = e;
+      }
+      setImmediate(() => input.write(a + '\n'));
+    });
+    if (wrong) throw wrong;
+    return r;
+  } finally {
+    Object.defineProperty(process, 'stdin', stdin);
   }
 }
 
@@ -584,23 +780,428 @@ test('a sign-out does not take away the account chosen after it was asked for', 
   );
 });
 
-test('"already on this account" is a choice: a flow to another account gives way', async function (t) {
+test('"already on this account" is no choice when an MCP agent asks, and the answer says so', async function (t) {
   await claude(t, 'open');
   const ctx = accounts(t);
   const tool = mcp.TOOLS.find((x) => x.name === 'keyflip_switch');
   const call = (surface, on) =>
     tool.run(ctx, { name: 'acct-b', surface: surface, confirm: true }, { desktopAccount: () => on });
-  const already = async (surface, on) => !!(await call(surface, on)).alreadyActive;
-  assert.strictEqual(await already('cli', 'acct-b'), true);
-  assert.strictEqual(await already('all', null), true);
-  assert.strictEqual(desktophold.readManual(ctx), null, 'the app was not asked for, or nobody knows where it is');
-  for (const surface of ['all', 'app']) {
-    fs.rmSync(desktophold.holdPath(ctx), { force: true });
-    const flow = journal.open(ctx, { target: 'acct-a' });
-    assert.strictEqual(await already(surface, 'acct-b'), true);
-    assert.strictEqual(desktophold.movedSince(ctx, 'acct-a', flow.createdAt), 'acct-b', surface);
-    journal.close(ctx, flow.id, 'stopped', {});
+  for (const [surface, on, said] of [
+    ['cli', 'acct-b', undefined],
+    ['all', null, /./],
+    ['all', 'acct-b', /not recorded as the choice of the user/],
+    ['app', 'acct-b', /not recorded as the choice of the user/],
+  ]) {
+    const r = await call(surface, on);
+    assert.ok(r.alreadyActive, surface);
+    if (said) assert.match(r.desktopApp, said);
+    else assert.strictEqual(r.desktopApp, undefined);
+    assert.strictEqual(desktophold.readManual(ctx), null, 'an agent that asks every hour would hold the app for ever');
   }
+});
+
+// ---- what ends a session: first the lock, then the guard, then the pids ----
+
+// Harmless children of this test that stand for the sessions of the person, with the files Claude writes for them.
+function sessions(t, ctx) {
+  const dir = path.join(ctx.home, '.claude', 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  return function (entrypoint, status) {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    t.after(() => child.kill('SIGKILL'));
+    const ended = new Promise((r) => child.once('exit', () => r(true)));
+    const s = { pid: child.pid, entrypoint: entrypoint, status: status || 'idle', hostSessionId: 'made-up' };
+    fs.writeFileSync(path.join(dir, child.pid + '.json'), JSON.stringify(s));
+    return { pid: child.pid, ended: (ms) => Promise.race([ended, nap(ms || 5000).then(() => false)]) };
+  };
+}
+const signedOut = (ctx) => [
+  core.currentEmail(ctx) || null,
+  JSON.parse(fs.readFileSync(appauth.configPath(ctx), 'utf8'))['oauth:tokenCacheV2'] || null,
+];
+
+test('logout --close ends the sessions that run when it has the lock, and none of the desktop app', async function (t) {
+  await claude(t, 'open');
+  const ctx = accounts(t);
+  const start = sessions(t, ctx);
+  const app = start('claude-desktop', 'busy');
+  let late;
+  const r = await whileHeld(
+    ctx,
+    () => cli(ctx, ['logout', '--close', '-y']),
+    () => (late = start('cli')),
+  );
+  assert.strictEqual(await late.ended(), true, 'its pid was not known before the lock');
+  assert.strictEqual(await app.ended(300), false, 'the desktop app was not asked for');
+  assert.match(r.out, /closed 1 running Claude Code/);
+  assert.deepStrictEqual(signedOut(ctx), [null, 'app-login-acct-b']);
+  assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
+});
+
+test('logout --close --desktop ends nothing when an account was chosen or a turn began meanwhile', async function (t) {
+  const cases = [
+    [['-y'], (c) => desktophold.recordManual(c, 'acct-b', { by: 'menu' }), /a person chose acct-b/],
+    [[], (c, start) => void start('claude-desktop', 'busy'), /in the middle of a turn/],
+  ];
+  for (const [flags, meanwhile, said] of cases) {
+    await claude(t, 'open');
+    const ctx = accounts(t);
+    const start = sessions(t, ctx);
+    const own = start('cli');
+    const command = () => person(ctx, ['logout', '--close', '--desktop'].concat(flags), () => 'y');
+    const r = await whileHeld(ctx, command, () => meanwhile(ctx, start));
+    assert.match(r.text, said);
+    assert.match(r.text, /nothing was signed out/);
+    assert.strictEqual(r.code, 1);
+    assert.strictEqual(await own.ended(300), false, 'no session is signalled');
+    assert.deepStrictEqual(signedOut(ctx), ['acct-b@example.test', 'app-login-acct-b']);
+    assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
+  }
+});
+
+for (const how of ['--soft', '--force'])
+  test(`reset --logout ${how} deletes nothing when the guard stops the sign-out`, async function (t) {
+    await claude(t, 'open');
+    const ctx = accounts(t);
+    const own = sessions(t, ctx)('cli');
+    const argv = ['reset', '--logout', '--force'].concat(how === '--soft' ? how : []);
+    const saved = () => profiles.list(ctx.configDir).join();
+    const r = await whileHeld(
+      ctx,
+      () => cli(ctx, argv),
+      () => desktophold.recordManual(ctx, 'acct-b', { by: 'menu' }),
+    );
+    assert.match(r.text, /a person chose acct-b .*nothing was signed out/);
+    assert.strictEqual(r.code, 1);
+    assert.strictEqual(saved(), 'acct-a,acct-b,acct-c');
+    assert.strictEqual(desktophold.readManual(ctx).target, 'acct-b');
+    assert.strictEqual(await own.ended(300), false);
+    assert.deepStrictEqual(signedOut(ctx), ['acct-b@example.test', 'app-login-acct-b']);
+    // Asked again it does all of it.
+    const again = await cli(ctx, argv);
+    assert.strictEqual(again.code || 0, 0, again.text);
+    assert.strictEqual(await own.ended(), true);
+    assert.deepStrictEqual(signedOut(ctx), [null, null]);
+    assert.strictEqual(saved(), how === '--soft' ? 'acct-a,acct-b,acct-c' : '');
+  });
+
+// ---- no question and no long wait under the lock ----
+
+const free = async function (ctx, resource) {
+  const l = await lock.acquire(ctx.configDir, { timeoutMs: 0, resource: resource }); // throws while another one holds it
+  l.release();
+};
+
+test('a question is asked without the lock; after a yes everything is read again, after a no nothing changed', async function (t) {
+  const list = (ctx) => profiles.list(ctx.configDir).join();
+  const cases = [
+    [['acct-a'], (ctx) => both(ctx).join(), 'acct-b,acct-b', 'acct-a,acct-a'],
+    [['remove', 'acct-c'], list, 'acct-a,acct-b,acct-c', 'acct-a,acct-b'],
+    [['reset'], list, 'acct-a,acct-b,acct-c', ''],
+  ];
+  for (const [argv, read, before, after] of cases)
+    for (const answer of ['n', 'y']) {
+      await claude(t, 'open');
+      const ctx = accounts(t);
+      let asked = 0;
+      const r = await person(ctx, argv.concat(argv[0] === 'acct-a' ? '--no-verify' : []), async function () {
+        asked++;
+        await free(ctx);
+        assert.strictEqual(read(ctx), before, 'nothing is done before the answer');
+        return answer;
+      });
+      assert.strictEqual(asked, 1, argv.join(' ') + ': ' + r.text);
+      assert.strictEqual(read(ctx), answer === 'y' ? after : before, argv.join(' ') + ' ' + answer + ': ' + r.text);
+      if (answer === 'n') assert.match(r.text, /nothing was changed/);
+      // What the second run says again is shown once.
+      const lines = r.out.split('\n').filter((l) => l.length > 20);
+      assert.deepStrictEqual(lines, [...new Set(lines)]);
+    }
+});
+
+test('a yes counts only for what the person saw', async function (t) {
+  await claude(t, 'closed');
+  const ctx = accounts(t);
+  const seen = [];
+  const r = await person(ctx, ['reset'], async function (text) {
+    seen.push(/acct-d/.test(text));
+    if (seen.length > 1) return 'n';
+    const l = await lock.acquire(ctx.configDir, { timeoutMs: 0 });
+    core.addCurrent(ctx, 'acct-d', { force: true });
+    profiles.write(ctx.configDir, { name: 'acct-d', email: 'acct-d@example.test', oauthAccount: {} });
+    l.release();
+    return 'y';
+  });
+  assert.deepStrictEqual(seen, [false, true], 'asked again with the new account in the list');
+  assert.match(r.text, /nothing was changed/);
+  assert.strictEqual(profiles.exists(ctx.configDir, 'acct-d'), true);
+});
+
+test('an account chosen while the question was open is not undone by the yes', async function (t) {
+  await claude(t, 'open');
+  for (const argv of [
+    ['acct-a', '--no-verify'],
+    ['acct-a', '--only', 'app'],
+  ]) {
+    const ctx = accounts(t);
+    const r = await person(ctx, argv, async function () {
+      await free(ctx);
+      desktophold.recordManual(ctx, 'acct-c', { by: 'menu' });
+      return 'y';
+    });
+    assert.match(r.text, /a person chose acct-c/, argv.join(' '));
+    assert.deepStrictEqual(both(ctx), ['acct-b', 'acct-b']);
+    assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
+    assert.strictEqual(dr.readPending(ctx), null);
+  }
+});
+
+// The 5 s between two looks of the gate are made short.
+function shortNaps(t) {
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...rest) => real(fn, ms === 5000 ? 150 : ms, ...rest);
+  t.after(() => (globalThis.setTimeout = real));
+}
+// Try for the lock as another keyflip would, until `done`. -> how often it was free
+async function others(ctx, done) {
+  let got = 0;
+  while (!done()) {
+    await free(ctx).then(
+      () => got++,
+      () => {},
+    );
+    await nap(20);
+  }
+  return got;
+}
+
+test('a job that holds the switch back does not hold the lock: CLI, menu and consolidate', async function (t) {
+  shortNaps(t);
+  for (const [what, command, end] of [
+    ['cli', (c) => cli(c, ['acct-a', '--no-verify', '--restart']), /Switched to/],
+    ['menu', async (c) => ({ text: await lineMenu(c, ['1', 'y', 'q']) }), /Switched to: acct-a/],
+    ['consolidate', (c) => cli(c, ['consolidate', '--yes']), /Reopening Claude/],
+  ]) {
+    await claude(t, 'open');
+    const ctx = accounts(t);
+    const id = 'j-20261201-130000-abcdef';
+    const dir = path.join(runner.runnerDir(ctx), 'jobs');
+    const job = { version: 1, id: id, owner: 'script:made-up', ownerName: 'made-up', tool: 'claude-desktop' };
+    Object.assign(job, { cmd: ['true'], cwd: ctx.home, criticalSelf: true, state: 'running', pid: process.pid });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify(Object.assign(job, { startedAtMs: Date.now() })));
+    let over = false;
+    const running = command(ctx).finally(() => (over = true));
+    const until = Date.now() + 1500;
+    assert.ok((await others(ctx, () => over || Date.now() > until)) > 0, what + ': the lock is free while it waits');
+    assert.strictEqual(over, false, what + ' waits: ' + (over ? (await running).text : ''));
+    assert.strictEqual(platform.isDesktopAppRunning('darwin'), true, what + ' has not closed Claude');
+    runner.critical(ctx, id, false);
+    const r = await running;
+    assert.match(r.text + (r.out || ''), end, what);
+    await free(ctx); // and it lets go of the lock it took again
+  }
+});
+
+test('add asks about closing Claude after its lock, and saves only the login it had captured', async function (t) {
+  for (const [answer, other, quits] of [
+    ['n', false, false],
+    ['y', false, true],
+    ['y', true, false],
+  ]) {
+    await claude(t, 'open');
+    const ctx = accounts(t);
+    fs.writeFileSync(path.join(ctx.appDataDir, 'Cookies'), 'the app has not written its session yet');
+    let asked = 0;
+    const r = await person(ctx, ['add', 'acct-e', '--app'], async function () {
+      asked++;
+      await free(ctx);
+      assert.ok(appauth.hasProfile(ctx, 'acct-e'), 'the capture itself is done');
+      if (other) desktophold.recordManual(ctx, 'acct-a', { by: 'menu' });
+      return answer;
+    });
+    const label = JSON.stringify([answer, other]) + ': ' + r.text;
+    assert.strictEqual(asked, 1, label);
+    assert.strictEqual(/Quitting Claude/.test(r.text), quits, label);
+    assert.match(r.text, /isn't captured for 'acct-e' yet/);
+    if (other) assert.match(r.text, /no longer the one saved as 'acct-e'/);
+    assert.strictEqual(platform.isDesktopAppRunning('darwin'), true, 'open again');
+  }
+});
+
+test('the wizards wait for the person without the lock', async function (t) {
+  await claude(t, 'closed');
+  for (const [argv, steps] of [
+    [['setup'], [[/when done\./, 'd']]],
+    [
+      ['onboard'],
+      [
+        [/d = done\] /, 'p'],
+        [/Provider name/, 'made-up'],
+        [/Base URL/, 'https://relay.example.test'],
+        [/Auth header/, ''],
+        [/API key \(input hidden/, 'FAKE-key'],
+        [/Route Claude Code to it now/, 'n'],
+        [/d = done\] /, 'd'],
+      ],
+    ],
+  ]) {
+    const ctx = accounts(t);
+    let at = 0;
+    const r = await person(
+      ctx,
+      argv,
+      async function () {
+        // The line of `setup` is printed just before it lets the lock go.
+        const l = await lock.acquire(ctx.configDir, { timeoutMs: 3000 });
+        await nap(50);
+        l.release();
+        return steps[at++][1];
+      },
+      (s) => at < steps.length && steps[at][0].test(s),
+    );
+    assert.strictEqual(at, steps.length, argv[0] + ': ' + r.text);
+    assert.strictEqual(r.code || 0, 0, r.text);
+    assert.ok(!/FAKE-key/.test(r.text), 'the key is not shown');
+  }
+});
+
+test('login lets the lock go while the browser is open', async function (t) {
+  if (process.platform === 'win32') return t.skip('the stand-in is a shell script');
+  const ctx = accounts(t);
+  const bin = path.join(ctx.home, 'bin');
+  const seen = path.join(ctx.home, 'seen');
+  fs.mkdirSync(bin);
+  // A made-up `claude`: it says whether the lock was held while the person signed in, and the sign-in fails.
+  const script = `#!/bin/sh\nif [ -e "${path.join(ctx.configDir, '.lock')}" ]; then echo held; else echo free; fi >> "${seen}"\nexit 1\n`;
+  fs.writeFileSync(path.join(bin, 'claude'), script, { mode: 0o755 });
+  const before = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + before;
+  t.after(() => (process.env.PATH = before));
+  assert.match((await cli(ctx, ['login', 'acct-a'])).text, /did not complete/);
+  await person(ctx, ['login', 'acct-a', '--manual'], () => '');
+  assert.strictEqual(fs.readFileSync(seen, 'utf8'), 'free\nfree\n');
+  await free(ctx);
+});
+
+test('a rehearsal lets the lock go after the flow, and at once when the flow was put off', async function (t) {
+  const s = agent(t);
+  const waits = [];
+  const underLock = async function (flow) {
+    const l = await lock.acquire(s.ctx.configDir, { timeoutMs: 0, resource: 'claude-desktop' });
+    try {
+      return await flow();
+    } finally {
+      l.release();
+    }
+  };
+  const opts = s.own({
+    target: 'acct-b',
+    minSwitchIntervalHours: 0,
+    hasProfile: () => true,
+    readCliIdentity: async () => ({ profile: 'acct-a' }),
+    underLock: underLock,
+    wait: async function (ms) {
+      waits.push(ms);
+      await free(s.ctx, 'claude-desktop');
+      await free(s.ctx);
+    },
+  });
+  s.work = [busy('s1')];
+  const put = await rehearse.rehearse(s.ctx, opts);
+  assert.deepStrictEqual([put.ok, put.flowResult, waits], [false, 'deferred', []]);
+  assert.strictEqual(put.hypothesis2 ? put.hypothesis2.cliUnchanged : null, null, 'nothing was checked');
+  // A scheduled task the person does not wait for holds no switch back, so no rehearsal either.
+  config.set(s.ctx, 'desktop.ignoreBusyTaskNames', ['made-up task']);
+  s.work = [Object.assign(busy('s1'), { name: 'made-up task' })];
+  const r = await rehearse.rehearse(s.ctx, opts);
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.strictEqual(waits.length, 2);
+  assert.deepStrictEqual(s.log, ['quit', 'apply acct-b', 'open']);
+});
+
+test('a lock that was let go in the middle of the work is taken again before the work goes on', async function (t) {
+  const ctx = makeCtx();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const l = await lock.acquire(ctx.configDir);
+  await assert.rejects(free(ctx), 'held');
+  const order = [];
+  let other;
+  await l.pause(async function () {
+    other = await lock.acquire(ctx.configDir, { timeoutMs: 0 });
+    setTimeout(function () {
+      order.push('the other one is done');
+      other.release();
+    }, 200);
+  });
+  order.push('back');
+  assert.deepStrictEqual(order, ['the other one is done', 'back']);
+  await assert.rejects(free(ctx), 'held again');
+  const breaks = l.pause(() => assert.fail('made up'));
+  await assert.rejects(breaks, /made up/);
+  await assert.rejects(free(ctx), 'also after an error');
+  l.release();
+  await free(ctx);
+});
+
+// ---- the record of the last choice ----
+
+test('a record from the future does not beat a command of now', function (t) {
+  const ctx = makeCtx();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const day = 86400e3;
+  const now = Date.now();
+  desktophold.recordManual(ctx, 'acct-c', { nowMs: now + day });
+  assert.strictEqual(desktophold.askedAfter(ctx, 'acct-a', now), null);
+  assert.strictEqual(desktophold.movedSince(ctx, 'acct-a', now), null);
+  assert.strictEqual(desktophold.activeHold(ctx, { nowMs: now, minHours: 8 }), null);
+  // Only the time it was asked for is from before the clock was set back.
+  desktophold.recordManual(ctx, 'acct-c', { nowMs: now - 1000, asked: now + day });
+  assert.strictEqual(desktophold.askedAfter(ctx, 'acct-a', now), null);
+  assert.strictEqual(desktophold.askedAfter(ctx, 'acct-a', now - 2000), 'acct-c');
+});
+
+// ---- handover ----
+
+test('handover writes the login of the clone under the lock and takes the pids of the old app after it', async function (t) {
+  const ctx = makeCtx({ platform: 'darwin' });
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const log = [];
+  let pids = [1];
+  let looked = 0;
+  const command = () =>
+    handover.handover(
+      ctx,
+      'acct-b',
+      { closeOld: true, waitSeconds: 0 },
+      {
+        hasLogin: () => true,
+        signedIn: () => log.indexOf('apply') !== -1,
+        instances: {
+          getInstance: () => ({ slug: 'acct-b', running: false, userDataDir: path.join(ctx.home, 'clone') }),
+          listInstances: () => [],
+        },
+        applyLogin: function () {
+          log.push('apply');
+          assert.ok(fs.existsSync(path.join(ctx.configDir, '.lock')));
+          return { ok: true };
+        },
+        run: () => ({ code: 0 }),
+        mainPids: function () {
+          looked++;
+          return pids;
+        },
+        detector: { check: () => ({ busy: false }) },
+        quit: async (_p, o) => void log.push(o.pids ? o.pids() : 'quit'),
+      },
+    );
+  const r = await whileHeld(ctx, command, function () {
+    assert.deepStrictEqual([log, looked], [[], 0], 'it waits for the lock');
+    pids = []; // Claude is closed by the other keyflip
+  });
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.deepStrictEqual(log, ['apply'], 'no quit goes to a pid from before');
+  assert.deepStrictEqual([r.closeOld.closed, r.closeOld.reason], [true, 'the main app was not running.']);
 });
 
 test('handover --close-old leaves the main app open when a turn begins at the last moment', async function (t) {

@@ -25,13 +25,13 @@ const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify
 const LOCK_USE = { what: 'switching the desktop app', forMs: 2 * 60 * 1000 };
 const LOCK_BUSY = 'another keyflip is at work';
 
-// The general lock for the steps that touch the app. opts.lockHeld: the command that asked holds it already.
+// The general lock for the steps that touch the app.
 // opts.lockWaitMs: how long to wait for it (default: as any command); opts.onLockWait(what): see lock.js onWait.
 function lockHolder(ctx, opts) {
   let held = null;
   return {
     take: async function () {
-      if (held || opts.lockHeld === true) return true;
+      if (held) return true;
       try {
         held = await _lock.acquire(
           ctx.configDir,

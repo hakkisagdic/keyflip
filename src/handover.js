@@ -122,13 +122,17 @@ async function handover(ctx, name, opts, deps) {
       return !!(i && i.running);
     };
     let a;
+    let held = null;
     try {
+      held = await _lock.acquire(ctx.configDir); // another keyflip may be saving this very login
       const put = await _guard.guarded(ctx, { closed: true, isRunning: cloneRuns }, function () {
         return apply(ctx, name, instance.userDataDir);
       });
       a = put.answer === 'go' ? put.value : { ok: false, reason: put.reason };
     } catch (e) {
       a = { ok: false, reason: (e && e.message) || String(e) };
+    } finally {
+      if (held) held.release();
     }
     if (!a || a.ok === false) {
       return done(
@@ -208,8 +212,6 @@ async function closeOldWhenIdle(ctx, opts, deps) {
   if (d && d.busy) {
     return { closed: false, reason: 'the main app is still busy (' + d.reason + '); it was left open.' };
   }
-  const pids = mainPids();
-  if (!pids || !pids.length) return { closed: true, reason: 'the main app was not running.' };
   const quit =
     deps.quit ||
     function (_platform, quitOpts) {
@@ -236,6 +238,8 @@ async function closeOldWhenIdle(ctx, opts, deps) {
       },
     };
     shut = await _guard.guarded(ctx, idle, function () {
+      const pids = mainPids(); // now: Claude may have been closed or opened again while this waited for the lock
+      if (!pids || !pids.length) return { result: 'closed', wasClosed: true };
       // The main app is addressed by its bundle PATH and its own pids, never by the name "Claude": two
       // processes carry that name now, and the new window must survive.
       return quit(ctx.platform, {
@@ -250,6 +254,7 @@ async function closeOldWhenIdle(ctx, opts, deps) {
   }
   if (shut.answer !== 'go') return { closed: false, reason: shut.reason + '; the main app was left open.' };
   const q = shut.value;
+  if (q && q.wasClosed) return { closed: true, reason: 'the main app was not running.' };
   const ok = q && q.result === 'closed';
   return { closed: !!ok, reason: ok ? 'the main app was closed while idle.' : (q && q.message) || 'it did not close.' };
 }

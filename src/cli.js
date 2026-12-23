@@ -1,6 +1,7 @@
 // Argument parsing + command dispatch. Thin wrapper over core/menu.
 import fs from 'fs';
 import path from 'path';
+import { AsyncLocalStorage } from 'async_hooks';
 import { createContext } from './context.js';
 import * as core from './core.js';
 import * as _dupcred from './dupcred.js';
@@ -538,20 +539,89 @@ function sayLockWait(what) {
   process.stderr.write('⏳ ' + lock.waitLine(what) + '\n');
 }
 
+// The command that holds a lock now. held: its locks; said: the lines it printed, hidden: not shown yet (showHidden);
+// yes: the answer it already has { key, agreed }; agreed: what a yes to its question covers (turnsAgreed); over: it ended.
+const lockScope = new AsyncLocalStorage();
+function heldScope() {
+  const s = lockScope.getStore();
+  return s && !s.over ? s : null;
+}
+
+// A command that holds a lock has a question for a person (confirm).
+class AskFirst extends Error {
+  constructor(question, key, agreed) {
+    super('a question is not asked under the lock');
+    this.question = question;
+    this.key = key;
+    this.agreed = agreed;
+  }
+}
+
+// No other keyflip waits for a person's answer: a question ends the run under the lock, before it changed anything. It is
+// asked without the lock, and after a yes the command starts again under it and reads everything anew. The yes counts
+// only for the very question, after the very same lines, that the person saw.
 async function locked(ctx, fn, resource) {
+  if (heldScope()) return await lockedOnce(ctx, fn, resource, null); // the outer one asks
+  let yes = null;
+  for (;;) {
+    try {
+      return await lockedOnce(ctx, fn, resource, yes);
+    } catch (e) {
+      if (!(e instanceof AskFirst)) throw e;
+      if (!(await askYes(e.question))) {
+        print('Cancelled — nothing was changed.');
+        return undefined;
+      }
+      yes = { key: e.key, agreed: e.agreed };
+    }
+  }
+}
+
+// The lines a second run said again before the question: shown after all when it takes another way.
+function showHidden(scope) {
+  if (!scope || !scope.hidden) return;
+  scope.hidden = false;
+  scope.said.forEach(writeLine);
+}
+
+// Run fn, which waits for a person or for a quiet moment, without the locks this command holds, and take them again. What
+// was read before it can be old after it.
+async function unlocked(fn) {
+  const scope = heldScope();
+  if (!scope) return await fn();
+  showHidden(scope);
+  const free = function () {
+    return lockScope.exit(fn);
+  };
+  return await scope.held.reduce(function (inner, l) {
+    return function () {
+      return l.pause(inner);
+    };
+  }, free)();
+}
+
+async function lockedOnce(ctx, fn, resource, yes) {
   const l = await lock.acquire(ctx.configDir, { resource: resource, onWait: sayLockWait });
+  const outer = heldScope();
+  const scope = outer || { held: [], said: [], hidden: !!yes, yes: yes, agreed: null, over: false };
+  scope.held.push(l);
   let ok = false;
   // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
   // no history, so the exit code is watched for THIS call only and the caller's own is kept.
   const exitBefore = process.exitCode;
   process.exitCode = undefined;
   try {
-    const r = await fn();
+    const r = outer ? await fn() : await lockScope.run(scope, fn);
     ok = true;
     return r;
   } finally {
     const refused = !!process.exitCode;
     if (!refused) process.exitCode = exitBefore;
+    scope.held.pop();
+    if (!outer) {
+      showHidden(scope);
+      scope.over = true;
+    }
     l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main().
@@ -576,11 +646,17 @@ try {
 let JSON_MODE = false;
 const JSON_SCHEMA_VERSION = 1;
 
-function print(s) {
+function writeLine(s) {
   (JSON_MODE ? process.stderr : process.stdout).write((s == null ? '' : s) + '\n');
+}
+function print(s) {
+  const scope = heldScope();
+  if (scope) scope.said.push(s);
+  if (!scope || !scope.hidden) writeLine(s);
 }
 function jsonOut(obj) {
   if (!JSON_MODE) return;
+  showHidden(heldScope());
   // A Keychain read that timed out or was skipped makes the answer incomplete: say which items were not read
   // (FAB-5184). The answer itself is still delivered, with the same exit code.
   const kc = _keychainwait.report(KEYCHAIN_MARK);
@@ -615,6 +691,7 @@ function sayUnreadKeychainOnExit() {
 function fail(msg, extra) {
   const safe = redact(String(msg == null ? '' : msg));
   logmod.log('error: ' + safe);
+  showHidden(heldScope());
   if (JSON_MODE) jsonOut({ error: Object.assign({ message: safe }, extra || {}) });
   process.stderr.write(style.err('❌ ') + safe + '\n');
   process.exitCode = 1;
@@ -1083,7 +1160,23 @@ function promptHidden(question) {
   });
 }
 
-function confirm(question) {
+// `about`: what the question is about when its text does not say it (the account a switch goes to). A command under a lock
+// asks at most one question, before it changes anything (see locked).
+async function confirm(question, about) {
+  const scope = heldScope();
+  if (!scope) return await askYes(question);
+  const key = JSON.stringify([scope.said, question, about || null]);
+  if (scope.yes && scope.yes.key === key) {
+    scope.said = [];
+    scope.hidden = false;
+    scope.yes = null;
+    return true;
+  }
+  showHidden(scope);
+  throw new AskFirst(question, key, scope.agreed);
+}
+
+function askYes(question) {
   return new Promise(function (resolve) {
     // Prompt goes to stderr so it never pollutes stdout (keeps the --json contract:
     // stdout carries only the single JSON object).
@@ -1350,15 +1443,19 @@ async function cmdSwitch(ctx, rest) {
   // `keyflip undo` reverts the metadata git repo, never a credential store — so it has to be taken
   // first, and it is what --rollback-on-fail works from.
   let prevCli = null;
-  try {
-    const curEmail = core.currentEmail(ctx);
-    if (curEmail)
-      profiles.list(ctx.configDir).forEach(function (n) {
-        if (!prevCli && profiles.email(ctx.configDir, n) === curEmail) prevCli = n;
-      });
-  } catch (e) {
-    /* best-effort: a rollback simply won't be offered */
+  function readPrevCli() {
+    prevCli = null;
+    try {
+      const curEmail = core.currentEmail(ctx);
+      if (curEmail)
+        profiles.list(ctx.configDir).forEach(function (n) {
+          if (!prevCli && profiles.email(ctx.configDir, n) === curEmail) prevCli = n;
+        });
+    } catch (e) {
+      /* best-effort: a rollback simply won't be offered */
+    }
   }
+  readPrevCli();
 
   if (dryRun)
     return await dryRunReport(ctx, name, em, {
@@ -1382,9 +1479,12 @@ async function cmdSwitch(ctx, rest) {
   const appIsOn = function (n) {
     return appRead.confirmed && appRead.profile === n;
   };
-  // "Already there" is a choice too: a switch of the app to another account that is under way gives way to it.
+  // "Already there" is a choice too when a person at a terminal says it: a switch of the app to another account that is
+  // under way gives way to it. A script that asks every hour would hold the app here for ever.
+  const personAsks = !!process.stdin.isTTY && !JSON_MODE;
   const staysHere = function () {
-    if (appIsOn(name) && !instanceUserDataDir) _desktophold.recordManual(ctx, name, { by: 'cli', asked: ctx.askedAt });
+    if (personAsks && appIsOn(name) && !instanceUserDataDir)
+      _desktophold.recordManual(ctx, name, { by: 'cli', asked: ctx.askedAt });
   };
 
   // The browser leg, shared by every branch below (see browserswitch.js).
@@ -1527,7 +1627,7 @@ async function cmdSwitch(ctx, rest) {
       if (!autoYes) {
         if (!process.stdin.isTTY)
           return fail('Claude is open. Re-run with --restart to close & reopen it, or quit it yourself first.');
-        const ok = await confirm('Claude is open and will be closed to switch its login. Continue? [y/N] ');
+        const ok = await confirm('Claude is open and will be closed to switch its login. Continue? [y/N] ', name);
         if (!ok) {
           print('Cancelled — nothing was changed.');
           return;
@@ -1535,12 +1635,15 @@ async function cmdSwitch(ctx, rest) {
       }
       print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
     }
-    const out = await _desktoprestart.switchViaAgent(ctx, name, {
-      keyMemo: appKey,
-      asked: ctx.askedAt,
-      onDeferred: function (why) {
-        print('  ↳ ' + why);
-      },
+    const out = await unlocked(function () {
+      return _desktoprestart.switchViaAgent(ctx, name, {
+        keyMemo: appKey,
+        asked: ctx.askedAt,
+        person: personAsks,
+        onDeferred: function (why) {
+          print('  ↳ ' + why);
+        },
+      });
     });
     if (out.alreadyOn) {
       print("The desktop app is already on '" + (em || name) + "'.");
@@ -1621,7 +1724,7 @@ async function cmdSwitch(ctx, rest) {
       if (!autoYes) {
         if (!process.stdin.isTTY)
           return fail('Claude is open. Re-run with --restart to close & reopen it, or quit it yourself first.');
-        const ok = await confirm('Claude is open and will be closed to switch its login. Continue? [y/N] ');
+        const ok = await confirm('Claude is open and will be closed to switch its login. Continue? [y/N] ', name);
         if (!ok) {
           print('Cancelled — nothing was changed.');
           return;
@@ -2097,7 +2200,7 @@ async function cmdSwitch(ctx, rest) {
             '--force to switch without closing, or quit it yourself first.',
         );
       }
-      const ok = await confirm('Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ');
+      const ok = await confirm('Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ', name);
       if (!ok) {
         print('Cancelled — nothing was changed.');
         return;
@@ -2105,6 +2208,11 @@ async function cmdSwitch(ctx, rest) {
     }
     const gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
     if (!gq.ok) return fail('the switch was stopped, nothing was changed: ' + gq.reason);
+    // While the gate waited, without the lock, another keyflip may have moved the CLI.
+    if (gq.gate && gq.gate.waitedMs) {
+      await core.prepareSwitch(ctx);
+      readPrevCli();
+    }
     print('Quitting Claude...');
     const quitRes = await quitClaudeApp(ctx, Object.assign(instanceUserDataDir ? {} : { target: name }, agreed));
     if (quitRes && quitRes.held) return fail(quitRes.message + '. Nothing was changed; run it again.');
@@ -10665,7 +10773,14 @@ async function cmdAgent(ctx, rest) {
     if (!dryRun && !target) {
       return fail('usage: keyflip agent rehearse --to <account> [--dry-run]');
     }
-    const res = await _kfrehearse.rehearse(ctx, { target: target, dryRun: dryRun, onLockWait: sayLockWait });
+    const res = await _kfrehearse.rehearse(ctx, {
+      target: target,
+      dryRun: dryRun,
+      onLockWait: sayLockWait,
+      underLock: function (flow) {
+        return withLock(ctx, flow, 'claude-desktop');
+      },
+    });
     if (JSON_MODE) {
       jsonOut(res);
       if (!res.ok) process.exitCode = 1;
@@ -18454,12 +18569,21 @@ function captureApp(ctx, nameArg, opts) {
   if (!r.ok) return { ok: false, reason: r.reason };
   // The login was read: the record of the app's account follows it (FAB-4800).
   if (!asSlot && !det.reason) _desktoprestart.writeDesktopAccountCache(ctx, name);
-  return { ok: true, name: name, email: email, cookies: r.cookies };
+  return { ok: true, name: name, email: email, cookies: r.cookies, det: det, at: Date.now() };
 }
 
 // A fresh login may only exist in the app's memory — Chromium flushes cookies on
-// a clean quit. Fix an incomplete capture by briefly closing the app.
-async function repairCookieCapture(ctx, name) {
+// a clean quit. Fix an incomplete capture by briefly closing the app. It asks a person, so it starts when the lock of the
+// command is let go (withLock).
+// `captured`: the answer of captureApp.
+function repairAfterLock(ctx, captured) {
+  ctx.afterLock = async function () {
+    if ((await repairCookieCapture(ctx, captured)) !== 'ok') warnIncompleteCookies(captured.name);
+  };
+}
+
+async function repairCookieCapture(ctx, captured) {
+  const name = captured.name;
   if (!appctl.canManageApp(ctx.platform) || !appctl.isDesktopAppUp(ctx.platform)) return 'incomplete';
   if (!process.stdin.isTTY) return 'incomplete';
   const agreed = await turnsAgreed(ctx, false);
@@ -18467,21 +18591,32 @@ async function repairCookieCapture(ctx, name) {
     "Claude hasn't saved this fresh login to disk yet. Briefly close & reopen it to capture it? [y/N] ",
   );
   if (!ok) return 'incomplete';
-  print('Quitting Claude...');
-  const quitRes = await quitClaudeApp(ctx, agreed);
-  if (quitRes && quitRes.held) {
-    print('  ' + style.warn('⚠') + ' ' + quitRes.message);
-    return 'incomplete';
-  }
-  await waitForQuit(ctx);
-  let status = 'incomplete';
-  if (!appctl.isDesktopAppUp(ctx.platform)) {
-    const r = appauth.snapshotToProfile(ctx, name);
-    status = (r.ok && r.cookies) || 'incomplete';
-  }
-  print('Reopening Claude...');
-  appctl.openClaude(ctx.platform);
-  return status;
+  return await withLock(ctx, async function () {
+    // Another keyflip may have worked while the question was open: only the login that was captured belongs in this slot.
+    const now = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
+    const other = ['account', 'org', 'email'].some(function (k) {
+      return now[k] && captured.det[k] && now[k] !== captured.det[k];
+    });
+    if (other || _guard.newerChoice(ctx, { target: name, since: captured.at })) {
+      print('  ' + style.warn('⚠') + " Claude was not closed: its login is no longer the one saved as '" + name + "'.");
+      return 'incomplete';
+    }
+    print('Quitting Claude...');
+    const quitRes = await quitClaudeApp(ctx, agreed);
+    if (quitRes && quitRes.held) {
+      print('  ' + style.warn('⚠') + ' ' + quitRes.message);
+      return 'incomplete';
+    }
+    await waitForQuit(ctx);
+    let status = 'incomplete';
+    if (!appctl.isDesktopAppUp(ctx.platform)) {
+      const r = appauth.snapshotToProfile(ctx, name);
+      status = (r.ok && r.cookies) || 'incomplete';
+    }
+    print('Reopening Claude...');
+    appctl.openClaude(ctx.platform);
+    return status;
+  });
 }
 
 function warnIncompleteCookies(name) {
@@ -18543,9 +18678,7 @@ async function cmdAdd(ctx, rest) {
     }
     if (r.ok) {
       print("💾 Desktop app login: captured as '" + r.name + "'" + (r.email ? ' (' + r.email + ')' : '') + '.');
-      let ck = r.cookies;
-      if (ck !== 'ok') ck = await repairCookieCapture(ctx, r.name);
-      if (ck !== 'ok') warnIncompleteCookies(r.name);
+      if (r.cookies !== 'ok') repairAfterLock(ctx, r);
       return;
     }
     if (r.needName)
@@ -18615,9 +18748,7 @@ async function cmdAdd(ctx, rest) {
     print(
       "💾 Desktop app login: captured as '" + appRes.name + "'" + (appRes.email ? ' (' + appRes.email + ')' : '') + '.',
     );
-    let ck = appRes.cookies;
-    if (ck !== 'ok') ck = await repairCookieCapture(ctx, appRes.name);
-    if (ck !== 'ok') warnIncompleteCookies(appRes.name);
+    if (appRes.cookies !== 'ok') repairAfterLock(ctx, appRes);
   } else if (appRes.slotMismatch) {
     print(style.warn('⚠') + ' Desktop app login NOT saved: ' + appRes.reason);
   }
@@ -18666,6 +18797,11 @@ async function cmdLoginLongLived(ctx, name, email) {
     res = await loginmod.performLongLived(ctx, {
       name: name,
       email: email,
+      mint: function (o) {
+        return unlocked(function () {
+          return longtoken.mint(o);
+        });
+      },
       open: function (url) {
         loginmod.openUrl(ctx, url);
       },
@@ -18766,9 +18902,10 @@ async function cmdLogin(ctx, rest) {
 
   let res;
   try {
+    const o = { email: email, name: name, useConsole: useConsole, sso: sso, waitForPerson: unlocked };
     res = manual
-      ? await loginmod.performLoginManual(ctx, { email: email, name: name, useConsole: useConsole, sso: sso })
-      : loginmod.performLogin(ctx, { email: email, name: name, useConsole: useConsole, sso: sso, stdio: 'inherit' });
+      ? await loginmod.performLoginManual(ctx, o)
+      : await loginmod.performLogin(ctx, Object.assign(o, { stdio: 'inherit' }));
   } catch (e) {
     if (e.code === 'mismatch') {
       return fail('mismatch: ' + e.message + '.\n' + e.help);
@@ -18936,7 +19073,9 @@ async function cmdSetup(ctx, rest) {
           style.bold('d') +
           ' when done.',
       );
-      const ev = await waitForNextLogin(ctx, captured, rl, isClosed);
+      const ev = await unlocked(function () {
+        return waitForNextLogin(ctx, captured, rl, isClosed);
+      });
       if (ev.done) break;
       const got = captureLive(ctx, captured);
       if (got.length) {
@@ -19017,7 +19156,10 @@ async function onboardProvider(ctx, ask, rl) {
     await ask('  Auth header [Enter = bearer (ANTHROPIC_AUTH_TOKEN), a = api-key (ANTHROPIC_API_KEY)]: '),
   ).trim();
   const authScheme = /^a/i.test(schemeAns) ? 'api-key' : 'bearer';
-  const key = (await askHidden(rl, '  API key (input hidden; blank = none): ')).trim() || null;
+  const typed = await unlocked(function () {
+    return askHidden(rl, '  API key (input hidden; blank = none): ');
+  });
+  const key = typed.trim() || null;
   let meta;
   try {
     meta = provider.add(ctx, name, { baseUrl: baseUrl, authScheme: authScheme, key: key });
@@ -19077,8 +19219,10 @@ async function cmdOnboard(ctx, rest) {
   // API key in cleartext and the mute never fires.
   const rl = _readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
   const ask = function (q) {
-    return new Promise(function (r) {
-      rl.question(q, r);
+    return unlocked(function () {
+      return new Promise(function (r) {
+        rl.question(q, r);
+      });
     });
   };
   const isDone = function (s) {
@@ -19143,9 +19287,10 @@ async function cmdOnboard(ctx, rest) {
           '  Opening the browser — sign in as the account you want' +
             (manual ? ' (paste the code/URL when asked)…' : ' and approve…'),
         );
+        const o = { sso: sso, useConsole: useConsole, waitForPerson: unlocked };
         res = manual
-          ? await loginmod.performLoginManual(ctx, { sso: sso, useConsole: useConsole })
-          : loginmod.performLogin(ctx, { sso: sso, useConsole: useConsole, stdio: 'inherit' });
+          ? await loginmod.performLoginManual(ctx, o)
+          : await loginmod.performLogin(ctx, Object.assign(o, { stdio: 'inherit' }));
       } catch (e) {
         print('  ' + style.err('✗') + " sign-in didn't complete: " + e.message);
         continue;
@@ -22324,7 +22469,13 @@ async function cmdConsolidate(ctx, rest) {
       let gq = null;
       if (up) {
         // Closing Claude to sync is a quit like a switch's: it passes the switch gate.
-        gq = await gateBeforeQuit(ctx, 'claude-desktop', null);
+        gq = await gateBeforeQuit(ctx, 'claude-desktop', null, {
+          sleep: function (ms) {
+            return l.pause(function () {
+              return sleep(ms);
+            });
+          },
+        });
         if (!gq.ok) return fail('Claude was not closed, nothing was synced: ' + gq.reason);
         print('Quitting Claude...');
         const quitRes = await quitClaudeApp(ctx, agreed);
@@ -22374,6 +22525,7 @@ function sleep(ms) {
 // only Claude's own quit confirmation, through Keyflip.app, and reports a missing permission exactly).
 // The switch gate before keyflip quits an app for a switch (switchgate.js): wait while a keyflip run job
 // of that tool is in a critical section, then record what the quit cuts. -> { ok, gate?, check?, reason? }
+// It can wait half an hour: between two looks the locks this command holds are let go.
 async function gateBeforeQuit(ctx, tool, account, deps) {
   return _switchgate.beforeQuit(
     ctx,
@@ -22382,6 +22534,11 @@ async function gateBeforeQuit(ctx, tool, account, deps) {
       {
         onWait: function (why) {
           print('  ↳ ' + why + ' — the switch waits (see: keyflip state)');
+        },
+        sleep: function (ms) {
+          return unlocked(function () {
+            return sleep(ms);
+          });
         },
       },
       deps || {},
@@ -22410,7 +22567,12 @@ function guardOf(ctx) {
 // What a yes to closing Claude covers: with a flag (`sure`) whatever Claude does, else the sessions that are in a turn
 // now, when the question is asked. For quitClaudeApp.
 async function turnsAgreed(ctx, sure) {
-  return sure ? { cut: true } : { seen: await _guard.turnsNow(ctx, guardOf(ctx)) };
+  if (sure) return { cut: true };
+  const scope = heldScope();
+  if (scope && scope.yes && scope.yes.agreed) return scope.yes.agreed; // the question was asked before this run (locked)
+  const agreed = { seen: await _guard.turnsNow(ctx, guardOf(ctx)) };
+  if (scope) scope.agreed = agreed;
+  return agreed;
 }
 
 // `ask`: target, seen or cut, see desktopguard.look. -> platform.js's answer, or { held: true, message } when the guard
@@ -22462,7 +22624,7 @@ function wipeKeyflipData(ctx) {
 // Sign the machine OUT of Claude across every surface selected in `opts`
 // (cli / browser / desktop). Shared by `reset --logout`.
 // Never wipes saved keyflip profiles — only clears the LIVE sessions. Returns the
-// surfaces actually signed out.
+// surfaces actually signed out, or null after fail(): the guard did not say go, and nothing was changed.
 async function logoutSurfaces(ctx, opts) {
   opts = opts || {};
   const out = [];
@@ -22473,21 +22635,49 @@ async function logoutSurfaces(ctx, opts) {
     });
   };
 
+  // The desktop app first: only here the guard can still say no, so nothing is closed or signed out before it is asked.
+  const desktop = !!(opts.desktop && ctx.appDataDir);
+  const wasRunning = desktop && appctl.isDesktopAppUp(ctx.platform);
+  // The person agreed to closing it: opts.agreed (turnsAgreed), or, without it, whatever it does.
+  const ask = Object.assign({ target: _guard.SIGNED_OUT }, opts.agreed || { cut: true });
+  if (desktop) {
+    let held = null;
+    if (wasRunning && appctl.canManageApp(ctx.platform)) {
+      const quitRes = await quitClaudeApp(ctx, ask);
+      if (quitRes && quitRes.held) held = quitRes.message;
+      else await waitForQuit(ctx);
+    } else {
+      const other = _guard.newerChoice(ctx, Object.assign(guardOf(ctx), ask));
+      held = other && other.reason;
+    }
+    if (held) {
+      fail(held + ', so nothing was signed out. Run it again to sign out anyway.');
+      return null;
+    }
+  }
+
   // CLI: with closeApps, first terminate every running Claude Code process, then
-  // clear the live credential.
+  // clear the live credential. A session of the desktop app is never signalled: it ends with the app, if that was asked for.
   if (opts.cli) {
     if (closeApps) {
-      const insts = appctl.claudeInstances(ctx.home) || [];
-      let killed = 0;
-      insts.forEach(function (i) {
-        try {
-          process.kill(i.pid, 'SIGTERM');
-          killed++;
-        } catch (e) {
-          /* already gone */
-        }
+      const mayClose = Object.assign(guardOf(ctx), desktop ? ask : null, { cut: true });
+      const shut = await _guard.guarded(ctx, mayClose, function () {
+        let killed = 0;
+        (appctl.claudeInstances(ctx.home) || []).forEach(function (i) {
+          if (i.entrypoint === 'claude-desktop') return;
+          try {
+            process.kill(i.pid, 'SIGTERM');
+            killed++;
+          } catch (e) {
+            /* already gone */
+          }
+        });
+        if (killed) print('  ' + style.ok('✓') + ' closed ' + killed + ' running Claude Code process(es).');
       });
-      if (killed) print('  ' + style.ok('✓') + ' closed ' + killed + ' running Claude Code process(es).');
+      if (shut.answer !== 'go') {
+        fail(shut.reason + ', so nothing was signed out. Run it again to sign out anyway.');
+        return null;
+      }
     }
     loginmod.cliLogout(ctx);
     print('  ' + style.ok('✓') + ' signed out of Claude Code (CLI).');
@@ -22525,33 +22715,20 @@ async function logoutSurfaces(ctx, opts) {
     }
   }
 
-  // Desktop app: quit it, sign it out, and — for a full close — leave it CLOSED.
-  if (opts.desktop && ctx.appDataDir) {
-    const wasRunning = appctl.isDesktopAppUp(ctx.platform);
-    // The person agreed to closing it: opts.agreed (turnsAgreed), or, without it, whatever it does.
-    const ask = Object.assign({ target: _guard.SIGNED_OUT }, opts.agreed || { cut: true });
-    let held = null;
-    if (wasRunning && appctl.canManageApp(ctx.platform)) {
-      const quitRes = await quitClaudeApp(ctx, ask);
-      if (quitRes && quitRes.held) held = quitRes.message;
-      else await waitForQuit(ctx);
-    }
-    const signedOut = held
-      ? null
-      : await _guard.guarded(ctx, Object.assign(guardOf(ctx), ask, { closed: true }), function () {
-          return appauth.signOutApp(ctx);
-        });
-    if (signedOut && signedOut.answer === 'go') {
+  // Desktop app: it was quit above; sign it out, and — for a full close — leave it CLOSED.
+  if (desktop) {
+    const signedOut = await _guard.guarded(ctx, Object.assign(guardOf(ctx), ask, { closed: true }), function () {
+      return appauth.signOutApp(ctx);
+    });
+    if (signedOut.answer === 'go') {
       const r = signedOut.value;
       if (r.ok) {
         print('  ' + style.ok('✓') + ' ' + (closeApps ? 'closed and ' : '') + 'signed out of the Claude desktop app.');
         out.push('desktop');
       }
       if (!closeApps && wasRunning && appctl.canManageApp(ctx.platform)) appctl.openClaude(ctx.platform);
-    } else if (held || signedOut.answer === 'stop') {
-      print(
-        '  ' + style.warn('⚠️') + ' The Claude desktop app was not signed out. ' + (held || signedOut.reason) + '.',
-      );
+    } else if (signedOut.answer === 'stop') {
+      print('  ' + style.warn('⚠️') + ' The Claude desktop app was not signed out. ' + signedOut.reason + '.');
     } else {
       print('  ' + style.warn('⚠️') + ' Close the Claude desktop app, then re-run to sign it out.');
     }
@@ -22591,6 +22768,7 @@ async function cmdLogout(ctx, rest) {
       agreed: agreed,
     });
   });
+  if (!out) return; // fail() said why
   if (JSON_MODE) {
     jsonOut({ loggedOut: out });
     return;
@@ -22611,6 +22789,11 @@ async function cmdReset(ctx, rest) {
   const soft = rest.indexOf('--soft') !== -1;
   const names = profiles.list(ctx.configDir);
   const proxyUp = proxy.isRunning(ctx);
+  // The sign-out comes before anything is deleted: the guard can stop it, and its record of the last choice is among the
+  // data that goes.
+  const signOutOf = function (agreed) {
+    return { cli: true, browser: true, desktop: !noDesktop, closeApps: true, agreed: agreed };
+  };
 
   if (soft) {
     // Gentle: KEEP accounts; clear only runtime state + route back to subscription.
@@ -22642,6 +22825,7 @@ async function cmdReset(ctx, rest) {
           (ctx.platform === 'darwin' ? ' + browser' : '') +
           (noDesktop ? '' : ' + desktop'),
       );
+    const agreed = logout && !noDesktop ? await turnsAgreed(ctx, force) : null;
     if (!force) {
       if (!process.stdin.isTTY) return fail('Re-run with --force to confirm the soft reset.');
       const ok = await confirm('\nProceed? [y/N] ');
@@ -22650,6 +22834,8 @@ async function cmdReset(ctx, rest) {
         return;
       }
     }
+    const out = logout ? await logoutSurfaces(ctx, signOutOf(agreed)) : [];
+    if (!out) return; // fail() said why
     if (proxyUp) {
       try {
         await proxy.stop(ctx);
@@ -22674,9 +22860,6 @@ async function cmdReset(ctx, rest) {
       }
     });
     if (derived.length) print('  ✓ cleared runtime state.');
-    let out = [];
-    if (logout)
-      out = await logoutSurfaces(ctx, { cli: true, browser: true, desktop: !noDesktop, force: force, closeApps: true });
     print(
       style.ok('✅') +
         ' Soft reset complete — your ' +
@@ -22729,6 +22912,7 @@ async function cmdReset(ctx, rest) {
   );
   print(style.dim('(Keep your accounts and only clear runtime glitches instead:  keyflip reset --soft)'));
 
+  const agreed = logout && !noDesktop ? await turnsAgreed(ctx, force) : null;
   if (!force) {
     if (!process.stdin.isTTY)
       return fail(
@@ -22740,6 +22924,8 @@ async function cmdReset(ctx, rest) {
       return;
     }
   }
+  const out = logout ? await logoutSurfaces(ctx, signOutOf(agreed)) : [];
+  if (!out) return; // fail() said why
   if (proxyUp) {
     try {
       await proxy.stop(ctx);
@@ -22765,9 +22951,6 @@ async function cmdReset(ctx, rest) {
     }
   }
   print('  ✓ deleted all keyflip data (' + n + ' account(s)) and swept stray backups.');
-  let out = [];
-  if (logout)
-    out = await logoutSurfaces(ctx, { cli: true, browser: true, desktop: !noDesktop, force: force, closeApps: true });
   print(
     style.ok('✅') +
       ' Factory reset complete.' +
@@ -24028,7 +24211,7 @@ async function dispatch(ctx, cmd, rest) {
             )
           : cmdHook(ctx, rest);
       case 'agent':
-        return (rest[0] === 'rehearse' && rest.indexOf('--dry-run') === -1) || rest[0] === 'abort'
+        return rest[0] === 'abort' // rehearse takes it for its flow only
           ? withLock(
               ctx,
               function () {

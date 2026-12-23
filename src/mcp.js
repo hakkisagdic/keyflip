@@ -919,8 +919,15 @@ const TOOLS = [
         cliDone = surface === 'app' || cliOn;
         if (cliDone && appOn) {
           const same = { alreadyActive: { name: name, email: em, surface: surface } };
-          // The app is there, and the person wants it there: a switch to another account under way gives way to it.
-          if (wantApp && appState.on) _desktophold.recordManual(ctx, name, { by: 'mcp', asked: asked });
+          // An agent can ask this every hour, so it is no choice of the person (that would hold the app here for ever).
+          if (wantApp && appState.on)
+            return Object.assign(same, {
+              desktopApp:
+                'already on this account; not recorded as the choice of the user, so an automatic switch may still move ' +
+                'it. To hold it here, the user runs `keyflip ' +
+                name +
+                ' --only app` in a terminal',
+            });
           if (!wantApp || appState.current !== null) return same;
           return Object.assign(same, {
             desktopApp:
@@ -3240,7 +3247,7 @@ const TOOLS = [
     run: async function (ctx, args) {
       needConfirm(args);
       try {
-        const res = loginmod.performLogin(ctx, { email: args.email, name: args.name, stdio: 'ignore' });
+        const res = await loginmod.performLogin(ctx, { email: args.email, name: args.name, stdio: 'ignore' });
         return { status: res.status, name: res.name, email: res.email };
       } catch (e) {
         throw new Error(e.code === 'mismatch' ? 'mismatch: ' + e.message + '. ' + e.help : e.message);

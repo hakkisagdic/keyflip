@@ -171,7 +171,7 @@ test('login <saved name> with another account in the browser: code mismatch, not
   }
 });
 
-test('login <saved name>: an account that cannot be checked, or an --email of another one, writes nothing', function () {
+test('login <saved name>: an account that cannot be checked, or an --email of another one, writes nothing', async function () {
   const t = savedTwo(null);
   const before = t.state();
   assert.throws(
@@ -182,12 +182,32 @@ test('login <saved name>: an account that cannot be checked, or an --email of an
     () => t.capture({ name: 'work', email: 'home@example.test' }),
     (e) => e.code === 'name-taken',
   );
-  assert.throws(
-    () => login.performLogin(t.ctx, { name: 'work', email: 'home@example.test' }),
+  await assert.rejects(
+    login.performLogin(t.ctx, {
+      name: 'work',
+      email: 'home@example.test',
+      waitForPerson: () => assert.fail('a browser opens'),
+    }),
     (e) => e.code === 'name-taken',
     'said before a browser opens',
   );
   assert.strictEqual(t.state(), before);
+});
+
+test('login: the caller can let its lock go while the person signs in, and only then (FAB-4800)', async function () {
+  const t = savedTwo(null);
+  const before = t.state();
+  for (const how of ['performLogin', 'performLoginManual']) {
+    const steps = [];
+    // The sign-in itself is not started: the wait ends without one, as when the person closes the browser.
+    const waitForPerson = async function (signIn) {
+      steps.push(typeof signIn);
+      return { status: 1 };
+    };
+    await assert.rejects(login[how](t.ctx, { name: 'work', waitForPerson: waitForPerson }));
+    assert.deepStrictEqual(steps, ['function'], how);
+  }
+  assert.strictEqual(t.state(), before, 'nothing is saved');
 });
 
 test('login --email: an account that cannot be checked is saved under no name; without an expected e-mail it is', function () {

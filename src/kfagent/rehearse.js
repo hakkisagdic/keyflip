@@ -189,13 +189,26 @@ async function rehearse(ctx, opts) {
         : ui
           ? _desktopresume.createResumeSeam({ ui: ui, notify: opts.notify, target: opts.target })
           : undefined,
+    isIgnoredSession:
+      typeof opts.isIgnoredSession === 'function'
+        ? opts.isIgnoredSession
+        : function (s) {
+            return _desktoprestart.isIgnoredBusySession(ctx, s);
+          },
   });
-  const flowOut = await runFlow(ctx, flowOpts);
+  const flowTick = function () {
+    return runFlow(ctx, flowOpts);
+  };
+  // Only the flow runs under the lock of the desktop app: the checks after it wait up to half an hour.
+  const flowOut = await (typeof opts.underLock === 'function' ? opts.underLock(flowTick) : flowTick());
   const finishedAt = now();
   const durations = computeStepDurations(flowOut && flowOut.journal, finishedAt);
 
-  const offsets =
-    Array.isArray(opts.probeOffsetsMin) && opts.probeOffsetsMin.length
+  // A flow that was put off switched nothing: there is nothing to check, and the person gets the reason now.
+  const putOff = !!(flowOut && flowOut.result === 'deferred');
+  const offsets = putOff
+    ? []
+    : Array.isArray(opts.probeOffsetsMin) && opts.probeOffsetsMin.length
       ? opts.probeOffsetsMin
       : DEFAULT_PROBE_OFFSETS_MIN;
   const identityChecks = [];
@@ -234,7 +247,7 @@ async function rehearse(ctx, opts) {
     baselineCli: baselineCli,
     identityChecks: identityChecks,
     hypothesis2: {
-      cliUnchanged: allUnchanged,
+      cliUnchanged: putOff ? null : allUnchanged,
     },
   };
 

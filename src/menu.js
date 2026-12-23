@@ -63,7 +63,7 @@ async function withLock(ctx, onErr, fn) {
     return null;
   }
   try {
-    return await fn();
+    return await fn(l);
   } finally {
     l.release();
   }
@@ -76,14 +76,20 @@ function consolidateSilent(ctx) {
 }
 
 // Swap the desktop app's own login (config.json), only while it's closed.
-// The switch gate before the menu quits Claude (switchgate.js). -> { ok, reason?, meta, gate, check }
-function gateQuit(ctx, name, say) {
+// The switch gate before the menu quits Claude (switchgate.js). It can wait half an hour for a job: the lock `l` is let go
+// between two looks, and the guard asks again before the quit. -> { ok, reason?, meta, gate, check }
+function gateQuit(ctx, name, say, l) {
   return switchgate.beforeQuit(
     ctx,
     { tool: 'claude-desktop', surface: 'app', account: name },
     {
       onWait: function (why) {
         say('  ↳ ' + why + ' — the switch waits (see: keyflip state)');
+      },
+      sleep: function (ms) {
+        return l.pause(function () {
+          return delay(ms);
+        });
       },
     },
   );
@@ -131,15 +137,15 @@ async function switchAccount(ctx, name, p, askYes) {
       return false;
     }
   }
-  const moved = await withLock(ctx, p, function () {
-    return switchLocked(ctx, name, p, agreed, choice);
+  const moved = await withLock(ctx, p, function (l) {
+    return switchLocked(ctx, name, p, agreed, choice, l);
   });
   return moved === true;
 }
 
 // Runs under the lock and looks again whether Claude is open: the keyflip that held the lock until now may have closed
 // or opened it.
-async function switchLocked(ctx, name, p, agreed, choice) {
+async function switchLocked(ctx, name, p, agreed, choice, l) {
   const heldBack = function (g) {
     p('  ' + g.reason + ', so nothing was changed. Choose the account again to switch.');
     return false;
@@ -154,7 +160,7 @@ async function switchLocked(ctx, name, p, agreed, choice) {
       p('  Claude was opened meanwhile, so nothing was changed. Choose the account again to close Claude and switch.');
       return false;
     }
-    gq = await gateQuit(ctx, name, p);
+    gq = await gateQuit(ctx, name, p, l);
     if (!gq.ok) {
       p('  Switch stopped, nothing was changed: ' + gq.reason);
       return false;

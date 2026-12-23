@@ -116,6 +116,54 @@ test('undo reverts the last change; restore returns to a past ref', function (t)
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
 });
 
+// FAB-4800: going back in the history moves no login, so the account a person chose for the desktop app stays chosen.
+test('undo and restore keep desktop-manual.json, also when an older keyflip versioned it', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const setUp = function (versioned) {
+    const ctx = makeCtx();
+    const at = (n) => path.join(ctx.configDir, n);
+    const put = (label, manual) => {
+      fs.writeFileSync(at('desktop-manual.json'), manual);
+      fs.writeFileSync(at('v.json'), label);
+    };
+    const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' });
+    put('ONE', 'first');
+    vcs.ensureRepo(ctx);
+    if (versioned) {
+      fs.writeFileSync(at('.gitignore'), 'creds/\n'); // as the older keyflip had it
+      git('add', '-A');
+      git('commit', '-q', '-m', 'older');
+    }
+    const first = vcs.log(ctx, 1)[0].ref;
+    put('TWO', 'second');
+    if (versioned) {
+      git('add', '-A');
+      git('commit', '-q', '-m', 'older two');
+    } else vcs.autoCommit(ctx, 'two');
+    return { ctx, first, put, read: (n) => fs.readFileSync(at(n), 'utf8') };
+  };
+  const both = (s) => [s.read('v.json'), s.read('desktop-manual.json')];
+
+  for (const versioned of [false, true]) {
+    const a = setUp(versioned);
+    const u = vcs.undo(a.ctx);
+    assert.strictEqual(u.ok, true, u.detail);
+    assert.deepStrictEqual(both(a), ['ONE', 'second'], 'undo, versioned: ' + versioned);
+    const b = setUp(versioned);
+    assert.strictEqual(vcs.restore(b.ctx, b.first).ok, true);
+    assert.deepStrictEqual(both(b), ['ONE', 'second'], 'restore, versioned: ' + versioned);
+  }
+
+  // The commit that takes the file out of the history is itself undone.
+  const c = setUp(true);
+  c.put('THREE', 'third');
+  assert.strictEqual(vcs.autoCommit(c.ctx, 'three'), true);
+  assert.strictEqual(tracked(c.ctx.configDir).indexOf('desktop-manual.json'), -1);
+  const u = vcs.undo(c.ctx);
+  assert.strictEqual(u.ok, true, u.detail);
+  assert.deepStrictEqual(both(c), ['TWO', 'third']);
+});
+
 test('disable writes a .noversion marker; isEnabled then false', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const ctx = makeCtx();

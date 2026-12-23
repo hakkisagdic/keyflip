@@ -329,16 +329,26 @@ test('the lock is free again after a restart that threw (FAB-4800)', async funct
   assert.strictEqual(fs.existsSync(lockFile(ctx)), false);
 });
 
-test('a switch by hand holds the lock already and does not wait for itself (FAB-4800)', async function () {
+test('a switch by hand waits for the lock of another keyflip and lets its own go (FAB-4800)', async function () {
   const ctx = makeCtx();
   const a = app({ running: false });
   const held = await lock.acquire(ctx.configDir);
-  try {
-    const r = await dr.switchViaAgent(ctx, 'gmail', Object.assign({ tickMs: 1 }, a.deps));
-    assert.strictEqual(r.state, 'applied');
-  } finally {
-    held.release();
-  }
+  const said = [];
+  let naps = 0;
+  const deps = Object.assign({}, a.deps, {
+    turnWaitSeconds: 5,
+    criticalWaitSeconds: 0,
+    slackSeconds: 0,
+    onDeferred: (why) => said.push(why),
+    sleep: async function () {
+      assert.deepStrictEqual(a.log, [], 'nothing is written meanwhile');
+      if (++naps === 3) held.release();
+    },
+  });
+  const r = await dr.switchViaAgent(ctx, 'gmail', deps);
+  assert.strictEqual(r.state, 'applied');
+  assert.deepStrictEqual([naps, said], [3, ['another keyflip is at work']]);
+  assert.strictEqual(fs.existsSync(lockFile(ctx)), false);
 });
 
 test('IDLE: notify, quit, apply while CLOSED, reopen, clear', async function () {
@@ -975,22 +985,26 @@ test('FAB-5063 K5: agent path with auto-restart off drops already-on target with
   assert.strictEqual(journal.listOpen(ctx3).length, 1);
   assert.ok(dr.readPending(ctx3));
 
-  const ctx4 = makeCtx();
-  const a4 = app();
-  const r4 = await dr.switchViaAgent(
-    ctx4,
-    'b',
-    Object.assign({}, a4.deps, {
-      ui: null,
-      gate: false,
-      desktopAccount: () => 'b',
-      sleep: async () => {},
-      tickMs: 1,
-    }),
-  );
-  assert.strictEqual(r4.state, 'restarted');
-  assert.strictEqual(desktophold.activeHold(ctx4)?.target, 'b');
-  assert.ok(!a4.log.includes('quit'));
+  // "Already on it" holds the app there only when a person asked (FAB-4800).
+  for (const person of [false, true]) {
+    const ctx4 = makeCtx();
+    const a4 = app();
+    const r4 = await dr.switchViaAgent(
+      ctx4,
+      'b',
+      Object.assign({}, a4.deps, {
+        ui: null,
+        gate: false,
+        desktopAccount: () => 'b',
+        sleep: async () => {},
+        tickMs: 1,
+        person: person,
+      }),
+    );
+    assert.strictEqual(r4.state, 'restarted');
+    assert.strictEqual(desktophold.activeHold(ctx4)?.target, person ? 'b' : undefined);
+    assert.ok(!a4.log.includes('quit'));
+  }
 
   const ctx5 = makeCtx();
   config.set(ctx5, 'desktop.agent', true);

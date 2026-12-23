@@ -1420,9 +1420,8 @@ function wrapGateWithInstanceCheck(baseGate, runningInstances, fallbackNowMs) {
 }
 
 // Run fn under keyflip's general lock, or not at all while another keyflip holds it: nothing is waited for, the
-// request stays and the next tick tries again. deps.lockHeld: the command that asked holds it already.
-async function underLock(ctx, deps, rec, now, fn) {
-  if (deps.lockHeld === true) return await fn();
+// request stays and the next tick tries again.
+async function underLock(ctx, rec, now, fn) {
   let held;
   try {
     held = await _lock.acquire(ctx.configDir, Object.assign({ timeoutMs: 0 }, _desktopflow.LOCK_USE));
@@ -1506,7 +1505,7 @@ async function processPendingAgent(ctx, deps) {
   if (!openFlows.length && rec) {
     let what = describe(rec);
     if (!isRunning()) {
-      return await underLock(ctx, deps, rec, now, async function () {
+      return await underLock(ctx, rec, now, async function () {
         // Another keyflip may have carried out or replaced this request since it was read.
         if (!sameRequest(readPending(ctx), rec)) return { state: 'none' };
         // Or a person chose another account since, or Claude was opened: then the next pass closes it first.
@@ -1620,7 +1619,6 @@ async function processPendingAgent(ctx, deps) {
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   const flowOpts = {
-    lockHeld: deps.lockHeld === true,
     lockWaitMs: 0, // a tick waits for nobody: the next one tries again
     target: target,
     trigger: trigger || undefined,
@@ -1751,7 +1749,8 @@ async function processPendingAgent(ctx, deps) {
   ) {
     writeDesktopAccountUnknown(ctx, cacheOpts);
   }
-  if (out && out.result === 'completed') recordChoice(ctx, acctAction, now, deps);
+  // The app was there already: a choice only when a person asked (deps.person), not each time a script does.
+  if (out && out.result === 'completed' && (!mapped.alreadyOn || deps.person)) recordChoice(ctx, acctAction, now, deps);
   return mapped.state === 'deferred' ? deferredOut(ctx, mapped, now) : mapped;
 }
 
@@ -1785,7 +1784,7 @@ async function processPending(ctx, deps) {
   }
   if (!pend) return { state: 'none' };
   // Read, quit, swap and reopen are one piece of work: no other keyflip changes or saves a login in between.
-  return await underLock(ctx, deps, pend, deps.nowMs !== undefined ? deps.nowMs : Date.now(), function () {
+  return await underLock(ctx, pend, deps.nowMs !== undefined ? deps.nowMs : Date.now(), function () {
     return processPendingFollow(ctx, deps);
   });
 }
@@ -2101,7 +2100,9 @@ function appSurface(ctx, target, deps) {
 // desktop.turnWaitSeconds plus a short slack. The CLI credential is never touched. The request is
 // recorded first, so a crash or a quit that never succeeds leaves a visible pending switch and an open
 // journal, not a half-done silent state.
-// deps: everything processPendingAgent takes, plus tickMs (pause between ticks), sleep, slackSeconds.
+// It can wait half an hour, so the caller must not hold the general lock: each step that needs it takes it.
+// deps: everything processPendingAgent takes, plus tickMs (pause between ticks), sleep, slackSeconds, and asked (when the
+// person gave the command: an account chosen after that stops it, state 'stopped').
 // -> the last { state, reason?, pending? } from processPending, plus { waitedMs }.
 async function switchViaAgent(ctx, target, deps) {
   deps = deps || {};
@@ -2124,7 +2125,7 @@ async function switchViaAgent(ctx, target, deps) {
   // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
   // consent, and the key is kept for this switch only.
   const tickDeps = Object.assign(
-    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {}, lockHeld: true },
+    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {} },
     deps,
   );
   delete tickDeps.nowFn;
@@ -2158,7 +2159,19 @@ async function switchViaAgent(ctx, target, deps) {
   }
   const deadline = begun + (Math.max(0, turnWait) + Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
   const email = _profiles.email(ctx.configDir, target) || null;
-  request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
+  const mine = request(ctx, {
+    kind: 'account',
+    target: target,
+    email: email,
+    reason: 'manual',
+    source: DESKTOP_MANUAL_SOURCE,
+  });
+  // A choice made from here on stops the flow; one made before it, but after this command was given, stops it here.
+  const other = _guard.newerChoice(ctx, { target: target, asked: deps.asked });
+  if (other) {
+    clearPending(ctx, mine);
+    return { state: 'stopped', reason: other.reason, waitedMs: nowFn() - started };
+  }
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
   let out;
   for (;;) {

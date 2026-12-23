@@ -200,7 +200,10 @@ function waitLine(what) {
   return 'another keyflip is ' + what + '; this command waits until that is done';
 }
 
-// Acquire the mutation lock. Resolves to { release() }. Throws Error with
+// A command that let its lock go in the middle of its work waits longer to get it back than one that has not started.
+const PAUSE_RETAKE_MS = 60000;
+
+// Acquire the mutation lock. Resolves to { release(), pause(fn) }. Throws Error with
 // code 'ELOCKED' if another live keyflip holds it past timeoutMs.
 // opts.what + opts.forMs: this holder needs that long. A caller without a timeoutMs of its own, or with
 // opts.onWait(what) (called once), does not count that time: its timeoutMs starts when it is over.
@@ -221,8 +224,24 @@ async function acquire(configDir, opts) {
   let told = false;
   fs.mkdirSync(configDir, { recursive: true });
   let held = null;
+  let again = null; // the lock taken after a pause
+
+  // Let the lock go while fn waits (for a person, a job, a quiet moment) and take it again. The holder has to read anew
+  // what it acts on: another keyflip may have worked meanwhile.
+  async function pause(fn) {
+    released();
+    try {
+      return await fn();
+    } finally {
+      again = await acquire(configDir, Object.assign({}, opts, { timeoutMs: PAUSE_RETAKE_MS }));
+    }
+  }
 
   function released() {
+    if (again) {
+      again.release();
+      again = null;
+    }
     // Remove the lock file only if it still carries our content (token). Never deletes a lock a different
     // process now holds; 'busy' means a reclaimer is removing ours right now, which is the same outcome.
     if (held === null) return;
@@ -239,7 +258,7 @@ async function acquire(configDir, opts) {
     const content = holderContent(opts);
     if (createExclusive(file, content, st)) {
       held = content;
-      return { release: released };
+      return { release: released, pause: pause };
     }
     const raw = readRaw(file);
     // No file: the holder let go between our create and our read. That is not a stale lock; try again.
