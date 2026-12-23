@@ -12,6 +12,7 @@ import * as dr from '../src/desktoprestart.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as failover from '../src/failover.js';
+import * as lock from '../src/lock.js';
 import * as _mcp from '../src/mcp.js';
 
 function app(opts) {
@@ -128,6 +129,114 @@ test('the deferral log is throttled across processes: the service is a new one e
   const file = path.join(ctx.configDir, '.desktop-deferral.json');
   assertPrivateMode(file);
   assert.ok(!fs.readFileSync(file, 'utf8').includes('proj'), 'no session name in the state folder');
+});
+
+test('a reading that moves every tick is no new reason, another cause is (FAB-4800)', async function () {
+  const ctx = makeCtx();
+  const T = 10 * 3600 * 1000;
+  let sec = 0;
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: 1000 });
+  const logged = async function (reason) {
+    sec += 30;
+    const a = app({ busy: reason });
+    return (await dr.processPending(ctx, Object.assign({}, a.deps, { nowMs: T + sec * 1000, maxAgeMs: 0 }))).logged;
+  };
+  assert.strictEqual(await logged('a Desktop agent session wrote 5s ago'), true);
+  assert.strictEqual(await logged('a Desktop agent session wrote 35s ago'), false);
+  assert.strictEqual(await logged('Claude Desktop is using 31% CPU (a reply is probably streaming)'), true);
+  assert.strictEqual(await logged('Claude Desktop is using 58% CPU (a reply is probably streaming)'), false);
+  assert.strictEqual(await logged('Desktop Claude Code session(s) working: session 41 (busy)'), true);
+  assert.strictEqual(await logged('Desktop Claude Code session(s) working: session 42 (busy)'), true);
+});
+
+test('the quota line that says a switch still waits is written once in 10 minutes (FAB-4800)', function () {
+  const ctx = makeCtx();
+  const T = 10 * 3600 * 1000;
+  const min = 60 * 1000;
+  const waits = { state: 'cooldown', target: 'gmail', reason: 'minimum switch interval active' };
+  assert.strictEqual(dr.quotaLineAllowed(ctx, waits, T), true);
+  assert.strictEqual(dr.quotaLineAllowed(ctx, waits, T + 5 * min), false);
+  assert.strictEqual(dr.quotaLineAllowed(ctx, waits, T + 11 * min), true);
+  const other = Object.assign({}, waits, { reason: 'Claude Desktop did not quit last time; retrying later' });
+  assert.strictEqual(dr.quotaLineAllowed(ctx, other, T + 12 * min), true, 'another reason');
+  const asked = { state: 'requested', target: 'gmail' };
+  assert.strictEqual(dr.quotaLineAllowed(ctx, asked, T + 13 * min), true);
+  assert.strictEqual(dr.quotaLineAllowed(ctx, asked, T + 13 * min), true, 'a new request is always said');
+  const still = Object.assign({ pending: true }, asked);
+  assert.strictEqual(dr.quotaLineAllowed(ctx, still, T + 14 * min), true);
+  assert.strictEqual(dr.quotaLineAllowed(ctx, still, T + 15 * min), false);
+});
+
+// ---- the general lock (FAB-4800) ----
+
+const lockFile = (ctx) => path.join(ctx.configDir, '.lock');
+
+for (const mode of [
+  { name: 'desktop.agent off, app open', running: true },
+  { name: 'desktop.agent off, app closed', running: false },
+  { name: 'desktop.agent on, app closed', running: false, agent: true },
+])
+  test('while another keyflip holds the lock nothing is touched, and nothing waits: ' + mode.name, async function () {
+    const ctx = makeCtx();
+    if (mode.agent) config.set(ctx, 'desktop.agent', true);
+    const a = app({ running: mode.running });
+    const apply = a.deps.kinds.account;
+    let locked = null;
+    a.deps.kinds.account = function (c, target) {
+      locked = fs.existsSync(lockFile(ctx));
+      return apply(c, target);
+    };
+    dr.request(ctx, { kind: 'account', target: 'gmail' });
+    const held = await lock.acquire(ctx.configDir);
+    const started = Date.now();
+    try {
+      const r = await dr.processPending(ctx, a.deps);
+      assert.strictEqual(r.state, 'deferred');
+      assert.match(r.reason, /another keyflip is at work/);
+    } finally {
+      held.release();
+    }
+    assert.ok(Date.now() - started < 5000, 'it did not wait for the lock');
+    assert.deepStrictEqual(a.log, []);
+    assert.strictEqual(dr.readPending(ctx).actions[0].target, 'gmail', 'the request stays');
+
+    const done = await dr.processPending(ctx, a.deps);
+    assert.strictEqual(done.state, mode.running ? 'restarted' : 'applied');
+    assert.strictEqual(locked, true, 'the login is swapped under the lock');
+    assert.strictEqual(fs.existsSync(lockFile(ctx)), false, 'and the lock is free again');
+  });
+
+test('two ticks at the same moment restart the app once (FAB-4800)', async function () {
+  const ctx = makeCtx();
+  const a = app();
+  dr.request(ctx, { kind: 'account', target: 'gmail' });
+  const both = await Promise.all([dr.processPending(ctx, a.deps), dr.processPending(ctx, a.deps)]);
+  assert.deepStrictEqual(both.map((r) => r.state).sort(), ['deferred', 'restarted']);
+  assert.strictEqual(a.log.filter((l) => l === 'quit').length, 1);
+  assert.strictEqual((await dr.processPending(ctx, a.deps)).state, 'none');
+});
+
+test('the lock is free again after a restart that threw (FAB-4800)', async function () {
+  const ctx = makeCtx();
+  const a = app();
+  a.deps.quit = () => {
+    throw new Error('made up');
+  };
+  dr.request(ctx, { kind: 'account', target: 'gmail' });
+  await assert.rejects(dr.processPending(ctx, a.deps), /made up/);
+  assert.strictEqual(fs.existsSync(lockFile(ctx)), false);
+});
+
+test('a switch by hand holds the lock already and does not wait for itself (FAB-4800)', async function () {
+  const ctx = makeCtx();
+  const a = app({ running: false });
+  const held = await lock.acquire(ctx.configDir);
+  try {
+    const r = await dr.switchViaAgent(ctx, 'gmail', Object.assign({ tickMs: 1 }, a.deps));
+    assert.strictEqual(r.state, 'applied');
+  } finally {
+    held.release();
+  }
 });
 
 test('IDLE: notify, quit, apply while CLOSED, reopen, clear', async function () {

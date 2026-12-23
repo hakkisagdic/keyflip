@@ -22,6 +22,7 @@ import * as _notify from './notify.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _config from './config.js';
 import * as _log from './log.js';
+import * as _lock from './lock.js';
 import * as _core from './core.js';
 import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
@@ -68,34 +69,51 @@ const DEFERRAL_LOG_REPEAT_MS = 10 * 60 * 1000;
 // Kept on disk: the service is a new process every tick. The reason is stored as a hash, because it can name
 // the user's sessions and this folder is versioned and backed up.
 const DEFERRAL_LOG_FILE = '.desktop-deferral.json';
+// The same for the line autoswitch writes about the app's own quota: both can be written in one tick.
+const QUOTA_LOG_FILE = '.desktop-deferral-quota.json';
 const _deferralLogs = new WeakMap();
-function readDeferralLog(ctx) {
-  if (!ctx.configDir) return _deferralLogs.get(ctx) || null;
+function readDeferralLog(ctx, file) {
+  if (!ctx.configDir) return (_deferralLogs.get(ctx) || {})[file] || null;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, DEFERRAL_LOG_FILE), 'utf8'));
+    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, file), 'utf8'));
     return j && typeof j === 'object' && Number.isFinite(j.at) ? j : null;
   } catch {
     return null; // missing or corrupt: the next line is logged
   }
 }
-function writeDeferralLog(ctx, seen) {
+function writeDeferralLog(ctx, file, seen) {
   if (!ctx.configDir) {
-    _deferralLogs.set(ctx, seen);
+    _deferralLogs.set(ctx, Object.assign({}, _deferralLogs.get(ctx), { [file]: seen }));
     return;
   }
   try {
-    atomicWrite(path.join(ctx.configDir, DEFERRAL_LOG_FILE), JSON.stringify(seen) + '\n', 0o600);
+    atomicWrite(path.join(ctx.configDir, file), JSON.stringify(seen) + '\n', 0o600);
   } catch {
     /* best effort */
   }
 }
-function deferralLogAllowed(ctx, reason, nowMs) {
+// The two readings that move every tick while the reason stays the same: the seconds and the CPU share that
+// activityDetector and cpuDetector put in their text.
+function steadyReason(reason) {
+  return String(reason)
+    .replace(/\bwrote -?\d+s ago\b/g, 'wrote just now')
+    .replace(/\bis using \d+% CPU\b/g, 'is using CPU');
+}
+function deferralLogAllowed(ctx, reason, nowMs, file) {
   if (!ctx || typeof ctx !== 'object') return true;
-  const hash = crypto.createHash('sha256').update(String(reason), 'utf8').digest('hex');
-  const seen = readDeferralLog(ctx);
+  file = file || DEFERRAL_LOG_FILE;
+  const hash = crypto.createHash('sha256').update(steadyReason(reason), 'utf8').digest('hex');
+  const seen = readDeferralLog(ctx, file);
   if (seen && seen.reasonSha256 === hash && nowMs >= seen.at && nowMs - seen.at < DEFERRAL_LOG_REPEAT_MS) return false;
-  writeDeferralLog(ctx, { reasonSha256: hash, at: nowMs });
+  writeDeferralLog(ctx, file, { reasonSha256: hash, at: nowMs });
   return true;
+}
+// Is autoswitch's line about the app's own quota (autoswitch.js desktopSurfaceTick) worth writing? One that only
+// says that the switch still waits follows the rule above; any other always is.
+function quotaLineAllowed(ctx, dk, nowMs) {
+  if (dk.state !== 'cooldown' && !dk.pending && !dk.inFlight) return true;
+  const why = [dk.state, dk.target, dk.reason || '', dk.inFlight ? 'in progress' : ''].join(' ');
+  return deferralLogAllowed(ctx, why, nowMs, QUOTA_LOG_FILE);
 }
 function exhaustedGraceMinutesOf(ctx, deps) {
   const raw =
@@ -1371,6 +1389,24 @@ function wrapGateWithInstanceCheck(baseGate, runningInstances, fallbackNowMs) {
   };
 }
 
+// Run fn under keyflip's general lock, or not at all while another keyflip holds it: nothing is waited for, the
+// request stays and the next tick tries again. deps.lockHeld: the command that asked holds it already.
+async function underLock(ctx, deps, rec, now, fn) {
+  if (deps.lockHeld === true) return await fn();
+  let held;
+  try {
+    held = await _lock.acquire(ctx.configDir, { timeoutMs: 0 });
+  } catch (e) {
+    if (!_lock.isBusy(e)) throw e;
+    return deferredOut(ctx, { state: 'deferred', reason: 'another keyflip is at work', pending: rec }, now);
+  }
+  try {
+    return await fn();
+  } finally {
+    held.release();
+  }
+}
+
 async function processPendingAgent(ctx, deps) {
   deps = deps || {};
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -1440,28 +1476,33 @@ async function processPendingAgent(ctx, deps) {
   if (!openFlows.length && rec) {
     let what = describe(rec);
     if (!isRunning()) {
-      for (let i = 0; i < rec.actions.length; i++) {
-        const a = rec.actions[i];
-        const fn = kinds[a.kind];
-        let r;
-        try {
-          r = fn ? await fn(ctx, a.target, applyOpts) : { ok: false, reason: 'unknown restart action ' + a.kind };
-        } catch (e) {
-          r = { ok: false, reason: (e && e.message) || String(e) };
+      return await underLock(ctx, deps, rec, now, async function () {
+        // Another keyflip may have carried out or replaced this request since it was read.
+        const live = readPending(ctx);
+        if (!live || JSON.stringify(live.actions) !== JSON.stringify(rec.actions)) return { state: 'none' };
+        for (let i = 0; i < rec.actions.length; i++) {
+          const a = rec.actions[i];
+          const fn = kinds[a.kind];
+          let r;
+          try {
+            r = fn ? await fn(ctx, a.target, applyOpts) : { ok: false, reason: 'unknown restart action ' + a.kind };
+          } catch (e) {
+            r = { ok: false, reason: (e && e.message) || String(e) };
+          }
+          if (r && r.outgoingUnsaved) return await refuseUnsaved(ctx, rec, r.reason, notify, applyOpts, now);
+          if (r && r.ok === false) {
+            clearPending(ctx);
+            return { state: 'apply-failed', reason: describeAction(a) + ': ' + (r.reason || 'failed') };
+          }
         }
-        if (r && r.outgoingUnsaved) return await refuseUnsaved(ctx, rec, r.reason, notify, applyOpts, now);
-        if (r && r.ok === false) {
-          clearPending(ctx);
-          return { state: 'apply-failed', reason: describeAction(a) + ': ' + (r.reason || 'failed') };
-        }
-      }
-      clearPending(ctx);
-      const accountMoved = rec.actions.some(function (act) {
-        return act.kind === 'account';
+        clearPending(ctx);
+        const accountMoved = rec.actions.some(function (act) {
+          return act.kind === 'account';
+        });
+        if (accountMoved) writeDesktopAccountUnknown(ctx, deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined);
+        _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
+        return { state: 'applied' };
       });
-      if (accountMoved) writeDesktopAccountUnknown(ctx, deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined);
-      _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
-      return { state: 'applied' };
     }
     if (!enabled) {
       const checked = dropAlreadyOnTarget(ctx, rec, once());
@@ -1746,6 +1787,15 @@ async function processPending(ctx, deps) {
   if (cfg(ctx, 'desktop.agent', false) || appRequest || _journal.listOpen(ctx).length) {
     return processPendingAgent(ctx, deps);
   }
+  if (!pend) return { state: 'none' };
+  // Read, quit, swap and reopen are one piece of work: no other keyflip changes or saves a login in between.
+  return await underLock(ctx, deps, pend, deps.nowMs !== undefined ? deps.nowMs : Date.now(), function () {
+    return processPendingFollow(ctx, deps);
+  });
+}
+
+// The restart that follows the CLI, with desktop.agent off. Runs under the general lock.
+async function processPendingFollow(ctx, deps) {
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
   const once = desktopAccountOnce(ctx, deps);
   const autoDeps = Object.assign({}, deps, { desktopAccount: once });
@@ -1990,6 +2040,13 @@ async function processPending(ctx, deps) {
   }
   const a = await apply();
   open(); // reopen whatever happened: the user had it open
+  // The restart cut these sessions, also when the login could not be swapped (then there is no new account).
+  const swapped = !(a && a.ok === false);
+  writeResumeRecord(
+    ctx,
+    { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: swapped && acct0 ? acct0.target : null },
+    { nowMs: now },
+  );
   if (gate && gateState) {
     try {
       gate.wake(ctx, gateMeta, gateState.owners || [], { nowMs: now });
@@ -1998,7 +2055,7 @@ async function processPending(ctx, deps) {
     }
   }
   if (a && a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now);
-  if (a && a.ok === false) {
+  if (!swapped) {
     await notify(
       'desktop-restart',
       'Claude Desktop restarted, but could not ' + what + ': ' + (a.reason || 'failed') + '.',
@@ -2011,11 +2068,6 @@ async function processPending(ctx, deps) {
   _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
   if (acct0 && !_desktophold.isAutomatic(acct0))
     _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
-  writeResumeRecord(
-    ctx,
-    { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: acct0 && acct0.target },
-    { nowMs: now },
-  );
   return { state: 'restarted' };
 }
 
@@ -2078,7 +2130,7 @@ async function switchViaAgent(ctx, target, deps) {
   // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
   // consent, and the key is kept for this switch only.
   const tickDeps = Object.assign(
-    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {} },
+    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {}, lockHeld: true },
     deps,
   );
   delete tickDeps.nowFn;
@@ -2144,6 +2196,7 @@ export {
   DESKTOP_MANUAL_SOURCE,
   appSurface,
   switchViaAgent,
+  quotaLineAllowed,
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,

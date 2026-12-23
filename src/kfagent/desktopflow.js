@@ -815,6 +815,7 @@ async function runTick(ctx, opts) {
         status: 'failed',
         nextStep: 'open',
         nowMs: now(),
+        at: openedAt,
         reason: 'Claude Desktop did not reopen',
       });
       return closeFlow(
@@ -827,6 +828,7 @@ async function runTick(ctx, opts) {
       status: 'done',
       nextStep: 'verify',
       nowMs: now(),
+      at: openedAt, // now() can be the start of this pass, long before the app was opened
     });
     await hook('open');
   }

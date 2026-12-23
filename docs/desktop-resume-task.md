@@ -21,7 +21,8 @@ only when the restart actually went ahead and at least one id was known:
 `at` is epoch milliseconds, `sessions` holds `hostSessionId` values (`local_<uuid>`),
 and `skipped` counts working sessions that had no `hostSessionId` and therefore cannot
 be messaged. A second restart within 24 h merges its ids into the unacked ones; the
-record expires after 24 h.
+record expires after 24 h. `to` is `null` when Claude was restarted but the account could
+not be switched: the sessions were cut all the same.
 
 ## Task prompt
 
@@ -35,7 +36,8 @@ this instruction:
 > - If the result has `damaged: true` or `error`, stop and report it; do not edit the file.
 > - Otherwise, for each id in `sessions`, send that Claude Desktop session the message
 >   `Account switched to <to>; continue where you left off. Restart background processes that died.`
->   exactly once. Do not pick an account, do not change
+>   exactly once. If `to` is `null`, begin the message with `Claude was restarted;` instead of
+>   `Account switched to <to>;`. Do not pick an account, do not change
 >   any account, quota or interval setting, and do not start a headless `claude -p`.
 > - After each message is delivered, run `keyflip desktop resume-pending --ack <id>` for
 >   that one id. If an ack fails, stop and leave the remaining ids for the next run.

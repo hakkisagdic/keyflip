@@ -515,6 +515,29 @@ test('a sign-in that changes while it is being copied is not saved', function (t
   );
 });
 
+test('the re-capture of a closed app does not save a sign-in that changed while it was copied either', async function (t) {
+  const m = mac(t, byHand);
+  const own = m.ctx.run;
+  let change = true;
+  m.ctx.run = function (cmd, args) {
+    if (change && cmd === 'sqlite3' && /\.new-\d+/.test(args.join(' '))) {
+      change = false;
+      fs.writeFileSync(m.live, jar(NOW));
+      fs.utimesSync(m.live, NOW / 1000 + 60, NOW / 1000 + 60);
+    }
+    return own(cmd, args);
+  };
+  const pass = () =>
+    loginhealth.recaptureApp(m.ctx, { isAppRunning: () => false, now: NOW, readSafeStorage: async () => KEY });
+  const r = await pass();
+  assert.strictEqual(change, false, 'it was being copied');
+  assert.strictEqual(r.result, 'skipped', JSON.stringify(r));
+  assert.match(r.reason, /changed while it was being saved/);
+  assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+  assert.deepStrictEqual(await pass(), { result: 'refreshed', account: 'acct-a' }, 'the next pass saves the new file');
+  assert.strictEqual(m.saved('acct-a'), jar(NOW));
+});
+
 test('the wait for a sign-in by hand holds no lock and ends the switch well', async function (t) {
   const m = mac(
     t,

@@ -3067,7 +3067,8 @@ async function cmdAutoswitch(ctx, rest) {
     if (!ctx.appDataDir) return null;
     // The desktop app's own account: what the tick found, and (agent off) that nothing quits Desktop yet.
     const dk = r && r.desktop;
-    if (dk && dk.line && dk.state !== 'below') {
+    const dkNow = ctx.nowMs !== undefined ? ctx.nowMs : Date.now();
+    if (dk && dk.line && dk.state !== 'below' && _desktoprestart.quotaLineAllowed(ctx, dk, dkNow)) {
       const dkAt = nowIso();
       print(
         '[' +

@@ -11,6 +11,8 @@ import { pidAlive } from '../pid.js';
 
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 let idSeq = 0;
+// A step that still waits for the same reason leaves one log line per this long, not one per tick.
+const WAIT_LOG_REPEAT_MS = 10 * 60 * 1000;
 
 function journalDir(ctx) {
   return path.join(ctx.configDir, 'agent', 'desktop');
@@ -175,12 +177,14 @@ function advance(ctx, id, step, update) {
   const home = ctx && ctx.home;
   const entry = {
     status: update.status || 'done',
-    at: now,
+    at: update.at !== undefined ? update.at : now, // when the step itself happened, if the caller knows
   };
   if (update.detail !== undefined && update.detail !== null) {
     entry.detail = sanitizeText(update.detail, home);
   }
   rec.steps = rec.steps || {};
+  const before = rec.steps[step] || {};
+  const reasonBefore = rec.reason;
   rec.steps[step] = entry;
   rec.step = update.nextStep || step;
   if (update.previous !== undefined) rec.previous = update.previous;
@@ -218,8 +222,15 @@ function advance(ctx, id, step, update) {
     rec.decisions = Object.assign({}, rec.decisions || {}, update.decisions);
   }
   rec.updatedAt = now;
+  const repeated =
+    entry.status === 'waiting' &&
+    before.status === 'waiting' &&
+    rec.reason === reasonBefore &&
+    now >= before.loggedAt &&
+    now - before.loggedAt < WAIT_LOG_REPEAT_MS;
+  if (entry.status === 'waiting') entry.loggedAt = repeated ? before.loggedAt : now;
   const saved = writeRecord(ctx, rec);
-  stepLog(ctx, saved, step, entry.status, update.reason !== undefined ? saved.reason : null);
+  if (!repeated) stepLog(ctx, saved, step, entry.status, update.reason !== undefined ? saved.reason : null);
   ledgerStep(ctx, _ledger.DESKTOP_STEP_KINDS[step], saved, entry.status, saved.reason || entry.detail || null);
   return saved;
 }

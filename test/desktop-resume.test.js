@@ -135,10 +135,35 @@ test('the DEFAULT detector passes the interrupted session ids on to the record (
   assert.strictEqual(rec.skipped, 1);
 });
 
-test('the guide of the resume task is there and names no home folder (FAB-4800)', function () {
+test('sessions cut by a restart whose swap failed are recorded too, with no new account (FAB-4800)', async function () {
+  for (const failed of [
+    { ok: false, reason: 'made up' },
+    { ok: false, outgoingUnsaved: true, reason: 'made up' },
+  ]) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const T = 10 * 3600 * 1000;
+    dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+    const a = fakeApp({ busy: true, sessions: ['sess-a'] });
+    a.deps.kinds = { account: () => failed };
+    const deps = Object.assign({}, a.deps, { desktopAccount: () => 'old' });
+    assert.strictEqual((await dr.processPending(ctx, Object.assign({ nowMs: T }, deps))).state, 'deferred');
+    const done = await dr.processPending(ctx, Object.assign({ nowMs: T + 4 * 60 * 1000 }, deps));
+    assert.strictEqual(done.state, 'apply-failed');
+    assert.deepStrictEqual(a.log, ['quit', 'open']);
+    const got = dr.resumePending(ctx, { nowMs: T + 5 * 60 * 1000 });
+    assert.deepStrictEqual([got.sessions, got.from, got.to], [['sess-a'], 'old', null]);
+  }
+});
+
+test('the template of the resume task is there and holds no path of a machine (FAB-4800)', function () {
   const text = fs.readFileSync(path.join(__dirname, '..', 'docs', 'desktop-resume-task.md'), 'utf8');
-  assert.ok(text.includes('keyflip desktop resume-pending'));
-  assert.doesNotMatch(text, /\/Users\/|\/home\//);
+  const prompt = text.split('\n').filter((l) => l.startsWith('>'));
+  assert.ok(prompt.length > 5, 'the instruction itself, not only words about it');
+  for (const part of ['keyflip desktop resume-pending --json', '--ack <id>', 'switching: true'])
+    assert.ok(prompt.join('\n').includes(part), part);
+  const ignored = config.get(makeCtx(), 'desktop.ignoreBusyTaskNames')[0];
+  assert.ok(text.includes('`' + ignored + '`'), 'its name is the one that never counts as busy');
+  assert.doesNotMatch(text, /\/Users\/|\/home\/|\/private\/|\/var\/|[A-Za-z]:\\/);
 });
 
 test('no record on a busy deferral, a failed quit, or desktop.resumeAfterSwitch=false', async function () {
