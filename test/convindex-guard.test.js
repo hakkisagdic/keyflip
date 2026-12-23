@@ -338,7 +338,7 @@ test('CLI rejects a non-numeric limit', async function () {
 });
 
 test('meta.json is written row by row but byte-identical to a one-shot JSON.stringify', function () {
-  const replacer = (k, v) => (k === '_oldVec' || k === '_oldHashes' || k === '_embeddedChunks' ? undefined : v);
+  const replacer = (k, v) => (k === '_embeddedChunks' ? undefined : v);
   const sources = Object.create(null);
   sources['claude:local:a'] = {
     id: 'claude:local:a',
@@ -348,8 +348,7 @@ test('meta.json is written row by row but byte-identical to a one-shot JSON.stri
     emptyObj: {},
     nothing: undefined,
     nullable: null,
-    _oldVec: { dim: 3 },
-    _oldHashes: ['x'],
+    oldVec: { vec: { dim: 3 }, chunkHashes: ['x'], mtimeMs: 1.5 },
     vec: { space: 's', dim: 8, count: 2, _embeddedChunks: 2 },
     counts: { messages: 2 },
   };

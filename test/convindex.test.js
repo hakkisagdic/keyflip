@@ -3887,6 +3887,58 @@ function deterministicPost(dim, onBatch) {
   };
 }
 
+test('FAB-4935: a text pass that embeds nothing keeps the old vectors usable, so the next pass embeds only new chunks', async function () {
+  let sent = 0;
+  const post = deterministicPost(8, (_url, body) => {
+    sent += body.input.length;
+  });
+  const vectorsOf = async function (count) {
+    const ref = ctxFor();
+    seedChunks(ref, 'grow', count);
+    await convindex.build(ref, { embed: true, post: deterministicPost(8) });
+    return fs.readFileSync(convindex.vectorPath(ref, Object.keys(readManifest(ref).sources)[0]));
+  };
+  const ctx = ctxFor();
+  seedChunks(ctx, 'grow', 60);
+  await convindex.build(ctx, { embed: true, post: post });
+  const id = Object.keys(readManifest(ctx).sources)[0];
+  const row = () => readManifest(ctx).sources[id];
+  assert.strictEqual(sent, 60);
+
+  // Two hourly passes while embedding is paused, each with new text.
+  sent = 0;
+  convindex.embedPause(ctx, true);
+  for (const count of [62, 65]) {
+    seedChunks(ctx, 'grow', count);
+    const paused = await convindex.build(ctx, { embed: true, post: post });
+    assert.strictEqual(paused.embedding.paused, true);
+    assert.strictEqual(row().vec, null, 'the text has no current vectors yet');
+  }
+  convindex.embedPause(ctx, false);
+  const resumed = await convindex.build(ctx, { embed: true, post: post });
+  assert.strictEqual(sent, 5);
+  assert.strictEqual(resumed.embedding.reembeddedChunks, 5);
+  assert.strictEqual(row().oldVec, undefined, 'nothing is kept once the vectors are current');
+  assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx, id)), await vectorsOf(65)), 0);
+
+  // A pass without --embed.
+  sent = 0;
+  seedChunks(ctx, 'grow', 66);
+  await convindex.build(ctx, { post: post });
+  const only = await convindex.build(ctx, { embed: true, embedOnly: true, post: post });
+  assert.strictEqual(only.embedding.reembeddedChunks, 1);
+  assert.strictEqual(sent, 1);
+
+  // A vector file written after the kept hashes were (a run that died before it recorded the file).
+  sent = 0;
+  seedChunks(ctx, 'grow', 67);
+  await convindex.build(ctx, { post: post });
+  fs.utimesSync(convindex.vectorPath(ctx, id), 1_700_000_000, 1_700_000_000);
+  await convindex.build(ctx, { embed: true, post: post });
+  assert.strictEqual(sent, 67);
+  assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx, id)), await vectorsOf(67)), 0);
+});
+
 test('FAB-5360: guard stop mid-source checkpoints 40/100 chunks, resume sends only 60 and matches uninterrupted vector file byte-for-byte (legacy + VL space)', async function () {
   // 1) Legacy space
   const refCtx = ctxFor();
