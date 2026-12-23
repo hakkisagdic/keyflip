@@ -585,18 +585,20 @@ function readWhoami(ctx, deps) {
 // "Not logged in" alone is no verdict: kiro-cli says it for a refused login and also when it could not reach the
 // sign-in service. What it does then tells the two apart (aws/amazon-q-developer-cli, auth/builder_id.rs, the source
 // kiro-cli comes from): a login the service refused, and a device registration that ran out, it deletes from the
-// Keychain; a login it could not ask about stays. res: its answer; readNow: reads the login in place.
+// Keychain; a login it could not ask about stays. res: its answer; readNow: reads the login in place; goneBefore: the
+// registration was missing before kiro-cli was asked, so next to a network fault its absence says nothing.
 const REFUSED_TEXT = /invalid_?grant|expired_?token|revoked|unauthori[sz]ed|\b401\b/i;
-function refusedWhy(res, token, readNow) {
+function refusedWhy(res, token, readNow, goneBefore) {
   if (!loginhold.answered(res) || res.held || res.code === 0) return null;
   const after = readNow();
   if (after.held) return null;
   if (after.present && after.token !== token) return null; // renewed just now: it works
   if (after.missing) return 'kiro-cli asked about it and removed it: a new sign-in is needed';
-  if (after.present && !after.registration && !after.registrationUnreadable)
-    return 'its device registration has run out: a new sign-in is needed';
   const text = String(res.stderr || '') + '\n' + String(res.stdout || '');
-  return REFUSED_TEXT.test(text) && !loginhold.NO_VERDICT_TEXT.test(text) ? 'a new sign-in is needed' : null;
+  const fault = loginhold.NO_VERDICT_TEXT.test(text);
+  if (after.present && !after.registration && !after.registrationUnreadable && !(goneBefore && fault))
+    return 'its device registration has run out: a new sign-in is needed';
+  return REFUSED_TEXT.test(text) && !fault ? 'a new sign-in is needed' : null;
 }
 
 // A saved CLI login that was refused after a switch is held back like an agy one: see loginhold.js.
@@ -817,16 +819,46 @@ function itemAccount(ctx, service, deps) {
   return m[1];
 }
 
-function cliAccounts(ctx, deps) {
-  return { token: itemAccount(ctx, CLI_TOKEN_SVC, deps), registration: itemAccount(ctx, CLI_REG_SVC, deps) };
+// registration: the name for that item when it is gone, see wholeLogin.
+function cliAccounts(ctx, deps, registration) {
+  return {
+    token: itemAccount(ctx, CLI_TOKEN_SVC, deps),
+    registration: registration || itemAccount(ctx, CLI_REG_SVC, deps),
+  };
 }
 
 // The account names a capture kept, for items that are gone now. -> { token, registration }, or null. A control
-// character is refused: the name becomes part of a line for `security -i`.
-function savedAccounts(meta) {
-  const a = meta && meta.cliAccounts;
+// character is refused: the name becomes part of a line for `security -i`. A capture made before keyflip kept them has
+// none: then those of the account saved last count. They are names of the items, not of a Kiro account: a switch
+// writes every login under the names it finds.
+function savedAccounts(ctx, slug) {
   const ok = (s) => typeof s === 'string' && !!s && !/[\u0000-\u001f\u007f]/.test(s);
-  return a && ok(a.token) && ok(a.registration) ? { token: a.token, registration: a.registration } : null;
+  const others = listAccounts(ctx)
+    .filter((a) => a.name !== slug)
+    .map((a) => readMeta(ctx, a.name))
+    .sort((a, b) => String((b && b.updatedAt) || '').localeCompare(String((a && a.updatedAt) || '')));
+  const a = [readMeta(ctx, slug)]
+    .concat(others)
+    .map((m) => m && m.cliAccounts)
+    .find((n) => n && ok(n.token) && ok(n.registration));
+  return a ? { token: a.token, registration: a.registration } : null;
+}
+
+// kiro-cli deletes a device registration that ran out and leaves the token. When a saved account has the same login,
+// its registration stands in for the one that is gone, so the login in place is whole in hand again. Any other login
+// comes back as it is: without its registration it is in no saved copy, see notInHand.
+function wholeLogin(ctx, cli) {
+  if (!cli.present || cli.registration !== null || cli.registrationUnreadable) return cli;
+  const owner = nameForLive(ctx, cli, null);
+  const bundle = owner ? loadBundle(ctx, owner) : null;
+  const names = owner ? savedAccounts(ctx, owner) : null;
+  if (!bundle || !bundle.cli || !bundle.cli.registration || !names) return cli;
+  return Object.assign({}, cli, {
+    registration: bundle.cli.registration,
+    registrationBytes: bundle.cli.registrationBytes,
+    registrationAccount: names.registration,
+    owner: owner, // it is saved back there, also when another account has the same e-mail
+  });
 }
 
 // Is there really no login? Only "not found" (44) says so: after any other failure one may be there, in no saved copy.
@@ -1300,18 +1332,25 @@ function switchAccount(ctx, target, opts) {
   const askWho = !opts.dryRun && !!bundle.cli;
   // Read before kiro-cli runs: a login the sign-in service refuses it deletes, and with it the only copy, and the
   // items the new login goes into.
-  const asked = askWho ? readCliRaw(ctx, deps) : null;
+  const asked = askWho ? wholeLogin(ctx, readCliRaw(ctx, deps)) : null;
   if (asked && asked.held) throw err('Kiro was not switched, nothing was changed: ' + asked.held, 'KIRO_HELD');
-  const askedAccounts = asked && asked.registration ? cliAccounts(ctx, deps) : null;
-  const liveWho = askWho ? readWhoami(ctx, deps) : null;
+  const askedAccounts = asked && asked.registration ? cliAccounts(ctx, deps, asked.registrationAccount) : null;
+  const answer = askWho ? askWhoami(ctx, deps) : { email: null, res: null };
+  const liveWho = answer.email;
   /** @type {any} */
   let liveCli = bundle.cli ? readCliRaw(ctx, deps) : { present: false };
   const removed = !!askedAccounts && wasRemoved(asked, liveCli);
+  const afterAsk = liveCli;
+  const liveRefused = removed && !liveWho && !!refusedWhy(answer.res, asked.token, () => afterAsk, !!asked.owner);
   if (removed) liveCli = asked;
+  else if (opts.dryRun) liveCli = wholeLogin(ctx, liveCli);
   // Without the live login in hand there is nothing to go back to: stop before anything is written.
   if (liveCli.held) throw err('Kiro was not switched, nothing was changed: ' + liveCli.held, 'KIRO_HELD');
   const notHeld = bundle.cli ? notInHand(liveCli) : null;
   if (notHeld) throw err('Kiro was not switched, nothing was changed: ' + notHeld, 'KIRO_UNREADABLE');
+  // No login in place: the names saved with the login stand in for those of the items. Without any, a dry run stops
+  // here too.
+  const names = liveCli.missing ? savedAccounts(ctx, slug) || cliAccounts(ctx, deps) : null;
   const at = nowIso(ctx, deps);
   const plan = {
     target: slug,
@@ -1358,7 +1397,7 @@ function switchAccount(ctx, target, opts) {
     }
   };
   if (liveCli.present || liveIde.present) {
-    const cliOwner = (liveCli.present && ownerOfCli(ctx, liveWho, liveCli)) || undefined;
+    const cliOwner = (liveCli.present && (liveCli.owner || ownerOfCli(ctx, liveWho, liveCli))) || undefined;
     // An IDE login that is known goes to its own account, one that is not to the CLI's: most often both are one
     // person. That is a guess, so it is made only when the IDE login is replaced, and what that account had stays.
     const ideApart = liveIde.present && (!liveCli.present || (!!ideOwner && ideOwner !== cliOwner));
@@ -1391,15 +1430,14 @@ function switchAccount(ctx, target, opts) {
     );
   }
 
-  if (removed && savedAs.cli) markLoginFailed(ctx, savedAs.cli, Date.parse(nowIso(ctx, deps)));
+  if (liveRefused && savedAs.cli) markLoginFailed(ctx, savedAs.cli, Date.parse(nowIso(ctx, deps)));
 
   const snap = rollbackSnapshot(ctx, bundle, liveCli);
   // Every value that may be written, the old login included, is checked before the first delete.
   if (bundle.cli) {
-    // No login in place: the names saved with the login stand in for those of the items. One that appeared since it
-    // was looked for is not replaced: snap.cli stays empty, which stops the switch below.
-    const saved = liveCli.missing ? savedAccounts(bundle.meta) : null;
-    if (saved && loginAbsent(ctx, deps)) {
+    // A login that appeared since it was looked for is not replaced: snap.cli stays empty, which stops the switch
+    // below.
+    if (names && loginAbsent(ctx, deps)) {
       const left = leftRegistration(ctx, deps);
       snap.cli = {
         token: null,
@@ -1407,7 +1445,7 @@ function switchAccount(ctx, target, opts) {
         registrationAccount: left && left.account, // it goes back under its own name, not that of the new login
       };
     }
-    const acct = removed ? askedAccounts : saved || cliAccounts(ctx, deps);
+    const acct = removed ? askedAccounts : names || cliAccounts(ctx, deps);
     const fits = (x) =>
       fitsStdin(CLI_TOKEN_SVC, acct.token, x.token || '') &&
       fitsStdin(CLI_REG_SVC, x.registrationAccount || acct.registration, x.registration || '');
