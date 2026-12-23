@@ -195,12 +195,14 @@ function seedKiroAndAgy(ctx, nowMs) {
     name: 'k1',
     email: 'k1@example.test',
     cli: { present: true, token: k1Tok, registration: reg },
+    cliAccounts: { token: 'k1', registration: 'k1' },
     surfaces: ['cli'],
   });
   kiro.captureAccount(ctx, {
     name: 'k2',
     email: 'k2@example.test',
     cli: { present: true, token: k2Tok, registration: reg },
+    cliAccounts: { token: 'k2', registration: 'k2' },
     surfaces: ['cli'],
   });
 
