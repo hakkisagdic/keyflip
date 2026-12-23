@@ -13,6 +13,7 @@ import * as cli from '../src/cli.js';
 import * as desktophold from '../src/desktophold.js';
 import * as desktoprestart from '../src/desktoprestart.js';
 import * as journal from '../src/kfagent/journal.js';
+import * as lock from '../src/lock.js';
 import * as loginhealth from '../src/loginhealth.js';
 import * as profiles from '../src/profiles.js';
 
@@ -395,6 +396,107 @@ test('the background pass saves it without the Keychain only when the log says w
   untouched(elsewhere, 'the ids must fit the saved account');
   const all = [sure, quiet, other, two, elsewhere];
   assert.strictEqual(all.map((m) => m.asked.length).join(''), '00000', 'no Keychain window');
+});
+
+// The app writes its cookies up to 30 s late: right after a change of account the file still holds the sign-in before.
+for (const signOutLogged of [true, false])
+  test(
+    'the cookie of the account before is not saved to the new one (sign-out line: ' + signOutLogged + ')',
+    async function (t) {
+      const old = NOW - 2 * DAY; // acct-a, signed in two days ago and not saved
+      const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: old }));
+      const at = NOW - 90e3;
+      if (signOutLogged)
+        appLog(
+          m,
+          lines(at - 20e3, [
+            '[info] [account] Login-state transition (loggedOut: false \u2192 true, uuid: ' +
+              IDS['acct-a'].account +
+              ' \u2192 null), clearing oauth cache',
+          ]),
+        );
+      appLog(m, lines(at, signedInLines('acct-a', 'acct-b')));
+      const before = [m.saved('acct-a'), m.saved('acct-b')];
+      let recaptured = 0;
+      const pass = () =>
+        loginhealth.renewTick(m.ctx, {
+          now: NOW,
+          refreshDue: async () => ({ results: [] }),
+          recaptureApp: async () => (recaptured++, { result: 'skipped' }),
+          collect: { sessionReport: null },
+          notify: async () => {},
+        });
+      await pass();
+      assert.deepStrictEqual([m.saved('acct-a'), m.saved('acct-b')], before, 'nothing is written');
+      assert.strictEqual(recaptured, 0);
+      fs.writeFileSync(m.live, jar(at + 300)); // now the file is written
+      await pass();
+      assert.strictEqual(m.saved('acct-b'), jar(at + 300));
+      assert.strictEqual(m.saved('acct-a'), before[0]);
+    },
+  );
+
+test('a saved cookie that is behind the log is not copied to the account the app is on by now', async function (t) {
+  const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW - 22 * DAY }));
+  assert.strictEqual(appsignin.saveNew(m.ctx).result, 'unchanged');
+  appLog(m, lines(NOW - 90e3, signedInLines('acct-a', 'acct-a')));
+  assert.strictEqual(appsignin.saveNew(m.ctx).result, 'unchanged', 'still the same account');
+  appLog(m, lines(NOW - 90e3, signedInLines('acct-a', 'acct-b')));
+  assert.strictEqual(appsignin.saveNew(m.ctx).reason, 'settling');
+});
+
+test('the wait counts from the line in the log, and a file that stays behind is told', function (t) {
+  const m = mac(t, byHand);
+  const at = made + 5000;
+  appLog(m, lines(at, signedInLines('acct-b', 'acct-a')));
+  assert.strictEqual(appsignin.saveNew(m.ctx, { now: made + 62e3 }).reason, 'settling');
+  assert.strictEqual(
+    appsignin.loggedAccount(m.ctx, made - 60e3).stale,
+    true,
+    'a line a minute away is another sign-in',
+  );
+  appLog(m, lines(at + 60e3, signedInLines('acct-a', 'acct-b')));
+  assert.strictEqual(appsignin.saveNew(m.ctx, { now: at + 120e3 }).reason, 'settling');
+  assert.strictEqual(appsignin.saveNew(m.ctx, { now: at + 3600e3 }).reason, 'conflict');
+});
+
+test('a login in config.json for another organization of the same person is not saved', function (t) {
+  const m = mac(t, Object.assign({}, byHand, { allow: true }));
+  appLog(m, lines(made, signedInLines('acct-b', 'acct-a')));
+  const own = IDS['acct-a'];
+  IDS['acct-a'] = { org: 'dddddddd-1111-4111-8111-111111111111', account: own.account };
+  try {
+    appConfig(m, 'acct-a');
+  } finally {
+    IDS['acct-a'] = own;
+  }
+  const read = Object.assign({}, m.ctx, { safeStoragePassword: KEY });
+  assert.strictEqual(appsignin.saveNew(read).reason, 'other-login');
+  appConfig(m, 'acct-a');
+  assert.strictEqual(appsignin.saveNew(read).result, 'refreshed');
+});
+
+test('the background pass leaves the files alone while another keyflip is at work', async function (t) {
+  const m = mac(t, byHand);
+  appLog(m, lines(made, signedInLines('acct-b', 'acct-a')));
+  const pass = () =>
+    loginhealth.renewTick(m.ctx, {
+      now: NOW,
+      refreshDue: async () => ({ results: [] }),
+      recaptureApp: async () => assert.fail('not now'),
+      collect: { sessionReport: null },
+      notify: async () => {},
+    });
+  const held = await lock.acquire(m.ctx.configDir);
+  await pass();
+  held.release();
+  assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+  const flow = journal.open(m.ctx, { target: 'acct-b' });
+  await pass();
+  journal.close(m.ctx, flow.id, 'completed', {});
+  assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+  await pass();
+  assert.strictEqual(m.saved('acct-a'), jar(made));
 });
 
 test('a sign-in that changes while it is being copied is not saved', function (t) {

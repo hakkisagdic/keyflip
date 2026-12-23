@@ -20,6 +20,12 @@ const WATCH_STEPS = 35;
 const STEP_MS = 1000;
 // The app writes its files this long after a sign-in, without a word about which one is done.
 const SETTLE_MS = 60000;
+// A sign-in and its line in the log are at most this far apart.
+const NEAR_MS = 10000;
+// The log has one-second stamps and the two are written on their own: the line may seem a moment older.
+const SLACK_MS = 2000;
+// A cookie file that is still behind the log after this long will not catch up by itself: the person is told.
+const STALE_MS = 10 * 60000;
 const LOG_BYTES = 2 * 1024 * 1024;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
@@ -153,37 +159,54 @@ function savedAge(ctx, name) {
   }
 }
 
-// Whose sign-in is it? Only what the app logged AFTER it was made counts: the dated list and config.json can still
-// name the account before it. -> { account, org } (org may be null), { clash: true } when two lines disagree, or null
-// when no line says it.
-function loggedAccount(ctx, signedInAt, opts) {
-  const at = new RegExp(
-    '\\[account\\] Login-state transition \\(loggedOut: \\w+ \\S+ (true|false), uuid: \\S+ \\S+ ([^)\\s]+)\\)',
-  );
+// What the app logged about its account since `since`, in order: { at, id } for each "Login-state transition" (id null
+// = signed out) and { at, id, org } for each session list it opened. Accounts and organizations only.
+function accountLines(ctx, since, opts) {
+  const move = /\[account\] Login-state transition \(loggedOut: \w+ \S+ (true|false), uuid: \S+ \S+ ([^)\s]+)\)/;
   const init = new RegExp('Initialization succeeded\\b.*\\baccountId=(' + UUID + '), orgId=(' + UUID + ')', 'i');
-  let who = null;
-  let clash = false;
-  logLines(ctx, signedInAt, opts).forEach(function (line) {
-    let m = at.exec(line);
-    if (m) {
-      const id = m[1] === 'false' && new RegExp('^' + UUID + '$', 'i').test(m[2]) ? m[2].toLowerCase() : null;
-      if (who && who.account !== id) clash = true;
-      if (!who && id) who = { account: id, org: null };
-      return;
-    }
-    m = who && init.exec(line); // one before the transition still belongs to the account before it
-    if (!m) return;
-    if (m[1].toLowerCase() !== who.account || (who.org && who.org !== m[2].toLowerCase())) clash = true;
-    who.org = m[2].toLowerCase();
+  const id = new RegExp('^' + UUID + '$', 'i');
+  const out = [];
+  logLines(ctx, since, opts).forEach(function (line) {
+    const at = sessionage.stampMs(line);
+    let m = move.exec(line);
+    if (m) return void out.push({ at: at, id: m[1] === 'false' && id.test(m[2]) ? m[2].toLowerCase() : null });
+    m = init.exec(line);
+    if (m) out.push({ at: at, id: m[1].toLowerCase(), org: m[2].toLowerCase() });
   });
-  return clash ? { clash: true } : who;
+  return out;
+}
+
+// Whose sign-in is the one made at `signedInAt`? The app logs the change of account in the same second, so only a
+// line within NEAR_MS of it speaks for it: the app writes its cookies up to 30 s late, and until then the file holds
+// the sign-in of the account before. -> one of
+//   { account, org, at }  the account (org may be null) and when the last change was logged
+//   { stale, at }         the app changed its account since then: this cookie is not the one it uses
+//   { clash }             two lines disagree
+//   null                  the log says nothing
+function loggedAccount(ctx, signedInAt, opts) {
+  const all = accountLines(ctx, signedInAt - SLACK_MS, opts);
+  const moves = all.filter((l) => l.org === undefined);
+  if (!moves.length) return null;
+  const last = moves[moves.length - 1];
+  const near = moves.filter((l) => l.id && l.at <= signedInAt + NEAR_MS);
+  if (!near.length || last.id !== near[near.length - 1].id) return { stale: true, at: last.at };
+  const account = near[0].id;
+  // A session list opened before the change still belongs to the account before it.
+  const lists = all.slice(all.indexOf(near[0])).filter((l) => l.org !== undefined);
+  const orgs = new Set(lists.map((l) => l.org));
+  if (orgs.size > 1 || near.concat(lists).some((l) => l.id !== account)) return { clash: true };
+  return { account: account, org: orgs.size ? Array.from(orgs)[0] : null, at: last.at };
+}
+
+function accountOf(ctx, name) {
+  return (profiles.read(ctx.configDir, name) || {}).oauthAccount || {};
 }
 
 // The saved account a logged one is. '' = keyflip has not saved it, null = not certain.
 function ownerOfLogged(ctx, who) {
   let unknownId = false;
   const hits = profiles.list(ctx.configDir).filter(function (n) {
-    const oa = (profiles.read(ctx.configDir, n) || {}).oauthAccount || {};
+    const oa = accountOf(ctx, n);
     if (!oa.accountUuid) unknownId = true;
     return String(oa.accountUuid || '').toLowerCase() === who.account && (!who.org || oa.organizationUuid === who.org);
   });
@@ -202,23 +225,36 @@ function isNew(ctx, opts) {
 //      account?, signedInAt?, reason? }
 //   unknown: it is not certain whose it is (nothing was written). reason 'no-line': the app's log does not say it;
 //   'conflict': it says two things;
-//   'other-login': the app's files still hold another account's login; 'settling': made less than a minute ago.
+//   'other-login': the app's files still hold another account's login; 'settling': the app has not written its files
+//   since the last change of account, or that was less than a minute ago.
 //   not-saved: an account keyflip does not have.
 function saveNew(ctx, opts) {
   opts = opts || {};
   const live = ctx.appDataDir ? liveTimes(ctx) : null;
   if (!live || (opts.since && live.signedInAt < opts.since)) return { result: 'none' };
-  if (sameAs(ctx)) return { result: 'unchanged' };
   const unsure = (reason) => ({ result: 'unknown', signedInAt: live.signedInAt, reason: reason });
+  const now = opts.now || Date.now();
+  const same = sameAs(ctx);
+  if (same) {
+    // Saved already, unless the app is on another account by now and has not written its cookies yet.
+    const last = accountLines(ctx, live.signedInAt - SLACK_MS, opts)
+      .filter((l) => l.org === undefined && l.id)
+      .pop();
+    const own = accountOf(ctx, same).accountUuid;
+    const behind = last && own && last.id !== own.toLowerCase() && now - last.at < STALE_MS;
+    return behind ? unsure('settling') : { result: 'unchanged' };
+  }
   const who = loggedAccount(ctx, live.signedInAt, opts);
   if (who && who.clash) return unsure('conflict');
+  if (who && who.stale) return unsure(now - who.at < STALE_MS ? 'settling' : 'conflict');
   let written = 0;
   try {
     written = fs.statSync(appauth.configPath(ctx)).mtimeMs;
   } catch {
     /* no file */
   }
-  const settling = (opts.now || Date.now()) - live.signedInAt < SETTLE_MS || written < live.signedInAt;
+  const changed = who ? Math.max(who.at, live.signedInAt) : live.signedInAt;
+  const settling = now - changed < SETTLE_MS || written < changed;
   if (!who) return unsure(settling ? 'settling' : 'no-line');
   const name = ownerOfLogged(ctx, who);
   if (name === '') return { result: 'not-saved', signedInAt: live.signedInAt };
@@ -230,9 +266,13 @@ function saveNew(ctx, opts) {
   } catch {
     det = null;
   }
-  if (det && det.org && !det.reason) {
-    if (appauth.ownerOfLogin(ctx, det) !== name && !(det.tokenUuids || []).includes(who.account))
-      return unsure('other-login');
+  const ids = (det && det.tokenUuids) || []; // empty when the login could not be read
+  if (ids.length) {
+    const owner = appauth.ownerOfLogin(ctx, det);
+    const org = accountOf(ctx, name).organizationUuid;
+    const sameOrg = det.org ? det.org === org : ids.includes(org);
+    const its = owner === name || (!owner && ids.includes(who.account)); // no owner: several fit, or no organization read
+    if (!sameOrg || !its) return unsure('other-login');
   } else if (settling) return unsure('settling');
   const saved = savedTimes(ctx, name);
   if (saved && saved.signedInAt >= live.signedInAt) return { result: 'unchanged', account: name };

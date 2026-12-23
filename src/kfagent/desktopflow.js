@@ -798,7 +798,8 @@ async function runTick(ctx, opts) {
   }
 
   // 6. open
-  let openedAt = Date.now() - 60000; // a flow taken up after a crash: the app was opened a moment ago
+  // A flow taken up after a crash: the app was opened when its record says so.
+  let openedAt = (rec.steps && rec.steps.open && rec.steps.open.at) || Date.now() - 60000;
   if (!stepDone(rec, 'open')) {
     openedAt = Date.now();
     await open();

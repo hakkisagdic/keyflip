@@ -26,6 +26,8 @@ import * as history from './history.js';
 import * as toolusage from './toolusage.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 import { isMissing, unreadable } from './readfault.js';
+import * as _lock from './lock.js';
+import * as _journal from './kfagent/journal.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -1115,6 +1117,25 @@ const UNANSWERED_PAUSE = 4 * HOUR; // nobody answered the Keychain dialog: do no
 
 const CLI_LEDGER = { refreshed: 1, dead: 1, transient: 1, 'persist-failed': 1, 'refresh-failed': 1 };
 
+// Run fn while no other keyflip changes anything, or not at all (BUSY): the next pass comes in 15 minutes.
+const BUSY = Symbol('busy');
+async function underLock(ctx, fn) {
+  const flow = _journal.listOpen(ctx)[0];
+  if (flow && Date.now() - flow.updatedAt < 10 * 60000) return BUSY; // a desktop switch is under way
+  let held;
+  try {
+    held = await _lock.acquire(ctx.configDir, { timeoutMs: 0 });
+  } catch (e) {
+    if (_lock.isBusy(e)) return BUSY;
+    throw e;
+  }
+  try {
+    return fn();
+  } finally {
+    held.release();
+  }
+}
+
 // Re-save the desktop app's own login into the profile it belongs to, the way a switch's "kept
 // login + session cookie fresh" step does: only while the app is closed (its jar is flushed and not
 // locked), only when the live jar changed since the saved copy, only on a confirmed identity, and
@@ -1193,32 +1214,36 @@ async function recaptureApp(ctx, deps) {
     }
     probeCtx = Object.assign({}, ctx, { safeStoragePassword: pw });
   }
-  let det;
-  try {
-    det = appauth.detectAppAccount(probeCtx);
-  } catch (e) {
-    return { result: 'skipped', reason: errText(e) };
-  }
-  if (det && det.reason === 'keychain-locked') {
-    saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
-    return { result: 'skipped', reason: 'keychain-locked' };
-  }
-  saveState({ appJarSeenMtime: jarMtime });
-  if (!det || det.reason || !det.org) return { result: 'skipped', reason: (det && det.reason) || 'unidentified' };
-  // The same rule a switch uses: the login itself says whose it is; one that fits several profiles of an
-  // organization (a Team plan) or none is not written anywhere.
-  const name = appauth.ownerOfLogin(ctx, det);
-  if (!name)
-    return { result: 'skipped', reason: name === '' ? 'no saved profile for this login' : 'ambiguous profile' };
-  const cap = appauth.profileCookiesPath(ctx, name);
-  try {
-    if (fs.existsSync(cap) && fs.statSync(cap).mtimeMs >= jarMtime) return { result: 'unchanged', account: name };
-  } catch (e) {
-    /* fall through to a capture */
-  }
-  const r = appauth.snapshotToProfile(ctx, name);
-  if (r && r.ok) return { result: r.cookies === 'ok' ? 'refreshed' : 'incomplete', account: name };
-  return { result: r && r.refused ? 'refused' : 'failed', account: name, reason: (r && r.reason) || null };
+  // The app's files are read and copied in one go, never in the middle of a switch.
+  const r = await underLock(ctx, function () {
+    let det;
+    try {
+      det = appauth.detectAppAccount(probeCtx);
+    } catch (e) {
+      return { result: 'skipped', reason: errText(e) };
+    }
+    if (det && det.reason === 'keychain-locked') {
+      saveState({ appRecaptureBlockedUntil: new Date(nowMs + DAY).toISOString() });
+      return { result: 'skipped', reason: 'keychain-locked' };
+    }
+    saveState({ appJarSeenMtime: jarMtime });
+    if (!det || det.reason || !det.org) return { result: 'skipped', reason: (det && det.reason) || 'unidentified' };
+    // The same rule a switch uses: the login itself says whose it is; one that fits several profiles of an
+    // organization (a Team plan) or none is not written anywhere.
+    const name = appauth.ownerOfLogin(ctx, det);
+    if (!name)
+      return { result: 'skipped', reason: name === '' ? 'no saved profile for this login' : 'ambiguous profile' };
+    const cap = appauth.profileCookiesPath(ctx, name);
+    try {
+      if (fs.existsSync(cap) && fs.statSync(cap).mtimeMs >= jarMtime) return { result: 'unchanged', account: name };
+    } catch (e) {
+      /* fall through to a capture */
+    }
+    const r = appauth.snapshotToProfile(ctx, name);
+    if (r && r.ok) return { result: r.cookies === 'ok' ? 'refreshed' : 'incomplete', account: name };
+    return { result: r && r.refused ? 'refused' : 'failed', account: name, reason: (r && r.reason) || null };
+  });
+  return r === BUSY ? { result: 'skipped', reason: 'another keyflip is at work' } : r;
 }
 
 // Someone signed in in the Claude app and keyflip could not save it by itself: say so once per sign-in, at most
@@ -1285,7 +1310,8 @@ async function renewTick(ctx, opts) {
     try {
       // A sign-in made by hand in the open app is saved without the Keychain when it is certain whose it is.
       const saveNew = opts.saveNew || (await import('./appsignin.js')).saveNew;
-      const made = saveNew(ctx);
+      const saved = await underLock(ctx, () => saveNew(ctx));
+      const made = saved === BUSY ? { result: 'unknown', reason: 'settling' } : saved;
       // Not certain yet: a later pass looks again. The pass below goes by config.json, which can still hold the
       // login before this one, so it runs only when the log says nothing against it.
       const wait = made.result === 'not-saved' || (made.result === 'unknown' && made.reason !== 'no-line');
