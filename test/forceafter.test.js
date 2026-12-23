@@ -347,6 +347,14 @@ test('the switch of every surface asks too, and records what it cut', posix, asy
     out.push(c);
     return true;
   };
+  // While the question is up another keyflip can work: the switch waits without the general lock.
+  const lockFile = path.join(ctx.configDir, '.lock');
+  let lockedWhileAsked = null;
+  const seen = setInterval(function () {
+    if (fs.existsSync(path.join(ctx.configDir, 'agent', 'cut-asked.json')))
+      lockedWhileAsked = lockedWhileAsked || fs.existsSync(lockFile);
+  }, 2);
+  t.after(() => clearInterval(seen));
   const ended = once(p, 'exit');
   try {
     await cli.main(['work', '--force-after=0', '--no-verify'], ctx);
@@ -357,6 +365,7 @@ test('the switch of every surface asks too, and records what it cut', posix, asy
   await ended;
   assert.match(text, /1 Claude session is still working: report/);
   assert.match(text, /cut 1 working session\(s\)/);
+  assert.strictEqual(lockedWhileAsked, false);
   assert.ok(text.indexOf('cut 1') < text.indexOf('Quitting Claude'), text);
   assert.strictEqual(
     JSON.parse(fs.readFileSync(ctx.claudeJsonPath || path.join(ctx.home, '.claude.json'), 'utf8')).userID,

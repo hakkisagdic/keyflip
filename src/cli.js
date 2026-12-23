@@ -1286,7 +1286,9 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt) {
   return done;
 }
 
-async function cmdSwitch(ctx, rest) {
+// held: the second run of a switch with --force-after, once the working agents are done or may be cut.
+async function cmdSwitch(ctx, rest, held) {
+  const args = rest;
   const forceAfter = _forceafter.parse(rest);
   if (forceAfter.error) return fail(forceAfter.error);
   rest = forceAfter.rest;
@@ -1386,7 +1388,7 @@ async function cmdSwitch(ctx, rest) {
 
   // Which account the app is on, read once for the whole switch (a dry run asks for no Keychain access). Unless it
   // is confirmed it is a guess: good enough to go and switch, never to say that the app is already there.
-  const appKey = {}; // the Keychain key of this switch, so that one answered dialog is enough
+  const appKey = held ? held.appKey : {}; // the Keychain key of this switch, so that one answered dialog is enough
   const appRead = liveAppLogin(ctx, appKey);
   const prevApp = appRead.profile;
   const appIsOn = function (n) {
@@ -1739,11 +1741,26 @@ async function cmdSwitch(ctx, rest) {
       throw e;
     }
   }
-  logmod.log('switch requested -> ' + name);
-  warnOldAppSignIn();
+  if (!held) {
+    logmod.log('switch requested -> ' + name);
+    warnOldAppSignIn();
+  }
 
   const running = appctl.isDesktopAppUp(ctx.platform);
   const manage = appctl.canManageApp(ctx.platform);
+
+  // --force-after: wait for the working agents with the lock released, or no other keyflip could work meanwhile (and
+  // after five minutes one would take the lock over). Then the switch starts again from the top.
+  if (running && manage && agents && !held && _desktoprestart.workingSessions(ctx).length) {
+    ctx.afterLock = async function () {
+      await _forceafter.hold(ctx, agents, em || name, {
+        sessions: () => _desktoprestart.workingSessions(ctx),
+        onWait: (why) => print('  ↳ ' + why),
+      });
+      await withLock(ctx, () => cmdSwitch(ctx, args, { appKey: appKey }));
+    };
+    return;
+  }
 
   async function refreshIfNeeded() {
     const r = await oauth.refreshAccount(ctx, name, {
@@ -2095,15 +2112,9 @@ async function cmdSwitch(ctx, rest) {
         return;
       }
     }
-    let cut = [];
-    if (agents)
-      cut = await _forceafter.hold(ctx, agents, em || name, {
-        sessions: () => _desktoprestart.workingSessions(ctx),
-        onWait: (why) => print('  ↳ ' + why),
-      });
     const gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
     if (!gq.ok) return fail('the switch was stopped, nothing was changed: ' + gq.reason);
-    if (cut.length) cut = _desktoprestart.workingSessions(ctx); // the gate can hold for long
+    const cut = held ? _desktoprestart.workingSessions(ctx) : [];
     if (cut.length) {
       const r = await agents.stop(cut);
       const ids = cut.map((s) => s.hostSessionId).filter(Boolean);
