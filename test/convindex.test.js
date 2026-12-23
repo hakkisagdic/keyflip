@@ -3939,6 +3939,83 @@ test('FAB-4935: a text pass that embeds nothing keeps the old vectors usable, so
   assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx, id)), await vectorsOf(67)), 0);
 });
 
+test('FAB-4935: a text pass during an embedding run does not lose the vectors that the run wrote', async function () {
+  const reference = async function (count) {
+    const ref = ctxFor();
+    seedChunks(ref, 'race', count);
+    await convindex.build(ref, { embed: true, post: deterministicPost(8) });
+    return fs.readFileSync(convindex.vectorPath(ref, Object.keys(readManifest(ref).sources)[0]));
+  };
+  const grown = await reference(24);
+  // `during`: the text grows while its own vectors are being made. `before`: it grows after they were made and before
+  // the run records them, while the run is at the next conversation.
+  for (const when of ['during', 'before']) {
+    const ctx = ctxFor();
+    seedChunks(ctx, 'race', 20);
+    if (when === 'before') seedChunks(ctx, 'later', 30); // newer, so embedded second
+    await convindex.build(ctx, {});
+    const id = Object.keys(readManifest(ctx).sources).find((k) => k.includes('race'));
+    let grew = false;
+    let raceSent = 0;
+    const post = deterministicPost(8, async (_url, body) => {
+      raceSent += body.input.filter((t) => t.includes('ChunkSeed race')).length;
+      const mine = body.input.some((t) => t.includes(when === 'during' ? 'ChunkSeed race' : 'ChunkSeed later'));
+      if (grew || !mine) return;
+      grew = true;
+      seedChunks(ctx, 'race', 24);
+      await convindex.build(ctx, { embed: false });
+    });
+    await convindex.build(ctx, { embed: true, embedOnly: true, post: post });
+    assert.ok(grew && raceSent === 20, when + ': the first 20 were embedded, ' + raceSent);
+    assert.strictEqual(readManifest(ctx).sources[id].chunks, 24, when);
+
+    let sent = 0;
+    const next = deterministicPost(8, (_url, body) => {
+      sent += body.input.length;
+    });
+    await convindex.build(ctx, { embed: true, embedOnly: true, post: next });
+    assert.strictEqual(sent, 4, when + ': only the new chunks');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(convindex.vectorPath(ctx, id)), grown), 0, when);
+  }
+});
+
+test('FAB-4935: vectors of text that was rewritten during their own embedding are not left on disk', async function () {
+  const ctx = ctxFor();
+  seedChunks(ctx, 'swap', 6);
+  await convindex.build(ctx, {});
+  const id = Object.keys(readManifest(ctx).sources)[0];
+  let swapped = false;
+  const post = deterministicPost(8, async () => {
+    if (swapped) return;
+    swapped = true;
+    const file = convindex.chunkPath(ctx, id);
+    const rows = fs.readFileSync(file, 'utf8').trimEnd().split('\n').map(JSON.parse);
+    rows[2] = Object.assign({}, rows[2], { text: 'masked', h: 'masked' });
+    fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  });
+  await convindex.build(ctx, { embed: true, embedOnly: true, post: post });
+  assert.ok(swapped);
+  assert.ok(!fs.existsSync(convindex.vectorPath(ctx, id)));
+  assert.strictEqual(readManifest(ctx).sources[id].oldVec, undefined);
+});
+
+test('FAB-4935: a kept link that no longer describes the vector file is dropped from meta.json', async function () {
+  for (const how of ['gone', 'rewritten']) {
+    const ctx = ctxFor();
+    seedChunks(ctx, 'dead', 6);
+    await convindex.build(ctx, { embed: true, post: deterministicPost(8) });
+    const id = Object.keys(readManifest(ctx).sources)[0];
+    seedChunks(ctx, 'dead', 8);
+    await convindex.build(ctx, {});
+    assert.ok(readManifest(ctx).sources[id].oldVec, how + ': kept while the file is there');
+    if (how === 'gone') fs.rmSync(convindex.vectorPath(ctx, id));
+    else fs.utimesSync(convindex.vectorPath(ctx, id), 1_700_000_000, 1_700_000_000);
+    seedChunks(ctx, 'other', 2);
+    await convindex.build(ctx, {});
+    assert.strictEqual(readManifest(ctx).sources[id].oldVec, undefined, how);
+  }
+});
+
 test('FAB-5360: guard stop mid-source checkpoints 40/100 chunks, resume sends only 60 and matches uninterrupted vector file byte-for-byte (legacy + VL space)', async function () {
   // 1) Legacy space
   const refCtx = ctxFor();

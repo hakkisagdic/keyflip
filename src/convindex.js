@@ -574,10 +574,12 @@ function writeMeta(ctx, meta, opts) {
           }
         });
       }
+      const seen = new Map(); // id -> both rows: either one can know which chunks the vector file holds
       Object.keys(onDisk.sources).forEach((id) => {
         const diskRow = onDisk.sources[id];
         if (!diskRow) return;
         const memRow = meta.sources[id];
+        seen.set(id, [memRow, diskRow]);
         if (!memRow) {
           // A source absent from `meta.sources` was either explicitly removed during this scan
           // (its file is gone) or added by a concurrent lexical build after our scan started.
@@ -632,6 +634,7 @@ function writeMeta(ctx, meta, opts) {
         }
       });
       if (!meta.embedding && onDisk.embedding) meta.embedding = onDisk.embedding;
+      Object.keys(meta.sources).forEach((id) => settleOldVec(ctx, id, meta.sources[id], seen.get(id)));
       meta.stats = countStats(meta.sources);
       meta.profanityMasked = countProfanityMasked(meta.sources);
       meta.profanityModelMasked = countProfanityModelMasked(meta.sources);
@@ -1933,21 +1936,46 @@ function readVectorFile(file, dim, count) {
 // between writing a new vector file and recording it leaves a file these hashes do not describe.
 function keepOldVec(ctx, id, had, oldHashes) {
   if (!had.vec) return had.oldVec || null;
+  const at = vectorFileAt(ctx, id);
+  if (at === null || (had.vec.fileMs && had.vec.fileMs !== at)) return null;
+  return { vec: had.vec, chunkHashes: oldHashes, mtimeMs: at };
+}
+
+function vectorFileAt(ctx, id) {
   try {
-    return { vec: had.vec, chunkHashes: oldHashes, mtimeMs: fs.statSync(vectorPath(ctx, id)).mtimeMs };
+    return fs.statSync(vectorPath(ctx, id)).mtimeMs;
   } catch {
     return null;
   }
 }
 
+// A text pass and an embedding run write at the same time: the row that wins can lack the link to the vector file
+// that the other one wrote or knew. Take the link that describes the file as it is now (`vec.fileMs` is its mtime when
+// the vectors were recorded), and drop one that describes no file: nothing can use it any more.
+function settleOldVec(ctx, id, row, rows) {
+  if (!row) return;
+  if (row.vec) {
+    delete row.oldVec;
+    return;
+  }
+  const links = [row.oldVec];
+  (rows || []).forEach(function (r) {
+    if (!r) return;
+    links.push(r.oldVec);
+    if (r.vec && r.vec.fileMs && Array.isArray(r.chunkHashes))
+      links.push({ vec: r.vec, chunkHashes: r.chunkHashes, mtimeMs: r.vec.fileMs });
+  });
+  if (!links.some(Boolean)) return;
+  const at = vectorFileAt(ctx, id);
+  const link = at === null ? null : links.find((l) => l && l.vec && l.mtimeMs === at);
+  if (link) row.oldVec = link;
+  else delete row.oldVec;
+}
+
 function usableOldVec(ctx, id, entry) {
   const old = entry.vec ? null : entry.oldVec;
   if (!old || !old.vec || !Array.isArray(old.chunkHashes)) return null;
-  try {
-    return fs.statSync(vectorPath(ctx, id)).mtimeMs === old.mtimeMs ? old : null;
-  } catch {
-    return null;
-  }
+  return vectorFileAt(ctx, id) === old.mtimeMs ? old : null;
 }
 
 function removePartialFiles(vecFile, metaFile) {
@@ -4258,17 +4286,25 @@ async function runEmbedPhase({
                     afterChunks.length === diskHashes.length && afterChunks.every((c, idx) => c.h === diskHashes[idx]);
                   if (!stillMatches) {
                     if (isLegacy) {
-                      try {
-                        fs.rmSync(vectorPath(ctx, id), { force: true });
-                      } catch {
-                        /* best-effort */
+                      // Text was only added: the file still holds the vectors of what was there, and the next round
+                      // needs the new chunks. After any other rewrite (masking, say) the old vectors go.
+                      const grown =
+                        afterChunks.length > diskHashes.length &&
+                        diskHashes.every((h, idx) => h === afterChunks[idx].h || idx === diskHashes.length - 1);
+                      const old = grown ? keepOldVec(ctx, id, { vec: vec }, diskHashes) : null;
+                      if (!old) {
+                        try {
+                          fs.rmSync(vectorPath(ctx, id), { force: true });
+                        } catch {
+                          /* best-effort */
+                        }
                       }
                       const diskMeta = readMeta(ctx);
-                      if (diskMeta && diskMeta.sources && diskMeta.sources[id]) {
-                        next[id] = diskMeta.sources[id];
-                      } else {
-                        entry.vec = null;
-                      }
+                      const row = (diskMeta && diskMeta.sources && diskMeta.sources[id]) || entry;
+                      row.vec = null;
+                      if (old) row.oldVec = old;
+                      else delete row.oldVec;
+                      next[id] = row;
                     } else {
                       try {
                         fs.rmSync(spaceVectorPath(ctx, space.hash, id, 'f32'), { force: true });
@@ -4279,6 +4315,7 @@ async function runEmbedPhase({
                     continue;
                   }
                   if (isLegacy) {
+                    vec.fileMs = vectorFileAt(ctx, id);
                     entry.vec = vec;
                     delete entry.oldVec;
                   } else {
