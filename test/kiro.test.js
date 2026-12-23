@@ -884,6 +884,160 @@ test('FAB-3513: a dead login in place, which kiro-cli deletes when asked, does n
   assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.b.cliToken);
 });
 
+// `refusing`, with the login in place removed before the switch.
+function loggedOut(mode) {
+  const t = refusing(mode);
+  delete t.state.kv[kiro.CLI_TOKEN_SVC];
+  delete t.state.kv[kiro.CLI_REG_SVC];
+  const writes = () => t.state.calls.filter((c) => c.args[0] === '-i' || c.args[0] === 'delete-generic-password');
+  return Object.assign(t, { writes: writes });
+}
+
+test('FAB-3513: a login removed before the switch does not stop it', function () {
+  let t = loggedOut(null);
+  const r = kiro.switchAccount(t.ctx, 'a', t.deps());
+  assert.deepStrictEqual([r.target, r.verified], ['a', true]);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken);
+  assert.strictEqual(t.state.kv[kiro.CLI_REG_SVC], t.a.cliReg);
+
+  // The target is refused: there was no login before, so there is none after it.
+  const refused = (e) =>
+    e.code === 'KIRO_LOGIN_REFUSED' &&
+    e.rolledBack === true &&
+    /there is none now/.test(e.message) &&
+    !/AT-|RT-|CS-/.test(e.message);
+  for (const svc of [kiro.CLI_TOKEN_SVC, kiro.CLI_REG_SVC]) {
+    t = loggedOut(dropped(svc));
+    assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), refused, svc);
+    assert.deepStrictEqual(t.state.kv, {}, svc);
+    assert.ok(kiro.loginFailed(t.ctx, 'b', T0 + 1), svc);
+    assert.strictEqual(fs.readFileSync(kiro.ideTokenPath(t.ctx), 'utf8'), t.a.ideToken, svc);
+  }
+
+  // Only the token was removed, as kiro-cli does it: the registration that stayed is put back.
+  t = loggedOut(dropped(kiro.CLI_TOKEN_SVC));
+  t.state.kv[kiro.CLI_REG_SVC] = t.a.cliReg;
+  assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), refused);
+  assert.deepStrictEqual(t.state.kv, { [kiro.CLI_REG_SVC]: t.a.cliReg });
+
+  // The first write fails: the item that this switch never reached is not touched.
+  t = loggedOut(null);
+  t.state.setFail((svc) => svc === kiro.CLI_TOKEN_SVC);
+  assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), /rolled back/);
+  assert.deepStrictEqual(t.state.kv, {});
+  assert.ok(!t.writes().some((c) => c.args.includes(kiro.CLI_REG_SVC)));
+});
+
+test('FAB-3513: with no login in place the switch still stops without usable saved names, or when a login appears', function () {
+  for (const names of [undefined, null, { token: 'owner' }, { token: 'owner\nx', registration: 'owner' }]) {
+    const t = loggedOut(null);
+    const file = path.join(kiro.accountDir(t.ctx, 'b'), 'meta.json');
+    const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepStrictEqual(meta.cliAccounts, { token: 'owner', registration: 'owner' });
+    fs.writeFileSync(file, JSON.stringify(Object.assign(meta, { cliAccounts: names })));
+    assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), /no Keychain item kirocli:odic:token to replace/);
+    assert.deepStrictEqual(t.writes(), []);
+  }
+  // A person signs in after the switch looked: that login is in no saved copy, so it is not replaced.
+  const t = loggedOut(null);
+  const c = fixture('c@example.com');
+  const run = function (cmd, args, input) {
+    if (args[0] === 'find-generic-password' && !args.includes('-w')) t.state.kv[kiro.CLI_TOKEN_SVC] = c.cliToken;
+    return t.state.run(cmd, args, input);
+  };
+  assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps({ run: run })), /a Kiro login appeared/);
+  assert.deepStrictEqual(t.writes(), []);
+  assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], c.cliToken);
+});
+
+test('switch: a failed look for the login in place is not "none there": one that appeared is not overwritten', function () {
+  for (const [answer, code] of [
+    [{ code: 36, stdout: '', stderr: 'User interaction is not allowed.' }, 'KIRO_UNREADABLE'],
+    [{ code: 1, stdout: '', stderr: '', error: { code: 'EAGAIN' } }, 'KIRO_UNREADABLE'],
+    [{ code: 1, stdout: '', stderr: '', timedOut: true }, 'KIRO_HELD'],
+  ]) {
+    const t = loggedOut(null);
+    const c = fixture('c@example.com');
+    let looks = 0;
+    const run = function (cmd, args, input) {
+      const look = args[0] === 'find-generic-password' && !args.includes('-w') && args.includes(kiro.CLI_TOKEN_SVC);
+      if (!look) return t.state.run(cmd, args, input);
+      looks++;
+      t.state.kv[kiro.CLI_TOKEN_SVC] = c.cliToken;
+      return answer;
+    };
+    assert.throws(
+      () => kiro.switchAccount(t.ctx, 'b', t.deps({ run: run })),
+      (e) => e.code === code && untouched(e),
+      code,
+    );
+    assert.strictEqual(looks, 1);
+    assert.deepStrictEqual(t.writes(), []);
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], c.cliToken);
+  }
+});
+
+test('switch: with no login before, a registration that is not as it was is not called rolled back', function () {
+  const REG = kiro.CLI_REG_SVC;
+  const OK = { code: 0, stdout: '', stderr: '' };
+  const REFUSED = { code: 36, stdout: '', stderr: '' };
+  for (const [name, left, fault] of [
+    ['none before, still there', false, (_t, args) => args[0] === 'delete-generic-password' && OK],
+    ['one before, not put back', true, (_t, args, input) => args[0] === '-i' && input.includes('CID-a@') && OK],
+    [
+      'one before, the read-back is refused',
+      true,
+      (t, args) => args.includes('-w') && t.state.kv[REG] === t.a.cliReg && REFUSED,
+    ],
+  ]) {
+    const t = loggedOut(dropped(kiro.CLI_TOKEN_SVC));
+    if (left) t.state.kv[REG] = t.a.cliReg;
+    const real = t.deps().run;
+    let written = false; // the fault starts once the registration of b is in place
+    const run = function (cmd, args, input) {
+      const bad = written && (args.includes(REG) || args[0] === '-i') && fault(t, args, input);
+      if (bad) return bad;
+      const r = real(cmd, args, input);
+      if (t.state.kv[REG] === t.b.cliReg) written = true;
+      return r;
+    };
+    assert.throws(
+      () => kiro.switchAccount(t.ctx, 'b', t.deps({ run: run })),
+      (e) =>
+        e.rolledBack === false &&
+        /Rollback was incomplete: CLI: the device registration is not as it was/.test(e.message) &&
+        !/there is none now/.test(e.message),
+      name,
+    );
+  }
+});
+
+test('switch: a registration left without its token goes back under its own account name', function () {
+  const REG = kiro.CLI_REG_SVC;
+  const setup = function (own) {
+    const t = loggedOut(dropped(kiro.CLI_TOKEN_SVC));
+    t.state.kv[REG] = t.a.cliReg;
+    const real = t.deps().run;
+    const names = []; // the account name of every registration written
+    const run = function (cmd, args, input) {
+      if (args[0] === 'find-generic-password' && !args.includes('-w') && args.includes(REG) && REG in t.state.kv)
+        return { code: 0, stdout: '    "acct"<blob>="' + own + '"\n', stderr: '' };
+      if (args[0] !== '-i' || !input.includes(REG)) return real(cmd, args, input);
+      names.push(/ -a "([^"]+)"/.exec(input)[1]);
+      return real(cmd, args, input.replace(/ -a "[^"]+"/, ' -a "owner"')); // the only name the fake takes
+    };
+    return Object.assign(t, { names: names, go: () => kiro.switchAccount(t.ctx, 'b', t.deps({ run: run })) });
+  };
+  let t = setup('left-owner');
+  assert.throws(t.go, (e) => e.code === 'KIRO_LOGIN_REFUSED' && e.rolledBack === true);
+  assert.deepStrictEqual(t.names, ['owner', 'left-owner']);
+  assert.deepStrictEqual(t.state.kv, { [REG]: t.a.cliReg });
+  // Its own name counts for the length of the line, before anything is deleted.
+  t = setup('o'.repeat(3850));
+  assert.throws(t.go, { code: 'KIRO_TOO_LONG' });
+  assert.deepStrictEqual(t.writes(), []);
+});
+
 test('FAB-3513: the automatic switch leaves a refused Kiro login alone and takes the next account', async function () {
   const t = refusing(dropped(kiro.CLI_TOKEN_SVC));
   const c = fixture('c@example.com');

@@ -572,6 +572,15 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/kiro.js',
+    fn: 'rollbackAll',
+    callee: 'keychainRead',
+    count: 1,
+    disposition: 'explicit',
+    reason:
+      'Sub-step of an explicit `kiro switch`: with no CLI token before the switch, readCliRaw stops at the token, so the registration is read back once here, under the one-read claim.',
+  },
+  {
+    file: 'src/kiro.js',
     fn: 'checkLogin',
     callee: 'keychainRead',
     count: 1,
@@ -585,6 +594,16 @@ const WRAPPER_ALLOWLIST = [
     count: 2,
     disposition: 'explicit',
     reason: 'Reads kirocli token + registration; all callers are explicit actions or opt-in gated.',
+  },
+  {
+    file: 'src/kiro.js',
+    fn: 'leftRegistration',
+    callee: 'keychainRead',
+    count: 1,
+    disposition: 'explicit',
+    reason:
+      'Sub-step of an explicit `kiro switch` with no login in place: a registration that is still there is read before ' +
+      'it is replaced, so that a rollback can put it back.',
   },
   {
     file: 'src/kiro.js',
