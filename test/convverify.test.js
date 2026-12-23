@@ -657,6 +657,40 @@ test('a session that grew past the size limit is a gap named with the time it is
   assert.ok(fs.existsSync(mainPath(h)));
 });
 
+test('an unchanged session over the size limit is a gap when its images or raw items are incomplete', function () {
+  const h = home();
+  const ctx = makeCtx({ home: h, configDir: path.join(h, '.config', 'keyflip') });
+  fs.appendFileSync(mainPath(h), filler());
+  rest(mainPath(h));
+  index(h);
+  config.set(ctx, 'conv.maxSourceMb', '1');
+  const id = 'claude:local:' + SID;
+  const check = () => convverify.verify(ctx, { apps: ['claude'], excludeSubagents: true, deep: true });
+  const covered = () => {
+    const v = check();
+    assert.deepStrictEqual([v.ok, v.leftOut.map((g) => [g.reason, g.id])], [true, [['too-large', id]]]);
+  };
+  const gapOf = (kind) => {
+    const v = check();
+    assert.deepStrictEqual([v.ok, v.leftOut.length], [false, 0]);
+    assert.deepStrictEqual(
+      v.gaps.map((g) => [g.id, g.tooLarge, g.kinds]),
+      [[id, true, ['unreadable', kind]]],
+    );
+  };
+  covered();
+  const img = path.join(ctx.configDir, 'images', sha(IMG2) + '.png');
+  fs.renameSync(img, img + '.away');
+  gapOf('image-store');
+  fs.renameSync(img + '.away', img);
+  const refsDir = path.join(ctx.configDir, 'conv-index', 'raw', 'refs');
+  const saved = fs.readdirSync(refsDir).map((n) => [path.join(refsDir, n), fs.readFileSync(path.join(refsDir, n))]);
+  saved.forEach(([f]) => fs.writeFileSync(f, ''));
+  gapOf('raw');
+  saved.forEach(([f, b]) => fs.writeFileSync(f, b));
+  covered();
+});
+
 test('a session over the size limit that was never indexed is a gap, also while it is being written', function () {
   const h = home();
   index(h);

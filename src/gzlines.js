@@ -6,6 +6,9 @@
 // private temp file (dir 0700, file 0600), which the caller then streams like any other source; the temp
 // dir is removed when the read ends, whatever happens. zlib has no synchronous streaming API, and the
 // parsers are synchronous. Zero-dep; no shell.
+//
+// `maxBytes` limits the unpacked size on both ways: unpacking stops there with a GZ_TOO_LARGE error, before a line is
+// handed out. The size a gz file states about itself is not trusted (it is kept modulo 4 GB).
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -14,15 +17,26 @@ import { spawnSync } from 'child_process';
 
 const MEMORY_BYTES = 64 * 1024 * 1024;
 const CHILD_TIMEOUT_MS = 10 * 60 * 1000;
-// The child gets the two paths as arguments, never inside the script text.
+const CHILD_TOO_LARGE = 3; // the child's exit code for it
+// The child gets the two paths and the limit as arguments, never inside the script text.
 const GUNZIP_SCRIPT =
-  "const fs=require('fs'),zlib=require('zlib'),{pipeline}=require('stream');" +
-  'const [src,out]=process.argv.slice(1);' +
-  'pipeline(fs.createReadStream(src),zlib.createGunzip(),fs.createWriteStream(out,{mode:0o600,flags:"wx"}),' +
-  '(e)=>{if(e){process.stderr.write(String(e&&e.message||e));process.exitCode=1;}});';
+  "const fs=require('fs'),zlib=require('zlib'),{pipeline,Transform}=require('stream');" +
+  'const [src,out,max]=process.argv.slice(1);let n=0,code=1;' +
+  'const cap=new Transform({transform(c,_,cb){n+=c.length;if(n<=Number(max))return cb(null,c);' +
+  'code=' +
+  CHILD_TOO_LARGE +
+  ';cb(new Error("too large"));}});' +
+  'pipeline(fs.createReadStream(src),zlib.createGunzip(),cap,fs.createWriteStream(out,{mode:0o600,flags:"wx"}),' +
+  '(e)=>{if(e){process.stderr.write(String(e&&e.message||e));process.exitCode=code;}});';
 
 function isGz(file) {
   return /\.gz$/i.test(String(file || ''));
+}
+
+function tooLarge(file) {
+  const e = new Error(path.basename(file) + ' is over the size limit when decompressed');
+  e.code = 'GZ_TOO_LARGE';
+  return e;
 }
 
 // The whole decompressed file when it fits in `limit` bytes, else null. A corrupt file throws.
@@ -36,8 +50,8 @@ function gunzipSmall(file, limit) {
   }
 }
 
-// Decompress into a private temp file, hand its path to fn, and remove it afterwards.
-function withGunzippedFile(file, fn) {
+// Decompress into a private temp file (up to maxBytes, when given), hand its path to fn, and remove it afterwards.
+function withGunzippedFile(file, fn, maxBytes) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-gz-'));
   try {
     try {
@@ -46,12 +60,14 @@ function withGunzippedFile(file, fn) {
       /* best-effort (Windows) */
     }
     const out = path.join(dir, 'source.jsonl');
-    const r = spawnSync(process.execPath, ['-e', GUNZIP_SCRIPT, file, out], {
+    const max = String(maxBytes > 0 ? maxBytes : Infinity);
+    const r = spawnSync(process.execPath, ['-e', GUNZIP_SCRIPT, file, out, max], {
       stdio: ['ignore', 'ignore', 'pipe'],
       encoding: 'utf8',
       timeout: CHILD_TIMEOUT_MS,
       windowsHide: true,
     });
+    if (!r.error && r.status === CHILD_TOO_LARGE) throw tooLarge(file);
     if (r.error || r.status !== 0) {
       const why = (r.error && r.error.message) || String(r.stderr || '').split('\n')[0] || 'exit ' + r.status;
       throw new Error('could not decompress ' + path.basename(file) + ': ' + why);
@@ -94,12 +110,15 @@ function eachBufferLine(buf, onLine, opts) {
 // reader); it is used for an archive too big to decompress in memory.
 function forEachGzLine(file, onLine, opts, streamFile) {
   opts = opts || {};
-  const buf = gunzipSmall(file, opts.memoryBytes);
+  const mem = opts.memoryBytes > 0 ? opts.memoryBytes : MEMORY_BYTES;
+  const max = opts.maxBytes > 0 ? opts.maxBytes : Infinity;
+  const buf = gunzipSmall(file, Math.min(mem, max));
   if (buf) {
     eachBufferLine(buf, onLine, opts);
     return;
   }
-  withGunzippedFile(file, (plain) => streamFile(plain, onLine));
+  if (max <= mem) throw tooLarge(file);
+  withGunzippedFile(file, (plain) => streamFile(plain, onLine), max);
 }
 
 export { MEMORY_BYTES, isGz, gunzipSmall, withGunzippedFile, eachBufferLine, forEachGzLine };

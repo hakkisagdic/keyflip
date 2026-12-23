@@ -9322,6 +9322,10 @@ async function cmdSessionsUnarchive(ctx, rest) {
   await withLock(ctx, function () {
     r = archive.unarchiveSession(ctx, row.project, row.sessionId);
   });
+  if (r.reason === 'live-unreadable')
+    return fail(
+      'unarchive failed: the live file cannot be read, nothing was changed (' + r.file + ': ' + r.detail + ')',
+    );
   if (!r.ok) return fail('unarchive failed: ' + (r.reason || 'unknown'));
   print(style.ok('✅') + ' restored ' + row.sessionId.slice(0, 8) + ' → ' + r.dest);
   jsonOut({ unarchived: row.sessionId });

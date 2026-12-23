@@ -14,10 +14,10 @@
 //
 // Checking the whole index (`conv verify`), two kinds of source are listed under `leftOut` with the reason and do not
 // make the result red: one written in the last minutes ('writing': the next run picks it up) and one above the size
-// keyflip reads that has not changed since it was indexed ('too-large'). Too large and written since is a gap: no later
-// run picks that up. A source with nothing but tool calls and their output counts as empty, as in `conv index`: it gets
-// no row, so neither layer holds it. A check of named sources, which archiving does before it removes a live file,
-// excuses none of these.
+// keyflip reads that has not changed since it was indexed, with the index's own records of it complete ('too-large').
+// Too large and written since is a gap: no later run picks that up. A source with nothing but tool calls and their
+// output counts as empty, as in `conv index`: it gets no row, so neither layer holds it. A check of named sources,
+// which archiving does before it removes a live file, excuses none of these.
 //
 // The result names conversations by id (and the file's base name), counts and short hash prefixes; it never carries text.
 import fs from 'fs';
@@ -232,7 +232,7 @@ function checkSource(ctx, idx, src, opts) {
   const kinds = [];
   const detail = {};
   let id = row ? row.id : null;
-  let intact = false;
+  let intact = false; // true only once every check was run and passed
   const rr = row && idx.rawMeta ? idx.rawMeta.sources[row.id] || null : null;
   c.inRaw = !!rr;
   const done = () => ({
@@ -280,9 +280,8 @@ function checkSource(ctx, idx, src, opts) {
     row.size === src.size &&
     row.imageScheme === convindex.IMAGE_SCHEME &&
     (!idx.rawOn || rawRowFresh(idx, rr, src, key));
-  intact = unchanged && !!chunksOk;
-  if (!opts.deep && !livePrefix && unchanged) {
-    // Checked from the index's own records (they were made from these bytes).
+  // The checks from the index's own records (they were made from these bytes).
+  const checkRecords = () => {
     if (!chunksOk) kinds.push('chunks');
     const want = row.images || 0;
     if (want) {
@@ -309,6 +308,10 @@ function checkSource(ctx, idx, src, opts) {
         detail.raw = { items: rr.items, missing: missing + notStored };
       }
     }
+    intact = !kinds.length;
+  };
+  if (!opts.deep && !livePrefix && unchanged) {
+    checkRecords();
     return done();
   }
   // Read the source again: what it holds now, against what the index keeps.
@@ -331,12 +334,13 @@ function checkSource(ctx, idx, src, opts) {
     }
   } catch (e) {
     c.unreadable = true;
-    kinds.push('unreadable');
     if (e && e.code === 'CONV_TOO_LARGE') {
+      if (unchanged) checkRecords(); // all there is to check: it cannot be read again
       detail.tooLarge = true;
       detail.bytes = src.size || 0;
       detail.indexedTo = (row && row.updatedAt) || null;
     }
+    kinds.unshift('unreadable');
     detail.error = String((e && e.message) || e)
       .split('\n')[0]
       .slice(0, 160);
@@ -389,6 +393,7 @@ function checkSource(ctx, idx, src, opts) {
       detail.raw = { items: new Set(items).size, missing: missing.length };
     }
   }
+  intact = !kinds.length && !c.behindBytes;
   if (deferred && kinds.length) kinds.push('deferred');
   return done();
 }

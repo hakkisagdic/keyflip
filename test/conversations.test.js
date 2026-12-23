@@ -558,6 +558,45 @@ test('the size limit of a streamed source comes from the option, then conv.maxSo
   assert.throws(() => conversations.forEachLine(gz, () => {}, { gzMemoryBytes: 1024, maxStreamBytes: 4096 }), over);
 });
 
+test('a gz source over the size limit once unpacked is too large on both ways, and is not unpacked past the limit', function (t) {
+  const ctx = ctxFor();
+  // Its own temp dir: another test file counts the gz temp dirs in the shared one.
+  for (const k of ['TMPDIR', 'TEMP', 'TMP']) {
+    const was = process.env[k];
+    process.env[k] = ctx.home;
+    t.after(() => (was === undefined ? delete process.env[k] : (process.env[k] = was)));
+  }
+  const file = writeClaude(ctx, 'gzlimit', [{ data: crypto.randomBytes(300000).toString('hex') }]);
+  const size = fs.statSync(file).size;
+  const gz = file + '.gz';
+  fs.writeFileSync(gz, zlib.gzipSync(fs.readFileSync(file)));
+  const torn = file + '.torn.gz'; // its end is missing: unpacking all of it gives another error
+  fs.writeFileSync(torn, fs.readFileSync(gz).subarray(0, -1000));
+  const limit = 450000;
+  assert.ok(fs.statSync(gz).size < limit && size > limit);
+  let got = 0;
+  const read = (f, max, mem) => () =>
+    conversations.forEachLine(f, () => got++, { maxStreamBytes: max, gzMemoryBytes: mem });
+  let plain = null;
+  try {
+    read(file, limit)();
+  } catch (e) {
+    plain = { code: e.code, message: e.message };
+  }
+  assert.strictEqual(plain && plain.code, 'CONV_TOO_LARGE');
+  // In memory (the limit below and at the memory size), then through a temp file.
+  for (const mem of [undefined, limit, 1024]) {
+    assert.throws(read(gz, limit, mem), plain);
+    assert.throws(read(torn, limit, mem), plain);
+    assert.throws(read(torn, Infinity, mem), /could not decompress/);
+    assert.strictEqual(got, 0);
+    read(gz, size, mem)(); // exactly the limit is fine
+    assert.strictEqual(got, 1);
+    got = 0;
+  }
+  assert.ok(!fs.readdirSync(ctx.home).some((n) => n.startsWith('keyflip-gz-')), 'no temp dir is left');
+});
+
 test('discover sorts newest-first before capping and distributes a tight budget across apps without starvation', function () {
   const ctx = ctxFor();
   const kiroDir = path.join(ctx.home, '.kiro', 'sessions', 'cli');

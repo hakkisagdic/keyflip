@@ -67,8 +67,12 @@ function streamLimit(ctx, opts) {
   return mb > 0 ? mb * 1048576 : Infinity;
 }
 
+function limitOf(opts) {
+  return opts && opts.maxStreamBytes > 0 ? opts.maxStreamBytes : MAX_STREAM_BYTES;
+}
+
 function assertStreamable(size, opts) {
-  const limit = opts && opts.maxStreamBytes > 0 ? opts.maxStreamBytes : MAX_STREAM_BYTES;
+  const limit = limitOf(opts);
   if (size > limit) throw tooLarge(limit, 'conv.maxSourceMb');
 }
 
@@ -262,13 +266,22 @@ function forEachLine(file, onLine, opts) {
   assertStreamable(st.size, opts);
   // An archived transcript (FAB-2914 D4): the same lines, decompressed (see gzlines.js).
   if (_gzlines.isGz(file)) {
-    const lineOpts = { maxLineChars: maxLineChars, onOversizedLine: onOversized, memoryBytes: opts.gzMemoryBytes };
+    const lineOpts = {
+      maxLineChars: maxLineChars,
+      onOversizedLine: onOversized,
+      memoryBytes: opts.gzMemoryBytes,
+      maxBytes: limitOf(opts), // the limit counts the unpacked size
+    };
     const plainOpts = {
       maxLineChars: maxLineChars,
       onOversizedLine: onOversized,
       maxStreamBytes: opts.maxStreamBytes,
     };
-    _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, plainOpts));
+    try {
+      _gzlines.forEachGzLine(file, onLine, lineOpts, (plain, cb) => forEachLine(plain, cb, plainOpts));
+    } catch (e) {
+      throw e && e.code === 'GZ_TOO_LARGE' ? tooLarge(limitOf(opts), 'conv.maxSourceMb') : e;
+    }
     return;
   }
   const hasEnd = typeof opts.endByte === 'number' && Number.isFinite(opts.endByte) && opts.endByte >= 0;
