@@ -152,9 +152,14 @@ function needConfirm(args) {
 // the agent retries later or uses `keyflip instance launch|kill`, which waits. -> gate result | null
 async function instanceGate(ctx, tool, account) {
   if (!_switchgate.INSTANCE_TOOLS[tool]) return null;
-  const gq = await _switchgate.beforeQuit(ctx, { tool: tool, account: account }, { limitSeconds: 0 });
+  const gq = await mayClose(ctx, tool, account);
   if (!gq.ok) throw new Error('refused by the switch gate, nothing was closed: ' + gq.reason);
   return gq;
+}
+function mayClose(ctx, tool, account) {
+  return _desktoprestart.instanceClose(ctx, tool, () =>
+    _switchgate.beforeQuit(ctx, { tool: tool, account: account }, { limitSeconds: 0 }),
+  );
 }
 const RO = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const RO_NET = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
@@ -617,12 +622,15 @@ const TOOLS = [
         alongside: alongside,
         listProcesses: ctx.listProcesses,
         base: ctx.instancesBase,
+        end: function (act) {
+          return _desktoprestart.instanceEnd(ctx, tool, act);
+        },
       };
       if (_switchgate.INSTANCE_TOOLS[tool]) {
         // Return the gate result itself (not a throw): `launchInstance` turns a refusal into
         // `quit-gate-refused`, which this tool reports after waking the owners.
         opts.gate = function () {
-          return _switchgate.beforeQuit(ctx, { tool: tool, account: account }, { limitSeconds: 0 });
+          return mayClose(ctx, tool, account);
         };
       }
       let res;
@@ -695,9 +703,16 @@ const TOOLS = [
       const tool = String(args.tool);
       const account = String(args.account);
       const gq = await instanceGate(ctx, tool, account);
-      const res = await instances.killInstance(tool, account);
-      _switchgate.afterReopen(ctx, gq);
-      return { killed: { tool: tool, account: account, message: res.message } };
+      let res;
+      try {
+        res = await _desktoprestart.instanceEnd(ctx, tool, function () {
+          return instances.killInstance(tool, account);
+        });
+      } finally {
+        _switchgate.afterReopen(ctx, gq);
+      }
+      if (!res.ok) throw new Error('refused, nothing was closed: ' + res.reason);
+      return { killed: { tool: tool, account: account, message: res.value.message } };
     },
   },
 

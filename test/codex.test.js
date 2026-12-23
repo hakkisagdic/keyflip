@@ -1180,10 +1180,11 @@ test('captureInfo/listCaptures/status compute ageDays and maybeStale for rotated
     list: listCaptures(ctx, { now: '2026-01-02T00:00:00.000Z' }),
     info: codex.captureInfo(ctx, 'a', { now: '2026-01-02T00:00:00.000Z' }),
   });
+  // The name of the test folder holds a pid, which can be any number.
   for (const secret of [savedRefresh, liveRotatedRefresh]) {
     assert.ok(!serialized.includes(secret), 'must not contain raw token');
     assert.ok(!serialized.includes(sha256(secret)), 'must not contain token hash');
-    assert.ok(!serialized.includes(String(secret.length)), 'must not contain token length');
+    assert.ok(!serialized.split(ctx.home).join('').includes(String(secret.length)), 'must not contain token length');
   }
   assert.ok(!serialized.includes('FAKE-'), 'must not contain FAKE- marker');
 
@@ -1314,7 +1315,8 @@ test('CLI chatgpt status and list print age, stale warning, and missing-live res
   for (const secret of [staleToken, freshToken, liveToken]) {
     assert.ok(!stOut.includes(secret), 'CLI status must not print token');
     assert.ok(!stOut.includes(sha256(secret)), 'CLI status must not print token hash');
-    assert.ok(!stOut.includes(String(secret.length)), 'CLI status must not print token length');
+    // The name of the test folder holds a pid, which can be any number.
+    assert.ok(!stOut.split(home).join('').includes(String(secret.length)), 'CLI status must not print token length');
   }
 
   const listText = runCli(home, ['chatgpt', 'list']);

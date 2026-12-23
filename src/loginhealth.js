@@ -1215,10 +1215,19 @@ async function recaptureApp(ctx, deps) {
     probeCtx = Object.assign({}, ctx, { safeStoragePassword: pw });
   }
   // The app's files are read and copied in one go, never in the middle of a switch.
-  const { sameSignIn } = await import('./appsignin.js');
   const { jarTimes } = await import('./sessionage.js');
+  const madeAt = (file) => (jarTimes(file, { run: ctx.run }) || {}).signedInAt || null;
+  const loginText = function () {
+    try {
+      return fs.readFileSync(appauth.configPath(ctx), 'utf8');
+    } catch {
+      return null;
+    }
+  };
   const r = await underLock(ctx, function () {
-    const seen = jarTimes(live, { run: ctx.run });
+    // The lock holds back other keyflips, not the app, and Claude can be opened now: what is copied must be what was
+    // identified.
+    const seen = { login: loginText(), madeAt: madeAt(live) };
     let det;
     try {
       det = appauth.detectAppAccount(probeCtx);
@@ -1242,8 +1251,14 @@ async function recaptureApp(ctx, deps) {
     } catch (e) {
       /* fall through to a capture */
     }
-    const r = appauth.snapshotToProfile(ctx, name, { run: ctx.run, accept: sameSignIn(ctx, seen) });
-    if (r && r.changed) return { result: 'skipped', reason: r.reason }; // the next pass looks at the newer file
+    const r = appauth.snapshotToProfile(ctx, name, {
+      run: ctx.run,
+      accept: (file) => loginText() === seen.login && madeAt(file) === seen.madeAt,
+    });
+    if (r && r.changed) {
+      saveState({ appJarSeenMtime: null }); // the next pass looks again
+      return { result: 'skipped', account: name, reason: r.reason };
+    }
     if (r && r.ok) return { result: r.cookies === 'ok' ? 'refreshed' : 'incomplete', account: name };
     return { result: r && r.refused ? 'refused' : 'failed', account: name, reason: (r && r.reason) || null };
   });

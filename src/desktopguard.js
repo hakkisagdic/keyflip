@@ -10,9 +10,10 @@
 import fs from 'fs';
 import path from 'path';
 import * as _desktophold from './desktophold.js';
+import { inTurn } from './forceafter.js';
 import { pidAlive } from './pid.js';
 
-const NOBODY_WORKS = { ids: [], skipped: 0, count: 0 };
+const NOBODY_WORKS = { ids: [], skipped: 0, count: 0, list: [] };
 // The `target` of a sign-out: any account a person chose since is another one.
 const SIGNED_OUT = '';
 
@@ -42,9 +43,10 @@ function readDefaultSessions(ctx, aliveFn) {
 
 /**
  * The Desktop sessions in a turn, which a quit would cut: 'busy' (it works) and 'waiting' (it asks the person
- * something). As in desktoprestart.sessionsDetector only a set status that is not 'idle' counts.
+ * something), see forceafter.inTurn.
  * o: sessions(ctx) (default: Claude's own session files), isIgnored(session), pidAlive(pid).
- * -> { ids: what Desktop's session messages accept, skipped: how many have no such id, count: all of them }
+ * -> { ids: what Desktop's session messages accept, skipped: how many have no such id, count: all of them,
+ *      list: the sessions themselves (empty, with a count of 1, when they could not be read) }
  */
 async function turnsNow(ctx, o) {
   o = o || {};
@@ -52,14 +54,15 @@ async function turnsNow(ctx, o) {
   try {
     list = await (o.sessions || readDefaultSessions)(ctx);
   } catch {
-    return { ids: [], skipped: 1, count: 1 }; // unreadable is not idle
+    return { ids: [], skipped: 1, count: 1, list: [] }; // unreadable is not idle
   }
-  const out = { ids: [], skipped: 0, count: 0 };
+  const out = { ids: [], skipped: 0, count: 0, list: [] };
   (Array.isArray(list) ? list : []).forEach(function (s) {
-    if (!s || s.entrypoint !== 'claude-desktop' || !s.status || s.status === 'idle') return;
+    if (!s || s.entrypoint !== 'claude-desktop' || !inTurn(s)) return;
     if (o.pidAlive && s.pid && !o.pidAlive(s.pid)) return;
     if (typeof o.isIgnored === 'function' && o.isIgnored(s)) return;
     out.count++;
+    out.list.push(s);
     const id = typeof s.hostSessionId === 'string' && s.hostSessionId ? s.hostSessionId : null;
     if (!id) out.skipped++;
     else if (out.ids.indexOf(id) === -1) out.ids.push(id);

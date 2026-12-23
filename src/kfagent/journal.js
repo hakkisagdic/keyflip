@@ -7,6 +7,7 @@ import { atomicWrite } from '../fsutil.js';
 import { redact } from '../redact.js';
 import * as _log from '../log.js';
 import * as _ledger from '../ledger.js';
+import * as _forceafter from '../forceafter.js';
 import { pidAlive } from '../pid.js';
 
 const ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -149,6 +150,7 @@ function open(ctx, opts) {
       rec.turnWaitSeconds = opts.turnWaitSeconds;
     }
   }
+  if (opts.force) rec.force = opts.force; // see setForce
   const saved = writeRecord(ctx, rec);
   ledgerStep(ctx, 'switch.request', saved, 'open', null);
   return saved;
@@ -182,6 +184,7 @@ function advance(ctx, id, step, update) {
   if (update.detail !== undefined && update.detail !== null) {
     entry.detail = sanitizeText(update.detail, home);
   }
+  if (typeof update.startedAt === 'number') entry.startedAt = update.startedAt;
   rec.steps = rec.steps || {};
   const before = rec.steps[step] || {};
   const reasonBefore = rec.reason;
@@ -256,6 +259,16 @@ function stepLog(ctx, rec, step, status, why) {
   );
 }
 
+// What the flow knows about its working agents (the question itself: forceafter.js).
+// { hand: started on a command line, afterMs: the --force-after given there or null, startedAt: since when they are
+//   waited for, owner: { pid, at } the process that asks, cut: { sessions, skipped, count } what was cut already }
+function setForce(ctx, id, force) {
+  const rec = read(ctx, id);
+  if (!rec) throw new Error('journal not found: ' + id);
+  rec.force = Object.assign({}, rec.force, force);
+  return writeRecord(ctx, rec);
+}
+
 // This process is looking at the app for the next `ms`: another one must not take the flow up meanwhile.
 function watching(ctx, id, ms) {
   const rec = read(ctx, id);
@@ -286,6 +299,8 @@ function close(ctx, id, result, opts) {
   rec.steps = rec.steps || {};
   rec.steps.close = { status: 'done', at: now, detail: sanitizeText(result, home) };
   const saved = writeRecord(ctx, rec);
+  // Also when the quit failed: the request can be tried again, but that is another switch, which asks for itself.
+  _forceafter.forget(ctx, id);
   stepLog(ctx, saved, 'close', result, saved.reason);
   // opts.ledger === false: the caller already wrote a richer switch.fail (the switch gate names the job).
   if (result !== 'completed' && opts.ledger !== false) ledgerStep(ctx, 'switch.fail', saved, result, saved.reason);
@@ -297,6 +312,7 @@ export {
   open,
   read,
   advance,
+  setForce,
   watching,
   watchedElsewhere,
   close,

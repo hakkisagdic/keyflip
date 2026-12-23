@@ -603,8 +603,10 @@ function snapshotToProfile(ctx, name, opts) {
       /* a failed backup must not block a good capture */
     }
   }
-  atomicWrite(profilePath(ctx, name), snapText, 0o600);
-  if (staged) {
+  // The two halves belong together: a Ctrl+C waits until both are written.
+  signalsLater(function () {
+    atomicWrite(profilePath(ctx, name), snapText, 0o600);
+    if (!staged) return;
     try {
       fs.renameSync(staged, dest);
     } catch (e) {
@@ -615,7 +617,7 @@ function snapshotToProfile(ctx, name, opts) {
       }
       dropFile(staged);
     }
-  }
+  });
   // Re-saving the outgoing login during a switch is not a capture (opts.preserve).
   if (!opts.preserve)
     _ledger.append(ctx, {
@@ -627,6 +629,30 @@ function snapshotToProfile(ctx, name, opts) {
       reason: 'cookies ' + cookies,
     });
   return { ok: true, cookies: cookies };
+}
+
+// Run synchronous work that Ctrl+C, a closed terminal or a stop may not cut in half. A signal that comes meanwhile
+// reaches the handler only once the work is done, and then ends the process as it would have, unless someone else
+// handles it.
+function signalsLater(work) {
+  const signals = process.platform === 'win32' ? ['SIGINT'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  const mine = signals.filter((s) => process.listenerCount(s) === 0);
+  let got = null;
+  const note = function (s) {
+    got = got || s;
+  };
+  mine.forEach((s) => process.on(s, note));
+  try {
+    return work();
+  } finally {
+    // One turn of the event loop later: a signal that is on its way is delivered there.
+    setImmediate(() =>
+      setImmediate(function () {
+        mine.forEach((s) => process.removeListener(s, note));
+        if (got && process.listenerCount(got) === 0) process.kill(process.pid, got);
+      }),
+    );
+  }
 }
 
 function dropFile(p) {

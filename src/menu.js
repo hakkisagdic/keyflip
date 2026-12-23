@@ -15,7 +15,7 @@ import * as styleModule from './style.js';
 import * as switchgate from './switchgate.js';
 import * as desktophold from './desktophold.js';
 import * as desktopguard from './desktopguard.js';
-import { isIgnoredBusySession } from './desktoprestart.js';
+import * as desktoprestart from './desktoprestart.js';
 
 // Styling is bound to the stream the menu actually writes to, so a piped / test output stays plain
 // text (style.make disables color on a non-TTY) and a real terminal gets dim hints. `ui.color=false`
@@ -124,7 +124,7 @@ async function switchAccount(ctx, name, p, askYes) {
       return appctl.isDesktopAppUp(ctx.platform);
     },
     isIgnored: function (s) {
-      return isIgnoredBusySession(ctx, s);
+      return desktoprestart.isIgnoredBusySession(ctx, s);
     },
   };
   // Asked before the lock is taken: no other keyflip should wait for a person's answer.
@@ -165,11 +165,18 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
       p('  Switch stopped, nothing was changed: ' + gq.reason);
       return false;
     }
-    const shut = await desktopguard.guarded(ctx, choice, function () {
+    let keep = null;
+    const shut = await desktopguard.guarded(ctx, choice, async function () {
+      keep = await desktoprestart.keptOpen(ctx, name);
+      if (keep) return null;
       p('  Quitting Claude...');
-      return claudequit.quitClaude(ctx);
+      return await claudequit.quitClaude(ctx);
     });
     if (shut.answer !== 'go') return heldBack(shut);
+    if (keep) {
+      p('  Switch stopped, nothing was changed: ' + keep);
+      return false;
+    }
     const quit = shut.value;
     if (quit && quit.result !== 'closed') p('  ' + quit.message);
     for (let i = 0; i < 40 && appctl.isDesktopAppUp(ctx.platform); i++) {

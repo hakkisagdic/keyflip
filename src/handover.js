@@ -237,12 +237,14 @@ async function closeOldWhenIdle(ctx, opts, deps) {
         return _desktoprestart.detectedSessions(detector.check(ctx));
       },
     };
-    shut = await _guard.guarded(ctx, idle, function () {
+    shut = await _guard.guarded(ctx, idle, async function (found) {
+      const keep = found.running ? await _desktoprestart.keptOpen(ctx, null) : null;
+      if (keep) return { result: 'kept', message: keep + '; it was left open.' };
       const pids = mainPids(); // now: Claude may have been closed or opened again while this waited for the lock
       if (!pids || !pids.length) return { result: 'closed', wasClosed: true };
       // The main app is addressed by its bundle PATH and its own pids, never by the name "Claude": two
       // processes carry that name now, and the new window must survive.
-      return quit(ctx.platform, {
+      return await quit(ctx.platform, {
         appPath: deps.mainAppPath || '/Applications/Claude.app',
         pids: pids,
         isRunning: isRunning,

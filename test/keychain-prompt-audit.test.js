@@ -661,18 +661,10 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/kiro.js',
     fn: 'switchAccount',
-    callee: 'readWhoami',
-    count: 1,
-    disposition: 'explicit',
-    reason: 'Explicit `kiro switch` asks who is signed in before the write.',
-  },
-  {
-    file: 'src/kiro.js',
-    fn: 'switchAccount',
     callee: 'askWhoami',
-    count: 1,
+    count: 2,
     disposition: 'explicit',
-    reason: 'Explicit `kiro switch` asks who is signed in after the write.',
+    reason: 'Explicit `kiro switch` asks who is signed in before and after the write.',
   },
   {
     file: 'src/kiro.js',

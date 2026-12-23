@@ -150,6 +150,8 @@ keyflip <name|number>         # switch EVERY surface to that account — CLI, de
                               # with no saved login is skipped and named, the rest still switch
 keyflip <name> --only cli     # ...just these surfaces: cli | app | browser (comma-separated)
 keyflip <name> --restart      # ...close & reopen Claude without asking
+keyflip <name> --force-after  # ...close it too, but wait at most 60 s for a working agent, then ask
+                              # whether to cut it; no answer in a minute means yes (=<seconds>)
 keyflip <name> --force        # ...swap without closing Claude (restart it yourself)
 keyflip <name> --browser      # ...also close an open browser that won't restore its tabs (by
                               # default such a browser is skipped, never closed behind your back)
@@ -2203,6 +2205,7 @@ usable session, without writing anything.
 >
 > - **Interactive** (menu, or `keyflip <name>` in a terminal): if Claude is open you're **asked before it's closed** — answer _no_ to cancel.
 > - `--restart`: close & reopen Claude without asking (macOS).
+> - `--force-after[=<seconds>]`: like `--restart`, for an agent whose turn hangs. The switch waits this long (60 by default) for the sessions that are working, then asks whether to cut them. Yes, or no answer within a minute: they are interrupted, ended if that does not help, and recorded for the resume on the new account. No: the switch waits until they are done. Without a terminal a notification comes instead of the question, and `keyflip agent wait` says no.
 > - `--force`: switch without closing Claude — restart it yourself afterward. If the **desktop app** is running on another account it can rewrite the shared login and undo the swap; `--force` warns you and suggests `--restart`.
 > - `--dry-run`: prints the plan (which surfaces would be written, what blocks it, whether that account can still authenticate) and writes nothing — safe with Claude open.
 > - Every switch then **reads itself back**: it re-checks the account it just moved to (token expiry, the app's session cookie, the CLI identity on disk) and tells you `usable now` / `usable, decaying` / `NOT usable` instead of trusting a clean exit. `--no-verify` skips it; `--rollback-on-fail` additionally puts the previous account back when the read-back says the switch didn't land — opt-in, because a rollback re-writes credential stores and `keyflip undo` cannot help (it only reverts keyflip's metadata repo).

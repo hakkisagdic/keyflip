@@ -8,6 +8,7 @@ import * as _claudequit from '../claudequit.js';
 import * as _desktoprestart from '../desktoprestart.js';
 import * as _desktopnotice from '../desktopnotice.js';
 import * as _desktopresume from '../desktopresume.js';
+import * as _forceafter from '../forceafter.js';
 import * as _ui from './ui.js';
 import * as _desktopflow from './desktopflow.js';
 import * as _journal from './journal.js';
@@ -373,6 +374,8 @@ async function abort(ctx, opts) {
   const res = await _desktopflow.abortFlow(ctx, flowOpts);
   // The request behind the flow goes with it. One for another account, or made since, was not aborted: say that it stays.
   if (res && res.aborted) res.stillPending = _desktoprestart.dropAborted(ctx, res.journal.target, asked);
+  // Also without an open flow: the accounts whose no still stood. A flow that could not be aborted keeps its no.
+  if (res && res.ok) res.takenBack = _forceafter.takeBack(ctx);
   return res;
 }
 

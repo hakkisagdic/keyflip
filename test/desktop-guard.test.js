@@ -15,7 +15,9 @@ import * as core from '../src/core.js';
 import * as desktophold from '../src/desktophold.js';
 import * as dr from '../src/desktoprestart.js';
 import * as guard from '../src/desktopguard.js';
+import * as forceafter from '../src/forceafter.js';
 import * as handover from '../src/handover.js';
+import * as instances from '../src/instances.js';
 import * as lock from '../src/lock.js';
 import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
@@ -30,6 +32,25 @@ import { makeCtx, writeClaude } from './helpers.js';
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
 const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// This file ends, whatever hangs: a command that still waits for a lock, a job or an answer after its test has failed
+// would go on writing for up to half an hour. The children are killed with it.
+const children = [];
+process.once('exit', () => children.forEach((c) => c.kill('SIGKILL')));
+const FILE_MS = 240000;
+setTimeout(function () {
+  console.error('test/desktop-guard.test.js still runs after ' + FILE_MS / 1000 + ' s: stopped');
+  process.exit(1);
+}, FILE_MS).unref();
+// `p`, or a failure when it is not there after `ms`.
+function within(p, ms, what) {
+  let timer;
+  const late = new Promise(function (_r, reject) {
+    timer = setTimeout(() => reject(new Error('still not over after ' + ms / 1000 + ' s: ' + what)), ms);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+const COMMAND_MS = 60000;
 
 // ---- every quit and every write of the login in src ----
 
@@ -50,12 +71,14 @@ function functionName(fn) {
   if (n.type === 'Property') return nameOf(n.key);
   return n.type === 'AssignmentExpression' ? nameOf(n.left) : null;
 }
+// What asks the guard and then runs its last argument. instanceEnd (desktoprestart.js) has a test of its own below.
+const GUARDS = ['guarded', 'instanceEnd'];
 // Is it behind the guard: inside what guarded() is given to do, or in a function whose own calls are looked at here?
 // `account` is the action of desktoprestart.KINDS; only applyActions and an `apply` may take it out of there.
 function behind(node) {
   for (let n = node; n.parent; n = n.parent) {
     const p = n.parent;
-    const args = p.type === 'CallExpression' && nameOf(p.callee) === 'guarded' ? p.arguments : [];
+    const args = p.type === 'CallExpression' && GUARDS.indexOf(nameOf(p.callee)) !== -1 ? p.arguments : [];
     if (args.length && args[args.length - 1] === n) return true;
     if (/Function/.test(n.type) && ACTS.concat('account').indexOf(functionName(n)) !== -1) return true;
   }
@@ -240,17 +263,19 @@ const sources = () =>
 // Who may signal without the guard, and whom. A new signal has to be added here, with the process it ends.
 const SIGNALS = {
   'agyusage.js': [3, 'the agy it started'],
+  'appauth.js': [1, 'itself, after a Ctrl+C that came while it saved a login'],
   'autoswitch.js': [7, 'the command it runs and starts again'],
-  // Left as it is (review of FAB-4800, point 7), here and in instances.js and mcp.js: `keyflip instance launch` and
-  // `instance kill` end the clones the person named, whatever they are doing.
-  'cli.js': [1, 'instance kill'],
   'convindex.js': [2, 'the command it started'],
   'exec.js': [4, 'the command it started'],
+  // stopSessions, which only cut() calls: the next test but one looks at every cut().
+  'forceafter.js': [2, 'the sessions that --force-after may cut, and itself (Ctrl+C at its question)'],
   'fosurface.js': [2, 'the command it started'],
+  // `keyflip instance launch` and `instance kill` end the clones the person named, also in a turn. Both callers, cli.js
+  // and mcp.js, run them in instanceEnd().
   'instances.js': [4, 'instance launch and kill'],
   'keyflipd.js': [4, 'its own children'],
   'kiroexec.js': [1, 'the command it started'],
-  'mcp.js': [5, 'instance kill, its own children and itself'],
+  'mcp.js': [4, 'its own children and itself'],
   'mcpstale.js': [6, 'the MCP server it started to ask it'],
   'pools.js': [1, 'the command it started'],
   'proxy.js': [1, "keyflip's own proxy"],
@@ -270,7 +295,7 @@ test('a signal in src is behind the guard, or goes to a process that is no Claud
       if (s.ok) guarded++;
       else found[file] = (found[file] || []).concat(s.at);
     });
-  assert.strictEqual(guarded, 1, 'logout --close and reset --logout');
+  assert.strictEqual(guarded, 3, 'logout --close and reset --logout; instance kill in cli.js and in mcp.js');
   const expected = Object.fromEntries(Object.entries(SIGNALS).map(([f, [n]]) => [f, n]));
   assert.deepStrictEqual(
     Object.fromEntries(Object.entries(found).map(([f, list]) => [f, list.length])),
@@ -293,6 +318,49 @@ test('what the guard lets through runs under the lock', function () {
     'the lock is not held there',
   );
   assert.ok(acts.length >= 15, 'the scan finds them: ' + acts.length);
+});
+
+// The places that may cut a working session: forceafter.cut(), and the functions that only pass on what it said. A call
+// inside one of those is looked at where it is called. keptOpen() asks cut() without a permission: it signals nothing.
+const CUTS = ['cutAgents', 'mayCut'];
+function cutsOf(code, file) {
+  const nodes = treeOf(code, file);
+  return nodes
+    .filter(function (n) {
+      if (n.type !== 'CallExpression') return false;
+      const on = n.callee.type === 'MemberExpression' ? nameOf(n.callee.object) : null;
+      if (CUTS.indexOf(nameOf(n.callee)) === -1 && !(on === '_forceafter' && nameOf(n.callee) === 'cut')) return false;
+      for (let p = n.parent; p; p = p.parent)
+        if (isFn(p) && CUTS.concat('keptOpen').indexOf(functionName(p)) !== -1) return false;
+      return true;
+    })
+    .map((n) => ({ at: file + ':' + n.loc.start.line, ok: behind(n) && underLock(nodes, n) }));
+}
+
+test('what --force-after cuts, and what an instance command ends, is behind the guard and under the lock', function () {
+  const cuts = sources()
+    .filter((f) => f.name !== 'forceafter.js' && /_forceafter\.cut\(/.test(f.code))
+    .flatMap((f) => cutsOf(f.code, f.name));
+  assert.deepStrictEqual(
+    cuts.filter((s) => !s.ok).map((s) => s.at),
+    [],
+  );
+  assert.deepStrictEqual(cuts.map((s) => s.at.split(':')[0]).sort(), [
+    'cli.js',
+    'kfagent/desktopflow.js',
+    'kfagent/desktopflow.js',
+    'kfagent/desktopflow.js',
+  ]);
+  const code = (f) => fs.readFileSync(path.join(SRC, f), 'utf8');
+  const end = /async function instanceEnd\([\s\S]*?\n}\n/.exec(code('desktoprestart.js'))[0];
+  assert.match(end, /_lock\.acquire\([\s\S]*_guard\.guarded\([\s\S]*keptOpen\([\s\S]*act\(\)[\s\S]*release\(\)/);
+  for (const f of ['cli.js', 'mcp.js'])
+    assert.match(code(f), /end: function \(act\) {\s*return _desktoprestart\.instanceEnd\(ctx, tool, act\);/, f);
+  const free = (c) => cutsOf(c, 'x.js').filter((s) => !s.ok).length;
+  const cut = '_forceafter.cut(c, f, s, r)';
+  assert.strictEqual(free('async function f() { const l = await lock.acquire(d); await ' + cut + '; }'), 1);
+  assert.strictEqual(free('function f() { _guard.guarded(c, o, () => ' + cut + '); }'), 1);
+  assert.strictEqual(free('withLock(c, function () { _guard.guarded(c, o, () => ' + cut + '); });'), 0);
 });
 
 test('the scan sees a signal outside the guard and an act without the lock', function () {
@@ -657,14 +725,14 @@ async function whileHeld(ctx, command, meanwhile) {
   } finally {
     held.release();
   }
-  return await running;
+  return await within(running, COMMAND_MS, 'the command that waited for the lock');
 }
 async function lineMenu(ctx, answers) {
   const input = new PassThrough();
   let out = '';
   const done = menu.runMenuLine(ctx, { input: input, out: { write: (s) => ((out += s), true) } });
   input.end(answers.join('\n') + '\n');
-  await done;
+  await within(done, COMMAND_MS, 'the menu');
   return out;
 }
 // text: all it said; out: what went to stdout.
@@ -685,7 +753,8 @@ async function cli(ctx, argv, onText) {
   process.stderr.write = take(process.stderr, was[1], [said]);
   process.exitCode = undefined;
   try {
-    await main(argv, ctx);
+    // Also when it waits for an answer that nobody gives: person() types only after a question it knows.
+    await within(main(argv, ctx), COMMAND_MS, 'keyflip ' + argv.join(' '));
     return { text: said.join(''), out: out.join(''), code: process.exitCode };
   } finally {
     process.stdout.write = was[0];
@@ -808,6 +877,7 @@ function sessions(t, ctx) {
   fs.mkdirSync(dir, { recursive: true });
   return function (entrypoint, status) {
     const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+    children.push(child);
     t.after(() => child.kill('SIGKILL'));
     const ended = new Promise((r) => child.once('exit', () => r(true)));
     const s = { pid: child.pid, entrypoint: entrypoint, status: status || 'idle', hostSessionId: 'made-up' };
@@ -884,6 +954,70 @@ for (const how of ['--soft', '--force'])
     assert.deepStrictEqual(signedOut(ctx), [null, null]);
     assert.strictEqual(saved(), how === '--soft' ? 'acct-a,acct-b,acct-c' : '');
   });
+
+// The copy 'acct-b' runs or not; the copy 'acct-a' is the one to start.
+function copies(t, ctx) {
+  const base = path.join(ctx.home, '.keyflip-instances');
+  const dir = (n) => path.join(base, 'claude', n);
+  ['acct-a', 'acct-b'].forEach((n) => fs.mkdirSync(dir(n), { recursive: true }));
+  const s = { pids: [111], signals: [], started: 0 };
+  const opts = {
+    base: base,
+    listProcesses: () =>
+      s.pids.map((pid) => ({ pid: pid, command: path.join(dir('acct-b'), 'Claude.app/Contents/MacOS/Claude') })),
+    signal: function (pid) {
+      assert.ok(fs.existsSync(path.join(ctx.configDir, '.lock')), 'signalled without the lock');
+      s.signals.push(pid);
+    },
+    start: () => (s.started++, { code: 0 }),
+    sleep: async () => {},
+    killDelayMs: 0,
+    lookupTimeoutMs: 0,
+  };
+  const end = (act) => dr.instanceEnd(ctx, 'claude', act);
+  // As cli.js and mcp.js call them.
+  s.launch = () =>
+    instances.launchInstance('claude', 'acct-a', Object.assign({ gate: async () => ({ ok: true }), end: end }, opts));
+  s.kill = () => end(() => instances.killInstance('claude', 'acct-b', opts));
+  return s;
+}
+
+test('instance launch and kill signal only the processes that are there when they have the lock', async function (t) {
+  for (const how of ['launch', 'kill']) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    const s = copies(t, ctx);
+    // The person named the copy: a turn does not hold it back.
+    sessions(t, ctx)('claude-desktop', 'busy');
+    const r = await whileHeld(ctx, s[how], function () {
+      assert.deepStrictEqual(s.signals, [], how + ' waits for the lock');
+      s.pids = [222];
+    });
+    assert.deepStrictEqual(Array.from(new Set(s.signals)), [222], how);
+    if (how === 'launch') assert.deepStrictEqual([r.started, r.closed, s.started], [true, [222], 1]);
+    else assert.deepStrictEqual([r.ok, r.value.signalled], [true, [222]]);
+    await free(ctx);
+  }
+});
+
+test('a no said while instance launch or kill waits for the lock keeps every copy open', async function (t) {
+  for (const how of ['launch', 'kill']) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    const s = copies(t, ctx);
+    sessions(t, ctx)('claude-desktop', 'busy');
+    const r = await whileHeld(ctx, s[how], async function () {
+      const force = forceafter.create(ctx, { seconds: 0, notify: async () => ({ sent: true }) });
+      await forceafter.look(ctx, force, forceafter.newRun('acct-b'), dr.workingSessions(ctx), Date.now());
+      assert.deepStrictEqual(forceafter.keepAgents(ctx).kept, ['acct-b']);
+    });
+    assert.match(r.message || r.reason, /a Claude session is still working, and you said no to cutting it/);
+    assert.deepStrictEqual([s.signals, s.started], [[], 0], how);
+    if (how === 'launch') assert.strictEqual(r.code, 'quit-gate-refused');
+    else assert.strictEqual(r.ok, false);
+    await free(ctx);
+  }
+});
 
 // ---- no question and no long wait under the lock ----
 
@@ -962,10 +1096,10 @@ function shortNaps(t) {
   globalThis.setTimeout = (fn, ms, ...rest) => real(fn, ms === 5000 ? 150 : ms, ...rest);
   t.after(() => (globalThis.setTimeout = real));
 }
-// Try for the lock as another keyflip would, until `done`. -> how often it was free
-async function others(ctx, done) {
+// Try for the lock as another keyflip would, until `done`, at most for `ms`. -> how often it was free
+async function others(ctx, done, ms) {
   let got = 0;
-  while (!done()) {
+  for (const until = Date.now() + ms; !done() && Date.now() < until;) {
     await free(ctx).then(
       () => got++,
       () => {},
@@ -990,14 +1124,21 @@ test('a job that holds the switch back does not hold the lock: CLI, menu and con
     Object.assign(job, { cmd: ['true'], cwd: ctx.home, criticalSelf: true, state: 'running', pid: process.pid });
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify(Object.assign(job, { startedAtMs: Date.now() })));
+    // The job is this process, so it never ends by itself: without an end of its own the command would look at it, and
+    // write down that it waits, for half an hour.
+    config.set(ctx, 'desktop.criticalWaitSeconds', '30');
     let over = false;
     const running = command(ctx).finally(() => (over = true));
-    const until = Date.now() + 1500;
-    assert.ok((await others(ctx, () => over || Date.now() > until)) > 0, what + ': the lock is free while it waits');
-    assert.strictEqual(over, false, what + ' waits: ' + (over ? (await running).text : ''));
-    assert.strictEqual(platform.isDesktopAppRunning('darwin'), true, what + ' has not closed Claude');
-    runner.critical(ctx, id, false);
-    const r = await running;
+    let r;
+    try {
+      assert.ok((await others(ctx, () => over, 1500)) > 0, what + ': the lock is free while it waits');
+      assert.strictEqual(over, false, what + ' waits: ' + (over ? (await running).text : ''));
+      assert.strictEqual(platform.isDesktopAppRunning('darwin'), true, what + ' has not closed Claude');
+    } finally {
+      // Also when one of these failed: the command goes on, and this test ends after it.
+      runner.critical(ctx, id, false);
+      r = await running;
+    }
     assert.match(r.text + (r.out || ''), end, what);
     await free(ctx); // and it lets go of the lock it took again
   }
