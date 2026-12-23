@@ -94,6 +94,7 @@ const ENDS =
 const OTHERS = {
   'agyusage.js defaultRunner': 'the command it started',
   'agyusage.js killGroup': 'the same',
+  'appauth.js signalsLater': 'this keyflip (a Ctrl+C that waited)',
   'autoswitch.js killChildTree': 'the tick it started',
   'autoswitch.js onSigInt': 'the same',
   'autoswitch.js onSigTerm': 'the same',
