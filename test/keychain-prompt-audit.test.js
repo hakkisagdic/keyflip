@@ -572,6 +572,15 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/kiro.js',
+    fn: 'rollbackAll',
+    callee: 'keychainRead',
+    count: 1,
+    disposition: 'explicit',
+    reason:
+      'Sub-step of an explicit `kiro switch`: with no CLI token before the switch, readCliRaw stops at the token, so the registration is read back once here, under the one-read claim.',
+  },
+  {
+    file: 'src/kiro.js',
     fn: 'checkLogin',
     callee: 'keychainRead',
     count: 1,
