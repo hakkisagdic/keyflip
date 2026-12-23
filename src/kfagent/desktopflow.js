@@ -880,10 +880,13 @@ async function runTick(ctx, opts) {
   }
 
   // 6. open
-  // A flow taken up after a crash: the app was opened when its record says so.
-  let openedAt = (rec.steps && rec.steps.open && rec.steps.open.at) || Date.now() - 60000;
+  // A flow taken up after a crash: the app was opened when its record says so. The moment is written before the app
+  // is opened: a refusal is looked for from there on, and it can come before the app is seen running.
+  const opening = (rec.steps && rec.steps.open) || {};
+  let openedAt = opening.startedAt || opening.at || Date.now() - 60000;
   if (!stepDone(rec, 'open')) {
-    openedAt = Date.now();
+    if (!opening.startedAt || !isRunning()) openedAt = Date.now();
+    rec = _journal.advance(ctx, rec.id, 'open', { status: 'started', startedAt: openedAt, nowMs: now() });
     await open();
     const opened = await pollUntil(
       function () {
@@ -895,6 +898,7 @@ async function runTick(ctx, opts) {
     if (!opened) {
       rec = _journal.advance(ctx, rec.id, 'open', {
         status: 'failed',
+        startedAt: openedAt,
         nextStep: 'open',
         nowMs: now(),
         reason: 'Claude Desktop did not reopen',
@@ -907,6 +911,7 @@ async function runTick(ctx, opts) {
     }
     rec = _journal.advance(ctx, rec.id, 'open', {
       status: 'done',
+      startedAt: openedAt,
       nextStep: 'verify',
       nowMs: now(),
     });

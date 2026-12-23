@@ -6,12 +6,14 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as appsignin from '../src/appsignin.js';
 import * as cli from '../src/cli.js';
 import * as desktophold from '../src/desktophold.js';
 import * as desktoprestart from '../src/desktoprestart.js';
+import * as desktopflow from '../src/kfagent/desktopflow.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as lock from '../src/lock.js';
 import * as loginhealth from '../src/loginhealth.js';
@@ -287,6 +289,91 @@ test('--only app through the agent: a refused sign-in ends as sign-in-needed, an
   assert.strictEqual(desktoprestart.readDesktopAccountCache(m.ctx).unknown, true, 'the app is not on acct-a');
 });
 
+test('a restart without the agent says so too, and the automatic switch leaves that account alone', async function (t) {
+  const m = mac(t, {
+    cli: 'acct-a',
+    app: 'acct-b',
+    age: { 'acct-a': 22, 'acct-b': 1 },
+    used: { 'acct-a': 23, 'acct-b': 0 },
+    live: NOW - DAY,
+    allow: true,
+  });
+  const told = [];
+  const asked = [];
+  let running = true;
+  const deps = (kept) => ({
+    notify: async (_event, message) => void told.push(message),
+    gate: false,
+    pollMs: 1,
+    detector: { check: () => ({ busy: false, reason: 'idle' }) },
+    desktopAccount: () => 'acct-b',
+    isRunning: () => running,
+    quit: async () => void (running = false),
+    open: () => void (running = true),
+    kinds: { account: async () => ({ ok: true }) },
+    signedIn: async (_ctx, o) => {
+      asked.push(o);
+      return kept;
+    },
+  });
+  const ask = () => desktoprestart.request(m.ctx, { kind: 'account', target: 'acct-a', reason: 'autoswitch' });
+  ask();
+  const from = Date.now();
+  const out = await desktoprestart.processPending(m.ctx, deps(false));
+  assert.strictEqual(out.state, 'sign-in-needed', JSON.stringify(out));
+  assert.match(told.join('\n'), /the saved sign-in of acct-a is no longer accepted/);
+  assert.strictEqual(asked[0].target, 'acct-a');
+  assert.ok(asked[0].since >= from && asked[0].since <= Date.now());
+  assert.ok(appsignin.refusedAt(m.ctx, 'acct-a'));
+  assert.strictEqual(desktoprestart.readPending(m.ctx), null, 'not tried again and again');
+
+  fs.writeFileSync(appauth.profileCookiesPath(m.ctx, 'acct-a'), jar(NOW)); // a new sign-in is saved
+  ask();
+  assert.strictEqual((await desktoprestart.processPending(m.ctx, deps(true))).state, 'restarted');
+});
+
+test('a switch taken up after a crash looks for a refusal from the moment before the app was opened', async function (t) {
+  const m = mac(t, {
+    cli: 'acct-a',
+    app: 'acct-b',
+    age: { 'acct-a': 22, 'acct-b': 1 },
+    used: { 'acct-a': 23, 'acct-b': 0 },
+    live: NOW - DAY,
+  });
+  const flow = journal.open(m.ctx, { target: 'acct-a' });
+  for (const step of ['prepare', 'notice', 'turn_edge', 'quit', 'swap']) journal.advance(m.ctx, flow.id, step, {});
+  const since = [];
+  let running = false;
+  const opts = {
+    isRunning: () => running,
+    quit: async () => {},
+    notify: async () => {},
+    openWaitMs: 1,
+    pollMs: 1,
+    signedIn: async (_ctx, o) => {
+      since.push(o.since);
+      return false;
+    },
+  };
+  const before = Date.now();
+  await assert.rejects(
+    desktopflow.runTick(
+      m.ctx,
+      Object.assign({}, opts, {
+        open: async () => {
+          running = true;
+          throw new Error('the process ends here');
+        },
+      }),
+    ),
+  );
+  const crashed = Date.now();
+  await new Promise((r) => setTimeout(r, 20));
+  const out = await desktopflow.runTick(m.ctx, Object.assign({}, opts, { open: async () => {} }));
+  assert.strictEqual(out.result, 'sign-in-needed', JSON.stringify(out));
+  assert.ok(since[0] >= before && since[0] <= crashed, 'not the later moment the switch was taken up');
+});
+
 // ---- the sign-in a person makes afterwards ----
 
 test('after a refusal the sign-in made by hand is saved to its account, and the Keychain is not asked again', async function (t) {
@@ -513,6 +600,69 @@ test('a sign-in that changes while it is being copied is not saved', function (t
     fs.readdirSync(path.join(m.ctx.configDir, 'app')).filter((f) => /new-/.test(f)),
     [],
   );
+});
+
+test('the copy made while the app is closed is dropped when a switch changed the files meanwhile', async function (t) {
+  const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW - 3600e3 }));
+  m.ctx.safeStoragePassword = KEY;
+  const own = m.ctx.run;
+  const at = NOW - DAY;
+  const saved = () => [m.saved('acct-a'), m.saved('acct-b')];
+  const was = saved();
+  const pass = () => loginhealth.recaptureApp(m.ctx, { isAppRunning: () => false, now: NOW });
+  for (const what of ['cookie', 'login']) {
+    appConfig(m, 'acct-b');
+    fs.writeFileSync(m.live, jar(NOW - 3600e3));
+    m.ctx.run = function (cmd, args) {
+      if (cmd === 'sqlite3' && /\.new-\d+/.test(args.join(' '))) {
+        if (what === 'cookie') fs.writeFileSync(m.live, jar(at - 5000));
+        else appConfig(m, 'acct-a');
+      }
+      return own(cmd, args);
+    };
+    const r = await pass();
+    assert.strictEqual(r.result, 'skipped', what + ' ' + JSON.stringify(r));
+    assert.match(r.reason, /changed while it was being saved/);
+    assert.deepStrictEqual(saved(), was, what);
+  }
+  m.ctx.run = own;
+  appConfig(m, 'acct-b');
+  fs.writeFileSync(m.live, jar(NOW - 3600e3));
+  assert.strictEqual((await pass()).result, 'refreshed', 'the next pass saves it');
+  assert.strictEqual(m.saved('acct-b'), jar(NOW - 3600e3));
+});
+
+test('Ctrl+C does not cut a saved desktop login in half', { skip: process.platform === 'win32' }, function (t) {
+  const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW }));
+  const file = path.join(m.ctx.home, 'save.mjs');
+  const src = (f) => JSON.stringify(new URL('../src/' + f, import.meta.url).href);
+  // The rename of the cookies is the second half: the signal comes just before it, and is given time to arrive.
+  fs.writeFileSync(
+    file,
+    `import fs from 'fs';
+import * as appauth from ${src('appauth.js')};
+const rename = fs.renameSync;
+fs.renameSync = function (a, b) {
+  if (String(b).endsWith('acct-b.cookies')) {
+    process.kill(process.pid, 'SIGINT');
+    const t = Date.now();
+    while (Date.now() - t < 200);
+  }
+  return rename(a, b);
+};
+const ctx = ${JSON.stringify({ platform: 'darwin', home: m.ctx.home, configDir: m.ctx.configDir, appDataDir: m.ctx.appDataDir })};
+ctx.run = (cmd, args) => ({ code: /count/.test(args.join(' ')) ? 0 : 1, stdout: '1\\n', stderr: '' });
+const r = appauth.snapshotToProfile(ctx, 'acct-b');
+console.log(r.ok, r.cookies);
+setTimeout(() => console.log('still running'), 3000);
+`,
+  );
+  fs.writeFileSync(appauth.profilePath(m.ctx, 'acct-b'), '{}');
+  const r = spawnSync(process.execPath, [file], { encoding: 'utf8' });
+  assert.strictEqual(r.signal, 'SIGINT', r.stderr);
+  assert.strictEqual(r.stdout, 'true ok\n');
+  assert.strictEqual(m.saved('acct-b'), jar(NOW));
+  assert.match(fs.readFileSync(appauth.profilePath(m.ctx, 'acct-b'), 'utf8'), /oauth:tokenCacheV2/);
 });
 
 test('the wait for a sign-in by hand holds no lock and ends the switch well', async function (t) {
