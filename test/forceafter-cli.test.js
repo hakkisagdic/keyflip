@@ -95,12 +95,13 @@ function command(t, ctx, args) {
   t.after(restore);
   return { text: () => out.join(''), done: cli.main(args, ctx).finally(restore) };
 }
-async function until(what, pred) {
+// said(): what the command printed so far, for the report of a failure.
+async function until(what, pred, said) {
   for (let i = 0; i < 2000; i++) {
     if (pred()) return;
     await sleep(5);
   }
-  assert.fail('did not happen: ' + what);
+  assert.fail('did not happen: ' + what + (said ? '; the command said:\n' + said() : ''));
 }
 const question = (ctx) => {
   const dir = path.join(ctx.configDir, 'agent', 'cut');
@@ -169,7 +170,7 @@ test('a session that begins after the wait is asked about before it is cut', pos
   a.set('busy');
   ctx.forceAnswerMs = 60000;
   const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
-  await until('the question', () => question(ctx));
+  await until('the question', () => question(ctx), c.text);
   // The first one finishes by itself. Before the switch goes on (here it waits for the lock) another one begins.
   const l = await lock.acquire(ctx.configDir);
   a.set('idle');
@@ -193,7 +194,7 @@ test('after a no nothing is cut, not even a session that begins later', posix, a
   a.set('busy');
   ctx.forceAnswerMs = 500;
   const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
-  await until('the question', () => question(ctx));
+  await until('the question', () => question(ctx), c.text);
   assert.strictEqual(fa.keepAgents(ctx).kept.length, 1);
   await until('the no is seen', () => /waiting until they are done/.test(c.text()));
   const l = await lock.acquire(ctx.configDir);
@@ -271,7 +272,7 @@ test('an account chosen while the question is up stops the switch, though nobody
   a.set('busy');
   ctx.forceAnswerMs = 1000;
   const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
-  await until('the question', () => question(ctx));
+  await until('the question', () => question(ctx), c.text);
   await free(ctx);
   chooseHome(ctx);
   await c.done;
@@ -342,7 +343,7 @@ test('--only app: no lock is held while the question is up, and a choice made th
   a.set('busy');
   ctx.forceAnswerMs = 1500;
   const c = command(t, ctx, ['work', '--only', 'app', '--force-after=0']);
-  await until('the question', () => question(ctx));
+  await until('the question', () => question(ctx), c.text);
   await free(ctx);
   await free(ctx, 'claude-desktop');
   assert.ok(alive(a.process));

@@ -15,6 +15,7 @@ import * as core from '../src/core.js';
 import * as desktophold from '../src/desktophold.js';
 import * as dr from '../src/desktoprestart.js';
 import * as guard from '../src/desktopguard.js';
+import * as fleet from '../src/fleet.js';
 import * as forceafter from '../src/forceafter.js';
 import * as handover from '../src/handover.js';
 import * as instances from '../src/instances.js';
@@ -1087,6 +1088,159 @@ test('an account chosen while the question was open is not undone by the yes', a
     assert.deepStrictEqual(both(ctx), ['acct-b', 'acct-b']);
     assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
     assert.strictEqual(dr.readPending(ctx), null);
+  }
+});
+
+// The three accounts on a machine that another, paired machine sends commands to.
+function fleetInbox(t) {
+  const ctx = accounts(t);
+  const peer = makeCtx();
+  t.after(() => fs.rmSync(peer.home, { recursive: true, force: true }));
+  const pass = { passphrase: 'made-up-passphrase' };
+  const dir = path.join(ctx.home, 'fleet');
+  fleet.setConfig(ctx, { dir: dir, name: 'machine-a' });
+  fleet.setConfig(peer, { dir: dir, name: 'machine-b' });
+  const own = fleet.bus(ctx, pass);
+  const from = fleet.bus(peer, pass);
+  fleet.publish(peer, from, {});
+  fleet.trustKey(ctx, from.machineId, fleet.publicKey(peer));
+  const file = path.join(ctx.home, 'fleet-pass');
+  fs.writeFileSync(file, pass.passphrase);
+  return {
+    ctx: ctx,
+    push: ['fleet', 'push', '--passphrase-file', file],
+    send: (type, payload) => fleet.queue(peer, from, own.machineId, { type: type, payload: payload }),
+    left: () => fleet.readInbox(ctx, own).map((c) => c.type),
+    another: (allowSwitch) => fleet.processInbox(ctx, own, { allowSwitch: allowSwitch }),
+  };
+}
+
+test('fleet push: a no takes the command out of the inbox at once, and the next ones follow', async function (t) {
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  f.send('switch', { account: 'acct-a' });
+  f.send('note', { text: 'made-up note' });
+  f.send('switch', { account: 'acct-c' });
+  const atQuestion = [];
+  const r = await person(f.ctx, f.push, async function () {
+    await free(f.ctx);
+    atQuestion.push(f.left());
+    return atQuestion.length === 1 ? 'n' : 'y';
+  });
+  assert.deepStrictEqual(atQuestion, [['switch', 'note', 'switch'], ['switch']], r.text);
+  assert.match(r.text, /inbox: switch — skipped \(needs consent\)/);
+  assert.match(r.text, /inbox: note — made-up note/);
+  assert.match(r.text, /inbox: switch — switched to acct-c/);
+  assert.doesNotMatch(r.text, /nothing was changed/i);
+  assert.deepStrictEqual(f.left(), []);
+  const later = await cli(f.ctx, f.push.concat('-y'));
+  assert.doesNotMatch(later.text, /inbox:/);
+  assert.strictEqual(both(f.ctx)[0], 'acct-c', 'the refused switch does not come back');
+});
+
+test('fleet push: a no after a switch that was made does not say that nothing was changed', async function (t) {
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  f.send('switch', { account: 'acct-a' });
+  f.send('save-account', { account: { name: 'acct-d', cliCredentials: '{"made":"up"}' } });
+  const before = [];
+  const r = await person(f.ctx, f.push, async function (text) {
+    await free(f.ctx);
+    before.push(/switched to acct-a/.test(text));
+    return before.length === 1 ? 'y' : 'n';
+  });
+  assert.deepStrictEqual(before, [false, true], 'what is done is said before the next question: ' + r.text);
+  assert.match(r.text, /inbox: save-account — skipped \(needs consent\)/);
+  assert.doesNotMatch(r.text, /nothing was changed/i);
+  assert.strictEqual(both(f.ctx)[0], 'acct-a');
+  assert.strictEqual(profiles.exists(f.ctx.configDir, 'acct-d'), false);
+  assert.deepStrictEqual(f.left(), []);
+});
+
+test('fleet push: a note is shown before the next question, once', async function (t) {
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  f.send('note', { text: 'made-up note' });
+  f.send('switch', { account: 'acct-a' });
+  let shown = null;
+  const r = await person(f.ctx, f.push, async function (text) {
+    shown = /made-up note/.test(text);
+    return 'y';
+  });
+  assert.strictEqual(shown, true, 'also when the person leaves at the question');
+  assert.strictEqual(r.out.split('made-up note').length, 2, r.out);
+  assert.doesNotMatch(r.text, /already applied/);
+  assert.match(r.text, /switched to acct-a/);
+  assert.deepStrictEqual(f.left(), []);
+});
+
+test('fleet push: what another keyflip decided while the question was open is not done again', async function (t) {
+  await claude(t, 'closed');
+  for (const [apply, said, account] of [
+    [true, /skipped \(already applied\)/, 'acct-a'],
+    [false, /skipped \(no longer in the inbox/, 'acct-b'],
+  ]) {
+    const f = fleetInbox(t);
+    f.send('switch', { account: 'acct-a' });
+    const r = await person(f.ctx, f.push, async function () {
+      await f.another(apply);
+      f.send('note', { text: 'came later' });
+      return 'y';
+    });
+    assert.match(r.text, said);
+    assert.doesNotMatch(r.text, /switched to/);
+    assert.strictEqual(both(f.ctx)[0], account);
+    assert.deepStrictEqual(f.left(), ['note'], 'what came meanwhile waits for the next push');
+  }
+});
+
+test('add --token reads its input once: a pipe is empty for the run after the yes', async function (t) {
+  await claude(t, 'closed');
+  const ctx = accounts(t);
+  const file = path.join(ctx.home, 'token');
+  fs.writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'made-up-piped' } }));
+  const r = await person(ctx, ['add', 'acct-d', '--token', file], async function () {
+    await free(ctx);
+    fs.writeFileSync(file, ''); // as a pipe is after its first reader
+    return 'y';
+  });
+  assert.match(r.text, /imported 'acct-d'/);
+  assert.match(ctx.store.getProfile('acct-d') || '', /made-up-piped/);
+});
+
+test('reset --logout says that the backup made at the sign-out is deleted too', async function (t) {
+  await claude(t, 'open');
+  for (const [flags, told] of [
+    [['--logout'], true],
+    [['--logout', '--no-desktop'], false],
+    [[], false],
+  ]) {
+    const ctx = accounts(t);
+    let before = '';
+    await person(ctx, ['reset'].concat(flags), async function (text) {
+      before = text;
+      return 'n';
+    });
+    assert.match(before, /Factory reset/);
+    assert.strictEqual(/backup of the desktop login/.test(before), told, flags.join(' '));
+  }
+});
+
+test('chat that may not close Claude gives one error, and one JSON', async function (t) {
+  for (const argv of [['chat'], ['chat', '--json']]) {
+    await claude(t, 'open');
+    const ctx = accounts(t);
+    ctx.safeStoragePassword = 'made-up';
+    const start = sessions(t, ctx);
+    const r = await person(ctx, argv, async function () {
+      start('claude-desktop', 'busy');
+      return 'y';
+    });
+    assert.strictEqual(r.code, 1);
+    assert.strictEqual(r.text.split('❌').length, 2, r.text);
+    assert.match(r.text, /in the middle of a turn.*Nothing was changed/);
+    assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
+    if (argv.length > 1) assert.match(JSON.parse(r.out).error.message, /Nothing was changed/);
   }
 });
 

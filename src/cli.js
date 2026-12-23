@@ -541,7 +541,8 @@ function sayLockWait(what) {
 }
 
 // The command that holds a lock now. held: its locks; said: the lines it printed, hidden: not shown yet (showHidden);
-// yes: the answer it already has { key, agreed }; agreed: what a yes to its question covers (turnsAgreed); over: it ended.
+// yes: the answer it already has { key, agreed, inputs }; agreed: what a yes to its question covers (turnsAgreed);
+// inputs: what it read (readInput); over: it ended.
 const lockScope = new AsyncLocalStorage();
 function heldScope() {
   const s = lockScope.getStore();
@@ -550,11 +551,10 @@ function heldScope() {
 
 // A command that holds a lock has a question for a person (confirm).
 class AskFirst extends Error {
-  constructor(question, key, agreed) {
+  constructor(question, key, scope) {
     super('a question is not asked under the lock');
     this.question = question;
-    this.key = key;
-    this.agreed = agreed;
+    this.yes = { key: key, agreed: scope.agreed, inputs: scope.inputs };
   }
 }
 
@@ -573,9 +573,19 @@ async function locked(ctx, fn, resource) {
         print('Cancelled — nothing was changed.');
         return undefined;
       }
-      yes = { key: e.key, agreed: e.agreed };
+      yes = e.yes;
     }
   }
+}
+
+// The text of a file, or of stdin for '-'. A pipe or a terminal gives its text only once, so the run after a question
+// (locked) gets what the first one read.
+function readInput(src) {
+  const scope = heldScope();
+  if (scope && scope.inputs.has(src)) return scope.inputs.get(src);
+  const text = fs.readFileSync(src === '-' ? 0 : src, 'utf8');
+  if (scope) scope.inputs.set(src, text);
+  return text;
 }
 
 // The lines a second run said again before the question: shown after all when it takes another way.
@@ -604,7 +614,8 @@ async function unlocked(fn) {
 async function lockedOnce(ctx, fn, resource, yes) {
   const l = await lock.acquire(ctx.configDir, { resource: resource, onWait: sayLockWait });
   const outer = heldScope();
-  const scope = outer || { held: [], said: [], hidden: !!yes, yes: yes, agreed: null, over: false };
+  const inputs = yes ? yes.inputs : new Map();
+  const scope = outer || { held: [], said: [], hidden: !!yes, yes: yes, agreed: null, inputs: inputs, over: false };
   scope.held.push(l);
   let ok = false;
   // A command refuses through fail() (exit code set, no throw). FAB-5439: a refused command writes
@@ -1176,7 +1187,7 @@ async function confirm(question, about) {
     return true;
   }
   showHidden(scope);
-  throw new AskFirst(question, key, scope.agreed);
+  throw new AskFirst(question, key, scope);
 }
 
 function askYes(question) {
@@ -9143,14 +9154,14 @@ async function cmdChat(ctx, rest) {
       const l = await lock.acquire(ctx.configDir, { onWait: sayLockWait });
       try {
         const keep = await _desktoprestart.keptOpen(ctx, null);
-        if (keep) return fail('Claude was not closed: ' + keep + '.');
+        // Thrown, not fail(): the caller has no answer to show then, and it says the reason once.
+        if (keep) throw new Error('Claude was not closed: ' + keep + '.');
         print('Quitting Claude (so it writes its cookies out)...');
         const quitRes = await quitClaudeApp(ctx, agreed);
-        if (quitRes && quitRes.held) return fail(quitRes.message + '. Nothing was changed; run it again.');
+        if (quitRes && quitRes.held) throw new Error(quitRes.message + '. Nothing was changed; run it again.');
         await waitForQuit(ctx);
-        if (appctl.isDesktopAppRunning(ctx.platform)) {
-          return fail('Claude did not close, so nothing was changed — quit it with Cmd+Q and retry.');
-        }
+        if (appctl.isDesktopAppRunning(ctx.platform))
+          throw new Error('Claude did not close, so nothing was changed — quit it with Cmd+Q and retry.');
         let out = null,
           err = null;
         try {
@@ -14761,6 +14772,7 @@ const cmdFleet = makeCmdFleet({
   print,
   readSecretArg,
   resolveMachine,
+  unlocked,
   withLock,
 });
 
@@ -18007,7 +18019,7 @@ async function cmdAddToken(ctx, rest) {
   }
   let raw;
   try {
-    raw = srcArg === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(srcArg, 'utf8');
+    raw = readInput(srcArg);
   } catch (e) {
     return fail('could not read the credential: ' + e.message);
   }
@@ -23074,6 +23086,8 @@ async function cmdReset(ctx, rest) {
         (ctx.platform === 'darwin' ? ' + browser' : '') +
         (noDesktop ? '  (leaving the desktop app signed in)' : ' + the desktop app'),
     );
+  if (logout && !noDesktop && ctx.appDataDir)
+    print('  • the backup of the desktop login that this sign-out makes: it is deleted too, so no copy is left');
   print(
     'Not deleted: ~/.claude/projects history' +
       (logout ? '.' : '; your live Claude login stays (add --logout to sign out).'),

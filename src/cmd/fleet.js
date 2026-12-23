@@ -23,6 +23,7 @@ export function makeCmdFleet(deps) {
     print,
     readSecretArg,
     resolveMachine,
+    unlocked,
     withLock,
   } = deps;
 
@@ -310,38 +311,6 @@ export function makeCmdFleet(deps) {
       // Reconcile peer signing keys: NEW peers are REPORTED (pending), never auto-pinned — pinning is
       // the invite/join flow above or an explicit `fleet trust`. A pinned key that CHANGED is a conflict.
       const reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
-      // Process my inbox: replay/expiry checks, origin auth, exec deferral and per-command consent all
-      // live in fleet.processInbox — the same gate the MCP `keyflip_fleet_push` tool calls.
-      const outcome = await fleet.processInbox(ctx, b, {
-        reconcile: reconcile,
-        force: rest.indexOf('--force') !== -1,
-        consent: async function (cmd) {
-          // Origin authentication already passed; this is the mutation decision.
-          if (autoYes) return { allowSwitch: true, allowSave: true };
-          if (JSON_MODE || !process.stdin.isTTY) return { allowSwitch: false, allowSave: false };
-          const fromLabel = String(cmd.from || '?')
-            .replace(/[^\w.-]/g, '')
-            .slice(0, 40);
-          const acctLabel = String(
-            (cmd.payload &&
-              (cmd.type === 'switch' ? cmd.payload.account : cmd.payload.account && cmd.payload.account.name)) ||
-              '?',
-          )
-            .replace(/[^\w@.+-]/g, '')
-            .slice(0, 60);
-          const desc =
-            cmd.type === 'switch'
-              ? 'switch this machine to account "' + acctLabel + '"'
-              : cmd.type === 'save-account'
-                ? 'save account "' + acctLabel + '" (from ' + fromLabel + ')'
-                : String(cmd.type).replace(/[^\w-]/g, '');
-          const ok = await confirm(
-            style.warn('⚠') + ' ' + style.ok('✓ verified') + ' ' + fromLabel + ' asks to ' + desc + ' — allow? [y/N] ',
-          );
-          return { allowSwitch: ok, allowSave: ok };
-        },
-      });
-      const results = outcome.results;
       if (reconcile.conflicts.length && !JSON_MODE)
         reconcile.conflicts.forEach(function (c) {
           print(
@@ -372,34 +341,69 @@ export function makeCmdFleet(deps) {
               ' if you verifed its fingerprint.',
           );
         });
-      if (JSON_MODE) {
+      if (!JSON_MODE)
+        print(
+          style.ok('📡') +
+            ' published ' +
+            style.bold(b.name) +
+            ': ' +
+            status.accounts.length +
+            ' account(s), ' +
+            status.chats.length +
+            ' chat(s)' +
+            (withSecrets ? style.dim(' (with encrypted creds)') : '') +
+            '.',
+        );
+      // One question per command, after others were carried out: each is asked with the lock let go (unlocked), not by
+      // starting the command again (confirm under a lock).
+      const askPerson = async function (cmd) {
+        // Origin authentication already passed; this is the mutation decision.
+        const fromLabel = String(cmd.from || '?')
+          .replace(/[^\w.-]/g, '')
+          .slice(0, 40);
+        const acctLabel = String(
+          (cmd.payload &&
+            (cmd.type === 'switch' ? cmd.payload.account : cmd.payload.account && cmd.payload.account.name)) ||
+            '?',
+        )
+          .replace(/[^\w@.+-]/g, '')
+          .slice(0, 60);
+        const desc =
+          cmd.type === 'switch'
+            ? 'switch this machine to account "' + acctLabel + '"'
+            : 'save account "' + acctLabel + '" (from ' + fromLabel + ')';
+        const ok = await unlocked(function () {
+          return confirm(
+            style.warn('⚠') + ' ' + style.ok('✓ verified') + ' ' + fromLabel + ' asks to ' + desc + ' — allow? [y/N] ',
+          );
+        });
+        return { allowSwitch: ok, allowSave: ok };
+      };
+      // Process my inbox: replay/expiry checks, origin auth, exec deferral and per-command consent all
+      // live in fleet.processInbox — the same gate the MCP `keyflip_fleet_push` tool calls.
+      const outcome = await fleet.processInbox(ctx, b, {
+        reconcile: reconcile,
+        force: rest.indexOf('--force') !== -1,
+        allowSwitch: autoYes,
+        allowSave: autoYes,
+        consent: !autoYes && !JSON_MODE && process.stdin.isTTY ? askPerson : null,
+        // Shown at once: the next command may wait for an answer, and an applied note is never shown again.
+        onResult: function (r) {
+          if (JSON_MODE) return;
+          print('   ' + (r.ok ? style.ok('✓') : style.dim('•')) + ' inbox: ' + r.applied + ' — ' + r.detail);
+        },
+      });
+      if (JSON_MODE)
         jsonOut({
           fleetPush: {
             machine: b.name,
             accounts: status.accounts.length,
             chats: status.chats.length,
-            applied: results,
+            applied: outcome.results,
             paired: joins.pinned,
             pending: reconcile.pending,
           },
         });
-        return;
-      }
-      print(
-        style.ok('📡') +
-          ' published ' +
-          style.bold(b.name) +
-          ': ' +
-          status.accounts.length +
-          ' account(s), ' +
-          status.chats.length +
-          ' chat(s)' +
-          (withSecrets ? style.dim(' (with encrypted creds)') : '') +
-          '.',
-      );
-      results.forEach(function (r) {
-        print('   ' + (r.ok ? style.ok('✓') : style.dim('•')) + ' inbox: ' + r.applied + ' — ' + r.detail);
-      });
       return;
     }
 
