@@ -180,6 +180,7 @@ function advance(ctx, id, step, update) {
   if (update.detail !== undefined && update.detail !== null) {
     entry.detail = sanitizeText(update.detail, home);
   }
+  if (typeof update.startedAt === 'number') entry.startedAt = update.startedAt;
   rec.steps = rec.steps || {};
   rec.steps[step] = entry;
   rec.step = update.nextStep || step;

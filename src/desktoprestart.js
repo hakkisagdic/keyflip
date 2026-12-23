@@ -1548,9 +1548,7 @@ async function processPendingAgent(ctx, deps) {
   const exhausted = !!(acctAction && acctAction.exhausted);
   const exhaustedGraceMinutes = exhaustedGraceMinutesOf(ctx, deps);
 
-  // An injected app is no real one to watch.
-  const watchSignIn =
-    deps.signedIn !== undefined ? deps.signedIn : customKinds || deps.isRunning ? undefined : _appsignin.watch;
+  const watchSignIn = signInWatchOf(deps);
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   const flowOpts = {
@@ -1596,13 +1594,7 @@ async function processPendingAgent(ctx, deps) {
       return _appauth.hasProfile(c, t);
     },
     reportsUnsaved: true,
-    signedIn: watchSignIn
-      ? async function (c, o) {
-          const ok = await watchSignIn(c, o);
-          _appsignin.noteVerdict(c, o.target, ok);
-          return ok;
-        }
-      : undefined,
+    signedIn: watchSignIn,
     apply: async function (c, t, o) {
       const fn = kinds.account;
       if (!fn) return { ok: false, reason: 'unknown restart action account' };
@@ -1728,6 +1720,23 @@ async function processPendingAgent(ctx, deps) {
   if (out && out.result === 'completed' && acctAction && !_desktophold.isAutomatic(acctAction) && out.target)
     _desktophold.recordManual(ctx, out.target, { nowMs: now, by: acctAction.reason || 'manual' });
   return mapped.state === 'deferred' ? deferredOut(ctx, mapped, now) : mapped;
+}
+
+// Does claude.ai keep the saved sign-in the app was opened with? The answer is remembered for the automatic switch.
+// undefined = nothing to watch (an injected app is no real one).
+function signInWatchOf(deps) {
+  const watch =
+    deps.signedIn !== undefined
+      ? deps.signedIn
+      : (deps.kinds && deps.kinds !== KINDS) || deps.isRunning
+        ? undefined
+        : _appsignin.watch;
+  if (!watch) return undefined;
+  return async function (ctx, o) {
+    const ok = await watch(ctx, o);
+    _appsignin.noteVerdict(ctx, o.target, ok);
+    return ok;
+  };
 }
 
 async function processPending(ctx, deps) {
@@ -1989,6 +1998,7 @@ async function processPending(ctx, deps) {
     };
   }
   const a = await apply();
+  const openedAt = Date.now();
   open(); // reopen whatever happened: the user had it open
   if (gate && gateState) {
     try {
@@ -2008,14 +2018,27 @@ async function processPending(ctx, deps) {
   }
   clearPending(ctx);
   if (acct0 && acct0.target) writeDesktopAccountUnknown(ctx, cacheOpts);
-  _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
-  if (acct0 && !_desktophold.isAutomatic(acct0))
-    _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
   writeResumeRecord(
     ctx,
     { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: acct0 && acct0.target },
     { nowMs: now },
   );
+  // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
+  const watchSignIn = acct0 && acct0.target ? signInWatchOf(deps) : undefined;
+  if (watchSignIn && (await watchSignIn(ctx, { since: openedAt, target: acct0.target })) === false) {
+    const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target;
+    _log.log('desktop: restarted to ' + what + ', but ' + reason);
+    await notify(
+      'desktop-restart',
+      'Claude opened on its sign-in screen: the saved sign-in of ' +
+        acct0.target +
+        ' is no longer accepted. Sign in once.',
+    );
+    return { state: 'sign-in-needed', reason: reason };
+  }
+  _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
+  if (acct0 && !_desktophold.isAutomatic(acct0))
+    _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
   return { state: 'restarted' };
 }
 
