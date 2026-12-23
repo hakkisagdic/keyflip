@@ -115,19 +115,22 @@ for (const mode of [
   { name: 'line mode', run: (ctx) => lineMenu(ctx, ['1', 'q']), screen: (s) => s },
   { name: 'keys mode', run: (ctx) => keysMenu(ctx, ['1']), screen: lastScreen },
 ])
-  test('menu, ' + mode.name + ': Claude was opened while the switch waited: nothing is called switched', async function (t) {
-    await claude(t, 'closed');
-    const ctx = accounts(t);
-    const out = await whileHeld(
-      ctx,
-      () => mode.run(ctx),
-      () => platform.openClaude('darwin'),
-    );
-    assert.doesNotMatch(out, /Switched/);
-    assert.match(mode.screen(out), /Claude was opened meanwhile, so nothing was changed/);
-    assert.deepStrictEqual([cli(ctx), app(ctx)], ['acct-b', 'acct-b']);
-    assert.strictEqual(desktophold.activeHold(ctx), null, 'no choice is recorded for a switch that was not made');
-  });
+  test(
+    'menu, ' + mode.name + ': Claude was opened while the switch waited: nothing is called switched',
+    async function (t) {
+      await claude(t, 'closed');
+      const ctx = accounts(t);
+      const out = await whileHeld(
+        ctx,
+        () => mode.run(ctx),
+        () => platform.openClaude('darwin'),
+      );
+      assert.doesNotMatch(out, /Switched/);
+      assert.match(mode.screen(out), /Claude was opened meanwhile, so nothing was changed/);
+      assert.deepStrictEqual([cli(ctx), app(ctx)], ['acct-b', 'acct-b']);
+      assert.strictEqual(desktophold.activeHold(ctx), null, 'no choice is recorded for a switch that was not made');
+    },
+  );
 
 for (const mode of [
   { name: 'line mode', run: (ctx, keys) => lineMenu(ctx, keys) },
@@ -151,16 +154,19 @@ for (const mode of [
     assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
   });
 
-  test('menu, ' + mode.name + ': an app login that cannot be put in place is said, with its reason', async function (t) {
-    await claude(t, 'closed');
-    const ctx = accounts(t);
-    fs.rmSync(appauth.profileCookiesPath(ctx, 'acct-a'));
-    const out = await mode.run(ctx, ['1']);
-    assert.match(out, /desktop app NOT switched: .*no session cookie/);
-    assert.match(out, /✅ Switched the CLI to: acct-a/);
-    assert.doesNotMatch(out, /Switched to/);
-    assert.deepStrictEqual([cli(ctx), app(ctx)], ['acct-a', 'acct-b']);
-  });
+  test(
+    'menu, ' + mode.name + ': an app login that cannot be put in place is said, with its reason',
+    async function (t) {
+      await claude(t, 'closed');
+      const ctx = accounts(t);
+      fs.rmSync(appauth.profileCookiesPath(ctx, 'acct-a'));
+      const out = await mode.run(ctx, ['1']);
+      assert.match(out, /desktop app NOT switched: .*no session cookie/);
+      assert.match(out, /✅ Switched the CLI to: acct-a/);
+      assert.doesNotMatch(out, /Switched to/);
+      assert.deepStrictEqual([cli(ctx), app(ctx)], ['acct-a', 'acct-b']);
+    },
+  );
 }
 
 test('menu: [a] does not save another account than the one it showed', async function (t) {
