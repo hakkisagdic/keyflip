@@ -1,5 +1,6 @@
 // The `soonest-reset` rotation strategy: spend the account whose weekly window resets first.
 // Pure function tests over synthetic infos (no fetch, no files).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as usage from '../src/usage.js';

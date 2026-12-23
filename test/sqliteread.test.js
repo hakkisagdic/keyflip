@@ -1,6 +1,7 @@
 // Tests for the zero-dep read-only SQLite reader (src/sqliteread.js). Fixtures are built with
 // the sqlite3 CLI (skipped if it's not installed) so we validate against REAL SQLite files,
 // including large values that spill onto overflow pages.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

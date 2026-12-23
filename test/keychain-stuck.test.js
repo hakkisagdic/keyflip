@@ -2,6 +2,7 @@
 // Every read has a limit, one wait stops further reads for a while, and the answer names what it did not read.
 // The CLI runs use test/fixtures/stuck-security.cjs: every `security` call "times out" at once and is logged,
 // so a call without a limit (one that would have waited forever) shows up as timeoutMs null.
+import './setup.js';
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

@@ -2,6 +2,7 @@
 // injected provusage/surface registry for align(), and fixtures we write ourselves. Two invariants
 // get special attention: unknown/junk config shapes must degrade to [] (never throw), and a secret
 // carried in the config must NEVER appear in any output.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

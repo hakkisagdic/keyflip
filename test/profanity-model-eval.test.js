@@ -2,6 +2,7 @@
 // 30+30 corpus: 30 clean Turkish sentences (covering the 30-word innocent look-alike list) +
 // 30 synthetic offensive Turkish sentences missed by the word list (60 total).
 // Zero real user data or private values.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import { createFilter, classifyOffensive } from '../src/profanity.js';

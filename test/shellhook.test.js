@@ -1,6 +1,7 @@
 // shellhook: PURE shell-source generation for direnv-style account auto-activation.
 // Pure-string tests always run; the shell tests (syntax-check + a real behavioral
 // drive of the emitted hook under bash/zsh) run only when that shell is installed.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

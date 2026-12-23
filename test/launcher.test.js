@@ -1,6 +1,7 @@
 // Tests for G7: Alfred launcher support (src/launcher.js + `keyflip launcher alfred`).
 // Pure render tests inject state directly; CLI subprocess tests use temp HOME fixtures
 // with KEYFLIP_TEST_OFFLINE=1 and KEYFLIP_VCS=off so no real credentials or apps are touched.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

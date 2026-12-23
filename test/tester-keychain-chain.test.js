@@ -1,5 +1,6 @@
 // Tester checks for work item 20261117-test-anahtar-zinciri (K1, K4, K7 and the KEYFLIP_KEYCHAIN_FILE review item).
 // Nothing here reaches the login Keychain: the only `security` used is a stand-in script that echoes its argv.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';

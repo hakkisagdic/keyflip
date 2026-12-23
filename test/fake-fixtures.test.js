@@ -2,6 +2,7 @@
 // must carry FAKE or EXAMPLE in the matched value itself (house rule, FAB-4764, FAB-4791),
 // Group B files must not import test/fake-secret.js, and no Slice 1 test or fake-secret.js
 // may assemble secrets from character ranges, .repeat(), split pieces, or fixed base64.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

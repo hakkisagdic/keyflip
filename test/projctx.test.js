@@ -2,6 +2,7 @@
 // a secret placed in ANY text field (project/context/decision/task) or an .env value MUST NOT
 // reach the stored files or the packed package. Fully hermetic — injected clock + runner, no
 // network / subprocess / real git. Run: KEYFLIP_VCS=off node --test test/projctx.test.js
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

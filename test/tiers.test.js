@@ -1,3 +1,4 @@
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as tiers from '../src/tiers.js';

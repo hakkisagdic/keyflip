@@ -7,6 +7,7 @@
 // succeeds only with the right pairing (and fails the SAME way for a wrong key as for
 // corruption), the WebDAV backend addresses the slot as a single path segment, and
 // awaitPickup gives the live pickup signal. No network, no clock.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

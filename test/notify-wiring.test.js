@@ -2,6 +2,7 @@
 // was only reachable via `notify test`. These tests prove the real wiring: a configured webhook
 // actually receives a 'switch' event when the user switches accounts (and nothing is sent when
 // the event isn't subscribed). End-to-end through the spawned CLI + a live loopback HTTP sink.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

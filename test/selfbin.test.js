@@ -1,5 +1,6 @@
 // selfbin.nodePath: a persistent job runs a STABLE node link, never a versioned directory a version
 // manager may delete. Fake fs only: nothing here depends on which node this machine has.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

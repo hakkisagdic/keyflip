@@ -1,6 +1,7 @@
 // Context-Layer: normalize AI rule/instruction files into one model and re-emit per tool
 // (src/rulesmodel.js). Covers happy path (detect/import/classify/emit/round-trip + .keyflip cache)
 // and HOSTILE input — a leaked secret in ANY source must never reach the model or an emitted file.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

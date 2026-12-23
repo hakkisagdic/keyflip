@@ -1,6 +1,7 @@
 // Tests for src/kiroapikey.js. The login Keychain is faked in memory behind the
 // `security` runner seam and the kfkc helper; kiro-cli is a stub shell script.
 // No real key or real Keychain item is ever used: values are random per run.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

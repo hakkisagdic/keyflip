@@ -1,4 +1,5 @@
 // Tests for src/memdir.js and `keyflip memory check-dir` (strictly read-only audit of a memory dir).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

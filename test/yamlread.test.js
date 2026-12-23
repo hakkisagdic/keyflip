@@ -1,4 +1,5 @@
 // Tests for the zero-dep YAML subset reader (src/yamlread.js).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as yaml from '../src/yamlread.js';

@@ -1,6 +1,7 @@
 // #38 SWITCH PREFLIGHT through the real CLI: `--dry-run` must change nothing, must plan what the
 // switch will change, and every switch must now read itself back instead of trusting its own writes.
 // Spawned like test/cli.test.js (temp HOME + FileStore, so no Keychain and no real app is touched).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

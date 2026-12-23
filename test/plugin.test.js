@@ -1,6 +1,7 @@
 // The Claude Code plugin in plugin/: manifests parse and point at each other, the MCP server entry runs
 // keyflip's own server, the skill is an exact copy of skills/keyflip (scripts/sync-plugin-skill.js), and
 // no file carries an owner-specific path or an email address.
+import './setup.js';
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

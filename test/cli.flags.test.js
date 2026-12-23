@@ -1,4 +1,5 @@
 // status / next / --json / --debug / styling behaviors via the spawned CLI.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

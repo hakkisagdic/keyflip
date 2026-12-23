@@ -2,6 +2,7 @@
 // decision whether to roll it back. Both are pure functions of facts, so the whole branch is
 // testable without a machine to switch — and that is exactly the point: a user can trust `--dry-run`
 // because the code behind it provably cannot write.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as plan from '../src/switchplan.js';

@@ -1,5 +1,6 @@
 // Tests for the browser leg of a switch (src/browserswitch.js): the policy (decide) and its
 // execution (align/preview) with a fake browser — no real Chromium, Keychain or Cookies DB.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

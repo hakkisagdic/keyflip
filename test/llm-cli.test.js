@@ -1,6 +1,7 @@
 // #40 through the REAL CLI: `keyflip llm` must report and change which model runs the chores, and
 // the chores must say what they are about to spend before they spend it. Spawned like
 // test/cli.test.js (temp HOME + FileStore), so config.json writes are observable byte-for-byte.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

@@ -1,5 +1,6 @@
 // The unattended autoswitch service (launchd StartInterval / cron */N). Runner + home are
 // injected so NO test ever touches the real launchctl/crontab or writes into ~/Library.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

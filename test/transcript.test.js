@@ -1,5 +1,6 @@
 // Tests for session export (src/transcript.js): parse the Claude Code JSONL into a clean
 // conversation, render markdown/HTML. Tool noise is summarized, not dumped.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import * as transcript from '../src/transcript.js';

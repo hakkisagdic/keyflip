@@ -1,4 +1,5 @@
 // What counts as a secret written out in an MCP server's definition, and what does not (FAB-1904).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

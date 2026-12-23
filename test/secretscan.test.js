@@ -1,5 +1,6 @@
 // Adversarial tests for src/secretscan.js: every secret shape masks and near-misses survive.
 // All fake credentials are constructed at runtime so no secret-shaped literal sits in the source.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'node:crypto';

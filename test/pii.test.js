@@ -5,6 +5,7 @@
 // configDir, overlap resolution (no double-redact), counts, and the opt-in LLM hook with an
 // INJECTED fake fetch (applies spans; no-op when url is unset or the fetch throws). No network,
 // no clock — deterministic.
+import './setup.js';
 import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert';

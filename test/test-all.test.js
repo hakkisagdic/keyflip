@@ -1,4 +1,5 @@
 // Tests for `keyflip test --all` and `doctor.runAll` (parallel provider health check).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

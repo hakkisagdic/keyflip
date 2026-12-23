@@ -1,4 +1,5 @@
 // FAB-5265: watch ticks must wait briefly for an active index build and leave a visible result.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { convWatchLockWaitMinutes, convWatchTick } from '../src/cli.js';

@@ -4,6 +4,7 @@
 //  - `migrate export` must never overwrite the passphrase file, must fail (not write
 //    plaintext) when the passphrase file is unreadable, and must keep stdout clean on `-`.
 //  - `transfer pull --code X` (no host) must run LAN discovery, not treat the code as a host.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

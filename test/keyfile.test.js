@@ -2,6 +2,7 @@
 // src/keyfile.js is the one reader; these tests pin every check it makes on the opened descriptor
 // (regular file, no symlink, owner, mode exactly 0600, 1..4096 bytes, one printable line) and that
 // a refusal names the path and the reason only — never a byte of the content.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

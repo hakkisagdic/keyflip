@@ -2,6 +2,7 @@
 // quit. FAB-4823. This makes a keychain file, opens windows and needs the Accessibility permission, which GitHub's own macOS
 // machines give to what they run. So it runs on those throwaway machines and nowhere else, above all not on a person's Mac, and
 // only here the stand-ins for `security` and `open` that test/run.js puts first on PATH are left out.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

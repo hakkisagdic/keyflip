@@ -3,6 +3,7 @@
 // or SecItemCopyMatching with kSecReturnData) AND every caller of a wrapper function that can
 // reach a Keychain read must be explicitly allowlisted here with its reason, verified against its
 // darwin/opt-in guard when gated, and documented in docs/KEYCHAIN.md.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'fs';

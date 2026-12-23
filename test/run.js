@@ -12,6 +12,7 @@ import { spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { ownedPrefix, sweepDeadRuns } from './tempsweep.js';
 
 const DIRS = ['test', 'issuer', path.join('issuer', 'adapters')];
 const files = [];
@@ -33,7 +34,9 @@ const extraArgs = process.argv.slice(2);
 // every CLI a test spawns; a PATH shim directory (osascript, open, security stand-ins that only write a
 // line to a log) catches bare-name calls; test/final-no-real-spawns.js fails the run if the log is not
 // empty, so a test that would have reached a real desktop tool cannot go unnoticed.
-const guardRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-spawnguard-'));
+const tmp = fs.realpathSync(os.tmpdir());
+sweepDeadRuns(tmp);
+const guardRoot = fs.mkdtempSync(path.join(tmp, ownedPrefix('keyflip-spawnguard-')));
 const shimDir = path.join(guardRoot, 'bin');
 const logFile = path.join(guardRoot, 'real-spawns.log');
 fs.mkdirSync(shimDir);

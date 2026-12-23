@@ -2,6 +2,7 @@
 // (tool trail, active task, locked decisions, per-target phrasing, files list), the pure/deterministic
 // contract, and the SECURITY invariant: a secret that leaked into the package must NEVER reach the
 // emitted prompt (defence-in-depth re-redaction).
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

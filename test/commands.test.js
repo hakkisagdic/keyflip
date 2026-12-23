@@ -1,6 +1,7 @@
 // commands.test.js — the CATALOG of the keyflip CLI surface stays well-formed
 // and searchable so a TUI command palette can list/search every command.
 
+import './setup.js';
 import { test } from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';

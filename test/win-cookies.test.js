@@ -1,6 +1,7 @@
 // #110: End-to-end fixture tests for Windows Chromium/Electron cookie decryption (DPAPI + AES-256-GCM)
 // across browser.js, chat.js, chatsession.js, and browserswitch.js. Runs on every OS (macOS, Linux,
 // Windows) by injecting the DPAPI unprotect step while exercising real AES-256-GCM + SQLite cookie DBs.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';

@@ -1,5 +1,6 @@
 // Independent acceptance tests (tester) for migrate container v3. Black-box through the CLI,
 // temp HOME only, made-up secrets. Check ids K1..K11 match docs/is/20261117-keyflip-migrate-v3/ANALIZ.md.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
