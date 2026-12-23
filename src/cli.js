@@ -10752,6 +10752,9 @@ async function cmdAgent(ctx, rest) {
       if (!res.ok) process.exitCode = 1;
       return;
     }
+    (res.takenBack || []).forEach((target) =>
+      print('Your no to cutting the working agents for the switch to ' + target + ' is taken back.'),
+    );
     if (!res.open) {
       print('No open desktop agent flow.');
       return;
@@ -22475,7 +22478,10 @@ function wipeKeyflipData(ctx) {
 async function logoutSurfaces(ctx, opts) {
   opts = opts || {};
   const out = [];
-  const closeApps = !!opts.closeApps;
+  // Before the first signal: a session that the person said no to cutting keeps everything open.
+  const kept = opts.closeApps ? await _desktoprestart.keptOpen(ctx, null) : null;
+  if (kept) print('  ' + style.warn('⚠️') + ' Nothing was closed: ' + kept + '.');
+  const closeApps = !!opts.closeApps && !kept;
   const napMs = function (ms) {
     return new Promise(function (r) {
       setTimeout(r, ms);
@@ -22537,7 +22543,7 @@ async function logoutSurfaces(ctx, opts) {
   // Desktop app: quit it, sign it out, and — for a full close — leave it CLOSED.
   if (opts.desktop && ctx.appDataDir) {
     const wasRunning = appctl.isDesktopAppUp(ctx.platform);
-    if (wasRunning && appctl.canManageApp(ctx.platform)) {
+    if (wasRunning && !kept && appctl.canManageApp(ctx.platform)) {
       const keep = await _desktoprestart.keptOpen(ctx, null);
       if (keep) print('  ' + style.warn('⚠️') + ' Claude was not closed: ' + keep + '.');
       else {
@@ -22733,6 +22739,9 @@ async function cmdReset(ctx, rest) {
       return;
     }
   }
+  // The sign-out closes Claude, and a no to cutting its agents is part of the data: read it before that is deleted.
+  const kept = logout ? await _desktoprestart.keptOpen(ctx, null) : null;
+  if (kept) return fail('nothing was reset: ' + kept + '.');
   if (proxyUp) {
     try {
       await proxy.stop(ctx);
@@ -24161,7 +24170,7 @@ async function cmdHandover(ctx, rest) {
 function instanceGate(tool, ctx, account) {
   if (!Object.prototype.hasOwnProperty.call(_switchgate.INSTANCE_TOOLS, tool)) return undefined;
   return function () {
-    return gateBeforeQuit(ctx, tool, account);
+    return _desktoprestart.instanceClose(ctx, tool, () => gateBeforeQuit(ctx, tool, account));
   };
 }
 
@@ -24312,8 +24321,9 @@ async function cmdInstance(ctx, rest) {
     }
 
     let gq = null;
-    if (_switchgate.INSTANCE_TOOLS[tool]) {
-      gq = await gateBeforeQuit(ctx, tool, account);
+    const gate = instanceGate(tool, ctx, account);
+    if (gate) {
+      gq = await gate();
       if (!gq.ok) return fail('not killed: ' + gq.reason);
     }
     let res;

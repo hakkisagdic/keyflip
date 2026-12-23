@@ -287,7 +287,7 @@ test('a new turn of the same session is not the one that was asked about; a tool
   assert.deepStrictEqual(s.log, ['ask 1', 'ask 1.5', 'cut report', 'quit 2.5']);
 });
 
-test('a no holds between the rounds of the service, in any minute, for every session and over a failed quit', async function (t) {
+test('a no holds between the rounds of the service, in any minute, and ends with a failed quit: the next try asks', async function (t) {
   const ctx = machine(t);
   config.set(ctx, 'desktop.forceAfterSeconds', '60');
   auto(ctx);
@@ -299,13 +299,96 @@ test('a no holds between the rounds of the service, in any minute, for every ses
   // The question came in the round of minute 5; the answer comes just before the next one.
   const out = await s.run(90, 5, function (m) {
     if (m === 10) assert.deepStrictEqual(fa.keepAgents(ctx), { kept: ['work'], late: [] });
+    if (m === 25) assert.deepStrictEqual(inCutDir(ctx), [], 'the switch that failed took its no along');
   });
   assert.strictEqual(out.state, 'restarted');
   assert.deepStrictEqual(
-    s.log.filter((l) => /^(quit|cut)|still working/.test(l)).map((l) => l.replace(/^told.*/, 'told')),
-    ['told', 'quit 20', 'quit 70'],
+    s.log
+      .filter((l) => /^(quit|cut)|still working/.test(l))
+      .map((l) => l.replace(/^told.* still working: (\w+).*/, 'told $1')),
+    ['told report', 'quit 20', 'told b', 'quit 60'],
   );
   assert.deepStrictEqual(inCutDir(ctx), [], 'the switch is done');
+});
+
+test('a no that comes too late is not kept: the quit fails after the cut, and the next try asks again', async function (t) {
+  const ctx = machine(t);
+  const a = [{ name: 'a', hostSessionId: 'local_a' }];
+  const sw = { id: 'flow', target: 'work', startedAt: T };
+  const force = fa.create(ctx, { seconds: 0, notify: told });
+  force.stop = async function (list) {
+    assert.deepStrictEqual(fa.keepAgents(ctx), { kept: [], late: ['work'] });
+    return { stopped: 0, left: 1, cut: list };
+  };
+  await fa.look(ctx, force, sw, a, T);
+  await fa.look(ctx, force, sw, a, T + 2 * MIN);
+  assert.strictEqual((await fa.cut(ctx, force, sw, () => a)).again, false);
+  assert.deepStrictEqual(inCutDir(ctx), ['flow.json']);
+  assert.strictEqual(await desktoprestart.keptOpen(ctx, 'work'), null);
+});
+
+test('a no whose flow is closed does not stand, whatever closed it', async function (t) {
+  const ctx = machine(t);
+  const flow = journal.open(ctx, { target: 'work', nowMs: T });
+  const no = path.join(cutDir(ctx), flow.id + '.no');
+  fs.mkdirSync(cutDir(ctx), { recursive: true });
+  fs.writeFileSync(no, JSON.stringify({ target: 'work' }));
+  assert.strictEqual(fa.kept(ctx, { target: 'work' }), true);
+  journal.close(ctx, flow.id, 'quit-failed', { nowMs: T });
+  assert.strictEqual(fs.existsSync(no), false);
+  fs.writeFileSync(no, JSON.stringify({ target: 'work' })); // keyflip ended before it was removed
+  assert.strictEqual(fa.kept(ctx, { target: 'work' }), false);
+});
+
+test('the restart without the agent: a quit that fails ends the no of the request as well', async function (t) {
+  const ctx = machine(t);
+  config.set(ctx, 'desktop.agent', 'false');
+  auto(ctx);
+  fs.mkdirSync(cutDir(ctx), { recursive: true });
+  fs.writeFileSync(path.join(cutDir(ctx), fa.REQUEST + '.no'), JSON.stringify({ target: 'work' }));
+  const out = await desktoprestart.processPending(ctx, {
+    isRunning: () => true,
+    quit: async () => {},
+    notify: told,
+    kinds: { account: async () => ({ ok: true }) },
+    detector: { check: () => ({ busy: false }) },
+    desktopAccount: () => 'home',
+    gate: false,
+    waitMs: 1,
+    pollMs: 1,
+  });
+  assert.strictEqual(out.state, 'quit-failed');
+  assert.strictEqual(journal.listAll(ctx).length, 0, 'no flow');
+  assert.deepStrictEqual(inCutDir(ctx), []);
+});
+
+test('`keyflip agent abort` takes a no back, also without an open flow; a switch that waits asks again', async function (t) {
+  const ctx = machine(t);
+  const a = [{ name: 'a', hostSessionId: 'local_a' }];
+  const force = fa.create(ctx, { seconds: 0, notify: told });
+  const sw = fa.newRun('work');
+  const other = fa.newRun('home');
+  await fa.look(ctx, force, sw, a, sw.startedAt);
+  assert.deepStrictEqual(fa.keepAgents(ctx).kept, ['work']);
+  await fa.look(ctx, force, other, a, other.startedAt);
+  assert.strictEqual(await fa.look(ctx, force, sw, a, sw.startedAt + 5 * MIN), 'keep');
+  assert.match(fa.KEPT, /keyflip agent abort/);
+  assert.strictEqual(journal.listOpen(ctx).length, 0);
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = function (c, ...more) {
+    return typeof c === 'string' ? out.push(c) > 0 : write.call(process.stdout, c, ...more);
+  };
+  try {
+    await cli.main(['agent', 'abort'], ctx);
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.match(out.join(''), /no to cutting the working agents for the switch to work is taken back/);
+  assert.deepStrictEqual(inCutDir(ctx), [other.id + '.json'], 'a question that nobody answered stays up');
+  // The minute of the old question is long over: it must not count as a yes now.
+  assert.strictEqual(await fa.look(ctx, force, sw, a, sw.startedAt + 6 * MIN), 'wait');
+  assert.strictEqual((await fa.cut(ctx, force, sw, () => a)).again, true);
 });
 
 test('a no is accepted as long as the question stands, not only for two minutes', async function (t) {

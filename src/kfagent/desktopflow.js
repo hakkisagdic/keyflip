@@ -596,7 +596,9 @@ async function runTick(ctx, opts) {
     if (k2.choice === 'wait') {
       const waitReason =
         forced === 'keep'
-          ? 'waiting until the ' + busyCount + ' busy session(s) are done, as you chose'
+          ? 'waiting until the ' +
+            busyCount +
+            ' busy session(s) are done, as you chose (to stop the switch: keyflip agent abort)'
           : forced === 'unasked'
             ? _forceafter.UNASKED
             : exhausted && busyCount > 0

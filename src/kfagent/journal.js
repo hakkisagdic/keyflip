@@ -286,9 +286,8 @@ function close(ctx, id, result, opts) {
   rec.steps = rec.steps || {};
   rec.steps.close = { status: 'done', at: now, detail: sanitizeText(result, home) };
   const saved = writeRecord(ctx, rec);
-  // A request whose quit failed can be tried again, and is then still the switch that the person said no to.
-  if (result === 'quit-failed') _forceafter.dropQuestion(ctx, id);
-  else _forceafter.forget(ctx, id);
+  // Also when the quit failed: the request can be tried again, but that is another switch, which asks for itself.
+  _forceafter.forget(ctx, id);
   stepLog(ctx, saved, 'close', result, saved.reason);
   // opts.ledger === false: the caller already wrote a richer switch.fail (the switch gate names the job).
   if (result !== 'completed' && opts.ledger !== false) ledgerStep(ctx, 'switch.fail', saved, result, saved.reason);

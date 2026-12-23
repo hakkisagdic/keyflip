@@ -124,6 +124,20 @@ async function keptOpen(ctx, target) {
   const r = await _forceafter.cut(ctx, null, { target: target || null }, () => workingSessions(ctx));
   return r.again ? _forceafter.KEPT : null;
 }
+
+// The gate before the processes of an instance get a signal (instance kill, and launch when it closes other copies).
+// A session file does not say which copy of Claude hosts it, so a no keeps every copy open while a session works. It is
+// read before the switch gate, which writes down what the quit will cut, and after it, for the gate can wait long.
+async function instanceClose(ctx, tool, gate) {
+  const kept = async function () {
+    const keep = tool === 'claude' ? await keptOpen(ctx, null) : null;
+    return keep && { ok: false, reason: keep };
+  };
+  const no = await kept();
+  if (no) return no;
+  const g = await gate();
+  return (g.ok && (await kept())) || g;
+}
 function deferredOut(ctx, out, nowMs) {
   const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
   return Object.assign({}, out, { quiet: !fresh, logged: fresh });
@@ -2003,6 +2017,7 @@ async function processPending(ctx, deps) {
     } catch (e) {
       /* best effort */
     }
+    _forceafter.forget(ctx, _forceafter.REQUEST); // the next try is another switch
     const targetName = (acct0 && acct0.target) || what;
     const quitDetail = {
       method:
@@ -2222,6 +2237,7 @@ export {
   switchViaAgent,
   workingSessions,
   keptOpen,
+  instanceClose,
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,

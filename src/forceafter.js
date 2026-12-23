@@ -14,10 +14,12 @@
 // before any signal, and one other turn in it starts the question over.
 //
 // An answer is on disk in the step that reads it. A no belongs to the account that the switch goes to: every switch to
-// that account sees it, whichever process or surface asked, until the switch that has it is done or given up. It is a
-// file of its own, so a process that updates the question cannot lose it.
+// that account sees it, whichever process or surface asked, until the switch that has it is over (done, failed or given
+// up) or the person takes it back (`keyflip agent abort`). It is a file of its own, so a process that updates the
+// question cannot lose it.
 //
-// Everything that closes Claude passes cut() first; test/forceafter-quit.test.js lists every such place.
+// Everything that can end a Claude session (a quit, a signal, closing an instance) passes cut() first;
+// test/forceafter-quit.test.js lists every such place.
 import fs from 'fs';
 import path from 'path';
 import * as _log from './log.js';
@@ -271,7 +273,8 @@ async function stopSessions(ctx, sessions, turns, deps) {
 
 const YES = /^(y|yes|e|evet)$/i;
 const NO = /^(n|no|h|hay[ıi]r)$/i;
-const KEPT = 'a Claude session is still working, and you said no to cutting it';
+const TAKE_BACK = 'to take the no back: keyflip agent abort';
+const KEPT = 'a Claude session is still working, and you said no to cutting it (' + TAKE_BACK + ')';
 const UNASKED = 'nobody could be told that working agents would be cut, so nothing is cut (see: keyflip notify)';
 
 // ---- the question on disk ----------------------------------------------------------------------
@@ -327,10 +330,12 @@ function files(ctx) {
   }
 }
 
-// A switch that lives in a process which is gone was given up.
-function gaveUp(id) {
+// Is this switch over? One that lives in a process ends with it, a desktop flow when its journal is closed.
+function isOver(ctx, id) {
   const run = RUN_ID.exec(id);
-  return !!run && !ownerLive(Number(run[1]), Number(run[2]));
+  if (run) return !ownerLive(Number(run[1]), Number(run[2]));
+  const rec = _journal.read(ctx, id);
+  return !!rec && rec.status === 'closed';
 }
 
 // Does a no stand for the account of this switch? sw: { id, target }; without a target (Claude is closed for something
@@ -340,7 +345,7 @@ function kept(ctx, sw) {
     if (!f.endsWith('.no')) return false;
     const id = f.slice(0, -3);
     if (id === sw.id) return true;
-    return !gaveUp(id) && (!sw.target || (readJson(noFile(ctx, id)) || {}).target === sw.target);
+    return !isOver(ctx, id) && (!sw.target || (readJson(noFile(ctx, id)) || {}).target === sw.target);
   });
 }
 
@@ -356,21 +361,31 @@ function carry(ctx, sw) {
 function sweep(ctx, id) {
   files(ctx).forEach(function (f) {
     const old = f.replace(/\.(json|no)$/, '');
-    if (old === id || (RUN_ID.test(old) && !gaveUp(old))) return;
+    if (old === id || (RUN_ID.test(old) && !isOver(ctx, old))) return;
     fs.rmSync(path.join(dirOf(ctx), f), { force: true });
   });
 }
 
-// A new desktop flow. The one before it to the same account (its quit failed) was the same switch: the no goes on.
+// A new desktop flow: a no said while its request had no flow yet, or to another switch to that account, goes on.
 function adopt(ctx, sw) {
   carry(ctx, sw);
   sweep(ctx, sw.id);
 }
 
-// Is the desktop flow with this id over? One whose quit failed is tried again.
-function isOver(ctx, id) {
-  const rec = RUN_ID.test(id) ? null : _journal.read(ctx, id);
-  return !!rec && rec.status === 'closed' && rec.result !== 'quit-failed';
+// The person says no to this switch. -> false: too late (the cut has begun, or the switch is over); it is not kept then
+function decline(ctx, sw) {
+  const late = function () {
+    const q = readQuestion(ctx, sw.id);
+    return q ? !!q.cutting : isOver(ctx, sw.id);
+  };
+  if (late()) return false;
+  const before = fs.existsSync(noFile(ctx, sw.id));
+  if (!before) sayNo(ctx, sw);
+  // The cut says that it begins and then looks for a no; here it is the other way round, so one of them sees it.
+  // No question any more, but not over: the agents were done just now, and the no is for those that begin later.
+  if (!late()) return true;
+  if (!before) fs.rmSync(noFile(ctx, sw.id), { force: true });
+  return false;
 }
 
 // The person says no (`keyflip agent wait`), from anywhere, as long as the question stands and nothing is cut yet.
@@ -380,19 +395,26 @@ function keepAgents(ctx) {
   files(ctx).forEach(function (f) {
     if (!f.endsWith('.json')) return;
     const id = f.slice(0, -5);
-    if (gaveUp(id)) return forget(ctx, id);
+    if (isOver(ctx, id)) return forget(ctx, id);
     const q = readQuestion(ctx, id);
-    if (!q) return;
-    const before = fs.existsSync(noFile(ctx, id));
-    if (!before) sayNo(ctx, { id: id, target: q.target });
-    // The cut says that it begins and then looks for a no; here it is the other way round, so one of them sees it.
-    const now = readQuestion(ctx, id);
-    const over = !now && isOver(ctx, id);
-    if (over && !before) fs.rmSync(noFile(ctx, id), { force: true });
-    // No question any more, but not over: the agents were done just now, and the no is for those that begin later.
-    (over || (now && now.cutting) ? out.late : out.kept).push(q.target);
+    if (q) (decline(ctx, { id: id, target: q.target }) ? out.kept : out.late).push(q.target);
   });
   return out;
+}
+
+// The person takes the no back (`keyflip agent abort`). The questions to its accounts go first: one that is still up
+// would count as unanswered, and its minute is long over. A switch that still waits asks again.
+// -> [account]
+function takeBack(ctx) {
+  const targetOf = (f) => (readJson(path.join(dirOf(ctx), f)) || {}).target;
+  const all = files(ctx);
+  const nos = all.filter((f) => f.endsWith('.no'));
+  const targets = new Set(nos.filter((f) => !isOver(ctx, f.slice(0, -3))).map(targetOf));
+  all
+    .filter((f) => f.endsWith('.json') && targets.has(targetOf(f)))
+    .concat(nos)
+    .forEach((f) => fs.rmSync(path.join(dirOf(ctx), f), { force: true }));
+  return Array.from(targets).filter(Boolean);
 }
 
 // Throw away what was typed so far. The terminal is raw meanwhile, or a line without its Enter would stay in it.
@@ -506,7 +528,7 @@ const asking = (ctx, sw) => !kept(ctx, sw) && !!readQuestion(ctx, sw.id);
 
 // The person answered the question on the terminal.
 function answered(ctx, force, sw, yes) {
-  if (!yes) return sayNo(ctx, sw);
+  if (!yes) return void decline(ctx, sw);
   const q = readQuestion(ctx, sw.id);
   if (isMine(force, q)) writeQuestion(ctx, Object.assign(q, { answer: true }));
 }
@@ -514,12 +536,12 @@ function answered(ctx, force, sw, yes) {
 // One look at the agents: asks when it is time, and says how it goes on. sw: { id, target, startedAt }.
 // -> 'wait' | 'keep' (the person wants to wait) | 'cut' | 'unasked' (the question reached nobody: nothing is cut)
 async function look(ctx, force, sw, sessions, now) {
-  const q = readQuestion(ctx, sw.id);
-  const mine = isMine(force, q);
   if (carry(ctx, sw)) {
     force.asker.close();
     return 'keep';
   }
+  const q = readQuestion(ctx, sw.id); // after the no, for takeBack() removes the question first
+  const mine = isMine(force, q);
   if (mine) {
     // One that has finished is no longer part of it.
     const turns = q.sessions.filter((was) => sessions.some((s) => isTurn(ctx, s, was)));
@@ -605,7 +627,7 @@ async function hold(ctx, force, sw, deps) {
     if (what !== said && deps.onWait)
       deps.onWait(
         what === 'keep'
-          ? 'waiting until they are done (Ctrl+C stops the switch)'
+          ? 'waiting until they are done (Ctrl+C stops the switch; ' + TAKE_BACK + ')'
           : what === 'unasked'
             ? UNASKED
             : describe(ctx, sessions, now()),
@@ -627,6 +649,7 @@ export {
   identify,
   stopSessions,
   keepAgents,
+  takeBack,
   create,
   newRun,
   look,
