@@ -7,7 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx, writeClaude } from './helpers.js';
+import { makeCtx, writeClaude, assertPrivateMode } from './helpers.js';
 import * as dr from '../src/desktoprestart.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
@@ -112,6 +112,22 @@ test('the deferral log is throttled: one line per reason change, then at most ev
     ['deferred', 'deferred', 'deferred'],
     'throttling changes only the log, not the wait',
   );
+});
+
+test('the deferral log is throttled across processes: the service is a new one every tick (FAB-4800)', async function () {
+  const ctx = makeCtx();
+  const again = makeCtx({ home: ctx.home });
+  assert.strictEqual(again.configDir, ctx.configDir);
+  const a = app({ busy: 'Desktop Claude Code session(s) working: proj (busy)' });
+  dr.request(ctx, { kind: 'account', target: 'gmail' }, { nowMs: 1000 });
+  const T = 10 * 3600 * 1000;
+  const at = (c, min) => dr.processPending(c, Object.assign({}, a.deps, { nowMs: T + min * 60 * 1000, maxAgeMs: 0 }));
+  assert.strictEqual((await at(ctx, 0)).logged, true);
+  assert.strictEqual((await at(again, 5)).quiet, true, 'same reason 5 minutes later: no line');
+  assert.strictEqual((await at(again, 11)).logged, true, 'after 10 minutes: one line again');
+  const file = path.join(ctx.configDir, '.desktop-deferral.json');
+  assertPrivateMode(file);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes('proj'), 'no session name in the state folder');
 });
 
 test('IDLE: notify, quit, apply while CLOSED, reopen, clear', async function () {
