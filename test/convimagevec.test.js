@@ -1445,6 +1445,8 @@ test('R2-K10: status, last run and the lock survive a retry, an idle run and a r
   const measured = iv.status(ctx2).lastRun;
   assert.strictEqual(measured.secondsPerImage, 1);
   assert.ok(measured.secondsPerImageAt, 'the measurement carries its date');
+  // Both runs can fall in one millisecond: the second one starts after the clock has moved.
+  while (Date.now() <= Date.parse(measured.at)) await new Promise((r) => setTimeout(r, 1));
   const r2 = await iv.run(ctx2, {
     post: s.post,
     duty: 100,
