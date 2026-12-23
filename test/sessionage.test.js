@@ -261,6 +261,9 @@ test('the switch plan warns about an old saved app sign-in, but only when the ap
   assert.match(exp.warns.join(' '), /expires in 3 day\(s\)/);
   const fresh = plan.build(Object.assign({}, base, { appSignIn: { ageDays: 1, daysLeft: 27, state: 'fresh' } }), {});
   assert.strictEqual(fresh.warns.length, 0);
+  // Not refused before, but as old as one that was: said as a possibility.
+  const old = plan.build(Object.assign({}, base, { appSignIn: { ageDays: 11, daysLeft: 17, state: 'fresh' } }), {});
+  assert.match(old.warns.join(' '), /11 day\(s\) old and may no longer be accepted/);
   const cliOnly = plan.build(base, { surfaces: { cli: true, app: false, browser: false, only: true } });
   assert.doesNotMatch(cliOnly.warns.join(' '), /saved app sign-in/, '--only cli leaves the app alone');
 });

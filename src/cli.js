@@ -1506,9 +1506,17 @@ async function cmdSwitch(ctx, rest) {
     );
   }
 
+  // An old saved sign-in is told before Claude is closed for it, while the switch can still be left.
+  function warnOldAppSignIn() {
+    if (!surfaces.app || instanceUserDataDir || !appauth.hasProfile(ctx, name) || appIsOn(name)) return;
+    const text = _switchplan.oldSignInText(name, targetAppSignIn(ctx, name));
+    if (text) print('  ' + style.warn('⚠') + ' ' + text);
+  }
+
   // The desktop-app-only move (the CLI is left where it is). Used when the CLI is already on the
   // target, and for `--only app`.
   async function switchAppOnly() {
+    warnOldAppSignIn();
     // The main app goes through the journaled desktop agent (notice -> turn edge -> quit -> swap -> open ->
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
@@ -1634,6 +1642,7 @@ async function cmdSwitch(ctx, rest) {
     }
   }
   logmod.log('switch requested -> ' + name);
+  warnOldAppSignIn();
 
   const running = appctl.isDesktopAppUp(ctx.platform);
   const manage = appctl.canManageApp(ctx.platform);
@@ -1728,7 +1737,7 @@ async function cmdSwitch(ctx, rest) {
         '     Fix: sign in once in Claude as ' +
           (em || name) +
           ' — the CLI, browser and captures stay switched — then refresh the capture: ' +
-          style.bold('keyflip add ' + name),
+          style.bold('keyflip add ' + name + ' --app'),
       );
     }
     // The server's OWN verdict on the restored sign-in. A session can be accepted (the jar keeps its
@@ -18040,7 +18049,7 @@ async function watchStaleRelogin(ctx, since, opts) {
 // The sign-in age of the account's saved desktop-app capture (describe() shape), or null.
 function targetAppSignIn(ctx, name) {
   try {
-    const t = _sessionage.jarTimes(appauth.profileCookiesPath(ctx, name));
+    const t = _sessionage.jarTimes(appauth.profileCookiesPath(ctx, name), { run: ctx.run });
     if (!t) return null;
     return _sessionage.describe(t, { staleAfterDays: _sessionage.staleAfterDays(ctx.configDir) });
   } catch (e) {
