@@ -336,7 +336,7 @@ test('--only app: no lock is held while the question is up, and a choice made th
     fs.writeFileSync(appauth.profilePath(ctx, n), JSON.stringify({ 'oauth:tokenCacheV2': 'app-login-' + n }));
     fs.writeFileSync(appauth.profileCookiesPath(ctx, n), 'sessionKey=MADE-UP');
   }
-  fs.writeFileSync(path.join(ctx.appDataDir, 'Cookies'), 'sessionKey=MADE-UP');
+  // The app is signed out: a login that cannot be told from a saved one would stop the switch before any question.
   const live = JSON.stringify({ 'oauth:tokenCacheV2': 'app-login-home' });
   fs.writeFileSync(appauth.configPath(ctx), live);
   const a = await session(t, ctx, 'report');

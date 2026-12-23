@@ -1364,6 +1364,7 @@ test('the wizards wait for the person without the lock', async function (t) {
 test('login lets the lock go while the browser is open', async function (t) {
   if (process.platform === 'win32') return t.skip('the stand-in is a shell script');
   const ctx = accounts(t);
+  ctx.platform = 'linux'; // a login on a Mac looks into the Keychain too, which is not what this test is about
   const bin = path.join(ctx.home, 'bin');
   const seen = path.join(ctx.home, 'seen');
   fs.mkdirSync(bin);

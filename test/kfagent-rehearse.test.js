@@ -293,8 +293,10 @@ test('agent abort keeps the sessions a killed quit had cut, and a request for an
     const rec = journal.open(ctx, { target: 'beta' });
     journal.advance(ctx, rec.id, 'turn_edge', { status: 'done', nextStep: 'quit', busySessions: ['made-up'] });
     desktoprestart.request(ctx, { kind: 'account', target: 'gamma', reason: 'keyflip_switch' }, { nowMs: 1000 });
-    const out = await rehearse.abort(ctx, { isRunning: () => false });
+    let opened = 0;
+    const out = await rehearse.abort(ctx, { isRunning: () => false, open: () => !!++opened });
     assert.strictEqual(out.aborted, true);
+    assert.strictEqual(opened, 1, 'the app that the flow had closed is opened again');
     assert.strictEqual(out.stillPending, 'gamma');
     assert.strictEqual(desktoprestart.readPending(ctx).actions[0].target, 'gamma');
     assert.deepStrictEqual(desktoprestart.readResume(ctx).record.sessions, ['made-up']);
