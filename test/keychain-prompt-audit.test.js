@@ -588,6 +588,16 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/kiro.js',
+    fn: 'leftRegistration',
+    callee: 'keychainRead',
+    count: 1,
+    disposition: 'explicit',
+    reason:
+      'Sub-step of an explicit `kiro switch` with no login in place: a registration that is still there is read before ' +
+      'it is replaced, so that a rollback can put it back.',
+  },
+  {
+    file: 'src/kiro.js',
     fn: 'captureAccount',
     callee: 'readCliRaw',
     count: 1,

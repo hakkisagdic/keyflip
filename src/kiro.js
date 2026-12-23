@@ -758,7 +758,7 @@ function fitsStdin(service, account, value) {
 // A switch deletes the live login before it writes the new one. So it starts only with the whole old login in hand: one
 // that is there and could not be read (refused, locked, cut) can neither be saved nor put back. -> the reason, or null.
 function notInHand(cli) {
-  if (cli.missing) return null; // there is none; itemAccount stops the switch, for there is no item to replace
+  if (cli.missing) return null; // there is none: the new items get the saved account names, see savedAccounts
   if (cli.corrupt) return 'the Kiro login in place could not be understood';
   if (!cli.present)
     return 'the Kiro login in place could not be read (is the Keychain locked, or was the read refused?)';
@@ -815,6 +815,27 @@ function cliAccounts(ctx, deps) {
   return { token: itemAccount(ctx, CLI_TOKEN_SVC, deps), registration: itemAccount(ctx, CLI_REG_SVC, deps) };
 }
 
+// The account names a capture kept, for items that are gone now. -> { token, registration }, or null. A control
+// character is refused: the name becomes part of a line for `security -i`.
+function savedAccounts(meta) {
+  const a = meta && meta.cliAccounts;
+  const ok = (s) => typeof s === 'string' && !!s && !/[\u0000-\u001f\u007f]/.test(s);
+  return a && ok(a.token) && ok(a.registration) ? { token: a.token, registration: a.registration } : null;
+}
+
+// kiro-cli deletes a refused token and leaves its registration: that one is replaced too, so it must be in hand.
+// -> its text, or null when there is none.
+function leftRegistration(ctx, deps) {
+  const r = keychainRead(ctx, CLI_REG_SVC, deps);
+  if (r.held) throw err('Kiro was not switched, nothing was changed: ' + r.held, 'KIRO_HELD');
+  if (!r.ok && !r.missing)
+    throw err(
+      'Kiro was not switched, nothing was changed: the Kiro device registration in place could not be read',
+      'KIRO_UNREADABLE',
+    );
+  return r.ok ? r.value : null;
+}
+
 // Did kiro-cli delete the login, or its registration, when it was asked about it? See refusedWhy.
 function wasRemoved(before, after) {
   return after.present
@@ -822,10 +843,7 @@ function wasRemoved(before, after) {
     : !!after.missing;
 }
 
-// Replace an item the way kiro-cli does: `security` deletes it and adds it again, the value on stdin. An item
-// written by another program (kfkc's SecItemUpdate) is held back from `security` by macOS, and kiro-cli reads its
-// login through `security`: after such a write it could not read its own login (13 Dec 2026).
-function replaceItem(ctx, service, account, value, deps) {
+function deleteItem(ctx, service, deps) {
   const del = heldCall(ctx, 'write', deps, SECURITY, ['delete-generic-password', '-s', service], undefined, 10000);
   if (del.held) throw err('Keychain write not started for ' + service + ': ' + del.held, 'KIRO_HELD');
   if (!del.r || (del.r.code !== 0 && del.r.code !== 44))
@@ -833,6 +851,13 @@ function replaceItem(ctx, service, account, value, deps) {
       'Keychain write failed for ' + service + ' (delete ' + (del.r ? del.r.code : '?') + ')',
       'KIRO_KEYCHAIN_WRITE',
     );
+}
+
+// Replace an item the way kiro-cli does: `security` deletes it and adds it again, the value on stdin. An item
+// written by another program (kfkc's SecItemUpdate) is held back from `security` by macOS, and kiro-cli reads its
+// login through `security`: after such a write it could not read its own login (13 Dec 2026).
+function replaceItem(ctx, service, account, value, deps) {
+  deleteItem(ctx, service, deps);
   const add = heldCall(ctx, 'write', deps, SECURITY, ['-i'], addLine(service, account, value), 10000);
   if (add.held) throw err('Keychain write without an answer for ' + service + ': ' + add.held, 'KIRO_HELD');
   if (!add.r || add.r.code !== 0)
@@ -1090,7 +1115,13 @@ function captureAccount(ctx, opts) {
   }
 
   const captured = { cli: false, ide: false };
+  let accounts = null;
   if (cliOk) {
+    try {
+      accounts = opts.cliAccounts || cliAccounts(ctx, deps);
+    } catch (e) {
+      /* the login is saved without the names */
+    }
     atomicWrite(path.join(dir, 'cli-token.json'), cli.token, 0o600);
     atomicWrite(path.join(dir, 'cli-registration.json'), cli.registration, 0o600);
     captured.cli = true;
@@ -1128,6 +1159,7 @@ function captureAccount(ctx, opts) {
           registrationExpiresAt: ide.registrationExpiresAt || null,
         }
       : prev.ide || null,
+    cliAccounts: accounts || prev.cliAccounts || null, // names of the two Keychain items, no secret: see savedAccounts
     userId: prev.userId || null,
   };
   writeJsonStable(metaPath(ctx, slug), meta, 0o600);
@@ -1174,14 +1206,18 @@ function rollbackAll(ctx, snap, deps, wrote) {
   // Only what this switch may have touched: every replace deletes first, so an item it never reached stays alone.
   const undo = { token: wrote.includes('cli-token'), registration: wrote.includes('cli-registration') };
   if (snap.cli && snap.accounts && (undo.token || undo.registration)) {
+    // An item that was not there before goes away again.
+    const putBack = (service, account, value) =>
+      value ? replaceItem(ctx, service, account, value, deps) : deleteItem(ctx, service, deps);
     try {
-      if (undo.token && snap.cli.token) replaceItem(ctx, CLI_TOKEN_SVC, snap.accounts.token, snap.cli.token, deps);
-      if (undo.registration && snap.cli.registration)
-        replaceItem(ctx, CLI_REG_SVC, snap.accounts.registration, snap.cli.registration, deps);
+      if (undo.token) putBack(CLI_TOKEN_SVC, snap.accounts.token, snap.cli.token);
+      if (undo.registration) putBack(CLI_REG_SVC, snap.accounts.registration, snap.cli.registration);
       // "Rolled back" is said only after the login was read back the way kiro-cli reads it.
       const back = readCliRaw(ctx, deps);
       if (back.held) failures.push('CLI: the restored login could not be read back: ' + back.held);
-      else if (!back.present || back.token !== snap.cli.token || back.registration !== snap.cli.registration)
+      else if (!snap.cli.token) {
+        if (!back.missing) failures.push('CLI: the login this switch wrote is still there');
+      } else if (!back.present || back.token !== snap.cli.token || back.registration !== snap.cli.registration)
         failures.push('CLI: the restored login did not read back identically');
     } catch (e) {
       failures.push('CLI: ' + e.message);
@@ -1288,6 +1324,7 @@ function switchAccount(ctx, target, opts) {
         ide: liveIde,
         surfaces: surfaces,
         source: 'live-outgoing',
+        cliAccounts: askedAccounts,
         deps: deps,
       });
       surfaces.forEach((s) => (savedAs[s] = c.slug));
@@ -1335,9 +1372,15 @@ function switchAccount(ctx, target, opts) {
   const snap = rollbackSnapshot(ctx, bundle, liveCli);
   // Every value that may be written, the old login included, is checked before the first delete.
   if (bundle.cli) {
-    const acct = removed ? askedAccounts : cliAccounts(ctx, deps);
+    // No login in place: the names saved with the login stand in for those of the items. One that appeared since it
+    // was looked for is not replaced: snap.cli stays empty, which stops the switch below.
+    const saved = liveCli.missing ? savedAccounts(bundle.meta) : null;
+    if (saved && !keychainExists(ctx, CLI_TOKEN_SVC, deps))
+      snap.cli = { token: null, registration: leftRegistration(ctx, deps) };
+    const acct = removed ? askedAccounts : saved || cliAccounts(ctx, deps);
     const fits = (x) =>
-      fitsStdin(CLI_TOKEN_SVC, acct.token, x.token) && fitsStdin(CLI_REG_SVC, acct.registration, x.registration || '');
+      fitsStdin(CLI_TOKEN_SVC, acct.token, x.token || '') &&
+      fitsStdin(CLI_REG_SVC, acct.registration, x.registration || '');
     if (![bundle.cli, snap.cli].filter(Boolean).every(fits))
       throw err(
         'the Kiro login is too long to be written without showing it on a command line; nothing was changed. ' +
@@ -1430,6 +1473,7 @@ function switchAccount(ctx, target, opts) {
             cli: fresh,
             surfaces: ['cli'],
             source: 'post-switch',
+            cliAccounts: snap.accounts,
             deps: deps,
           });
           refreshed = true;
@@ -1467,7 +1511,9 @@ function switchAccount(ctx, target, opts) {
           failures.join('; ') +
           (capturedOutgoing ? '. The previous login is saved as ' + capturedOutgoing.slug + '.' : '')
         : refused
-          ? ' The previous login' + (savedAs.cli ? ' (' + savedAs.cli + ')' : '') + ' is back.'
+          ? snap.cli && !snap.cli.token
+            ? ' There was no Kiro CLI login before, and there is none now.'
+            : ' The previous login' + (savedAs.cli ? ' (' + savedAs.cli + ')' : '') + ' is back.'
           : ' Changes were rolled back.';
     if (failures.length) {
       ledger.append(ctx, {
@@ -1747,6 +1793,7 @@ function importLegacy(ctx, slugs, opts) {
             registrationExpiresAt: (ideReg && ideReg.obj.expiresAt) || null,
           }
         : prev.ide || null,
+      cliAccounts: prev.cliAccounts || null,
       userId: prev.userId || null,
     };
     writeJsonStable(metaPath(ctx, slug), meta, 0o600);
