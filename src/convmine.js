@@ -124,4 +124,10 @@ function joinPieces(chunks, overlap) {
   return out;
 }
 
-export { ownerTexts, joinPieces };
+// What the person typed in one user message: '' for a whole turn a host app or another agent wrote.
+function typedText(text) {
+  const s = String(text || '');
+  return speakerOf('User', s) === 'machine' ? '' : stripReminders(s);
+}
+
+export { ownerTexts, joinPieces, typedText };

@@ -190,6 +190,7 @@ import * as _convforget from './convforget.js';
 import { embedUrlFailureText } from './embedlink.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
+import * as _convfeed from './convfeed.js';
 import * as _convmask from './convmask.js';
 import * as _convscrub from './convscrub.js';
 import * as _profanity from './profanity.js';
@@ -276,6 +277,7 @@ const VCS_CONV_SUBS = new Set([
   'capabilities',
   'status',
   'verify',
+  'feed',
   'writes',
   'file',
   'why',
@@ -11393,6 +11395,7 @@ const CONV_USAGE = [
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
+  '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; counts of what was left out go to stderr',
   '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers and from `conv writes` (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
@@ -11418,8 +11421,10 @@ const CONV_SUBS = [
   'capabilities',
   'status',
   'verify',
+  'feed',
 ];
 const CONV_VALUE_FLAGS = [
+  '--min-turns',
   '--app',
   '--since',
   '--cwd',
@@ -12749,7 +12754,7 @@ async function cmdConv(ctx, rest) {
   }
   const f = convFilter(args);
   if (f.error) return fail(f.error);
-  const limit = convInt(args, '--limit', sub === 'search' ? 10 : 20, 1, 500);
+  const limit = convInt(args, '--limit', sub === 'search' ? 10 : 20, 1, sub === 'feed' ? 100000 : 500);
   if (!limit.ok) return fail(limit.error);
   const perConv = convInt(args, '--per-conv', 1, 1, 20);
   if (!perConv.ok) return fail(perConv.error);
@@ -12805,6 +12810,28 @@ async function cmdConv(ctx, rest) {
   }
 
   if (sub === 'verify') return cmdConvVerify(ctx, args, f);
+
+  if (sub === 'feed') {
+    const minTurns = convInt(args, '--min-turns', 1, 1, 1000);
+    if (!minTurns.ok) return fail(minTurns.error);
+    const max = convInt(args, '--limit', 500, 1, 100000);
+    if (!max.ok) return fail(max.error);
+    const r = _convfeed.feed(
+      ctx,
+      {
+        apps: f.apps,
+        sinceMs: f.sinceMs || _convindex.parseSince('21d'),
+        cwd: f.cwd,
+        minTurns: minTurns.value,
+        limit: max.value,
+        subagents: args.indexOf('--subagents') !== -1,
+        scripted: args.indexOf('--scripted') !== -1,
+      },
+      (row) => process.stdout.write(JSON.stringify(row) + '\n'),
+    );
+    process.stderr.write(JSON.stringify({ feed: r }) + '\n');
+    return;
+  }
 
   if (sub === 'status') {
     const st = _convindex.status(ctx);

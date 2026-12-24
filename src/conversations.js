@@ -35,6 +35,8 @@ import * as opencode from './opencode.js';
 import * as vscodechat from './vscodechat.js';
 import * as cowork from './cowork.js';
 import * as traycerchat from './traycerchat.js';
+import * as droid from './droid.js';
+import * as warp from './warp.js';
 import * as yamlread from './yamlread.js';
 import * as _gzlines from './gzlines.js';
 
@@ -1311,6 +1313,49 @@ function parseTraycer(input, src, opts) {
   return withFallbackTitle(conv, fileUuid);
 }
 
+function parseDroidSession(input, src, opts) {
+  const parsed = droid.parse(input);
+  const messages = normalizeMessages(parsed.messages);
+  const sid = safeId(src.sessionId || src.idHint);
+  const conv = makeConv({
+    id: 'droid:' + sid,
+    app: 'droid',
+    surface: src.surface || 'cli',
+    parentId: src.parentId || null,
+    title: parsed.title || src.title || null,
+    cwd: parsed.cwd || src.cwd || (opts && opts.cwd) || null,
+    createdAt: messages.length ? messages[0].ts : null,
+    updatedAt: messages.length ? messages[messages.length - 1].ts : new Date(src.mtimeMs).toISOString(),
+    messages: messages,
+    path: src.path,
+    mtimeMs: src.mtimeMs,
+    size: src.size,
+  });
+  return withFallbackTitle(conv, sid);
+}
+
+function parseWarpChat(src, opts) {
+  const chat = warp.loadChat(src);
+  const messages = normalizeMessages(chat.messages);
+  const sid = safeId(chat.sessionId);
+  const conv = makeConv({
+    id: 'warp:' + sid,
+    app: 'warp',
+    surface: src.surface || 'desktop',
+    parentId: src.parentId || null,
+    title: chat.title || src.title || null,
+    cwd: chat.cwd || src.cwd || (opts && opts.cwd) || null,
+    createdAt: chat.createdAt || (messages.length ? messages[0].ts : null),
+    updatedAt: chat.updatedAt || new Date(src.mtimeMs).toISOString(),
+    messages: messages,
+    path: src.path,
+    subId: src.subId || chat.sessionId,
+    mtimeMs: src.mtimeMs,
+    size: src.size,
+  });
+  return withFallbackTitle(conv, sid);
+}
+
 function parseForeignSource(text, src, opts) {
   const normalized = foreign.normalize(src.path, text);
   const messages = (normalized.messages || [])
@@ -1825,6 +1870,55 @@ function traycerSources(ctx) {
   return out;
 }
 
+// Factory's Droid CLI. A session that another one called is that one's sub-agent.
+function droidSources(ctx) {
+  const out = [];
+  droid.discover(ctx).forEach((s) => {
+    const src = statSource(s.path, 'droid-session', {
+      app: 'droid',
+      surface: s.parentId ? 'subagent' : 'cli',
+      idHint: s.sessionId,
+      sessionId: s.sessionId,
+      title: s.title,
+      cwd: s.cwd,
+    });
+    if (!src) return;
+    if (s.parentId) src.parentId = 'droid:' + safeId(s.parentId);
+    out.push(src);
+  });
+  return out;
+}
+
+// Warp keeps every conversation in one database, so each is a source of its own (`subId`).
+function warpSources(ctx) {
+  const out = [];
+  let found;
+  try {
+    found = warp.discover(ctx);
+  } catch {
+    return out;
+  }
+  found.forEach((s) => {
+    const src = statSource(s.path, 'warp-chat', {
+      app: 'warp',
+      surface: s.parentId ? 'subagent' : 'desktop',
+      idHint: s.sessionId,
+      sessionId: s.sessionId,
+      subId: s.sessionId,
+      title: s.title,
+      cwd: s.cwd,
+      mtimeMs: s.mtimeMs,
+      size: s.size,
+    });
+    if (!src) return;
+    if (s.parentId) src.parentId = 'warp:' + safeId(s.parentId);
+    out.push(src);
+  });
+  out.issues = found.skipped.map((s) => ({ path: s.file, app: 'warp', error: s.reason }));
+  out.storeWarnings = found.warnings.map((w) => ({ path: w.file, app: 'warp', error: w.reason }));
+  return out;
+}
+
 function foreignSources(ctx) {
   const out = [];
   let found;
@@ -1910,6 +2004,9 @@ function discover(ctx, opts) {
         ? qoderSubagentSources(ctx)
         : [];
   const traycerFamily = !want || want.has('traycer') ? traycerSources(ctx) : [];
+  const asks = (app) => !want || want.has(app) || want.has(app + '-subagent') || want.has(app + ' (subagent)');
+  const droidFamily = asks('droid') ? droidSources(ctx) : [];
+  const warpFamily = asks('warp') ? warpSources(ctx) : [];
   const all = []
     .concat(claudeSources(ctx))
     .concat(claudeSubFamily)
@@ -1920,6 +2017,8 @@ function discover(ctx, opts) {
     .concat(vscodeFamily)
     .concat(coworkFamily)
     .concat(traycerFamily)
+    .concat(droidFamily)
+    .concat(warpFamily)
     .concat(qoderSubFamily)
     .concat(
       !want || want.has('claude') || want.has('claude-subagent') || want.has('claude (subagent)')
@@ -2004,6 +2103,8 @@ function discover(ctx, opts) {
     issues.push.apply(issues, opencodeFamily.issues || []);
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
+  issues.push.apply(issues, warpFamily.issues || []);
+  storeWarnings.push.apply(storeWarnings, warpFamily.storeWarnings || []);
   out.storeIssues = issues;
   out.storeWarnings = storeWarnings;
   return out;
@@ -2018,6 +2119,7 @@ function load(ctx, src, opts) {
   if (src.kind === 'cursor-composer' || src.kind === 'cursor-agent' || src.kind === 'cursor-transcript')
     return parseCursorChat(ctx, src, opts);
   if (src.kind === 'opencode-db') return parseOpencodeChat(ctx, src, opts);
+  if (src.kind === 'warp-chat') return parseWarpChat(src, opts);
   // Stream uncompressed line-based sources (.jsonl, Aider .md) so sessions >160 MB (e.g. long
   // Claude Code or Kiro IDE transcripts) parse cleanly without hitting V8's string limit.
   const canStream =
@@ -2034,6 +2136,7 @@ function load(ctx, src, opts) {
     src.kind === 'vscode-chat' ||
     src.kind === 'cowork-audit' ||
     src.kind === 'traycer-chat' ||
+    src.kind === 'droid-session' ||
     (src.kind === 'foreign' && /\.(jsonl|md)$/i.test(src.path));
   const warnings = [];
   const streamOpts = Object.assign({}, opts);
@@ -2052,6 +2155,7 @@ function load(ctx, src, opts) {
   else if (src.kind === 'vscode-chat') conv = parseVscodeChat(input, src, opts);
   else if (src.kind === 'cowork-audit') conv = parseCoworkAudit(input, src, opts);
   else if (src.kind === 'traycer-chat') conv = parseTraycer(input, src, opts);
+  else if (src.kind === 'droid-session') conv = parseDroidSession(input, src, opts);
   else conv = parseForeignSource(input, src, opts);
   if (warnings.length) {
     conv.warnings = (conv.warnings || []).concat(warnings.map((w) => Object.assign({ app: conv.app }, w)));
@@ -2210,6 +2314,8 @@ export {
   liveOfArchived,
   qoderSubagentSources,
   traycerSources,
+  droidSources,
+  warpSources,
   readText,
   forEachLine,
   isInjected,
