@@ -688,6 +688,7 @@ async function claude(t, state) {
   process.env.KEYFLIP_TEST_CLAUDE = 'running';
   platform.openClaude('darwin');
   t.after(function () {
+    process.env.KEYFLIP_TEST_CLAUDE = 'running'; // a second call in one test: its first cleanup has taken it away
     platform.openClaude('darwin');
     if (before === undefined) delete process.env.KEYFLIP_TEST_CLAUDE;
     else process.env.KEYFLIP_TEST_CLAUDE = before;
