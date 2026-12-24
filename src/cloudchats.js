@@ -296,7 +296,43 @@ function save(file, chat, messages) {
   if (at) fs.utimesSync(file, new Date(at), new Date(at));
 }
 
-// id -> `updatedAt` of the chats that the last pull could not read, as they were then.
+function messagesOf(file) {
+  try {
+    return parse(fs.readFileSync(file, 'utf8')).messages;
+  } catch {
+    return null;
+  }
+}
+
+// Does `more` hold every word of `less`, in the same order? Only then may it take its place: neither a date nor a
+// count tells an old copy from a chat that went on here.
+function covers(more, less) {
+  const plain = (m) =>
+    String(m.text || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  let at = 0;
+  return less.every((m) => {
+    const words = plain(m);
+    if (!words) return true;
+    while (at < more.length && !(more[at].role === m.role && plain(more[at]).includes(words))) at++;
+    return at++ < more.length;
+  });
+}
+
+const typed = (messages) => messages.filter((m) => m.role === 'user');
+
+// Can the copy at `whole` stand for the copy at `early`? A partial copy ends with the status of its run, which is no
+// part of the conversation.
+function replaces(whole, early) {
+  const head = readHead(early);
+  const more = head && messagesOf(whole);
+  const less = head && messagesOf(early);
+  return !!more && !!less && covers(more, head.partial ? typed(less) : less);
+}
+
+// id -> { updatedAt, turn } of the chats that a pull asked for without getting them whole: as they were then, and in
+// which pull it was.
 const failedFile = (ctx, app) => path.join(dirOf(ctx, app), 'failed.json');
 
 function readFailed(ctx, app) {
@@ -322,7 +358,9 @@ function saveFailed(ctx, app, failed) {
 //   empty, failed       chats without messages, and chats that could not be read and have no copy
 //   more                `opts.limit` ended the pull early
 //   stopped, left       why the pull gave up (null when it did not), and how many chats it had still to ask for
-// Chats that failed before, or have a partial copy, are asked for after the others, so they never keep one from its turn.
+//   unread              of the partial ones, those where the vendor answered with an error and not with "not there"
+// Chats that an earlier pull did not get whole are asked for after the others, the one that waited longest first, so
+// none of them keeps another from its turn.
 // `opts.onProgress(done, total)` is called after each chat. Throws CloudError when the list itself cannot be read.
 async function pull(ctx, app, net, opts) {
   const source = SOURCES[app];
@@ -334,6 +372,7 @@ async function pull(ctx, app, net, opts) {
     unchanged: 0,
     saved: 0,
     partial: 0,
+    unread: 0,
     kept: 0,
     empty: 0,
     failed: 0,
@@ -344,7 +383,9 @@ async function pull(ctx, app, net, opts) {
   const fileOf = (chat) => path.join(dirOf(ctx, app), chat.id + '.jsonl');
   const seen = new Set();
   const chatOfRun = new Map();
-  const failedBefore = readFailed(ctx, app);
+  const triedBefore = readFailed(ctx, app);
+  const turnOf = (chat) => (triedBefore[chat.id] && triedBefore[chat.id].turn) || 0;
+  const turn = Math.max(0, ...Object.values(triedBefore).map((t) => (t && t.turn) || 0)) + 1;
   const fresh = [];
   const again = [];
   for await (const chat of source.list(asked, opts)) {
@@ -362,12 +403,18 @@ async function pull(ctx, app, net, opts) {
       continue;
     }
     // Changed since then, it may well be there now.
-    const tried = (had && had.partial && had.updatedAt === chat.updatedAt) || failedBefore[chat.id] === chat.updatedAt;
+    const before = triedBefore[chat.id];
+    const tried =
+      (had && had.partial && had.updatedAt === chat.updatedAt) || (before && before.updatedAt === chat.updatedAt);
     (tried ? again : fresh).push(chat);
   }
+  again.sort((a, b) => turnOf(a) - turnOf(b));
   const wanted = fresh.concat(again).slice(0, opts.limit);
   out.more = fresh.length + again.length > wanted.length;
-  const failed = {};
+  const tried = {};
+  // A run gets its conversation id only once the conversation exists; a copy made before that has the run's id.
+  const earlyCopies = (chat) =>
+    [...chatOfRun].filter(([ref, id]) => id === chat.id && ref !== id).map(([ref]) => fileOf({ id: ref }));
 
   let at = 0;
   let done = 0;
@@ -389,22 +436,28 @@ async function pull(ctx, app, net, opts) {
       }
       error = e;
     }
+    chat.answered = !error || error.status !== 401;
     // A missing conversation (404) is about this one chat; the other errors will meet the next chat too.
     if (!error) failures = 0;
     else if (error.status !== 404) failures++;
-    if (error && error.status !== 401) failed[chat.id] = chat.updatedAt;
     if (error && (error.status === 401 || failures >= MAX_FAILURES) && !out.stopped) out.stopped = error.message;
 
     chat.partial = !messages.length;
     if (chat.partial) {
-      const had = readHead(fileOf(chat));
-      if (had && !had.partial) {
+      if (chat.answered) tried[chat.id] = { updatedAt: chat.updatedAt, turn: turn };
+      const whole = (file) => (readHead(file) || { partial: true }).partial === false;
+      if ([fileOf(chat)].concat(earlyCopies(chat)).some(whole)) {
         out.kept++;
         return;
       }
       if (chat.prompt) messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
       if (chat.prompt && chat.outcome)
         messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
+      // The prompt of an earlier run of the same conversation is in no other copy.
+      const said = new Set(messages.map((m) => m.text));
+      messages = typed(messagesOf(fileOf(chat)) || [])
+        .filter((m) => !said.has(m.text))
+        .concat(messages);
       if (!messages.length) {
         out[error ? 'failed' : 'empty']++;
         return;
@@ -412,6 +465,7 @@ async function pull(ctx, app, net, opts) {
     }
     save(fileOf(chat), chat, messages);
     out[chat.partial ? 'partial' : 'saved']++;
+    if (chat.partial && error && error.status !== 404) out.unread++;
   };
   const work = async function () {
     while (at < wanted.length && !out.stopped) {
@@ -422,29 +476,47 @@ async function pull(ctx, app, net, opts) {
   };
   await Promise.all(Array.from({ length: PARALLEL }, work));
   out.left += wanted.length - at;
-  // A run gets its conversation id only once the conversation exists; the copy made before that has the run's id.
+  // The early copy goes only when the one with the conversation's id says all that it says.
   chatOfRun.forEach((id, ref) => {
-    if (id !== ref && readHead(fileOf({ id: id }))) fs.rmSync(fileOf({ id: ref }), { force: true });
+    if (id !== ref && replaces(fileOf({ id: id }), fileOf({ id: ref }))) fs.rmSync(fileOf({ id: ref }));
   });
+  const answered = new Set(wanted.slice(0, at).filter((chat) => chat.answered));
   again.forEach((chat) => {
-    if (wanted.indexOf(chat) === -1 || wanted.indexOf(chat) >= at) failed[chat.id] = chat.updatedAt;
+    if (!answered.has(chat)) tried[chat.id] = triedBefore[chat.id] || { updatedAt: chat.updatedAt, turn: 0 };
   });
-  saveFailed(ctx, app, failed);
+  saveFailed(ctx, app, tried);
   return out;
 }
 
-// The chats that this machine has in the app's own store, by the id the cloud knows them by: id -> are both sides of it
-// there? An older Warp chat, or one whose tasks cannot be read, has the prompts only.
+// The chats that have a copy and that this machine has in the app's own store: [{ copy, id, path, subId, standsFor }].
+// `standsFor(file)` says whether the copy may be listed in place of the chat here. Mostly it may not. An older Warp
+// chat, or one whose tasks cannot be read, has the prompts only; then the copy may, if it has them all.
 function localChats(ctx, app, copies) {
-  if (app === 'warp') {
-    const known = warp.discover(ctx).filter((s) => s.serverId);
-    return new Map(known.map((s) => [s.serverId, s.whole]));
-  }
-  const local = droid.discover(ctx).filter((s) => copies.has(s.sessionId) && droid.hasMessages(s.path));
-  return new Map(local.map((s) => [s.sessionId, true]));
+  if (app === 'droid')
+    return droid
+      .discover(ctx)
+      .filter((s) => copies.has(s.sessionId))
+      .map((s) => ({
+        copy: s.sessionId,
+        id: 'droid:' + s.sessionId,
+        path: s.path,
+        standsFor: () => !droid.hasMessages(s.path),
+      }));
+  return warp
+    .discover(ctx)
+    .filter((s) => s.serverId && copies.has(s.serverId))
+    .map((s) => ({
+      copy: s.serverId,
+      id: 'warp:' + s.sessionId,
+      path: s.path,
+      subId: s.sessionId,
+      standsFor: (file) =>
+        !s.whole && covers(messagesOf(file) || [], warp.loadChat({ path: s.path, subId: s.sessionId }).messages),
+    }));
 }
 
-// The copies of one app that hold more than this machine's own store does: [{ path, sessionId, title, parentId, program }].
+// The copies of one app that hold more than this machine's own store does: [{ path, sessionId, title, parentId, program,
+// insteadOf }]. `insteadOf` names the local chats that a copy is listed for: [{ id, path, subId }].
 function discover(ctx, app) {
   if (!ctx || !ctx.configDir) return [];
   let names;
@@ -454,15 +526,20 @@ function discover(ctx, app) {
     return [];
   }
   if (!names.length) return [];
-  const local = localChats(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length))));
+  const local = new Map();
+  localChats(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length)))).forEach((c) => {
+    local.set(c.copy, (local.get(c.copy) || []).concat(c));
+  });
   const out = [];
   names.forEach((name) => {
     const id = name.slice(0, -'.jsonl'.length);
-    if (local.get(id)) return;
     const file = path.join(dirOf(ctx, app), name);
     const head = readHead(file);
-    if (head && !(local.has(id) && head.partial))
-      out.push({ path: file, sessionId: id, title: head.title, parentId: head.parentId, program: !!head.program });
+    const here = local.get(id) || [];
+    if (!head || (here.length && head.partial) || !here.every((c) => c.standsFor(file))) return;
+    const copy = { path: file, sessionId: id, title: head.title, parentId: head.parentId, program: !!head.program };
+    if (here.length) copy.insteadOf = here.map((c) => ({ id: c.id, path: c.path, subId: c.subId }));
+    out.push(copy);
   });
   return out;
 }

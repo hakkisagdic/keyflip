@@ -1380,6 +1380,7 @@ function parseCloudChat(input, src, opts) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  if (src.insteadOf) conv.source.insteadOf = src.insteadOf;
   return withFallbackTitle(conv, sid);
 }
 
@@ -1965,6 +1966,7 @@ function cloudSources(ctx, app) {
       sessionId: s.sessionId,
       title: s.title,
       program: s.program,
+      insteadOf: s.insteadOf,
     });
     if (!src) return;
     if (s.parentId) src.parentId = app + ':' + safeId(s.parentId);
@@ -2064,7 +2066,7 @@ function discover(ctx, opts) {
   const cloudFamily = (asks('droid') ? cloudSources(ctx, 'droid') : []).concat(
     asks('warp') ? cloudSources(ctx, 'warp') : [],
   );
-  // A copy is among them only when it holds more than what is here of the same chat, so it stands in for that.
+  // A copy is among them only when it holds all the words that are here of the same chat, so it stands in for that.
   const copied = new Set(cloudFamily.map((s) => s.app + ':' + s.sessionId));
   const notCopied = (s) => !s.cloudId || !copied.has(s.app + ':' + s.cloudId);
   const all = []

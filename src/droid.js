@@ -43,16 +43,27 @@ function readHeader(file) {
   }
 }
 
-// Does the file hold words of either side near its start? An empty file, one with only its header, or one with only
-// what Droid put in itself is no conversation.
+// Does the file hold words of either side? An empty file, one with only its header, or one with only what Droid put in
+// itself is no conversation. Reads up to the first words, however long the lines before them are (a pasted screenshot
+// is one line of megabytes), and answers yes when the file cannot be read to them.
 function hasMessages(file) {
   let fd = -1;
   try {
     fd = fs.openSync(file, 'r');
     const buf = Buffer.alloc(16 * HEAD_BYTES);
-    return parse(buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0))).messages.length > 0;
+    let line = [];
+    for (let n; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0;) {
+      let from = 0;
+      for (let end; (end = buf.subarray(0, n).indexOf(10, from)) !== -1; from = end + 1) {
+        line.push(buf.subarray(from, end));
+        if (parse(Buffer.concat(line).toString('utf8')).messages.length) return true;
+        line = [];
+      }
+      line.push(Buffer.from(buf.subarray(from, n)));
+    }
+    return parse(Buffer.concat(line).toString('utf8')).messages.length > 0;
   } catch {
-    return false;
+    return true;
   } finally {
     if (fd !== -1) fs.closeSync(fd);
   }

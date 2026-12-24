@@ -156,6 +156,9 @@ export function forgottenSources(ctx, keys) {
   return {
     has: has,
     is: function (src, id) {
+      // The copy of a cloud chat that is listed in place of the one on this machine is the same conversation.
+      const others = src.insteadOf || (src.source && src.source.insteadOf) || [];
+      if (others.some((o) => has(o) || keys.has(idKey(o.id)))) return true;
       if (has(src) || placesOf(ctx, src).some((place) => keys.has(idKey(secondId(id, place))))) return true;
       if (!keys.has(idKey(id))) return false;
       const entry = keys.get(idKey(id));

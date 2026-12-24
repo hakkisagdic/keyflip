@@ -12782,7 +12782,7 @@ async function cmdConvPull(ctx, args, f) {
         onProgress: onProgress,
       });
       // The copies are not up to date, and a caller should know.
-      if (report[app].stopped || report[app].kept || report[app].failed) bad++;
+      if (report[app].stopped || report[app].kept || report[app].failed || report[app].unread) bad++;
     } catch (e) {
       if (!(e instanceof _cloudchats.CloudError)) throw e;
       bad++;
@@ -12805,7 +12805,9 @@ async function cmdConvPull(ctx, args, f) {
         ' copied, ' +
         r.unchanged +
         ' unchanged' +
-        (r.partial ? ', ' + r.partial + ' with the prompt only' : '') +
+        (r.partial
+          ? ', ' + r.partial + ' with the prompt only' + (r.unread ? ' (' + r.unread + ' could not be read)' : '')
+          : '') +
         (r.kept ? ', ' + r.kept + ' changed but could not be read whole (the older copy stays)' : '') +
         (r.empty ? ', ' + r.empty + ' without messages' : '') +
         (r.failed ? ', ' + r.failed + ' could not be read' : '') +

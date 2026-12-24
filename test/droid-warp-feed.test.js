@@ -269,26 +269,84 @@ test('conv feed: typed prompts and the last answer, masked, without program runs
   assert.equal(runFeed(h, ['--subagents', '--scripted', '--since', '365d']).rows.length, 5);
 });
 
-test('warp: a cloud copy and the local chat never both show, and the fuller one wins', { skip: SQLITE_SKIP }, () => {
+test(
+  'warp: a cloud copy is listed for the local chat only when it says all that is here',
+  { skip: SQLITE_SKIP },
+  () => {
+    const h = home();
+    const db = seedWarp(h);
+    const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+    const user = (t) => ({ role: 'user', text: t });
+    const answer = { role: 'assistant', text: 'cevap' };
+    const copy = (id, messages, partial) =>
+      write(
+        h,
+        'cfg/cloud-chats/warp/' + id + '.jsonl',
+        lines([{ cloudChat: 1, app: 'warp', id: id, partial: !!partial }, ...messages]),
+      );
+    const shown = () =>
+      conversations
+        .discover(ctx, { apps: ['warp'] })
+        .map((s) => s.sessionId)
+        .sort();
+    const others = ['c-bad', 'c-full', 'c-half', 'c-kid'];
+    copy('srv-full', [user('başka'), answer]);
+    copy('srv-only', [user('yalnız bulutta')]);
+    const old = [user('birinci'), answer, user("ikinci:  it's fine"), answer];
+    copy('srv-old', old);
+    // c-full has both sides here; c-old has the prompts only, and its copy the answers too.
+    assert.deepEqual(shown(), others.concat('srv-old', 'srv-only'));
+    copy('srv-old', old, true);
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    // A prompt was typed here after the copy was made; the same words said once do not stand for twice.
+    copy('srv-old', old.slice(0, 2));
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    copy('srv-old', [old[2], old[0]]);
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+
+    // A sub-agent's task that cannot be read does not make the older copy the better one.
+    cp.execFileSync('sqlite3', [db], {
+      input: "INSERT INTO agent_tasks VALUES(9,'c-full','child-9',X'2AFF01','2026-12-24 13:05:10');",
+    });
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    const words = conversations.load(ctx, {
+      kind: 'warp-chat',
+      path: db,
+      subId: 'c-full',
+      sessionId: 'c-full',
+    }).messages;
+    copy('srv-full', words.slice(0, 1));
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    copy(
+      'srv-full',
+      words.concat(answer).map((m) => ({ role: m.role, text: m.text })),
+    );
+    assert.deepEqual(shown(), ['c-bad', 'c-half', 'c-kid', 'c-old', 'srv-full', 'srv-only']);
+  },
+);
+
+test('warp: a forgotten chat does not come back as its cloud copy', { skip: SQLITE_SKIP }, async () => {
   const h = home();
   seedWarp(h);
-  const copy = (id, partial) =>
-    write(
-      h,
-      'cfg/cloud-chats/warp/' + id + '.jsonl',
-      lines([{ cloudChat: 1, app: 'warp', id: id, partial: !!partial }, { role: 'user' }]),
-    );
-  const shown = () => {
-    const srcs = conversations.discover(makeCtx({ home: h, configDir: path.join(h, 'cfg') }), { apps: ['warp'] });
-    return srcs.map((s) => s.sessionId).sort();
-  };
-  copy('srv-full');
-  copy('srv-only');
-  copy('srv-old');
-  // c-full has both sides here; c-old has the prompts only, and its copy the answers too.
-  assert.deepEqual(shown(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'srv-old', 'srv-only']);
-  copy('srv-old', true);
-  assert.deepEqual(shown(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'c-old', 'srv-only']);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  await convindex.build(ctx, { embed: false });
+  convindex.forget(ctx, 'warp:c-old', { confirm: true });
+  write(
+    h,
+    'cfg/cloud-chats/warp/srv-old.jsonl',
+    lines([
+      { cloudChat: 1, app: 'warp', id: 'srv-old', partial: false },
+      { role: 'user', text: 'birinci' },
+      { role: 'user', text: "ikinci: it's fine" },
+      { role: 'assistant', text: 'cevap' },
+    ]),
+  );
+  assert.ok(conversations.discover(ctx, { apps: ['warp'] }).some((s) => s.sessionId === 'srv-old'));
+  const gone = (ids) => assert.ok(ids.length && !ids.some((id) => /old/.test(id)), ids.join());
+  gone(runFeed(h, ['--app', 'warp']).rows.map((r) => r.id));
+  gone(convindex.catalog(ctx, { apps: ['warp'], refresh: true }).conversations.map((c) => c.id));
+  await convindex.build(ctx, { embed: false });
+  gone(convindex.catalog(ctx, { apps: ['warp'] }).conversations.map((c) => c.id));
 });
 
 test('conv feed: a forgotten conversation stays out', async () => {

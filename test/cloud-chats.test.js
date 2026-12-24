@@ -8,7 +8,7 @@ import cp from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import * as cloudchats from '../src/cloudchats.js';
 import * as conversations from '../src/conversations.js';
 import * as convfeed from '../src/convfeed.js';
@@ -137,6 +137,7 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
     unchanged: 0,
     saved: 2,
     partial: 1,
+    unread: 0,
     kept: 0,
     empty: 0,
     failed: 0,
@@ -238,6 +239,13 @@ test('a cloud copy steps back when this machine has the same Droid session', asy
   assert.deepStrictEqual(kinds(head), ['cloud-chat']);
   const injected = '{"type":"message","message":{"role":"user","visibility":"llm_only","content":"ctx"}}\n';
   assert.deepStrictEqual(kinds(head + injected), ['cloud-chat']);
+  // Its first words come after a line of more than a megabyte, or are on one.
+  const image = { type: 'image', source: { data: 'A'.repeat(3 << 20) } };
+  const long = (role, ...blocks) =>
+    JSON.stringify({ type: 'message', message: { role: role, visibility: undefined, content: blocks } }) + '\n';
+  assert.deepStrictEqual(kinds(head + long('user', image) + said), ['droid-session']);
+  assert.deepStrictEqual(kinds(head + long('user', image, { type: 'text', text: 'şu ekran' })), ['droid-session']);
+  assert.deepStrictEqual(kinds(head + long('user', image)), ['cloud-chat']);
 });
 
 test('conv pull: a whole copy is never replaced by a partial one', async () => {
@@ -337,7 +345,7 @@ test('conv pull: chats that keep failing do not keep the others from their turn'
   const few = await pull(2);
   assert.deepStrictEqual([few.failed, few.unchanged, few.more], [2, 4, true]);
   const changed = await pull(500, NOW - 1);
-  assert.strictEqual(changed.stopped, 'HTTP 403');
+  assert.deepStrictEqual([changed.stopped, changed.saved], ['HTTP 403', 0]);
 
   // The same for runs that have only their prompt.
   const runs = (n) => Array.from({ length: n }, (_, i) => run({ run_id: 'r-' + (n - i), prompt: 'p' }));
@@ -362,6 +370,109 @@ test('conv pull: the copy made before a run had a conversation goes when the con
   const talk = warpRoutes()[RUNS + '/r-1/conversation'];
   await cloudchats.pull(ctx, 'warp', stub({ [RUNS]: later, [RUNS + '/r-1/conversation']: talk }).net, { limit: 5 });
   assert.deepStrictEqual(names(), ['c-1']);
+});
+
+test('conv pull: a copy made early stays while the later one does not say all of it', async () => {
+  const at = (day) => '2026-12-' + day + 'T00:00:00Z';
+  const talk = warpRoutes()[RUNS + '/r-1/conversation'];
+  const pull = (ctx, runs, answer) =>
+    cloudchats.pull(
+      ctx,
+      'warp',
+      stub({ [RUNS]: { runs: runs.map(run), page_info: {} }, [RUNS + '/r-1/conversation']: answer }).net,
+      { limit: 9 },
+    );
+  const said = (ctx) =>
+    conversations
+      .discover(ctx, { apps: ['warp'] })
+      .flatMap((s) => conversations.load(ctx, s, {}).messages.map((m) => m.text))
+      .sort();
+
+  // The prompt of the first run is in no other copy.
+  let ctx = makeCtx();
+  await pull(ctx, [{ run_id: 'r-old', prompt: 'A' }]);
+  const both = ['r-new', 'r-old'].map((id) => ({
+    run_id: id,
+    conversation_id: 'c-1',
+    prompt: id === 'r-new' ? 'B' : 'A',
+  }));
+  await pull(ctx, both);
+  assert.deepStrictEqual(said(ctx), ['A', 'B']);
+
+  // The whole conversation came under the run's id, and under its own id only an error.
+  ctx = makeCtx();
+  await pull(ctx, [{ run_id: 'r-1', prompt: 'Raporu düzelt' }], talk);
+  const whole = said(ctx);
+  assert.ok(whole.includes('Düzelttim, testler kaldı.'));
+  const named = [{ run_id: 'r-1', conversation_id: 'c-1', prompt: 'Raporu düzelt', updated_at: at(21) }];
+  const r = await pull(ctx, named, () => new Response('', { status: 503 }));
+  assert.deepStrictEqual([r.kept, r.partial], [1, 0]);
+  assert.deepStrictEqual(said(ctx), whole);
+  assert.strictEqual((await pull(ctx, named, talk)).saved, 1);
+  assert.deepStrictEqual(fs.readdirSync(cloudchats.dirOf(ctx, 'warp')), ['c-1.jsonl']);
+
+  // A conversation goes on in a new run while no transcript comes: the first prompt stays.
+  ctx = makeCtx();
+  await pull(ctx, [{ run_id: 'r-1', conversation_id: 'c-1', prompt: 'A' }]);
+  await pull(ctx, [{ run_id: 'r-2', conversation_id: 'c-1', prompt: 'B', updated_at: at(22) }]);
+  await pull(ctx, [{ run_id: 'r-2', conversation_id: 'c-1', prompt: 'B', updated_at: at(22) }]);
+  assert.deepStrictEqual(said(ctx), ['A', 'B']);
+});
+
+test('conv pull: those that got nothing take turns, and an empty chat waits too', async () => {
+  const ids = ['d-0', 'd-1', 'd-2', 'd-3'];
+  const refused = () => new Response('', { status: 403 });
+  const empty = { messages: [], pagination: { hasMore: false } };
+  const good = { messages: [msg('user', 'söz', 1)], pagination: { hasMore: false } };
+  for (const nothing of [refused, empty]) {
+    const ctx = makeCtx();
+    const pull = (last) => {
+      const routes = { [SESSIONS]: { sessions: ids.map((id) => session(id)), pagination: { hasMore: false } } };
+      ids.forEach((id) => (routes[SESSIONS + '/' + id + '/messages'] = id === 'd-3' ? last : nothing));
+      return cloudchats.pull(ctx, 'droid', stub(routes).net, { limit: 2 });
+    };
+    await pull(refused);
+    await pull(refused); // each was asked once
+    await pull(good);
+    assert.strictEqual((await pull(good)).saved, 1);
+  }
+});
+
+test('conv pull ends with an error code when a chat could not be read', () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-pull-code-'));
+  const preload = path.join(h, 'stub.mjs');
+  // No request leaves: `fetch` of the command answers from here.
+  fs.writeFileSync(
+    preload,
+    `const lists = {
+      '/api/v1/agent/runs': { runs: [{ run_id: 'r-1', prompt: 'p', source: 'WEB_APP', updated_at: '2026-12-20T09:30:00Z' }], page_info: {} },
+      '/api/v0/sessions': { sessions: [{ sessionId: 'd-1', updatedAt: 1 }], pagination: { hasMore: false } },
+    };
+    globalThis.fetch = async (href) => {
+      const list = lists[new URL(href).pathname];
+      return new Response(JSON.stringify(list || {}), { status: list ? 200 : Number(process.env.STUB_STATUS) });
+    };`,
+  );
+  const pull = (app, status) => {
+    const env = Object.assign({}, process.env, {
+      HOME: h,
+      USERPROFILE: h,
+      KEYFLIP_CONFIG_DIR: fs.mkdtempSync(path.join(h, 'cfg-')),
+      WARP_API_KEY: KEY,
+      FACTORY_API_KEY: KEY,
+      STUB_STATUS: String(status),
+    });
+    const args = ['--import', pathToFileURL(preload).href, BIN, 'conv', 'pull', '--app', app, '--json'];
+    const r = cp.spawnSync(process.execPath, args, { env: env, encoding: 'utf8' });
+    return [r.status, JSON.parse(r.stdout).pull[app]];
+  };
+  const [droidCode, droid] = pull('droid', 403);
+  assert.deepStrictEqual([droidCode, droid.failed], [1, 1]);
+  // The prompt was kept, but the conversation could not be read.
+  const [warpCode, warp] = pull('warp', 403);
+  assert.deepStrictEqual([warpCode, warp.partial, warp.unread], [1, 1, 1]);
+  // A run that has no conversation is no error.
+  assert.deepStrictEqual(pull('warp', 404)[0], 0);
 });
 
 test('conv pull: an empty item in an answer is counted and passed over', async () => {
