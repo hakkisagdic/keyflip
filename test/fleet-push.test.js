@@ -9,6 +9,7 @@ import { makeCtx, tmpdir, assertPrivateMode } from './helpers.js';
 import * as _fleet from '../src/fleet.js';
 import * as _mcp from '../src/mcp.js';
 import * as _profiles from '../src/profiles.js';
+import * as _swarm from '../src/swarm.js';
 
 const PASS = 'fleet-test-passphrase';
 
@@ -122,4 +123,134 @@ test('a command from an unpinned machine is rejected', async function () {
   assert.equal(out.applied[0].ok, false);
   assert.match(out.applied[0].detail, /no pinned key for sender/);
   assert.equal(out.pending.length, 1, 'the stranger is reported as pending, never auto-pinned');
+});
+
+// FAB-4800: an inbox that cannot be read is not an empty one, and a write that fails takes nothing with it.
+
+// machine-a has the account "work" and trusts machine-b, which sends it commands.
+function pair() {
+  const a = ctxFor();
+  const b = ctxFor();
+  const shared = tmpdir();
+  _fleet.setConfig(a, { dir: shared, name: 'machine-a' });
+  _fleet.setConfig(b, { dir: shared, name: 'machine-b' });
+  writeProfile(a, 'work', 'work@example.test');
+  const busA = _fleet.bus(a, { passphrase: PASS });
+  const busB = _fleet.bus(b, { passphrase: PASS });
+  _fleet.publish(a, busA, {});
+  _fleet.publish(b, busB, {});
+  _fleet.trustKey(a, busB.machineId, _fleet.publicKey(b));
+  return {
+    a: a,
+    b: b,
+    busA: busA,
+    busB: busB,
+    box: path.join(shared, _fleet.inboxName(busA.machineId)),
+    send: (type, payload) => _fleet.queue(b, busB, busA.machineId, { type: type, payload: payload }),
+    left: () => _fleet.readInbox(a, busA).map((c) => c.type),
+  };
+}
+// Every write of an inbox stops half way, as on a full disk, while `fn` runs.
+async function diskFull(fn) {
+  const write = fs.writeFileSync;
+  fs.writeFileSync = function (file, data, opts) {
+    if (!/\.inbox\.enc/.test(String(file))) return write.apply(fs, arguments);
+    write.call(fs, file, String(data).slice(0, 40), opts);
+    throw Object.assign(new Error('made up: no space left'), { code: 'ENOSPC' });
+  };
+  try {
+    return await fn();
+  } finally {
+    fs.writeFileSync = write;
+  }
+}
+
+test('a write of the inbox that stops half way leaves the commands that were in it', async function () {
+  const p = pair();
+  p.send('note', { text: 'first' });
+  await diskFull(function () {
+    assert.throws(() => p.send('switch', { account: 'work' }), /no space left/);
+  });
+  assert.deepEqual(p.left(), ['note']);
+});
+
+test('an inbox that is cut off is an error for the sender and for the receiver, and stays as it is', async function () {
+  const p = pair();
+  p.send('note', { text: 'first' });
+  const whole = fs.readFileSync(p.box, 'utf8');
+  const cut = whole.slice(0, 60);
+  fs.writeFileSync(p.box, cut);
+  assert.throws(() => p.send('switch', { account: 'work' }), /could not be read/);
+  // To every machine: none gets the command, so that a second try does not run it twice on one of them.
+  assert.throws(() => _swarm.queueExec(p.b, p.busB, { command: 'true' }), /could not be read/);
+  assert.deepEqual(_fleet.readInbox(p.b, p.busB), []);
+  const args = { passphrase_file: passFile(p.a), confirm: true, apply: true };
+  const out = await pushTool().run(p.a, args);
+  assert.deepEqual(out.applied, []);
+  assert.match(out.inboxError, /could not be read/);
+  assert.equal(fs.readFileSync(p.box, 'utf8'), cut, 'nobody wrote over it');
+  fs.writeFileSync(p.box, whole);
+  const later = await pushTool().run(p.a, args);
+  assert.equal(later.applied[0].detail, 'first');
+  assert.equal(later.inboxError, undefined);
+  assert.deepEqual(p.left(), []);
+});
+
+test('an inbox that cannot be read right after the answer: a yes is not lost, a no holds', async function () {
+  for (const yes of [true, false]) {
+    const p = pair();
+    p.send('switch', { account: 'work' });
+    const read = fs.readFileSync;
+    let cut = false;
+    fs.readFileSync = function (file) {
+      const got = read.apply(fs, arguments);
+      if (!cut || String(file) !== p.box) return got;
+      cut = false; // only once: the machine that writes it is done by the next look
+      return got.slice(0, 60);
+    };
+    let out;
+    try {
+      out = await _fleet.processInbox(p.a, p.busA, {
+        consent: async function () {
+          cut = true;
+          return { allowSwitch: yes, allowSave: yes };
+        },
+      });
+    } finally {
+      fs.readFileSync = read;
+    }
+    assert.equal(out.results.length, 1);
+    assert.equal(out.results[0].ok, false);
+    if (yes) {
+      assert.match(out.results[0].detail, /could not be read after the answer/);
+      assert.match(out.inboxError, /could not be read/);
+      assert.deepEqual(p.left(), ['switch']);
+      const next = await _fleet.processInbox(p.a, p.busA, { allowSwitch: true });
+      assert.match(next.results[0].detail, /switched to work/);
+    } else {
+      assert.match(out.results[0].detail, /needs consent/);
+      assert.equal(out.inboxError, null);
+    }
+    assert.deepEqual(p.left(), []);
+  }
+});
+
+test('an inbox that cannot be written does not hide what was carried out', async function () {
+  const p = pair();
+  p.send('switch', { account: 'work' });
+  p.send('exec', { command: 'true', args: [] });
+  const args = { passphrase_file: passFile(p.a), confirm: true, apply: true };
+  const out = await diskFull(() => pushTool().run(p.a, args));
+  assert.deepEqual(
+    out.applied.map((r) => [r.applied, r.ok]),
+    [
+      ['switch', true],
+      ['exec', false],
+    ],
+  );
+  assert.match(out.inboxError, /could not be written \(ENOSPC\)/);
+  assert.deepEqual(p.left(), ['switch', 'exec']);
+  const next = await pushTool().run(p.a, args);
+  assert.match(next.applied[0].detail, /already applied/);
+  assert.deepEqual(p.left(), ['exec']);
 });
