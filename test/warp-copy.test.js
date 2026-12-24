@@ -273,8 +273,11 @@ test('a half file changes nothing in the copy', SKIP, async () => {
   await warpcopy.pull(ctx);
   const good = tree(dir);
   const live = fs.readFileSync(db);
+  // The first page of a table that is read; which one it is depends on how sqlite3 was built.
+  const root = Number(sql(db, "SELECT rootpage FROM sqlite_master WHERE name='ai_queries';"));
+  const pageSize = live.readUInt16BE(16);
   const zeroed = Buffer.from(live);
-  zeroed.fill(0, 4096, 8192);
+  zeroed.fill(0, (root - 1) * pageSize, root * pageSize);
   const halves = [live.subarray(0, live.length / 2), live.subarray(0, 50), zeroed, Buffer.from('no database at all')];
   for (const half of halves) {
     fs.writeFileSync(db, half);
