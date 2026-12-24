@@ -29,6 +29,7 @@ import * as transcript from './transcript.js';
 import * as _config from './config.js';
 import * as _images from './convimages.js';
 import * as _raw from './convraw.js';
+import * as _secretscan from './secretscan.js';
 import * as foreign from './foreign.js';
 import * as cursor from './cursor.js';
 import * as opencode from './opencode.js';
@@ -496,7 +497,10 @@ function titleCandidate(messages) {
 
 function withFallbackTitle(conv, fallback) {
   if (conv.title && conv.title !== '(untitled)' && !/^[[<]/.test(conv.title)) return conv;
-  conv.title = oneLine(titleCandidate(conv.messages) || fallback, 100) || '(untitled)';
+  // Masked before it is shortened, as every other text that leaves a transcript; enough of it for any one value.
+  const candidate = String(titleCandidate(conv.messages) || fallback || '').slice(0, 20000);
+  const clean = _secretscan.maskSecrets(candidate, { marker: _secretscan.SECRET_MARKER }).text;
+  conv.title = oneLine(clean, 100) || '(untitled)';
   return conv;
 }
 

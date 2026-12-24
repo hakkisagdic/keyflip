@@ -1373,14 +1373,28 @@ function chunkBody(m, maskFn) {
   return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
 }
 
+// Two optional functions, used only by contrib/chunk-race to compare ways of cutting:
+//   opts.split(text) -> string[]   cuts a turn that is too long, instead of splitLong()
+//   opts.header(conv) -> string    goes in front of every chunk's text, after the same masks as a message
+// The masks see the header alone: a header that shortens a text must shorten one that is masked already, because half
+// a secret matches no pattern.
 function chunkConversation(conv, opts) {
   const maskFn = opts && typeof opts.mask === 'function' ? opts.mask : null;
   // A long conversation is classified in windows of messages; each message then carries its own window's mask.
   const maskOf = opts && opts.maskOf instanceof Map ? opts.maskOf : null;
+  const split = opts && typeof opts.split === 'function' ? opts.split : splitLong;
   const labelOf = (role) => (role === 'assistant' ? 'Assistant: ' : role === 'user' ? 'User: ' : '');
   const turns = [];
   let cur = null;
   let secretsMasked = 0;
+  let header = '';
+  if (opts && typeof opts.header === 'function') {
+    // With one mask per window, the first window's is the one that has seen the title (see prepareMasks).
+    const headerMask = maskFn || (maskOf && maskOf.size ? maskOf.values().next().value : null);
+    const res = chunkBody({ text: opts.header(conv) }, headerMask);
+    secretsMasked += res.secretsMasked;
+    if (res.text) header = res.text + '\n\n';
+  }
   for (const m of conv.messages || []) {
     const res = chunkBody(m, (maskOf && maskOf.get(m)) || maskFn);
     secretsMasked += res.secretsMasked || 0;
@@ -1427,7 +1441,7 @@ function chunkConversation(conv, opts) {
     }
     flush();
     const head = t.head.length > 220 ? t.head.slice(0, 220).trimEnd() + ' …' : t.head;
-    splitLong(text).forEach((part, i) => {
+    split(text).forEach((part, i) => {
       const chunkText = i === 0 ? part : head + '\n\n' + part;
       const partMasked = !!(t.masked && chunkText.includes(_profanity.MASK_TOKEN));
       const partModelMasked = !!(t.modelMasked && chunkText.includes(_profanity.MASK_TOKEN));
@@ -1448,13 +1462,14 @@ function chunkConversation(conv, opts) {
   const mapped = out.map((c, i) => {
     if (c.masked) maskedChunks++;
     if (c.modelMasked) modelMaskedChunks++;
+    const text = header + c.text;
     const row = {
       n: i,
       role: c.role,
       ts: c.ts,
-      h: hashText(c.text),
-      len: _bm25.tokenize(c.text).length,
-      text: c.text,
+      h: hashText(text),
+      len: _bm25.tokenize(text).length,
+      text: text,
     };
     if (byLabel.size) {
       const imgs = _images

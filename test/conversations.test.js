@@ -8,6 +8,7 @@ import path from 'path';
 import v8 from 'v8';
 import vm from 'vm';
 import zlib from 'zlib';
+import { randomToken } from './fake-secret.js';
 import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as conversations from '../src/conversations.js';
@@ -92,6 +93,24 @@ test('Claude transcript: harness wrappers are stripped, machine turns dropped, t
   assert.ok(!/<(pasted_content|skill-format|system-reminder|task-notification)/.test(joined), joined);
   // Hash is a pure function of the kept messages: a second load agrees.
   assert.strictEqual(conversations.load(ctx, conversations.discover(ctx, { foreign: false })[0], {}).hash, c.hash);
+});
+
+test('a title taken from the first message is masked before it is shortened', function () {
+  const token = randomToken('ghp_', 36);
+  const ctx = ctxFor();
+  const say = 'Please check why the harbour lamp service refuses this key since Monday night: ' + token;
+  writeClaude(ctx, 'cut-title', [
+    {
+      type: 'user',
+      sessionId: 'cut-title',
+      timestamp: '2026-01-01T10:00:00Z',
+      message: { role: 'user', content: say },
+    },
+  ]);
+  const c = loadAll(ctx)[0];
+  assert.ok(c.title.startsWith('Please check why the harbour lamp'));
+  assert.ok(c.title.length <= 100);
+  assert.ok(!c.title.includes(token.slice(0, 12)), 'no part of the value is left in the title');
 });
 
 test('title falls back past a continuation preamble to the first human sentence', function () {
