@@ -23,6 +23,7 @@ export function makeCmdFleet(deps) {
     print,
     readSecretArg,
     resolveMachine,
+    saveHistory,
     unlocked,
     withLock,
   } = deps;
@@ -354,24 +355,39 @@ export function makeCmdFleet(deps) {
             (withSecrets ? style.dim(' (with encrypted creds)') : '') +
             '.',
         );
+      let unsaved = joins.pinned.length > 0; // something was carried out that is not in the history yet
+      const keepHistory = function () {
+        if (unsaved) saveHistory(ctx);
+        unsaved = false;
+      };
       // One question per command, after others were carried out: each is asked with the lock let go (unlocked), not by
       // starting the command again (confirm under a lock).
-      const askPerson = async function (cmd) {
+      const askPerson = async function (cmd, about) {
+        keepHistory();
         // Origin authentication already passed; this is the mutation decision.
         const fromLabel = String(cmd.from || '?')
           .replace(/[^\w.-]/g, '')
           .slice(0, 40);
-        const acctLabel = String(
-          (cmd.payload &&
-            (cmd.type === 'switch' ? cmd.payload.account : cmd.payload.account && cmd.payload.account.name)) ||
-            '?',
-        )
-          .replace(/[^\w@.+-]/g, '')
-          .slice(0, 60);
+        const label = function (name) {
+          return String(name || '?')
+            .replace(/[^\w@.+-]/g, '')
+            .slice(0, 60);
+        };
+        const acctLabel = label(
+          cmd.payload &&
+            (cmd.type === 'switch' ? cmd.payload.account : cmd.payload.account && cmd.payload.account.name),
+        );
+        // A number is shown as the account it means now.
+        const target = about.account ? label(about.account) : acctLabel;
         const desc =
           cmd.type === 'switch'
-            ? 'switch this machine to account "' + acctLabel + '"'
+            ? 'switch this machine to account "' +
+              target +
+              '"' +
+              (target === acctLabel ? '' : ' (number ' + acctLabel + ' in the list)')
             : 'save account "' + acctLabel + '" (from ' + fromLabel + ')';
+        if (about.again)
+          print('   ' + style.warn('⚠') + ' the list of accounts changed meanwhile, so this machine was not switched.');
         const ok = await unlocked(function () {
           return confirm(
             style.warn('⚠') + ' ' + style.ok('✓ verified') + ' ' + fromLabel + ' asks to ' + desc + ' — allow? [y/N] ',
@@ -389,10 +405,16 @@ export function makeCmdFleet(deps) {
         consent: !autoYes && !JSON_MODE && process.stdin.isTTY ? askPerson : null,
         // Shown at once: the next command may wait for an answer, and an applied note is never shown again.
         onResult: function (r) {
+          if (r.ok) unsaved = true;
           if (JSON_MODE) return;
           print('   ' + (r.ok ? style.ok('✓') : style.dim('•')) + ' inbox: ' + r.applied + ' — ' + r.detail);
         },
       });
+      if (outcome.inboxError) {
+        keepHistory(); // the lock writes no history for a command that ends with an exit code
+        process.exitCode = 1;
+        if (!JSON_MODE) print('   ' + style.warn('⚠') + ' ' + outcome.inboxError);
+      }
       if (JSON_MODE)
         jsonOut({
           fleetPush: {
@@ -400,6 +422,7 @@ export function makeCmdFleet(deps) {
             accounts: status.accounts.length,
             chats: status.chats.length,
             applied: outcome.results,
+            inboxError: outcome.inboxError || undefined,
             paired: joins.pinned,
             pending: reconcile.pending,
           },

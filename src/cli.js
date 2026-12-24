@@ -14772,6 +14772,9 @@ const cmdFleet = makeCmdFleet({
   print,
   readSecretArg,
   resolveMachine,
+  // For a command that asks another question after it changed something: the person may leave there, and then lockedOnce
+  // never gets to write the history.
+  saveHistory: (ctx) => _vcs.autoCommit(ctx, ctx._vcsLabel || 'update'),
   unlocked,
   withLock,
 });

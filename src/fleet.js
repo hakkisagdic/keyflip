@@ -15,6 +15,7 @@ import * as _sessions from './sessions.js';
 import * as _transcript from './transcript.js';
 import * as _transfer from './transfer.js';
 import * as _fsutil from './fsutil.js';
+import { causeOf, isMissing, unreadable } from './readfault.js';
 
 function idPath(ctx) {
   return path.join(ctx.configDir, 'fleet.json');
@@ -347,37 +348,34 @@ function bus(ctx, opts) {
   if (!dir) throw new Error('no fleet rendezvous configured — run `keyflip fleet init --dir <shared-folder>`');
   if (!opts.passphrase) throw new Error('a fleet passphrase is required (--passphrase-file <f>)');
   const sync = _sync;
+  // What an entry holds, null when there is none. One that is there and cannot be read (cut off in the middle of a
+  // write, another passphrase, too large) throws: whoever takes it for empty would throw away what is in it.
+  const load = function (name) {
+    if (!nameOk(name)) return null;
+    const f = path.join(dir, name);
+    try {
+      if (fs.statSync(f).size > MAX_ENC_BYTES) throw new Error('it is too large');
+      return JSON.parse(sync.decrypt(fs.readFileSync(f, 'utf8'), opts.passphrase));
+    } catch (e) {
+      if (isMissing(e)) return null;
+      throw unreadable('the fleet file', f, e);
+    }
+  };
   return {
     dir: dir,
     machineId: id.machineId,
     name: id.name,
     write: function (name, obj) {
       if (!nameOk(name)) throw new Error('unsafe fleet entry name');
-      fs.mkdirSync(dir, { recursive: true });
-      const f = path.join(dir, name);
-      fs.writeFileSync(f, sync.encrypt(JSON.stringify(obj), opts.passphrase), { mode: 0o600 });
-      try {
-        fs.chmodSync(f, 0o600);
-      } catch (e) {
-        /* non-POSIX */
-      }
+      // Another machine may read it at this very moment, and a write can fail half way: a reader finds the old content
+      // or the new one.
+      _fsutil.atomicWrite(path.join(dir, name), sync.encrypt(JSON.stringify(obj), opts.passphrase), 0o600);
     },
+    load: load,
+    // The same for entries that are left out when they cannot be read (a status, a result).
     read: function (name) {
-      if (!nameOk(name)) return null;
-      const f = path.join(dir, name);
       try {
-        if (fs.statSync(f).size > MAX_ENC_BYTES) return null;
-      } catch (e) {
-        return null;
-      }
-      let raw;
-      try {
-        raw = fs.readFileSync(f, 'utf8');
-      } catch (e) {
-        return null;
-      }
-      try {
-        return JSON.parse(sync.decrypt(raw, opts.passphrase));
+        return load(name);
       } catch (e) {
         return null;
       }
@@ -393,10 +391,13 @@ function bus(ctx, opts) {
         return nameOk(n) && n.slice(-suffix.length) === suffix;
       });
     },
+    // Throws when the entry is still there afterwards.
+    drop: function (name) {
+      if (nameOk(name)) fs.rmSync(path.join(dir, name), { force: true });
+    },
     remove: function (name) {
-      if (!nameOk(name)) return;
       try {
-        fs.rmSync(path.join(dir, name), { force: true });
+        this.drop(name);
       } catch (e) {
         /* ignore */
       }
@@ -618,19 +619,32 @@ function readFleet(ctx, b) {
 }
 
 // ---- command queue (per-machine inbox) ----
+// The commands in an inbox; none when there is no such file. Throws when it is there and cannot be read.
+function readBox(b, name) {
+  try {
+    const box = b.load(name);
+    if (box === null) return [];
+    if (Array.isArray(box)) return box;
+    throw unreadable('the fleet file', path.join(b.dir, name), { message: 'no list of commands' });
+  } catch (e) {
+    e.message +=
+      ' — nothing in it was changed. Try again in a moment; if it stays like this, check the passphrase, or delete ' +
+      'that file and queue its commands again';
+    throw e;
+  }
+}
 function queue(ctx, b, targetMachineId, command) {
   if (!safeId(targetMachineId)) throw new Error('invalid target machine id');
   const cmd = Object.assign({ id: crypto.randomBytes(8).toString('hex'), from: b.machineId, at: ctx.now() }, command);
   cmd.to = targetMachineId; // bind the recipient INTO the signature (set after assign so it can't be overridden)
   signCommand(ctx, cmd); // sign with this machine's private key so the target can verify the origin
-  const inbox = b.read(inboxName(targetMachineId)) || [];
+  const inbox = readBox(b, inboxName(targetMachineId));
   inbox.push(cmd);
   b.write(inboxName(targetMachineId), inbox);
   return cmd;
 }
 function readInbox(ctx, b) {
-  const inbox = b.read(inboxName(b.machineId));
-  return Array.isArray(inbox) ? inbox : [];
+  return readBox(b, inboxName(b.machineId));
 }
 function clearInbox(ctx, b) {
   b.remove(inboxName(b.machineId));
@@ -852,19 +866,44 @@ function applyCommand(ctx, cmd, opts) {
   return { ok: false, detail: 'unknown command type: ' + cmd.type };
 }
 
+// The saved account a switch command means now; null when there is none, or for another command. A number is a place in
+// the list, so it means another account as soon as one before it is added or removed.
+function switchTarget(ctx, cmd) {
+  return cmd.type === 'switch' ? _core.resolveProfile(ctx, cmd.payload && cmd.payload.account) : null;
+}
+
+// The person said yes, but nobody can see whether another keyflip has decided the command meanwhile.
+const LEFT_IN_INBOX = 'not carried out (the inbox could not be read after the answer); it waits for the next push';
+
 // Process this machine's inbox exactly as `fleet push` does: replay/expiry checks, origin auth, the
 // exec deferral, per-command consent, and clearing what was consumed. Shared by the CLI and the MCP
 // `keyflip_fleet_push` tool so the two surfaces cannot drift on a security-sensitive path.
 //   opts.reconcile  — a reconcileKeys() result (callers that already accepted joins pass theirs)
-//   opts.consent    — optional async (cmd) => { allowSwitch, allowSave }; called only for mutations. It can wait for a
-//                     person while another keyflip works: everything is looked at again after it
+//   opts.consent    — optional async (cmd, { account, again }) => { allowSwitch, allowSave }; only for mutations. It can
+//                     wait for a person while another keyflip works: everything is looked at again after it.
+//                     account: what a switch goes to (switchTarget); again: that changed during the last question
 //   opts.allowSwitch/allowSave — consent defaults when no callback is supplied (MCP `apply`, `fleet push -y`)
 //   opts.force      — overwrite an existing account on save-account
 //   opts.onResult   — optional (result) => void, called as soon as a command is decided
+// -> { results, reconcile, inboxError }. inboxError: why the inbox could not be read, written or deleted, or null. It is not
+// thrown: the results of the commands that were decided hold all the same.
 async function processInbox(ctx, b, opts) {
   opts = opts || {};
   let reconcile = opts.reconcile || reconcileKeys(ctx, readFleet(ctx, b));
-  const inbox = readInbox(ctx, b);
+  let inboxError = null;
+  let waiting = null; // why a command the person said yes to was not carried out and stays in the inbox
+  // The inbox as it is now, or null when it cannot be read: then nobody knows what is in it.
+  const look = function () {
+    try {
+      const box = readInbox(ctx, b);
+      inboxError = null;
+      return box;
+    } catch (e) {
+      inboxError = e.message;
+      return null;
+    }
+  };
+  const inbox = look() || [];
   const results = [];
   const decided = new Set();
   const textOf = function (cmd) {
@@ -875,14 +914,23 @@ async function processInbox(ctx, b, opts) {
     if (opts.onResult) opts.onResult(r);
   };
   // Take the decided commands out of the inbox. What was written there meanwhile stays for the next push.
+  // When that fails they stay decided, and the next call tries again.
   const takeOut = function () {
-    const box = readInbox(ctx, b);
+    const box = decided.size ? look() : null;
+    if (!box) return;
     const left = box.filter(function (c) {
       return !decided.has(textOf(c));
     });
     if (left.length === box.length) return;
-    if (left.length) b.write(inboxName(b.machineId), left);
-    else clearInbox(ctx, b);
+    try {
+      if (left.length) b.write(inboxName(b.machineId), left);
+      else b.drop(inboxName(b.machineId));
+    } catch (e) {
+      inboxError =
+        'the fleet inbox could not be written (' +
+        causeOf(e) +
+        '): the commands decided now are still in it and come up again at the next push';
+    }
   };
   // Why a command is not carried out, whatever the consent; null when it may be.
   const refusal = function (cmd) {
@@ -890,6 +938,17 @@ async function processInbox(ctx, b, opts) {
     if (!commandFresh(ctx, cmd)) return 'skipped (expired)';
     const origin = checkOrigin(ctx, cmd, reconcile);
     return origin.ok ? null : 'rejected: ' + origin.reason;
+  };
+  // The same for what happened in the inbox while the person was asked. A no holds whatever is in there.
+  const goneMeanwhile = function (cmd, yes) {
+    const box = look();
+    if (!box && !yes) return null;
+    if (!box) {
+      waiting = inboxError;
+      return LEFT_IN_INBOX;
+    }
+    if (box.map(textOf).includes(textOf(cmd))) return null;
+    return 'skipped (no longer in the inbox: another keyflip decided it)';
   };
   for (let i = 0; i < inbox.length; i++) {
     const cmd = inbox[i];
@@ -907,23 +966,29 @@ async function processInbox(ctx, b, opts) {
     };
     if (!why && opts.consent && (cmd.type === 'switch' || cmd.type === 'save-account')) {
       takeOut(); // the person may leave at this question: what is decided so far, a no too, must hold
-      const c = (await opts.consent(cmd)) || {};
-      allow.allowSwitch = !!c.allowSwitch;
-      allow.allowSave = !!c.allowSave;
-      reconcile = reconcileKeys(ctx, readFleet(ctx, b));
-      why = refusal(cmd);
-      if (!why && !readInbox(ctx, b).map(textOf).includes(textOf(cmd)))
-        why = 'skipped (no longer in the inbox: another keyflip decided it)';
+      let account = switchTarget(ctx, cmd);
+      for (let again = false; ; again = true) {
+        const c = (await opts.consent(cmd, { account: account, again: again })) || {};
+        allow.allowSwitch = !!c.allowSwitch;
+        allow.allowSave = !!c.allowSave;
+        const yes = cmd.type === 'switch' ? allow.allowSwitch : allow.allowSave;
+        reconcile = reconcileKeys(ctx, readFleet(ctx, b));
+        why = refusal(cmd) || goneMeanwhile(cmd, yes);
+        // A yes counts only for the account it was asked about. When there is none any more, applyCommand says so.
+        const now = switchTarget(ctx, cmd);
+        if (why || !yes || !now || now === account) break;
+        account = now;
+      }
     }
     const r = why
       ? { ok: false, applied: cmd && cmd.type, detail: why }
       : applyCommand(ctx, cmd, Object.assign(allow, { senderKey: reconcile.keys[cmd.from] }));
     if (r.ok && cmd.id) markApplied(ctx, cmd.id); // ledger EVERY applied command (incl. notes)
-    decided.add(textOf(cmd));
+    if (why !== LEFT_IN_INBOX) decided.add(textOf(cmd));
     report(r);
   }
   takeOut();
-  return { results: results, reconcile: reconcile };
+  return { results: results, reconcile: reconcile, inboxError: inboxError || waiting };
 }
 
 // Pull one account's full credential from a machine's published status (needs it published
@@ -996,6 +1061,7 @@ export {
   fingerprint,
   keyReport,
   queue,
+  readBox,
   readInbox,
   clearInbox,
   invite,

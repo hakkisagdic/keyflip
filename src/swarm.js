@@ -153,6 +153,11 @@ function queueExec(ctx, b, opts) {
   const args = normArgs(opts.args);
   const group = crypto.randomBytes(8).toString('hex');
   const ids = targets(ctx, b, opts.to);
+  // An inbox that cannot be read takes no command. That is found out before the first one is queued: tried again after
+  // a stop half way, the command would run twice on some machines.
+  ids.forEach(function (id) {
+    fleet.readBox(b, fleet.inboxName(id));
+  });
   const commands = ids.map(function (id) {
     const cmd = fleet.queue(ctx, b, id, { type: 'exec', payload: { command: command, args: args, group: group } });
     return { machineId: id, id: cmd.id };

@@ -25,6 +25,7 @@ import * as menu from '../src/menu.js';
 import * as platform from '../src/platform.js';
 import * as profiles from '../src/profiles.js';
 import * as runner from '../src/runner.js';
+import * as vcs from '../src/vcs.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as rehearse from '../src/kfagent/rehearse.js';
 import { main } from '../src/cli.js';
@@ -1193,6 +1194,85 @@ test('fleet push: what another keyflip decided while the question was open is no
     assert.strictEqual(both(f.ctx)[0], account);
     assert.deepStrictEqual(f.left(), ['note'], 'what came meanwhile waits for the next push');
   }
+});
+
+test('fleet push: a number is asked about as the account it means, and again when it means another one', async function (t) {
+  await claude(t, 'closed');
+  for (const [second, account] of [
+    ['y', 'acct-c'],
+    ['n', 'acct-b'],
+  ]) {
+    const f = fleetInbox(t);
+    f.send('switch', { account: '2' });
+    const asked = [];
+    const r = await person(f.ctx, f.push, async function (text) {
+      asked.push(text.split('\n').pop());
+      if (asked.length > 1) return second;
+      const l = await lock.acquire(f.ctx.configDir, { timeoutMs: 0 });
+      core.removeProfile(f.ctx, 'acct-a');
+      l.release();
+      return 'y';
+    });
+    assert.strictEqual(asked.length, 2, r.text);
+    assert.match(asked[0], /to account "acct-b" \(number 2 in the list\)/);
+    assert.match(asked[1], /to account "acct-c" \(number 2 in the list\)/);
+    assert.strictEqual(both(f.ctx)[0], account, r.text);
+    assert.deepStrictEqual(f.left(), []);
+  }
+});
+
+test('fleet push: what was carried out is in the history before the next question', async function (t) {
+  const off = process.env.KEYFLIP_VCS; // the test runner switches the history off
+  delete process.env.KEYFLIP_VCS;
+  t.after(function () {
+    if (off !== undefined) process.env.KEYFLIP_VCS = off;
+  });
+  if (!vcs.gitAvailable()) return t.skip('git not installed');
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  vcs.ensureRepo(f.ctx);
+  f.send('save-account', { account: { name: 'acct-d', cliCredentials: '{"made":"up"}' } });
+  f.send('switch', { account: 'acct-a' });
+  const saved = () => profiles.exists(f.ctx.configDir, 'acct-d');
+  let asked = 0;
+  await person(f.ctx, f.push, async function () {
+    if (++asked === 1) return 'y';
+    // The person leaves here with Ctrl+C and takes back what was done.
+    assert.strictEqual(saved(), true);
+    assert.ok(vcs.tracked(f.ctx).includes('acct-d.json'));
+    const u = vcs.undo(f.ctx);
+    assert.strictEqual(u.ok, true, u.detail);
+    assert.strictEqual(saved(), false, 'undo takes back this very command');
+    return 'n';
+  });
+  assert.strictEqual(asked, 2);
+});
+
+test('fleet push -y --json: an inbox that cannot be written does not hide what was carried out', async function (t) {
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  f.send('switch', { account: 'acct-a' });
+  f.send('exec', { command: 'true', args: [] });
+  const write = fs.writeFileSync;
+  t.after(() => (fs.writeFileSync = write));
+  fs.writeFileSync = function (file) {
+    if (!/\.inbox\.enc/.test(String(file))) return write.apply(fs, arguments);
+    throw Object.assign(new Error('made up: no space left'), { code: 'ENOSPC' });
+  };
+  const r = await cli(f.ctx, f.push.concat('-y', '--json'));
+  fs.writeFileSync = write;
+  const said = JSON.parse(r.out).fleetPush;
+  assert.ok(said, r.text);
+  assert.deepStrictEqual(
+    said.applied.map((x) => [x.applied, x.ok]),
+    [
+      ['switch', true],
+      ['exec', false],
+    ],
+  );
+  assert.match(said.inboxError, /could not be written \(ENOSPC\)/);
+  assert.strictEqual(r.code, 1);
+  assert.strictEqual(both(f.ctx)[0], 'acct-a');
 });
 
 test('add --token reads its input once: a pipe is empty for the run after the yes', async function (t) {

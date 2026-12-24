@@ -117,13 +117,13 @@ test('undo reverts the last change; restore returns to a past ref', function (t)
 });
 
 // FAB-4800: going back in the history moves no login, so the account a person chose for the desktop app stays chosen.
-test('undo and restore keep desktop-manual.json, also when an older keyflip versioned it', function (t) {
+test('undo and restore keep the chosen account and the applied fleet commands, also when versioned before', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const setUp = function (versioned) {
     const ctx = makeCtx();
     const at = (n) => path.join(ctx.configDir, n);
     const put = (label, manual) => {
-      fs.writeFileSync(at('desktop-manual.json'), manual);
+      for (const n of ['desktop-manual.json', 'fleet-applied.json']) fs.writeFileSync(at(n), manual);
       fs.writeFileSync(at('v.json'), label);
     };
     const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' });
@@ -142,7 +142,10 @@ test('undo and restore keep desktop-manual.json, also when an older keyflip vers
     } else vcs.autoCommit(ctx, 'two');
     return { ctx, first, put, read: (n) => fs.readFileSync(at(n), 'utf8') };
   };
-  const both = (s) => [s.read('v.json'), s.read('desktop-manual.json')];
+  const both = (s) => {
+    assert.strictEqual(s.read('fleet-applied.json'), s.read('desktop-manual.json'));
+    return [s.read('v.json'), s.read('desktop-manual.json')];
+  };
 
   for (const versioned of [false, true]) {
     const a = setUp(versioned);
@@ -159,6 +162,7 @@ test('undo and restore keep desktop-manual.json, also when an older keyflip vers
   c.put('THREE', 'third');
   assert.strictEqual(vcs.autoCommit(c.ctx, 'three'), true);
   assert.strictEqual(tracked(c.ctx.configDir).indexOf('desktop-manual.json'), -1);
+  assert.strictEqual(tracked(c.ctx.configDir).indexOf('fleet-applied.json'), -1);
   const u = vcs.undo(c.ctx);
   assert.strictEqual(u.ok, true, u.detail);
   assert.deepStrictEqual(both(c), ['TWO', 'third']);

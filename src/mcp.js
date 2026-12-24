@@ -3745,6 +3745,7 @@ const TOOLS = [
           withSecrets: !!args.with_secrets,
         },
         applied: outcome.results,
+        inboxError: outcome.inboxError || undefined, // could not be read or written; `applied` holds all the same
         pending: reconcile.pending,
         conflicts: reconcile.conflicts,
       };
