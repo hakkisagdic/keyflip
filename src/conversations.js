@@ -37,6 +37,7 @@ import * as cowork from './cowork.js';
 import * as traycerchat from './traycerchat.js';
 import * as droid from './droid.js';
 import * as warp from './warp.js';
+import * as cloudchats from './cloudchats.js';
 import * as yamlread from './yamlread.js';
 import * as _gzlines from './gzlines.js';
 
@@ -1356,6 +1357,28 @@ function parseWarpChat(src, opts) {
   return withFallbackTitle(conv, sid);
 }
 
+// A copy that `conv pull` made of a chat in a vendor's cloud.
+function parseCloudChat(input, src, opts) {
+  const parsed = cloudchats.parse(input);
+  const messages = normalizeMessages(parsed.messages);
+  const sid = safeId(src.sessionId || src.idHint);
+  const conv = makeConv({
+    id: src.app + ':' + sid,
+    app: src.app,
+    surface: src.surface || 'cloud',
+    parentId: src.parentId || null,
+    title: parsed.head.title || src.title || null,
+    cwd: (opts && opts.cwd) || null,
+    createdAt: parsed.head.createdAt || (messages.length ? messages[0].ts : null),
+    updatedAt: parsed.head.updatedAt || new Date(src.mtimeMs).toISOString(),
+    messages: messages,
+    path: src.path,
+    mtimeMs: src.mtimeMs,
+    size: src.size,
+  });
+  return withFallbackTitle(conv, sid);
+}
+
 function parseForeignSource(text, src, opts) {
   const normalized = foreign.normalize(src.path, text);
   const messages = (normalized.messages || [])
@@ -1919,6 +1942,31 @@ function warpSources(ctx) {
   return out;
 }
 
+// Chats of Warp's and Factory's cloud, from the copies `conv pull` made.
+function cloudSources(ctx, app) {
+  const out = [];
+  let found;
+  try {
+    found = cloudchats.discover(ctx, app);
+  } catch {
+    return out;
+  }
+  found.forEach((s) => {
+    const src = statSource(s.path, 'cloud-chat', {
+      app: app,
+      surface: s.parentId ? 'subagent' : 'cloud',
+      idHint: s.sessionId,
+      sessionId: s.sessionId,
+      title: s.title,
+      program: s.program,
+    });
+    if (!src) return;
+    if (s.parentId) src.parentId = app + ':' + safeId(s.parentId);
+    out.push(src);
+  });
+  return out;
+}
+
 function foreignSources(ctx) {
   const out = [];
   let found;
@@ -2019,6 +2067,8 @@ function discover(ctx, opts) {
     .concat(traycerFamily)
     .concat(droidFamily)
     .concat(warpFamily)
+    .concat(asks('droid') ? cloudSources(ctx, 'droid') : [])
+    .concat(asks('warp') ? cloudSources(ctx, 'warp') : [])
     .concat(qoderSubFamily)
     .concat(
       !want || want.has('claude') || want.has('claude-subagent') || want.has('claude (subagent)')
@@ -2137,6 +2187,7 @@ function load(ctx, src, opts) {
     src.kind === 'cowork-audit' ||
     src.kind === 'traycer-chat' ||
     src.kind === 'droid-session' ||
+    src.kind === 'cloud-chat' ||
     (src.kind === 'foreign' && /\.(jsonl|md)$/i.test(src.path));
   const warnings = [];
   const streamOpts = Object.assign({}, opts);
@@ -2156,6 +2207,7 @@ function load(ctx, src, opts) {
   else if (src.kind === 'cowork-audit') conv = parseCoworkAudit(input, src, opts);
   else if (src.kind === 'traycer-chat') conv = parseTraycer(input, src, opts);
   else if (src.kind === 'droid-session') conv = parseDroidSession(input, src, opts);
+  else if (src.kind === 'cloud-chat') conv = parseCloudChat(input, src, opts);
   else conv = parseForeignSource(input, src, opts);
   if (warnings.length) {
     conv.warnings = (conv.warnings || []).concat(warnings.map((w) => Object.assign({ app: conv.app }, w)));
@@ -2316,6 +2368,7 @@ export {
   traycerSources,
   droidSources,
   warpSources,
+  cloudSources,
   readText,
   forEachLine,
   isInjected,

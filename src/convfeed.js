@@ -18,7 +18,7 @@ import * as convmine from './convmine.js';
 const HEAD_BYTES = 64 * 1024;
 const PROMPT_CHARS = 2000;
 const PROMPTS_MAX = 200;
-// A run that a program started: Claude Code's SDK / `claude -p`, and `codex exec`.
+// A run that a program started: Claude Code's SDK / `claude -p`, and `codex exec`. A cloud chat says it itself.
 const SCRIPTED = /"entrypoint"\s*:\s*"sdk|"originator"\s*:\s*"codex_exec"|"source"\s*:\s*"exec"/;
 
 function clip(text) {
@@ -27,6 +27,7 @@ function clip(text) {
 }
 
 function startedByProgram(src) {
+  if (src.kind === 'cloud-chat') return !!src.program;
   if (src.kind !== 'claude-local' && src.kind !== 'codex-rollout') return false;
   if (!/\.jsonl$/i.test(src.path)) return false;
   let fd = -1;

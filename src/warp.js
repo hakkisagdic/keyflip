@@ -7,7 +7,7 @@
 //   agent_tasks          conversation_id, task (protobuf `Task`)                       the messages of both sides
 //   ai_queries           conversation_id, start_ts, input (JSON), working_directory    prompts only; the fallback
 // The other tables (blocks = terminal output, users, tokens, …) are never read. Runs in Warp's cloud are not in
-// this file at all.
+// this file at all; src/cloudchats.js copies those.
 //
 // The file is opened by page through src/sqliteread.js, with the committed pages of `-wal` laid over it, so a
 // running Warp is neither locked nor written to.
@@ -291,6 +291,8 @@ function readConversations(file, hasWal) {
         title: use.map((t) => t.title).find(Boolean) || null,
         cwd: cwds.find(Boolean) || null,
         parentId: typeof parent === 'string' && parent ? parent : null,
+        // The id Warp's cloud knows this conversation by, once it has been there.
+        serverId: typeof conv.data.server_conversation_token === 'string' ? conv.data.server_conversation_token : null,
         createdAt: at[0] || conv.updatedAt,
         updatedAt: conv.updatedAt || at[at.length - 1] || null,
         messages: messages.map((m) => ({ role: m.role, text: m.text, tools: m.tools, ts: m.ts })),
@@ -326,6 +328,7 @@ function discover(ctx) {
         title: s.title,
         cwd: s.cwd,
         parentId: s.parentId,
+        serverId: s.serverId,
         mtimeMs: Date.parse(s.updatedAt || '') || 0,
         size: s.size,
       });
