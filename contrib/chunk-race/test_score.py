@@ -93,11 +93,9 @@ class Pipeline(TempCase):
         said = self.sample(self.out, "--chunks", 60).stdout
         self.assertEqual(before, sorted((p, p.stat().st_mtime_ns) for p in (self.tmp / "home").rglob("*")))
         info = json.loads((self.out / "sample.json").read_text())
-        self.assertIn("no correct conversation can be read: 4", said)
+        self.assertIn("the source conversation cannot be read: 4", said)
         self.assertEqual([(q["q"], q["group"]) for q in info["questions"]], [("1", "cut"), ("2", "whole")])
-        lamp, copy = key("claude:local:lamp"), key("claude:local:lampcopy")
-        self.assertEqual(info["questions"][0]["correct"], [lamp, copy])
-        self.assertEqual((info["count"]["source"], info["count"]["copy"]), (2, 1))
+        self.assertEqual(info["count"]["source"], 2)
         self.assertEqual(info["count"]["cutDifferently"], 0)
         self.assertEqual(info["index"], {"sources": 18, "chunks": 90})
 
@@ -126,6 +124,7 @@ class Pipeline(TempCase):
         self.assertEqual(code, 0, shown)
         self.assertNotIn("NOT COMPLETE", shown)
         self.assertIn("favours `today`", shown)
+        self.assertIn("the main measure is missing", shown)
         self.assertEqual(shown.count("| words:vectors 1:4 | "), 4 * 3)  # every run for all, cut and whole
         self.assertEqual(shown.count("\n| --- |"), 1, "one table")
         rows = json.loads((self.out / "score.json").read_text())["rows"]
@@ -137,6 +136,66 @@ class Pipeline(TempCase):
         for text in (said, more, shown):
             self.assertNotIn("lamppart", text)
             self.assertNotIn("rope", text)
+
+    def test_copies_are_listed_and_never_loaded_for_a_question(self):
+        self.sample(self.out, "--chunks", 1)  # no room for random others
+        info = json.loads((self.out / "sample.json").read_text())
+        lamp, copy, rope = (key(f"claude:local:{n}") for n in ("lamp", "lampcopy", "rope"))
+        self.assertEqual(info["questions"][0]["correct"], [lamp, copy, "0" * 16])
+        self.assertEqual([c["key"] for c in self.lines("sample.jsonl")], [lamp, rope])
+        self.assertEqual(info["conversations"], [lamp, rope])
+        said = self.sample(self.tmp / "all", "--chunks", 5000).stdout
+        self.assertIn("1 of them are listed as a copy", said)
+
+    def test_a_question_with_a_huge_source_is_left_out_and_counted(self):
+        said = self.sample(self.out, "--max-source-chars", 3000, "--chunks", 5000).stdout
+        self.assertIn("1 questions left out: their source has more than 3000 characters", said)
+        info = json.loads((self.out / "sample.json").read_text())
+        self.assertEqual([q["q"] for q in info["questions"]], ["2"])
+        self.assertNotIn(key("claude:local:lamp"), info["conversations"])
+
+    def test_what_keyflip_has_forgotten_is_named_for_the_background(self):
+        gone = key("claude:local:other3")
+        (self.index / "forgotten.json").write_text(json.dumps({"keys": {gone: "2026-03-01T00:00:00Z"}}))
+        self.sample(self.out, "--chunks", 5000)
+        info = json.loads((self.out / "sample.json").read_text())
+        self.assertEqual(info["forgotten"], [gone])
+        self.assertNotIn(gone, info["conversations"])
+
+    def test_the_header_only_for_the_ways_that_are_named(self):
+        self.sample(self.out, "--chunks", 60)
+        quiet(split.main, "--out", self.out, "--ways", "today,boundary")
+        server = FakeServer(self)
+
+        def step(which):
+            self.node("chunks.js", "--out", self.out, "--header-for", which)
+            code, said = quiet(embed.main, "--out", self.out, "--url", server.url, "--min-free-gib", 0)
+            self.assertEqual(code, 0, said)
+            names = [r["name"] for r in json.loads((self.out / "chunks.json").read_text())["runs"]]
+            self.assertEqual(sorted(p.name for p in (self.out / "runs").iterdir()), sorted(f"{n}.jsonl" for n in names))
+            return names, {t["h"] for t in self.lines("texts.jsonl")}
+
+        names, first = step("none")
+        self.assertEqual(names, ["today", "boundary"])
+        sent = len(server.texts)
+        names, second = step("boundary")
+        self.assertEqual(names, ["today", "boundary", "boundary+header"])
+        self.assertEqual(len(server.texts) - sent, len(second - first), "only the new texts are embedded")
+        self.assertEqual(len(server.texts), len(set(server.texts)))
+        self.assertEqual(step("none"), (["today", "boundary"], first))  # nothing of the second call is left
+        r = self.node("chunks.js", "--out", self.out, "--header-for", "boundary,semantic", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no pieces of "semantic"', r.stderr)
+        self.assertEqual(len(self.lines("chunks.json")), 1, "a refused call changes nothing")
+
+    def test_a_broken_line_is_named_not_quoted(self):
+        self.sample(self.out, "--chunks", 60)
+        quiet(split.main, "--out", self.out, "--ways", "today")
+        with open(self.out / "pieces-today.jsonl", "a") as f:
+            f.write("\nlamppart77 care\n")
+        lines = (self.out / "pieces-today.jsonl").read_text().count("\n")
+        r = self.node("chunks.js", "--out", self.out, ok=False)
+        self.assertEqual((r.returncode, r.stderr), (1, f"pieces-today.jsonl line {lines} is not valid JSON\n"))
 
     def test_no_part_of_a_secret_reaches_a_chunk_through_the_title(self):
         self.sample(self.out, "--chunks", 500)
@@ -215,6 +274,45 @@ class Ranking(TempCase):
             for i, h in enumerate(by_vector):
                 total[h] = total.get(h, 0) + weight / (3 + i)
             self.assertEqual(got["lists"][name]["1"], sorted(total, key=total.get, reverse=True), name)
+
+    def test_the_background_is_sorted_in_between(self):
+        """Cosines of the sample: 0.8 for `right` (its best chunk), 0.6 for `other`. The rest comes from the index."""
+        out = self.tmp
+        cache = embed.Cache(out / "vectors", "invented", 0)
+        for h, v in {"query": [1, 0], "h1": [0.8, 0.6], "h2": [0, 1], "h3": [0.6, 0.8]}.items():
+            cache.add(h, [float(x) for x in v])
+        cache.save()
+        cache.close()
+        (out / "runs").mkdir()
+        rows = [{"key": "right", "c": [["h2", "h2"], ["h1", "h1"]]}, {"key": "other", "c": [["h3", "h3"]]}]
+        (out / "runs/today.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        texts = [{"h": h, "text": "lamp", "embed": 1} for h in ("h1", "h2", "h3")]
+        texts.append({"h": "query", "text": "lamp", "embed": 1, "instruction": "find"})
+        (out / "texts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in texts))
+        run = {"name": "today", "way": "today", "header": False, "chunks": 3, "chars": 12}
+        (out / "chunks.json").write_text(json.dumps({"runs": [run], "questions": {"1": "query"}}))
+        asked = [{"q": "1", "text": "lamp", "correct": ["right"], "group": "cut"}]
+        (out / "sample.json").write_text(json.dumps({"questions": asked, "index": {"chunks": 9}}))
+        near = [[0.95, "b1"], [0.9, "b2"], [0.7, "b3"], *([0.5 - i / 1000, f"far{i}"] for i in range(57))]
+        background = {"space": "s", "conversations": 1234, "chunks": 56789, "questions": {"1": near}}
+        (out / "background.json").write_text(json.dumps(background))
+
+        lists = json.loads(self.node("rank.js", out, *score.WEIGHTS).stdout)["today"]["lists"]
+        want = ["b1", "b2", "right", "b3", "other", *(f"far{i}" for i in range(45))]
+        self.assertEqual(lists[score.INDEX]["1"], want)
+        for name in ("vectors", "bm25", *score.WEIGHTS):
+            self.assertCountEqual(lists[name]["1"], ["right", "other"], name)
+
+        code, shown = quiet(score.main, "--out", out, "--resamples", 10)
+        self.assertEqual(code, 0, shown)
+        self.assertIn("is the main measure", shown)
+        self.assertIn("1234 conversations with 56789 chunks", shown)
+        row = json.loads((out / "score.json").read_text())["rows"][0]
+        self.assertEqual((row["ranking"], row["metrics"]["MRR"]["value"]), (score.INDEX, 1 / 3))
+
+        (out / "background.json").write_text(json.dumps({**background, "questions": {"2": near}}))
+        r = self.node("rank.js", out, *score.WEIGHTS, ok=False)
+        self.assertIn("does not belong to this sample", r.stderr)
 
     def test_the_short_token_lists_of_rank_js_score_like_full_ones(self):
         """rank.js hands bm25.scores() only the words of the questions; the order must be that of the full texts."""

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 5: how often each way of cutting finds the right conversation. One Markdown table, and score.json.
+"""Step 6: how often each way of cutting finds the right conversation. One Markdown table, and score.json.
 
 rank.js does the ranking with keyflip's own code; the counting and the statistics are here.
 """
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from common import out_dir, write_json
 
+INDEX = "vectors in the whole index"  # rank.js gives it when background.json is there
 WEIGHTS = ["1:0.25", "1:1", "1:2", "1:4"]  # words : vectors; the first is what keyflip uses
 METRICS = {
     "first 1": lambda rank: float(rank == 1),
@@ -25,6 +26,13 @@ NOTE = (
     "from a long turn that today's cut had cut (`cut`). Where it was a whole turn (`whole`), every way has that same "
     "chunk. Read the two groups apart."
 )
+MAIN = (
+    f"`{INDEX}` is the main measure: the sample alone is so easy to search that the ways look alike, and here the right "
+    "conversation must also beat the rest of the real index, {conversations} conversations with {chunks} chunks. `bm25` "
+    "and the fusions stay inside the sample: the background has vectors only, no words. It is today's cut without a "
+    "header for every way, so check a gain of the header in `vectors` too."
+)
+NO_MAIN = "There is no background.json, so the main measure is missing: every ranking here stays inside the easy sample."
 
 
 def rank_of(found, correct):
@@ -79,7 +87,7 @@ def score(ranked, sample, runs, speed, resamples):
         if not asked:
             continue
         picks = draws(len(asked), resamples)
-        for ranking in ["vectors", "bm25", *WEIGHTS]:
+        for ranking in [INDEX, "vectors", "bm25", *WEIGHTS]:
             for run in runs:
                 mine, base = ranks.get((run["name"], ranking)), ranks.get(("today", ranking))
                 if not mine:
@@ -136,17 +144,20 @@ def main(argv=None):
     )
     ranked = json.loads(done.stdout)
     rows = score(ranked, sample, runs, speed, args.resamples)
+    background = out / "background.json"
+    main_note = MAIN.format(**json.loads(background.read_text())) if background.exists() else NO_MAIN
     print(table(rows) + "\n")
+    print(main_note)
     print(NOTE)
     print(
         "In brackets: bootstrap 95 % interval over the questions. +won/−lost and p: against `today` without the header "
-        "in the same ranking, exact sign test, not corrected for the number of comparisons. The sample is smaller than "
-        "the whole index, so the numbers compare ways; they do not say how good the live search is."
+        "in the same ranking, exact sign test, not corrected for the number of comparisons. The numbers compare ways; "
+        "they do not say how good the live search is."
     )
     missing = {name: r["missing"] for name, r in ranked.items() if r["missing"]}
     if missing:
         print("NOT COMPLETE, words only (chunks without a vector): " + json.dumps(missing))
-    write_json(out / "score.json", {"note": NOTE, "missing": missing, "speed": speed, "rows": rows})
+    write_json(out / "score.json", {"main": main_note, "note": NOTE, "missing": missing, "speed": speed, "rows": rows})
     return 0
 
 

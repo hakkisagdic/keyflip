@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Step 3: the chunks of every way of cutting, with and without the header, made by keyflip's own chunker through its
-// hook. Writes one file per run (which chunk texts a conversation has) and the distinct texts to embed.
+// Step 3: the chunks of every way of cutting, and with the header for the ways of --header-for, made by keyflip's own
+// chunker through its hook. Writes one file per run (which chunk texts a conversation has) and the distinct texts to
+// embed. A second call replaces all of it.
 import fs from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
@@ -9,7 +10,9 @@ import { fail, lineWriter, outDir, readJson, readLines, sha256, writeJson } from
 
 const MODEL = 'Qwen/Qwen3-VL-Embedding-8B';
 const LOCAL = { url: 'http://127.0.0.1/api/embed', remote: false };
-const { values: args } = parseArgs({ options: { out: { type: 'string' } } });
+const { values: args } = parseArgs({
+  options: { out: { type: 'string' }, 'header-for': { type: 'string', default: 'all' } },
+});
 const out = outDir(args.out);
 const sample = Array.from(readLines(path.join(out, 'sample.jsonl')));
 const ways = fs
@@ -18,6 +21,10 @@ const ways = fs
   .filter(Boolean)
   .sort((a, b) => (b === 'today') - (a === 'today') || (a < b ? -1 : 1));
 if (ways[0] !== 'today') fail('pieces-today.jsonl is missing: run split.py first');
+const which = args['header-for'];
+const headerWays = which === 'all' ? ways : which === 'none' ? [] : which.split(',');
+const unknown = headerWays.filter((way) => !ways.includes(way));
+if (unknown.length) fail('--header-for: no pieces of "' + unknown.join(', ') + '"; there are ' + ways.join(', '));
 
 const header = (c) => [c.project, c.date, c.title].filter(Boolean).join(' · ');
 const embedInput = (text) => convindex.embedInput(text, LOCAL).text.toWellFormed(); // what an index run would send
@@ -36,10 +43,13 @@ for (const { q, text } of readJson(path.join(out, 'sample.json')).questions) {
   questions[q] = keep(sha256(instruction + '\0' + t), { text: t, embed: 1, instruction: instruction });
 }
 
-fs.mkdirSync(path.join(out, 'runs'), { recursive: true, mode: 0o700 });
+const runsDir = path.join(out, 'runs');
+const newRuns = runsDir + '.tmp';
+fs.rmSync(newRuns, { recursive: true, force: true });
+fs.mkdirSync(newRuns, { mode: 0o700 });
 const runs = [];
 for (const withHeader of [false, true]) {
-  for (const way of ways) {
+  for (const way of withHeader ? ways.filter((w) => headerWays.includes(w)) : ways) {
     const pieces = new Map();
     for (const row of readLines(path.join(out, 'pieces-' + way + '.jsonl'))) pieces.set(row.h, row.pieces);
     const split = (text) => {
@@ -48,7 +58,7 @@ for (const withHeader of [false, true]) {
       return way === 'today' ? list : list.filter((p) => p.trim()); // keyflip keeps a window of white space too
     };
     const run = { name: way + (withHeader ? '+header' : ''), way: way, header: withHeader, chunks: 0, chars: 0 };
-    const writer = lineWriter(path.join(out, 'runs', run.name + '.jsonl'));
+    const writer = lineWriter(path.join(newRuns, run.name + '.jsonl'));
     for (const conv of sample) {
       const rows = convindex.chunkConversation(conv, withHeader ? { split: split, header: header } : { split: split });
       if (way === 'today') {
@@ -72,6 +82,10 @@ for (const withHeader of [false, true]) {
   }
 }
 
+// chunks.json goes first and comes back last, so a call that dies in between never leaves a mix of old and new.
+fs.rmSync(path.join(out, 'chunks.json'), { force: true });
+fs.rmSync(runsDir, { recursive: true, force: true });
+fs.renameSync(newRuns, runsDir);
 const writer = lineWriter(path.join(out, 'texts.jsonl'));
 let embed = 0;
 let chars = 0;

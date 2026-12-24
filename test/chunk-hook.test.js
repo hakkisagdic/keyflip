@@ -1,6 +1,7 @@
 // The two optional functions of chunkConversation(): `split` cuts a turn that is too long, `header` goes in front of
 // every chunk. Without them the output must stay byte-identical, or every stored vector would be thrown away.
 // Invented text only.
+import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
 import crypto from 'crypto';

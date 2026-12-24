@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import struct
 import subprocess
 import tempfile
 import threading
@@ -88,6 +89,17 @@ class FakeServer:
 
 def key(conversation_id):
     return hashlib.sha1(conversation_id.encode()).hexdigest()[:16]
+
+
+def write_space(index, name, rows, model="Qwen/Qwen3-VL-Embedding-8B"):
+    """{conversation id: [vector, ...]} as a space of the index: vec.json and one .f32 file per conversation."""
+    vectors = index / "spaces" / name / "vectors"
+    vectors.mkdir(parents=True)
+    for cid, chunks in rows.items():
+        (vectors / f"{key(cid)}.f32").write_bytes(b"".join(struct.pack(f"<{len(v)}f", *v) for v in chunks))
+    listed = {cid: {"vec": {"count": len(c)}, "chunkHashes": [f"{i:016x}" for i in range(len(c))]} for cid, c in rows.items()}
+    (vectors.parent / "vec.json").write_text(json.dumps({"space": name, "model": model, "rows": listed}))
+    return vectors
 
 
 def write_home(home, talks, chunks=5):

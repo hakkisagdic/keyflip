@@ -33,9 +33,9 @@ class Embed(TempCase):
         args = ["--out", self.out, "--url", self.server.url, "--batch", 3, "--min-free-gib", 0, *more]
         return quiet(embed.main, *args)
 
-    def vectors(self):
+    def vectors(self, folder="vectors"):
         found = {}
-        for file in (self.out / "vectors").glob("*.f16"):
+        for file in (self.out / folder).glob("*.f16"):
             line, _, data = file.read_bytes().partition(b"\n")
             head = json.loads(line)
             for i, h in enumerate(head["hashes"]):
@@ -92,6 +92,45 @@ class Embed(TempCase):
         with mock.patch.object(embed, "post", post):
             self.assertEqual(self.run_it()[0], 3)
         self.assertEqual(len(self.vectors()), 4)
+
+    def test_a_signal_anywhere_in_add_leaves_a_readable_file(self):
+        """Ctrl-C at every single instruction of Cache.add, then what main() does: save and close."""
+        step, interrupted = 0, True
+        while interrupted:
+            step += 1
+            folder = f"signal{step}"
+            cache = embed.Cache(self.out / folder, "invented", 0)
+            cache.add("first", [1.0, 0.0])
+            left = step
+
+            def trace(frame, event, arg):
+                nonlocal left
+                if frame.f_code is not embed.Cache.add.__code__:
+                    return None
+                frame.f_trace_opcodes = True
+                if event == "call" and sys.version_info[:2] == (3, 12):
+                    sys.settrace(trace)  # only this version needs it before the line above counts
+                left -= event == "opcode"
+                if not left:
+                    raise KeyboardInterrupt
+                return trace
+
+            before = sys.gettrace()
+            sys.settrace(trace)
+            try:
+                cache.add("second", [0.0, 1.0])
+                interrupted = False
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.settrace(before)
+            cache.save()
+            cache.close()
+            embed.Cache(self.out / folder, "invented", 0).close()  # stops when the size does not fit the hashes
+            found = self.vectors(folder)
+            self.assertEqual(found.pop("first"), (1, 0))
+            self.assertIn(found, [{}, {"second": (0, 1)}])
+        self.assertGreater(step, 30, "the trace did not reach the instructions")
 
     def test_a_server_that_restarts_costs_only_retries(self):
         self.server.fail = [200, 503, 500]

@@ -6,13 +6,17 @@ import fs from 'fs';
 import path from 'path';
 import * as bm25 from '../../src/bm25.js';
 import { decodeF16, rrf } from '../../src/convindex.js';
-import { readJson, readLines } from './common.js';
+import { fail, readJson, readLines } from './common.js';
 
-const DEPTH = 50; // what a hybrid search takes from each list
+const DEPTH = 50; // what a hybrid search takes from each list; background.py keeps 60
+const INDEX = 'vectors in the whole index';
 const out = process.argv[2];
 const weights = process.argv.slice(3).map((w) => w.split(':').map(Number)); // words : vectors
 const { runs, questions: queryHash } = readJson(path.join(out, 'chunks.json'));
 const questions = readJson(path.join(out, 'sample.json')).questions;
+const backgroundFile = path.join(out, 'background.json'); // question -> [cosine, conversation], from the real index
+const background = fs.existsSync(backgroundFile) ? readJson(backgroundFile).questions : null;
+if (background && !questions.every((x) => background[x.q])) fail('background.json does not belong to this sample');
 const terms = questions.map((x) => Array.from(new Set(bm25.tokenize(x.text))));
 const known = new Set(terms.flat());
 
@@ -92,7 +96,8 @@ for (const run of runs) {
     row.c.forEach(([h, e], i) => chunks.push({ id: row.key, chunk: i, h: h, e: e }));
   const missing = chunks.filter((c) => !cosine.has(c.e)).length;
   const lists = { bm25: {} };
-  if (!missing) for (const name of ['vectors'].concat(process.argv.slice(3))) lists[name] = {};
+  const names = ['vectors'].concat(background ? INDEX : [], process.argv.slice(3));
+  if (!missing) for (const name of names) lists[name] = {};
   questions.forEach((x, k) => {
     const docs = chunks.map((c) => ({ id: c, toks: tokensOf(words.get(c.h), terms[k]) }));
     const lex = perConversation(
@@ -100,10 +105,13 @@ for (const run of runs) {
     );
     lists.bm25[x.q] = lex.map((h) => h.id);
     if (missing) return;
-    const sem = perConversation(
-      chunks.map((c) => ({ id: c.id, chunk: c.chunk, score: cosine.get(c.e)[k] })).sort((a, b) => b.score - a.score),
-    );
+    const nearest = (hits) => perConversation(hits.sort((a, b) => b.score - a.score));
+    const sem = nearest(chunks.map((c) => ({ id: c.id, chunk: c.chunk, score: cosine.get(c.e)[k] })));
     lists.vectors[x.q] = sem.map((h) => h.id);
+    if (background) {
+      const others = background[x.q].map(([score, key]) => ({ id: key, score: score }));
+      lists[INDEX][x.q] = nearest(sem.concat(others)).map((h) => h.id);
+    }
     weights.forEach((w, i) => {
       lists[process.argv[3 + i]][x.q] = rrf([lex, sem], DEPTH, 1, w).hits.map((h) => h.id);
     });

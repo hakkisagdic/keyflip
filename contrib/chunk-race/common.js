@@ -59,13 +59,22 @@ export function readJson(file) {
   }
 }
 
-// Line by line from the bytes: one string of a whole file would meet V8's length limit first.
+// Line by line from the bytes: one string of a whole file would meet V8's length limit first. An error names the line
+// and does not quote it, as in readJson().
 export function* readLines(file) {
   const buf = fs.readFileSync(file);
-  for (let at = 0; at < buf.length;) {
+  for (let at = 0, line = 1; at < buf.length; line++) {
     let end = buf.indexOf(10, at);
     if (end === -1) end = buf.length;
-    if (end > at) yield JSON.parse(buf.toString('utf8', at, end));
+    if (end > at) {
+      let row;
+      try {
+        row = JSON.parse(buf.toString('utf8', at, end));
+      } catch {
+        fail(path.basename(file) + ' line ' + line + ' is not valid JSON');
+      }
+      yield row;
+    }
     at = end + 1;
   }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Step 1: the conversations the race runs on. The source conversation of every question, its known copies, and
-// random others up to a budget, read by keyflip's own loaders and masked like the index build masks them.
-// Reads the index and the transcripts, changes neither. Prints counts and ids only.
+// Step 1: the conversations the race runs on. The source conversation of every question and random others up to a
+// budget, read by keyflip's own loaders and masked like the index build masks them. The known copies of a source are
+// only listed. Reads the index and the transcripts, changes neither. Prints counts and ids only.
 import fs from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
@@ -23,13 +23,16 @@ const { values: args } = parseArgs({
     correct: text,
     index: text,
     out: text,
-    chunks: { type: 'string', default: '12000' },
+    chunks: { type: 'string', default: '8000' },
+    'max-source-chars': { type: 'string', default: '200000' },
     seed: { type: 'string', default: '1' },
   },
 });
 for (const k of ['questions', 'pieces', 'correct', 'index', 'out']) if (!args[k]) fail('--' + k + ' is missing');
 const budget = Number(args.chunks);
 if (!(budget > 0)) fail('--chunks must be a number above 0');
+const maxSource = Number(args['max-source-chars']);
+if (!(maxSource > 0)) fail('--max-source-chars must be a number above 0');
 const out = outDir(args.out);
 const sampleFile = path.join(out, 'sample.jsonl');
 if (fs.existsSync(sampleFile)) fail('there is a sample in ' + out + ' already; take a new directory for a new one');
@@ -71,7 +74,7 @@ function safeTitle(conv, clean) {
   return line(clean(title.length < 100 ? title : title.replace(/\s*\S*$/, '')));
 }
 
-const count = { source: 0, copy: 0, other: 0, unreadable: 0, fromIndex: 0, asInIndex: 0, cutDifferently: 0, tooBig: 0 };
+const count = { source: 0, other: 0, unreadable: 0, fromIndex: 0, asInIndex: 0, cutDifferently: 0, tooBig: 0 };
 
 function load(id, needed) {
   const row = meta.sources[id];
@@ -90,14 +93,19 @@ function load(id, needed) {
 }
 
 const taken = new Map(); // key -> its chunks of today: [{ text, cut }]
+const tooLong = new Set(); // sources over --max-source-chars; no random other either
 const writer = lineWriter(sampleFile);
 let chunks = 0;
 
 async function take(key, role) {
   if (taken.has(key)) return true;
   const id = idOf.get(key);
-  const conv = id && load(id, role !== 'other');
+  const conv = id && !tooLong.has(key) && load(id, role === 'source');
   if (!conv) return false;
+  if (role === 'source' && conv.messages.reduce((n, m) => n + String(m.text || '').length, 0) > maxSource) {
+    tooLong.add(key);
+    return false;
+  }
   const mask = filter ? (await filter.prepare(conv)).mask : null;
   const clean = (s) => maskSecrets(mask ? mask(s).text : s, { marker: SECRET_MARKER }).text;
   const messages = [];
@@ -155,14 +163,16 @@ const written = Object.entries(readJson(args.questions)).filter(([, t]) => Strin
 const asked = written.filter(([q]) => pieceOf.has(q));
 if (asked.length < written.length) console.log(written.length - asked.length + ' questions left out: no piece');
 
-for (const [q] of asked) await take(convindex.keyOf(pieceOf.get(q).id), 'source');
 const questions = [];
 const dropped = [];
+let leftOut = 0;
 for (const [q, t] of asked) {
-  const keys = new Set([convindex.keyOf(pieceOf.get(q).id)].concat((correct[q] && correct[q][1]) || []));
-  const found = [];
-  for (const key of keys) if (await take(key, 'copy')) found.push(key);
-  if (found.length) questions.push({ q: q, text: String(t).trim(), correct: found, group: groupOf(pieceOf.get(q)) });
+  const source = convindex.keyOf(pieceOf.get(q).id);
+  if (await take(source, 'source')) {
+    // The copies are not loaded; one that comes in as a random other, or as another question's source, is correct too.
+    const keys = new Set([source].concat((correct[q] && correct[q][1]) || []));
+    questions.push({ q: q, text: String(t).trim(), correct: Array.from(keys), group: groupOf(pieceOf.get(q)) });
+  } else if (tooLong.has(source)) leftOut++;
   else dropped.push(q);
 }
 
@@ -175,7 +185,7 @@ const random = () => {
   return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
 };
 const rest = Array.from(idOf.keys())
-  .filter((k) => !taken.has(k))
+  .filter((k) => !taken.has(k) && !tooLong.has(k))
   .sort();
 for (let i = rest.length - 1; i > 0; i--) {
   const j = Math.floor(random() * (i + 1));
@@ -192,20 +202,26 @@ const rows = Array.from(idOf.values(), (id) => meta.sources[id].chunks || 0);
 writeJson(path.join(out, 'sample.json'), {
   seed: Number(args.seed),
   budget: budget,
+  maxSourceChars: maxSource,
   chunks: chunks,
   index: { sources: rows.length, chunks: rows.reduce((a, b) => a + b, 0) },
   count: count,
   questions: questions,
+  // background.py leaves these out, and every `correct` one above.
+  conversations: Array.from(taken.keys()),
+  forgotten: Array.from(forgotten.keys()),
 });
 const groups = (g) => questions.filter((x) => x.group === g).length;
 console.log(
   `${questions.length} questions: ${groups('cut')} from a cut turn, ${groups('whole')} from a whole one, ` +
     `${groups('unknown')} unknown`,
 );
-if (dropped.length) console.log('left out, no correct conversation can be read: ' + dropped.join(' '));
+console.log(`${leftOut} questions left out: their source has more than ${maxSource} characters`);
+if (dropped.length) console.log('left out, the source conversation cannot be read: ' + dropped.join(' '));
+const copies = new Set(questions.flatMap((x) => x.correct.slice(1)).filter((k) => taken.has(k)));
 console.log(
-  `${taken.size} conversations with ${chunks} chunks of today: ${count.source} sources, ${count.copy} copies, ` +
-    `${count.other} others`,
+  `${taken.size} conversations with ${chunks} chunks of today: ${count.source} sources, ${count.other} others; ` +
+    `${copies.size} of them are listed as a copy`,
 );
 console.log(
   `${count.asInIndex} are cut exactly as the index has them; read from the index: ${count.fromIndex}, ` +
