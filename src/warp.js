@@ -11,6 +11,15 @@
 //
 // The file is opened by page through src/sqliteread.js, with the committed pages of `-wal` laid over it, so a
 // running Warp is neither locked nor written to.
+//
+// On macOS it lies in Warp's group container. There an open() by a process without the person's permission brings up
+// a system window and does not return until somebody answers it, which stops a scheduled scan. So nothing here opens
+// a file in a container: a scan reads keyflip's own copies of the chats, which only `keyflip conv pull --app warp`
+// makes (src/warpcopy.js), and looks at Warp's file with stat alone:
+//   <configDir>/cloud-chats/warp-local/<stable|preview>/*.jsonl  one file per chat, also those Warp has deleted since
+//   <configDir>/cloud-chats/warp-local/<stable|preview>.json     the list of those the last pull found
+// They hold what this reader makes of the three tables and nothing else of the database.
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import _os from 'os';
@@ -19,6 +28,9 @@ import * as sq from './sqliteread.js';
 const MAX_ROWS = 500000;
 const MAX_BYTES = 1024 * 1024 * 1024;
 const CACHE_MAX = 4;
+const HEAD_BYTES = 64 * 1024;
+const TABLES = ['agent_conversations', 'agent_tasks', 'ai_queries'];
+const CONTAINER = /[\\/]Library[\\/](?:Group )?Containers[\\/]/i;
 const cache = new Map();
 
 function envOf(ctx) {
@@ -27,25 +39,51 @@ function envOf(ctx) {
   return process.env;
 }
 
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// The stores in the macOS container, installed or not: [{ name, live, list, chats }]. Only src/warpcopy.js may open
+// `live`; `list` (a file with the time of the `live` it was made from) and `chats` (a folder) are keyflip's own.
+function containerStores(ctx) {
+  if (!ctx || !ctx.configDir) return [];
+  const home = ctx.home || _os.homedir();
+  const mac = path.join(home, 'Library', 'Group Containers', '2BBY89MBSN.dev.warp', 'Library', 'Application Support');
+  const own = path.join(ctx.configDir, 'cloud-chats', 'warp-local');
+  return ['Stable', 'Preview'].map((channel) => ({
+    name: channel.toLowerCase(),
+    live: path.join(mac, 'dev.warp.Warp-' + channel, 'warp.sqlite'),
+    list: path.join(own, channel.toLowerCase() + '.json'),
+    chats: path.join(own, channel.toLowerCase()),
+  }));
+}
+
+// What a scan reads: [{ file, chats }], the list and folder of a copy, or a database in place (`chats` null).
 function storePaths(ctx) {
   const home = (ctx && ctx.home) || _os.homedir();
   const env = envOf(ctx);
-  const mac = path.join(home, 'Library', 'Group Containers', '2BBY89MBSN.dev.warp', 'Library', 'Application Support');
   const state = env.XDG_STATE_HOME || path.join(home, '.local', 'state');
   const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-  return [
-    path.join(mac, 'dev.warp.Warp-Stable', 'warp.sqlite'),
-    path.join(mac, 'dev.warp.Warp-Preview', 'warp.sqlite'),
-    path.join(state, 'warp-terminal', 'warp.sqlite'),
-    path.join(state, 'warp-terminal-preview', 'warp.sqlite'),
-    path.join(local, 'warp', 'Warp', 'data', 'warp.sqlite'),
-  ].filter((p) => {
-    try {
-      return fs.statSync(p).isFile();
-    } catch {
-      return false;
-    }
-  });
+  return containerStores(ctx)
+    .map((s) => ({ file: s.list, chats: s.chats }))
+    .concat(
+      [
+        path.join(state, 'warp-terminal', 'warp.sqlite'),
+        path.join(state, 'warp-terminal-preview', 'warp.sqlite'),
+        path.join(local, 'warp', 'Warp', 'data', 'warp.sqlite'),
+      ].map((p) => ({ file: p, chats: null })),
+    )
+    .filter((s) => isFile(s.file));
+}
+
+// Warp's own file for the list of one of keyflip's copies, else null.
+function liveOfCopy(ctx, file) {
+  const store = containerStores(ctx).find((s) => path.resolve(s.list) === path.resolve(file));
+  return store ? path.resolve(store.live) : null;
 }
 
 // ---- protobuf: only the wire format, only the fields named below ----
@@ -184,8 +222,10 @@ function parseJson(v) {
   }
 }
 
-// The rows of `table` as objects with the columns in `need`; null when the table or a column is missing.
-function rows(handle, budget, table, need, onRow) {
+// The rows of `table` as objects with the columns in `need`; false when the table or a column is missing.
+// `onBroken(id)` gets a row that is cut off, too large or malformed: the first column of `need`, null if that is
+// lost too.
+function rows(handle, budget, table, need, onRow, onBroken) {
   const meta = sq.tableMeta(handle.view, handle.cx, table);
   if (!meta) return false;
   const cols = need.map((c) => meta.columns.indexOf(c));
@@ -195,8 +235,14 @@ function rows(handle, budget, table, need, onRow) {
       budget.over = true;
       return;
     }
-    if (size > sq.MAX_PAYLOAD_BYTES) return;
-    const rec = sq.parseRecord(sq.readCellPayload(handle.view, handle.cx, size, start));
+    const payload = sq.readCellPayload(handle.view, handle.cx, size, start);
+    const rec = payload.length === size ? sq.peekColumns(payload, Infinity) : null;
+    if (!rec) {
+      const onPage = handle.view.read(start, sq.onPagePayloadBytes(size, handle.cx.usable));
+      const lead = sq.peekColumns(onPage, cols[0] + 1);
+      onBroken(lead && lead[cols[0]] != null ? String(lead[cols[0]]) : null);
+      return;
+    }
     const row = {};
     need.forEach((c, i) => (row[c] = rec[cols[i]]));
     onRow(row);
@@ -217,24 +263,33 @@ function sizeOf(file) {
 function readStore(file) {
   const st = sizeOf(file);
   if (!st) throw new Error('no Warp database at ' + file);
+  if (CONTAINER.test(fs.realpathSync(file))) throw new Error('no scan opens a file in an app container: ' + file);
   const wal = sizeOf(file + '-wal');
   const hasWal = !!(wal && wal.size > 0);
   const key = [path.resolve(file), st.mtimeMs, st.size, wal && wal.mtimeMs, wal && wal.size].join('|');
   if (cache.has(key)) return cache.get(key);
-  const out = readConversations(file, hasWal);
+  const out = readConversations(sq.openFile(file, { walFile: hasWal ? file + '-wal' : null }));
+  if (out.logUnread) out.warning = 'the newest Warp writes (-wal) could not be read; quit Warp once and index again';
+  else if (out.lost) out.warning = lostText(out.lost);
   if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
   cache.set(key, out);
   return out;
 }
 
-function readConversations(file, hasWal) {
-  const out = { sessions: new Map(), reason: null, warning: null };
-  const handle = sq.openFile(file, { walFile: hasWal ? file + '-wal' : null });
+const lostText = (n) => n + ' Warp conversation(s) hold no task that could be read';
+
+// The conversations in an open database, which it closes. `lost` counts those that could not be read, `strayRows` the
+// unreadable rows that do not say whose they are; `logUnread` says that there is a `-wal` and none of it could be read.
+function readConversations(handle) {
+  const out = { sessions: new Map(), reason: null, warning: null, lost: 0, strayRows: 0, logUnread: false };
   try {
-    if (hasWal && handle.walPages === 0 && handle.walBytes > 32)
-      out.warning = 'the newest Warp writes (-wal) could not be read; quit Warp once and index again';
+    out.logUnread = handle.walPages === 0 && handle.walBytes > 32;
     const budget = { rows: 0, bytes: 0, over: false };
     const convs = new Map();
+    const mark = (flag) => (id) => {
+      if (id === null) out.strayRows++;
+      else if (convs.has(id)) convs.get(id)[flag] = true;
+    };
     const known = rows(
       handle,
       budget,
@@ -246,12 +301,17 @@ function readConversations(file, hasWal) {
         const data = parseJson(r.conversation_data) || {};
         convs.set(id, { data: data, updatedAt: toIso(r.last_modified_at), tasks: [], queries: [] });
       },
+      // Without its row nobody knows whether it is a sub-agent's, so it is not read at all.
+      (id) => {
+        if (id === null) out.strayRows++;
+        else convs.set(id, { data: {}, tasks: [], queries: [], unknown: true });
+      },
     );
     if (!known) {
       out.reason = 'unexpected Warp database layout';
       return out;
     }
-    rows(handle, budget, 'agent_tasks', ['conversation_id', 'task'], (r) => {
+    const onTask = (r) => {
       const conv = convs.get(String(r.conversation_id));
       if (!conv || r.task == null) return;
       try {
@@ -259,8 +319,11 @@ function readConversations(file, hasWal) {
       } catch {
         conv.damaged = true; // or newer than this reader: the prompts in ai_queries still stand in for it
       }
-    });
-    rows(handle, budget, 'ai_queries', ['conversation_id', 'start_ts', 'input', 'working_directory'], (r) => {
+    };
+    // Another layout: the answers are somewhere this reader does not know.
+    if (!rows(handle, budget, 'agent_tasks', ['conversation_id', 'task'], onTask, mark('damaged')))
+      convs.forEach((conv) => (conv.damaged = true));
+    const onQuery = (r) => {
       const conv = convs.get(String(r.conversation_id));
       if (!conv) return;
       const input = parseJson(r.input);
@@ -270,21 +333,28 @@ function readConversations(file, hasWal) {
         .join('\n');
       const cwd = typeof r.working_directory === 'string' && r.working_directory.trim() ? r.working_directory : null;
       if (text) conv.queries.push({ role: 'user', text: text, tools: [], ts: toIso(r.start_ts), cwd: cwd });
-    });
+    };
+    const queryColumns = ['conversation_id', 'start_ts', 'input', 'working_directory'];
+    rows(handle, budget, 'ai_queries', queryColumns, onQuery, mark('promptLost'));
     if (budget.over) {
       out.reason = 'the Warp database is past the read budget';
       return out;
     }
-    let lost = 0;
     convs.forEach((conv, id) => {
+      if (conv.unknown) {
+        out.lost++;
+        return;
+      }
       // A child task is a sub-agent working for the root task; its turns are never the person's chat, also when the
       // root task cannot be read. Then the prompts stand in for it.
       const use = conv.tasks.filter((t) => !t.child);
       let messages = [].concat(...use.map((t) => t.messages));
-      if (!messages.length)
-        messages = conv.queries.slice().sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
       if (!messages.length) {
-        if (conv.tasks.length || conv.damaged) lost++;
+        messages = conv.queries.slice().sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
+        if (conv.promptLost) conv.damaged = true;
+      }
+      if (!messages.length) {
+        if (conv.tasks.length || conv.damaged) out.lost++;
         return;
       }
       const at = messages.map((m) => m.ts).filter(Boolean);
@@ -297,36 +367,104 @@ function readConversations(file, hasWal) {
         parentId: typeof parent === 'string' && parent ? parent : null,
         // The id Warp's cloud knows this conversation by, once it has been there.
         serverId: typeof conv.data.server_conversation_token === 'string' ? conv.data.server_conversation_token : null,
+        // A row of it could not be read, so words may be missing.
+        partial: !!conv.damaged,
         createdAt: at[0] || conv.updatedAt,
         updatedAt: conv.updatedAt || at[at.length - 1] || null,
         messages: messages.map((m) => ({ role: m.role, text: m.text, tools: m.tools, ts: m.ts })),
         size: messages.reduce((n, m) => n + Buffer.byteLength(m.text), 0),
       });
     });
-    if (lost && !out.warning) out.warning = lost + ' Warp conversation(s) hold no task that could be read';
     return out;
   } finally {
     handle.close();
   }
 }
 
-// Every conversation of every Warp store: [{ path, sessionId, title, cwd, parentId, mtimeMs, size }], with the
-// stores that could not be read in `.skipped` and the ones read without their newest pages in `.warnings`.
+// ---- keyflip's own copies of the chats ----
+// One file per chat: the chat without its messages on the first line, then one message per line.
+
+function chatFile(dir, id) {
+  return path.join(dir, crypto.createHash('sha256').update(String(id)).digest('hex').slice(0, 32) + '.jsonl');
+}
+
+function chatText(chat) {
+  const head = Object.assign({ warpChat: 1 }, chat, { messages: undefined });
+  return (
+    [head]
+      .concat(chat.messages)
+      .map((r) => JSON.stringify(r))
+      .join('\n') + '\n'
+  );
+}
+
+function readChat(file) {
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  const chat = JSON.parse(lines[0]);
+  if (!chat || chat.warpChat !== 1) throw new Error('not a Warp chat kept by keyflip: ' + file);
+  chat.messages = lines.slice(1).map((l) => JSON.parse(l));
+  return chat;
+}
+
+function readChatHead(file) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(HEAD_BYTES);
+    const text = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, HEAD_BYTES, 0));
+    if (text.indexOf('\n') === -1) return readChat(file);
+    const head = JSON.parse(text.slice(0, text.indexOf('\n')));
+    return head && head.warpChat === 1 ? head : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== -1) fs.closeSync(fd);
+  }
+}
+
+// [{ file, head }] of one store, `head` null for a file that cannot be read.
+function chatFiles(dir) {
+  let names;
+  try {
+    names = fs.readdirSync(dir).filter((n) => /\.jsonl$/.test(n));
+  } catch {
+    return [];
+  }
+  return names.map((n) => ({ file: path.join(dir, n), head: readChatHead(path.join(dir, n)) }));
+}
+
+// What the last pull wrote down: { warpCopy: 1, chats: [id], leftOut, logUnread }. Null when it cannot be read.
+function readList(file) {
+  try {
+    const list = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return list && list.warpCopy === 1 && Array.isArray(list.chats) ? list : null;
+  } catch {
+    return null;
+  }
+}
+
+function discoverCopy(out, file, chats, add) {
+  const list = readList(file);
+  const warn = (reason) => out.warnings.push({ file: file, reason: reason });
+  if (!list) warn('the list of the copied Warp chats is unreadable; run `keyflip conv pull --app warp` again');
+  else if (list.logUnread) warn('copied without the newest Warp writes (-wal); quit Warp once and copy again');
+  else if (list.leftOut) warn(lostText(list.leftOut));
+  chatFiles(chats).forEach((c) => {
+    if (c.head) add(c.head, c.file);
+    else out.skipped.push({ file: c.file, reason: 'unreadable copy of a Warp chat' });
+  });
+}
+
+// Every conversation of every Warp store: [{ path, sessionId, title, cwd, parentId, mtimeMs, size, chatFile }], with
+// what could not be read in `.skipped` and the stores read without a part in `.warnings`. Every chat of a copy has
+// the store's list as its `path`, whether Warp still has it or not, so the index and `conv forget` know it as the
+// same one; `chatFile` is where its words are.
 function discover(ctx) {
   const out = [];
   out.skipped = [];
   out.warnings = [];
-  for (const file of storePaths(ctx)) {
-    let store;
-    try {
-      store = readStore(file);
-    } catch (e) {
-      out.skipped.push({ file: file, reason: (e && e.message) || 'unreadable Warp database' });
-      continue;
-    }
-    if (store.reason) out.skipped.push({ file: file, reason: store.reason });
-    if (store.warning) out.warnings.push({ file: file, reason: store.warning });
-    store.sessions.forEach((s) => {
+  for (const { file, chats } of storePaths(ctx)) {
+    const add = (s, from) =>
       out.push({
         path: file,
         sessionId: s.sessionId,
@@ -336,16 +474,44 @@ function discover(ctx) {
         serverId: s.serverId,
         mtimeMs: Date.parse(s.updatedAt || '') || 0,
         size: s.size,
+        chatFile: from,
       });
-    });
+    if (chats) {
+      discoverCopy(out, file, chats, add);
+      continue;
+    }
+    try {
+      const store = readStore(file);
+      store.sessions.forEach((s) => add(s, null));
+      if (store.reason) out.skipped.push({ file: file, reason: store.reason });
+      if (store.warning) out.warnings.push({ file: file, reason: store.warning });
+    } catch (e) {
+      out.skipped.push({ file: file, reason: (e && e.message) || 'unreadable Warp database' });
+    }
   }
   return out;
 }
 
 function loadChat(src) {
+  if (src.chatFile) return readChat(src.chatFile);
   const chat = readStore(src.path).sessions.get(String(src.subId));
   if (!chat) throw new Error('the Warp conversation ' + src.subId + ' is no longer in ' + src.path);
   return chat;
 }
 
-export { storePaths, discover, loadChat, readStore, decodeTask };
+export {
+  TABLES,
+  storePaths,
+  containerStores,
+  liveOfCopy,
+  discover,
+  loadChat,
+  readStore,
+  readConversations,
+  chatFile,
+  chatText,
+  readChatHead,
+  chatFiles,
+  readList,
+  decodeTask,
+};

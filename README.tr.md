@@ -1091,6 +1091,16 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   büyük, okunamaz, kayıp) **gerekçeli bir atlanmış kaynak** olarak adlandırır; sohbet üretmiş ama `-wal`
   yan dosyası yeniden oynatılamamış bir depoyu ise **uyarı** olarak — ikisi birden asla değil, sessizlik
   de asla.
+- **Mac'te Warp, yalnızca senin yenilediğin bir kopyadan okunur.** Warp dosyasını kendi uygulama kabında tutar;
+  macOS başka bir programın onu okumasından önce sorar ve cevap gelene kadar o programı bekletir. Bu yüzden hiçbir
+  tarama (indeks, arama, feed, MCP, pano, zamanlanmış işler) o dosyayı açmaz: terminalde
+  `keyflip conv pull --app warp` çalıştır, macOS sorarsa İzin Ver'e tıkla. Yalnızca sohbetler
+  kopyalanır (yazılanlar, araç adları, başlık, klasör, kimlikler, zamanlar), sohbet başına küçük bir dosya. Keyflip,
+  Warp'ın oturum açma bilgilerini, terminal çıktısını ve o veritabanının geri kalanını bir an için bile diske yazmaz.
+  Kopyalar `<config dir>/cloud-chats/warp-local/` altında durur (`0600`; sürümlenmez, yedeklenmez, eşitlenmez) ve
+  Warp'ın sonradan sildiği sohbetler oradan okunmaya devam eder. Okunamayan bir sohbet dışarıda bırakılır ve sayılır;
+  diğerleri kopyalanır. Warp hiç kopyalanmadıysa ya da kopyadan sonra yazdıysa `conv status` söyler. Linux ve
+  Windows'ta dosya yerinde okunur.
 - **Bir parça, bir soru ve aldığı cevaptır.** Turlar asla ortadan kesilmez: bir kullanıcı mesajı ve
   asistanın bir sonraki soruya kadar söyledikleri, sabit 1.400 karakterlik pencere yerine tek parçada
   kalır; böylece bulunan cevap onu doğuran soruyu da taşır. Canlı 1864 sohbetlik indekste bu, sahipsiz

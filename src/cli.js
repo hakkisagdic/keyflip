@@ -192,6 +192,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convfeed from './convfeed.js';
 import * as _cloudchats from './cloudchats.js';
+import * as _warpcopy from './warpcopy.js';
 import * as _convmask from './convmask.js';
 import * as _convscrub from './convscrub.js';
 import * as _profanity from './profanity.js';
@@ -11399,6 +11400,7 @@ const CONV_USAGE = [
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
   '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; counts of what was left out go to stderr',
   "       keyflip conv pull [--app warp|droid] [--since 21d] [--limit 500] [--warp-key-file <path>] [--droid-key-file <path>] [--warp-team <uid>]   copy chats that ran in Warp's or Factory's cloud to this machine, so the other conv commands read them; needs your API key (WARP_API_KEY, FACTORY_API_KEY or a 0600 key file)",
+  "                                     on a Mac, --app warp also copies the chats in Warp's own local file and nothing else of it (no key needed; macOS may ask, click Allow): the other conv commands read only that copy, and `conv status` says when it is behind",
   '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers and from `conv writes` (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
@@ -12740,8 +12742,35 @@ function cmdConvVerify(ctx, args, f) {
   print(style.dim('  Fill the index: keyflip conv index   ·   then check again: keyflip conv verify'));
 }
 
-// Copy the chats of Warp's and Factory's cloud. An app without a key is skipped, and it is an error only when it was
-// asked for by name or when no app has one.
+// The line of `conv status` for a Warp file on this Mac whose copy is missing or behind.
+function convLocalCopyText(c) {
+  const name = c.store === 'stable' ? 'Warp' : 'Warp ' + c.store[0].toUpperCase() + c.store.slice(1);
+  return (
+    (c.state === 'missing'
+      ? name + ': the chats on this Mac are not copied yet, so no scan has them: run `'
+      : name + "'s file is newer than keyflip's copy (Warp up to " + convWhen(c.upTo) + ' ago): run `') +
+    c.run +
+    '`'
+  );
+}
+
+function convLocalPullText(r) {
+  const name = 'warp on this Mac' + (r.store === 'stable' ? '' : ' (' + r.store + ')') + ': ';
+  if (r.error) return name + style.warn(r.error) + '\n  the chats copied before stay readable';
+  return (
+    name +
+    r.chats +
+    (r.unchanged ? ' chats, unchanged since the last copy' : ' chats copied') +
+    (r.partial ? ', ' + r.partial + ' of them in part only' : '') +
+    (r.older ? ', ' + r.older + ' more stay readable from earlier copies' : '') +
+    (r.leftOut ? '\n  ' + style.warn('left out because they could not be read: ' + r.leftOut) : '') +
+    (r.warning ? '\n  ' + style.warn(r.warning) : '')
+  );
+}
+
+// Copy the chats in Warp's file on this Mac (only when `--app warp` asks by name, because macOS may open a window), and
+// those of Warp's and Factory's cloud. An app without a key is skipped, and it is an error only when it was asked for
+// by name and gave nothing else, or when no app has one.
 async function cmdConvPull(ctx, args, f) {
   const max = convInt(args, '--limit', 500, 1, 100000);
   if (!max.ok) return fail(max.error);
@@ -12750,6 +12779,14 @@ async function cmdConvPull(ctx, args, f) {
   const report = {};
   let bad = 0;
   let keys = 0;
+  const local =
+    f.apps.indexOf('warp') === -1
+      ? []
+      : await _warpcopy.pull(ctx, {
+          onOpen: () =>
+            process.stderr.write("Reading Warp's file; if macOS asks about data from other apps, click Allow.\n"),
+        });
+  bad += local.filter((r) => r.error).length;
   for (const app of _cloudchats.APPS) {
     if (f.apps.length && f.apps.indexOf(app) === -1) continue;
     const env = _cloudchats.KEY_ENV[app];
@@ -12764,7 +12801,7 @@ async function cmdConvPull(ctx, args, f) {
     }
     if (!key) {
       report[app] = { skipped: 'no key: set ' + env + ' or pass --' + app + '-key-file <path>' };
-      if (f.apps.length) bad++;
+      if (f.apps.length && !(app === 'warp' && local.length)) bad++;
       continue;
     }
     keys++;
@@ -12792,11 +12829,12 @@ async function cmdConvPull(ctx, args, f) {
         report[app].hint = 'Factory opens its Sessions API for selected organizations only; ask Factory to enable it';
     }
   }
-  if (bad || !keys) process.exitCode = 1;
-  if (JSON_MODE) return jsonOut({ pull: report });
+  if (bad || !(keys || local.length)) process.exitCode = 1;
+  if (JSON_MODE) return jsonOut({ pull: report, local: local });
+  local.forEach((r) => print(convLocalPullText(r)));
   Object.keys(report).forEach(function (app) {
     const r = report[app];
-    if (r.skipped) return print(app + ': skipped, ' + r.skipped);
+    if (r.skipped) return print(app + (local.length ? "'s cloud" : '') + ': skipped, ' + r.skipped);
     if (r.error) return print(app + ': ' + style.warn(r.error) + (r.hint ? '\n  ' + r.hint : ''));
     print(
       app +
@@ -12928,8 +12966,12 @@ async function cmdConv(ctx, rest) {
     st.orphanRawRows = orphanRawRows;
     if (st.raw) st.raw.orphanRows = orphanRawRows;
     if (JSON_MODE) return jsonOut(st);
+    const copyLines = st.localCopies
+      .filter((c) => c.state !== 'current')
+      .map((c) => '  ' + style.warn(convLocalCopyText(c)));
     if (!st.exists) {
       print('No conversation index yet.');
+      copyLines.forEach((l) => print(l));
       if (st.embedPaused) print('  ' + style.warn('embedding: paused') + ' (`keyflip conv index --resume` lifts it)');
       print('  profanity filter: ' + st.profanityFilter);
       print('  profanity model:  ' + (st.profanityModel || 'off'));
@@ -12983,6 +13025,7 @@ async function cmdConv(ctx, rest) {
         );
       }
     }
+    copyLines.forEach((l) => print(l));
     if (st.raw) {
       // FAB-2914 D2: the raw layer (searched with --raw).
       print(

@@ -27,6 +27,9 @@ const SECRET_DIRS = [
   // Cross-app retrieval index (`keyflip conv index`): chunked CONVERSATION TEXT plus embedding
   // vectors. Rebuildable, but still raw prose — 0600, never versioned, backed up or synced.
   'conv-index',
+  // What `keyflip conv pull` copies: chats from Warp's and Factory's cloud and from Warp's local file. Raw
+  // conversation text, like the index.
+  'cloud-chats',
   // The conversation image store (`<configDir>/images/<sha256>.<ext>`, FAB-2914 D1): screenshots
   // copied out of transcripts. Same boundary as the index — 0700/0600, never versioned, backed up or synced.
   'images',
