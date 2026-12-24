@@ -2439,7 +2439,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip\'s copy of the Warp terminal\'s chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {

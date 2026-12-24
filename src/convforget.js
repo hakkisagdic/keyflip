@@ -8,6 +8,7 @@ import * as _images from './convimages.js';
 import * as _imagevec from './convimagevec.js';
 import * as _lockfile from './lockfile.js';
 import * as conversations from './conversations.js';
+import * as warp from './warp.js';
 import { pidAlive } from './pid.js';
 
 const FORGOTTEN_FILE = 'forgotten.json';
@@ -101,7 +102,13 @@ function placesOf(ctx, src) {
   if (!key) return [];
   const file = path.resolve(src.path || src.source.path);
   const sub = key.slice(file.length);
-  return [file, conversations.liveOfArchived(ctx, file), conversations.archivedOfLive(ctx, file)]
+  // A Warp chat that was forgotten while Warp's own file was still read in place stays forgotten in the copy.
+  return [
+    file,
+    conversations.liveOfArchived(ctx, file),
+    conversations.archivedOfLive(ctx, file),
+    warp.liveOfCopy(ctx, file),
+  ]
     .filter(Boolean)
     .map((f) => f + sub);
 }

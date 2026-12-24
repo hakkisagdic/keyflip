@@ -49,6 +49,7 @@ import * as _convbits from './convbits.js';
 import * as _convsummary from './convsummary.js';
 import * as _imagevec from './convimagevec.js';
 import * as _lockfile from './lockfile.js';
+import * as _warpcopy from './warpcopy.js';
 import * as _lockowner from './lockowner.js';
 import { pidAlive } from './pid.js';
 
@@ -9196,6 +9197,7 @@ function status(ctx, opts) {
       dir: dirOf(ctx),
       embedPaused: embedPaused(ctx),
       scan: scan,
+      localCopies: _warpcopy.status(ctx),
       rescrub: pendingRescrub,
       sources: 0,
       chunks: 0,
@@ -9317,6 +9319,8 @@ function status(ctx, opts) {
     profanityModelMasked: countProfanityModelMasked(meta.sources),
     rescrub: pendingRescrub,
     scan: scan,
+    // Warp files on this Mac and whether keyflip's copy of each is up to date (stat only).
+    localCopies: _warpcopy.status(ctx),
     raw: rawStatus(ctx, activeSpace, chosenSearch),
     imageVectors: imageVectorStatus(ctx),
   };
