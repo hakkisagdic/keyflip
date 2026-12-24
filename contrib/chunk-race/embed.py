@@ -58,7 +58,7 @@ class Cache:
             self.dim = head["dim"]
             self.done.update(head["hashes"])
             self.number = int(file.stem)
-        self.hashes, self.rows = [], []
+        self.new = []  # (hash, row): one append, so a signal never leaves one without the other
 
     def add(self, h, vector):
         norm = math.sqrt(sum(x * x for x in vector))
@@ -67,34 +67,36 @@ class Cache:
         if len(vector) != (self.dim or len(vector)):
             raise ValueError(f"the server sent {len(vector)} dimensions after {self.dim}")
         self.dim = len(vector)
-        self.hashes.append(h)
-        self.rows.append(struct.pack(f"<{self.dim}e", *(x / norm for x in vector)))
+        self.new.append((h, struct.pack(f"<{self.dim}e", *(x / norm for x in vector))))
 
     def save(self):
-        if not self.hashes:
+        if not self.new:
             return
-        head = json.dumps({"dim": self.dim, "hashes": self.hashes}).encode("ascii") + b"\n"
-        write_atomic(self.folder / f"{self.number + 1:06d}.f16", head, *self.rows)
+        hashes, rows = zip(*self.new)
+        head = json.dumps({"dim": self.dim, "hashes": hashes}).encode("ascii") + b"\n"
+        write_atomic(self.folder / f"{self.number + 1:06d}.f16", head, *rows)
         self.number += 1
-        self.done.update(self.hashes)
-        self.hashes, self.rows = [], []
+        self.done.update(hashes)
+        self.new = []
 
     def close(self):
         self.lock.close()
 
 
 def post(url, body, count):
-    """One request; the vectors in the order of the texts. The text never appears in an error."""
+    """One request -> the vectors in the order of the texts, and the seconds of the try that worked: waiting for a server
+    that restarts is not its speed. The text never appears in an error."""
     data = json.dumps(body).encode("ascii")
     request = urllib.request.Request(url, data, {"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a proxy
     for pause in [*PAUSES, None]:
+        before = time.monotonic()
         try:
             with opener.open(request, timeout=min(300, max(60, count * 5))) as response:
                 vectors = json.load(response).get("embeddings")
             if not isinstance(vectors, list) or len(vectors) != count:
                 raise ValueError("the server did not send one vector per text")
-            return vectors
+            return vectors, time.monotonic() - before
         except urllib.error.HTTPError as e:
             why = f"http {e.code}"
             if e.code < 500:
@@ -177,18 +179,17 @@ def main(argv=None):
                 body["instruction"] = instruction
             if args.dims:
                 body["dimensions"] = args.dims
-            before = time.monotonic()
-            vectors = post(args.url, body, len(batch))
+            vectors, seconds = post(args.url, body, len(batch))
             now = time.monotonic()
             for row, vector in zip(batch, vectors):
                 cache.add(row["h"], vector)
             chars = sum(len(r["text"]) for r in batch)
-            done, done_chars, busy = done + len(batch), done_chars + chars, busy + now - before
+            done, done_chars, busy = done + len(batch), done_chars + chars, busy + seconds
             if not instruction:
                 speed["texts"] += len(batch)
                 speed["chars"] += chars
-                speed["seconds"] += now - before
-            if len(cache.hashes) >= SAVE_TEXTS or now - saved >= SAVE_SECONDS:
+                speed["seconds"] += seconds
+            if len(cache.new) >= SAVE_TEXTS or now - saved >= SAVE_SECONDS:
                 save()
                 saved = now
             if now - said >= SAY_SECONDS:

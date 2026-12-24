@@ -45,7 +45,7 @@ for (const withHeader of [false, true]) {
     const split = (text) => {
       const list = pieces.get(sha256(text));
       if (!list) fail('pieces-' + way + '.jsonl does not belong to this sample');
-      return list.filter((p) => p.trim());
+      return way === 'today' ? list : list.filter((p) => p.trim()); // keyflip keeps a window of white space too
     };
     const run = { name: way + (withHeader ? '+header' : ''), way: way, header: withHeader, chunks: 0, chars: 0 };
     const writer = lineWriter(path.join(out, 'runs', run.name + '.jsonl'));

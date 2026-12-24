@@ -49,7 +49,15 @@ export function writeJson(file, value) {
   w.done();
 }
 
-export const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+// The message of a parse error quotes the file, and these files hold private questions.
+export function readJson(file) {
+  const text = fs.readFileSync(file, 'utf8');
+  try {
+    return JSON.parse(text);
+  } catch {
+    return fail(path.basename(file) + ' is not valid JSON');
+  }
+}
 
 // Line by line from the bytes: one string of a whole file would meet V8's length limit first.
 export function* readLines(file) {

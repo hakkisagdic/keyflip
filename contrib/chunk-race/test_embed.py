@@ -94,9 +94,11 @@ class Embed(TempCase):
         self.assertEqual(len(self.vectors()), 4)
 
     def test_a_server_that_restarts_costs_only_retries(self):
-        self.server.fail = [503, 500]
-        self.assertEqual(self.run_it()[0], 0)
+        self.server.fail = [200, 503, 500]
+        with mock.patch.object(embed, "PAUSES", [0.4, 0.4]):
+            self.assertEqual(self.run_it()[0], 0)
         self.assertEqual(len(self.server.requests), 7)
+        self.assertLess(json.loads((self.out / "speed.json").read_text())["seconds"], 0.4, "waiting is not speed")
 
     def test_an_error_keeps_what_is_done_and_shows_no_text(self):
         self.server.fail = [200, 200, 400]

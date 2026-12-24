@@ -57,6 +57,8 @@ class Pipeline(TempCase):
         talks = {
             "lamp": [("user", "How do we keep the lamp?"), ("assistant", talk("lamp", 120))],
             "lampcopy": [("user", "Again: how do we keep the lamp?"), ("assistant", talk("lamp", 120))],
+            # One of today's windows of this turn is only white space.
+            "blank": [("user", "Is the log empty?"), ("assistant", "Read it." + " " * 4500 + "Yes, it is.")],
             "rope": [("user", "Which rope is best?"), ("assistant", "Hemp rope, tarred twice, dries fast.")],
             "token": [("user", cut_title), ("assistant", talk("office", 60))],
             "gone": [("user", "Where is the anchor?"), ("assistant", "In the shed.")],
@@ -97,7 +99,7 @@ class Pipeline(TempCase):
         self.assertEqual(info["questions"][0]["correct"], [lamp, copy])
         self.assertEqual((info["count"]["source"], info["count"]["copy"]), (2, 1))
         self.assertEqual(info["count"]["cutDifferently"], 0)
-        self.assertEqual(info["index"], {"sources": 17, "chunks": 85})
+        self.assertEqual(info["index"], {"sources": 18, "chunks": 90})
 
         self.assertEqual(quiet(split.main, "--out", self.out, "--ways", "today,boundary")[0], 0)
         said += self.node("chunks.js", "--out", self.out).stdout
@@ -165,6 +167,12 @@ class Pipeline(TempCase):
         self.assertEqual([p.name for p in repo.iterdir()], [".git"])
         self.sample(self.out)
         self.assertIn("already", self.sample(self.out, ok=False).stderr)
+
+    def test_a_broken_question_file_is_named_not_quoted(self):
+        (self.tmp / "questions.json").write_text('{"1": lamppart77 care}')
+        said = self.sample(self.out, ok=False).stderr
+        self.assertIn("questions.json is not valid JSON", said)
+        self.assertNotIn("lamppart", said)
 
 
 class Ranking(TempCase):
