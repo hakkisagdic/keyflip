@@ -235,6 +235,53 @@ test('an inbox that cannot be read right after the answer: a yes is not lost, a 
   }
 });
 
+test('a command left in the inbox is told, also when the inbox can be read again at the end', async function () {
+  const p = pair();
+  p.send('switch', { account: 'work' });
+  p.send('note', { text: 'made up' });
+  const read = fs.readFileSync;
+  let cut = false;
+  fs.readFileSync = function (file) {
+    const got = read.apply(fs, arguments);
+    if (!cut || String(file) !== p.box) return got;
+    cut = false;
+    return got.slice(0, 60);
+  };
+  let out;
+  try {
+    out = await _fleet.processInbox(p.a, p.busA, {
+      consent: async function () {
+        cut = true;
+        return { allowSwitch: true };
+      },
+    });
+  } finally {
+    fs.readFileSync = read;
+  }
+  assert.deepEqual(p.left(), ['switch']);
+  assert.match(out.results[0].detail, /could not be read after the answer/);
+  assert.match(out.inboxError, /could not be read/);
+});
+
+test('an inbox that cannot be deleted is told: a command the person refused is still in it', async function () {
+  const p = pair();
+  p.send('switch', { account: 'work' });
+  const rm = fs.rmSync;
+  fs.rmSync = function (file) {
+    if (String(file) !== p.box) return rm.apply(fs, arguments);
+    throw Object.assign(new Error('made up: not permitted'), { code: 'EPERM' });
+  };
+  let out;
+  try {
+    out = await _fleet.processInbox(p.a, p.busA, { consent: async () => ({ allowSwitch: false }) });
+  } finally {
+    fs.rmSync = rm;
+  }
+  assert.match(out.results[0].detail, /needs consent/);
+  assert.match(out.inboxError, /could not be written \(EPERM\)/);
+  assert.deepEqual(p.left(), ['switch']);
+});
+
 test('an inbox that cannot be written does not hide what was carried out', async function () {
   const p = pair();
   p.send('switch', { account: 'work' });

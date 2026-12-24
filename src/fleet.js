@@ -391,10 +391,13 @@ function bus(ctx, opts) {
         return nameOk(n) && n.slice(-suffix.length) === suffix;
       });
     },
+    // Throws when the entry is still there afterwards.
+    drop: function (name) {
+      if (nameOk(name)) fs.rmSync(path.join(dir, name), { force: true });
+    },
     remove: function (name) {
-      if (!nameOk(name)) return;
       try {
-        fs.rmSync(path.join(dir, name), { force: true });
+        this.drop(name);
       } catch (e) {
         /* ignore */
       }
@@ -882,12 +885,13 @@ const LEFT_IN_INBOX = 'not carried out (the inbox could not be read after the an
 //   opts.allowSwitch/allowSave — consent defaults when no callback is supplied (MCP `apply`, `fleet push -y`)
 //   opts.force      — overwrite an existing account on save-account
 //   opts.onResult   — optional (result) => void, called as soon as a command is decided
-// -> { results, reconcile, inboxError }. inboxError: why the inbox could not be read or written, or null. It is not
+// -> { results, reconcile, inboxError }. inboxError: why the inbox could not be read, written or deleted, or null. It is not
 // thrown: the results of the commands that were decided hold all the same.
 async function processInbox(ctx, b, opts) {
   opts = opts || {};
   let reconcile = opts.reconcile || reconcileKeys(ctx, readFleet(ctx, b));
   let inboxError = null;
+  let waiting = null; // why a command the person said yes to was not carried out and stays in the inbox
   // The inbox as it is now, or null when it cannot be read: then nobody knows what is in it.
   const look = function () {
     try {
@@ -920,7 +924,7 @@ async function processInbox(ctx, b, opts) {
     if (left.length === box.length) return;
     try {
       if (left.length) b.write(inboxName(b.machineId), left);
-      else clearInbox(ctx, b);
+      else b.drop(inboxName(b.machineId));
     } catch (e) {
       inboxError =
         'the fleet inbox could not be written (' +
@@ -938,7 +942,11 @@ async function processInbox(ctx, b, opts) {
   // The same for what happened in the inbox while the person was asked. A no holds whatever is in there.
   const goneMeanwhile = function (cmd, yes) {
     const box = look();
-    if (!box) return yes ? LEFT_IN_INBOX : null;
+    if (!box && !yes) return null;
+    if (!box) {
+      waiting = inboxError;
+      return LEFT_IN_INBOX;
+    }
     if (box.map(textOf).includes(textOf(cmd))) return null;
     return 'skipped (no longer in the inbox: another keyflip decided it)';
   };
@@ -980,7 +988,7 @@ async function processInbox(ctx, b, opts) {
     report(r);
   }
   takeOut();
-  return { results: results, reconcile: reconcile, inboxError: inboxError };
+  return { results: results, reconcile: reconcile, inboxError: inboxError || waiting };
 }
 
 // Pull one account's full credential from a machine's published status (needs it published

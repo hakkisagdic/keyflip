@@ -355,7 +355,7 @@ export function makeCmdFleet(deps) {
             (withSecrets ? style.dim(' (with encrypted creds)') : '') +
             '.',
         );
-      let unsaved = false; // something was carried out that is not in the history yet
+      let unsaved = joins.pinned.length > 0; // something was carried out that is not in the history yet
       const keepHistory = function () {
         if (unsaved) saveHistory(ctx);
         unsaved = false;
