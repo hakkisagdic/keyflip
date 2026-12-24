@@ -296,7 +296,25 @@ function save(file, chat, messages) {
   if (at) fs.utimesSync(file, new Date(at), new Date(at));
 }
 
+// id -> `updatedAt` of the chats that the last pull could not read, as they were then.
+const failedFile = (ctx, app) => path.join(dirOf(ctx, app), 'failed.json');
+
+function readFailed(ctx, app) {
+  try {
+    const doc = JSON.parse(fs.readFileSync(failedFile(ctx, app), 'utf8'));
+    return doc && typeof doc === 'object' ? doc : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveFailed(ctx, app, failed) {
+  if (Object.keys(failed).length) _fsutil.atomicWrite(failedFile(ctx, app), JSON.stringify(failed) + '\n', 0o600);
+  else fs.rmSync(failedFile(ctx, app), { force: true });
+}
+
 // Copies the chats of one app updated since `opts.sinceMs`. `net` is { key, fetch, team?, sleep?, clock? }. Returns
+//   invalid             items of the list that name no chat
 //   listed, unchanged   chats seen, and those not asked for again because they did not change since the last pull
 //   saved               whole conversations written
 //   partial             chats written with the prompt only: the vendor did not give the conversation
@@ -304,12 +322,14 @@ function save(file, chat, messages) {
 //   empty, failed       chats without messages, and chats that could not be read and have no copy
 //   more                `opts.limit` ended the pull early
 //   stopped, left       why the pull gave up (null when it did not), and how many chats it had still to ask for
+// Chats that failed before, or have a partial copy, are asked for after the others, so they never keep one from its turn.
 // `opts.onProgress(done, total)` is called after each chat. Throws CloudError when the list itself cannot be read.
 async function pull(ctx, app, net, opts) {
   const source = SOURCES[app];
   const asked = Object.assign({ now: Date.now(), clock: Date.now }, net);
   asked.deadline = asked.clock() + MAX_PULL_MS;
   const out = {
+    invalid: 0,
     listed: 0,
     unchanged: 0,
     saved: 0,
@@ -324,10 +344,12 @@ async function pull(ctx, app, net, opts) {
   const fileOf = (chat) => path.join(dirOf(ctx, app), chat.id + '.jsonl');
   const seen = new Set();
   const chatOfRun = new Map();
-  const wanted = [];
+  const failedBefore = readFailed(ctx, app);
+  const fresh = [];
+  const again = [];
   for await (const chat of source.list(asked, opts)) {
     if (!isId(chat.id) || !isId(chat.ref)) {
-      out.failed++;
+      out.invalid++;
       continue;
     }
     chatOfRun.set(chat.ref, chat.id);
@@ -339,12 +361,13 @@ async function pull(ctx, app, net, opts) {
       out.unchanged++;
       continue;
     }
-    if (wanted.length >= opts.limit) {
-      out.more = true;
-      break;
-    }
-    wanted.push(chat);
+    // Changed since then, it may well be there now.
+    const tried = (had && had.partial && had.updatedAt === chat.updatedAt) || failedBefore[chat.id] === chat.updatedAt;
+    (tried ? again : fresh).push(chat);
   }
+  const wanted = fresh.concat(again).slice(0, opts.limit);
+  out.more = fresh.length + again.length > wanted.length;
+  const failed = {};
 
   let at = 0;
   let done = 0;
@@ -369,6 +392,7 @@ async function pull(ctx, app, net, opts) {
     // A missing conversation (404) is about this one chat; the other errors will meet the next chat too.
     if (!error) failures = 0;
     else if (error.status !== 404) failures++;
+    if (error && error.status !== 401) failed[chat.id] = chat.updatedAt;
     if (error && (error.status === 401 || failures >= MAX_FAILURES) && !out.stopped) out.stopped = error.message;
 
     chat.partial = !messages.length;
@@ -398,24 +422,29 @@ async function pull(ctx, app, net, opts) {
   };
   await Promise.all(Array.from({ length: PARALLEL }, work));
   out.left += wanted.length - at;
+  // A run gets its conversation id only once the conversation exists; the copy made before that has the run's id.
+  chatOfRun.forEach((id, ref) => {
+    if (id !== ref && readHead(fileOf({ id: id }))) fs.rmSync(fileOf({ id: ref }), { force: true });
+  });
+  again.forEach((chat) => {
+    if (wanted.indexOf(chat) === -1 || wanted.indexOf(chat) >= at) failed[chat.id] = chat.updatedAt;
+  });
+  saveFailed(ctx, app, failed);
   return out;
 }
 
-// The ids of the chats that this machine has in the app's own store, which holds more of them than a copy does.
-function localIds(ctx, app, copies) {
-  if (app === 'droid') {
-    const local = droid.discover(ctx).filter((s) => copies.has(s.sessionId) && droid.hasMessages(s.path));
-    return new Set(local.map((s) => s.sessionId));
+// The chats that this machine has in the app's own store, by the id the cloud knows them by: id -> are both sides of it
+// there? An older Warp chat, or one whose tasks cannot be read, has the prompts only.
+function localChats(ctx, app, copies) {
+  if (app === 'warp') {
+    const known = warp.discover(ctx).filter((s) => s.serverId);
+    return new Map(known.map((s) => [s.serverId, s.whole]));
   }
-  return new Set(
-    warp
-      .discover(ctx)
-      .map((s) => s.serverId)
-      .filter(Boolean),
-  );
+  const local = droid.discover(ctx).filter((s) => copies.has(s.sessionId) && droid.hasMessages(s.path));
+  return new Map(local.map((s) => [s.sessionId, true]));
 }
 
-// The copies of one app: [{ path, sessionId, title, parentId, program }].
+// The copies of one app that hold more than this machine's own store does: [{ path, sessionId, title, parentId, program }].
 function discover(ctx, app) {
   if (!ctx || !ctx.configDir) return [];
   let names;
@@ -425,14 +454,14 @@ function discover(ctx, app) {
     return [];
   }
   if (!names.length) return [];
-  const local = localIds(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length))));
+  const local = localChats(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length))));
   const out = [];
   names.forEach((name) => {
     const id = name.slice(0, -'.jsonl'.length);
-    if (local.has(id)) return;
+    if (local.get(id)) return;
     const file = path.join(dirOf(ctx, app), name);
     const head = readHead(file);
-    if (head)
+    if (head && !(local.has(id) && head.partial))
       out.push({ path: file, sessionId: id, title: head.title, parentId: head.parentId, program: !!head.program });
   });
   return out;

@@ -43,13 +43,14 @@ function readHeader(file) {
   }
 }
 
-// Does the file hold a message near its start? An empty file, or one with only its header, is no conversation.
+// Does the file hold words of either side near its start? An empty file, one with only its header, or one with only
+// what Droid put in itself is no conversation.
 function hasMessages(file) {
   let fd = -1;
   try {
     fd = fs.openSync(file, 'r');
     const buf = Buffer.alloc(16 * HEAD_BYTES);
-    return /"type"\s*:\s*"message"/.test(buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0)));
+    return parse(buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0))).messages.length > 0;
   } catch {
     return false;
   } finally {

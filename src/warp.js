@@ -295,6 +295,8 @@ function readConversations(file, hasWal) {
         title: use.map((t) => t.title).find(Boolean) || null,
         cwd: cwds.find(Boolean) || null,
         parentId: typeof parent === 'string' && parent ? parent : null,
+        // Both sides are here, and not just the prompts of a chat whose tasks could not be read.
+        whole: use.length > 0 && !conv.damaged,
         // The id Warp's cloud knows this conversation by, once it has been there.
         serverId: typeof conv.data.server_conversation_token === 'string' ? conv.data.server_conversation_token : null,
         createdAt: at[0] || conv.updatedAt,
@@ -334,6 +336,7 @@ function discover(ctx) {
         cwd: s.cwd,
         parentId: s.parentId,
         serverId: s.serverId,
+        whole: s.whole,
         mtimeMs: Date.parse(s.updatedAt || '') || 0,
         size: s.size,
       });

@@ -86,7 +86,7 @@ function seedWarp(h) {
     'CREATE TABLE agent_tasks(id INTEGER PRIMARY KEY NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT NOT NULL, task BLOB NOT NULL, last_modified_at TIMESTAMP NOT NULL);',
     'CREATE TABLE ai_queries(id INTEGER PRIMARY KEY NOT NULL, exchange_id TEXT NOT NULL, conversation_id TEXT NOT NULL, start_ts DATETIME NOT NULL, input TEXT NOT NULL, working_directory TEXT, output_status TEXT NOT NULL);',
     'CREATE TABLE users(id INTEGER PRIMARY KEY, token TEXT);',
-    `INSERT INTO agent_conversations VALUES(1,'c-full','{}',${at}),(2,'c-old',${q({ parent_conversation_id: null, server_conversation_token: 'srv-old' })},${at}),(3,'c-kid',${q({ parent_conversation_id: 'c-full' })},${at}),(4,'c-bad','{}',${at}),(5,'c-empty','{}',${at}),(6,'c-kids','{}',${at}),(7,'c-half','{}',${at});`,
+    `INSERT INTO agent_conversations VALUES(1,'c-full',${q({ server_conversation_token: 'srv-full' })},${at}),(2,'c-old',${q({ parent_conversation_id: null, server_conversation_token: 'srv-old' })},${at}),(3,'c-kid',${q({ parent_conversation_id: 'c-full' })},${at}),(4,'c-bad','{}',${at}),(5,'c-empty','{}',${at}),(6,'c-kids','{}',${at}),(7,'c-half','{}',${at});`,
     'ALTER TABLE agent_conversations ADD COLUMN summary TEXT;',
     `INSERT INTO agent_tasks VALUES(1,'c-full','root-1',${blob(ROOT_TASK)},${at}),(2,'c-full','child-1',${blob(CHILD_TASK)},${at}),(3,'c-bad','b',X'2AFF01',${at}),(4,'c-kids','b',X'2AFF01',${at}),(5,'c-kids','child-1',${blob(CHILD_TASK)},${at}),(6,'c-half','b',X'2AFF01',${at}),(7,'c-half','child-1',${blob(CHILD_TASK)},${at});`,
     `INSERT INTO ai_queries VALUES(1,'e2','c-old','2026-12-24 12:00:02',${q([{ Query: { text: "ikinci: it's fine", context: [] } }])},'/w',${q('Completed')}),(2,'e1','c-old','2026-12-24 12:00:01',${q([{ Query: { text: 'birinci' } }])},'/w','x'),(3,'e3','c-kid','2026-12-24 12:00:03',${q([{ Query: { text: 'çocuk' } }])},NULL,'x'),(4,'e4','c-bad','2026-12-24 12:00:04',${q([{ Query: { text: 'bozuk görev' } }])},NULL,'x'),(5,'e5','c-half','2026-12-24 12:00:05',${q([{ Query: { text: 'kök okunamadı' } }])},NULL,'x');`,
@@ -269,18 +269,26 @@ test('conv feed: typed prompts and the last answer, masked, without program runs
   assert.equal(runFeed(h, ['--subagents', '--scripted', '--since', '365d']).rows.length, 5);
 });
 
-test('warp: a cloud copy steps back when this machine has the conversation', { skip: SQLITE_SKIP }, () => {
+test('warp: a cloud copy and the local chat never both show, and the fuller one wins', { skip: SQLITE_SKIP }, () => {
   const h = home();
   seedWarp(h);
-  const copy = (id) =>
-    write(h, 'cfg/cloud-chats/warp/' + id + '.jsonl', lines([{ cloudChat: 1, app: 'warp', id: id }, { role: 'user' }]));
-  copy('srv-old');
+  const copy = (id, partial) =>
+    write(
+      h,
+      'cfg/cloud-chats/warp/' + id + '.jsonl',
+      lines([{ cloudChat: 1, app: 'warp', id: id, partial: !!partial }, { role: 'user' }]),
+    );
+  const shown = () => {
+    const srcs = conversations.discover(makeCtx({ home: h, configDir: path.join(h, 'cfg') }), { apps: ['warp'] });
+    return srcs.map((s) => s.sessionId).sort();
+  };
+  copy('srv-full');
   copy('srv-only');
-  const srcs = conversations.discover(makeCtx({ home: h, configDir: path.join(h, 'cfg') }), { apps: ['warp'] });
-  assert.deepEqual(
-    srcs.filter((s) => s.kind === 'cloud-chat').map((s) => s.sessionId),
-    ['srv-only'],
-  );
+  copy('srv-old');
+  // c-full has both sides here; c-old has the prompts only, and its copy the answers too.
+  assert.deepEqual(shown(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'srv-old', 'srv-only']);
+  copy('srv-old', true);
+  assert.deepEqual(shown(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'c-old', 'srv-only']);
 });
 
 test('conv feed: a forgotten conversation stays out', async () => {

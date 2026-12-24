@@ -1908,6 +1908,7 @@ function droidSources(ctx) {
       sessionId: s.sessionId,
       title: s.title,
       cwd: s.cwd,
+      cloudId: s.sessionId,
     });
     if (!src) return;
     if (s.parentId) src.parentId = 'droid:' + safeId(s.parentId);
@@ -1934,6 +1935,7 @@ function warpSources(ctx) {
       subId: s.sessionId,
       title: s.title,
       cwd: s.cwd,
+      cloudId: s.serverId,
       mtimeMs: s.mtimeMs,
       size: s.size,
     });
@@ -2059,6 +2061,12 @@ function discover(ctx, opts) {
   const asks = (app) => !want || want.has(app) || want.has(app + '-subagent') || want.has(app + ' (subagent)');
   const droidFamily = asks('droid') ? droidSources(ctx) : [];
   const warpFamily = asks('warp') ? warpSources(ctx) : [];
+  const cloudFamily = (asks('droid') ? cloudSources(ctx, 'droid') : []).concat(
+    asks('warp') ? cloudSources(ctx, 'warp') : [],
+  );
+  // A copy is among them only when it holds more than what is here of the same chat, so it stands in for that.
+  const copied = new Set(cloudFamily.map((s) => s.app + ':' + s.sessionId));
+  const notCopied = (s) => !s.cloudId || !copied.has(s.app + ':' + s.cloudId);
   const all = []
     .concat(claudeSources(ctx))
     .concat(claudeSubFamily)
@@ -2069,10 +2077,9 @@ function discover(ctx, opts) {
     .concat(vscodeFamily)
     .concat(coworkFamily)
     .concat(traycerFamily)
-    .concat(droidFamily)
-    .concat(warpFamily)
-    .concat(asks('droid') ? cloudSources(ctx, 'droid') : [])
-    .concat(asks('warp') ? cloudSources(ctx, 'warp') : [])
+    .concat(droidFamily.filter(notCopied))
+    .concat(warpFamily.filter(notCopied))
+    .concat(cloudFamily)
     .concat(qoderSubFamily)
     .concat(
       !want || want.has('claude') || want.has('claude-subagent') || want.has('claude (subagent)')
