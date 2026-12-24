@@ -86,10 +86,10 @@ function seedWarp(h) {
     'CREATE TABLE agent_tasks(id INTEGER PRIMARY KEY NOT NULL, conversation_id TEXT NOT NULL, task_id TEXT NOT NULL, task BLOB NOT NULL, last_modified_at TIMESTAMP NOT NULL);',
     'CREATE TABLE ai_queries(id INTEGER PRIMARY KEY NOT NULL, exchange_id TEXT NOT NULL, conversation_id TEXT NOT NULL, start_ts DATETIME NOT NULL, input TEXT NOT NULL, working_directory TEXT, output_status TEXT NOT NULL);',
     'CREATE TABLE users(id INTEGER PRIMARY KEY, token TEXT);',
-    `INSERT INTO agent_conversations VALUES(1,'c-full','{}',${at}),(2,'c-old',${q({ parent_conversation_id: null, server_conversation_token: 'srv-old' })},${at}),(3,'c-kid',${q({ parent_conversation_id: 'c-full' })},${at}),(4,'c-bad','{}',${at}),(5,'c-empty','{}',${at});`,
+    `INSERT INTO agent_conversations VALUES(1,'c-full','{}',${at}),(2,'c-old',${q({ parent_conversation_id: null, server_conversation_token: 'srv-old' })},${at}),(3,'c-kid',${q({ parent_conversation_id: 'c-full' })},${at}),(4,'c-bad','{}',${at}),(5,'c-empty','{}',${at}),(6,'c-kids','{}',${at}),(7,'c-half','{}',${at});`,
     'ALTER TABLE agent_conversations ADD COLUMN summary TEXT;',
-    `INSERT INTO agent_tasks VALUES(1,'c-full','root-1',${blob(ROOT_TASK)},${at}),(2,'c-full','child-1',${blob(CHILD_TASK)},${at}),(3,'c-bad','b',X'2AFF01',${at});`,
-    `INSERT INTO ai_queries VALUES(1,'e2','c-old','2026-12-24 12:00:02',${q([{ Query: { text: "ikinci: it's fine", context: [] } }])},'/w',${q('Completed')}),(2,'e1','c-old','2026-12-24 12:00:01',${q([{ Query: { text: 'birinci' } }])},'/w','x'),(3,'e3','c-kid','2026-12-24 12:00:03',${q([{ Query: { text: 'çocuk' } }])},NULL,'x'),(4,'e4','c-bad','2026-12-24 12:00:04',${q([{ Query: { text: 'bozuk görev' } }])},NULL,'x');`,
+    `INSERT INTO agent_tasks VALUES(1,'c-full','root-1',${blob(ROOT_TASK)},${at}),(2,'c-full','child-1',${blob(CHILD_TASK)},${at}),(3,'c-bad','b',X'2AFF01',${at}),(4,'c-kids','b',X'2AFF01',${at}),(5,'c-kids','child-1',${blob(CHILD_TASK)},${at}),(6,'c-half','b',X'2AFF01',${at}),(7,'c-half','child-1',${blob(CHILD_TASK)},${at});`,
+    `INSERT INTO ai_queries VALUES(1,'e2','c-old','2026-12-24 12:00:02',${q([{ Query: { text: "ikinci: it's fine", context: [] } }])},'/w',${q('Completed')}),(2,'e1','c-old','2026-12-24 12:00:01',${q([{ Query: { text: 'birinci' } }])},'/w','x'),(3,'e3','c-kid','2026-12-24 12:00:03',${q([{ Query: { text: 'çocuk' } }])},NULL,'x'),(4,'e4','c-bad','2026-12-24 12:00:04',${q([{ Query: { text: 'bozuk görev' } }])},NULL,'x'),(5,'e5','c-half','2026-12-24 12:00:05',${q([{ Query: { text: 'kök okunamadı' } }])},NULL,'x');`,
   ].join('\n');
   cp.execFileSync('sqlite3', [db], { input: sql });
   return db;
@@ -139,7 +139,7 @@ test('warp: decodes tasks, falls back to prompts, and leaves the database as it 
   const before = hash();
   const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
   const srcs = conversations.discover(ctx, { apps: ['warp'] });
-  assert.deepEqual(srcs.map((s) => s.idHint).sort(), ['c-bad', 'c-full', 'c-kid', 'c-old']);
+  assert.deepEqual(srcs.map((s) => s.idHint).sort(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'c-old']);
   assert.deepEqual(srcs.storeIssues, []);
   const load = (id) =>
     conversations.load(
@@ -168,6 +168,12 @@ test('warp: decodes tasks, falls back to prompts, and leaves the database as it 
   assert.equal(load('c-old').surface, 'desktop');
   assert.equal(load('c-kid').parentId, 'warp:c-full');
   assert.equal(load('c-bad').messages[0].text, 'bozuk görev');
+  // The root task is damaged: the sub-agent's words do not take its place, and a chat with nothing else is reported.
+  assert.deepEqual(
+    load('c-half').messages.map((m) => m.text),
+    ['kök okunamadı'],
+  );
+  assert.match(srcs.storeWarnings[0].error, /^1 Warp conversation/);
   assert.equal(hash(), before);
   assert.deepEqual(fs.readdirSync(path.dirname(db)), ['warp.sqlite']);
 });
@@ -188,7 +194,7 @@ test('warp: a conversation is indexed and found by its own id', { skip: SQLITE_S
   const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
   await convindex.build(ctx, { embed: false });
   const ids = convindex.catalog(ctx, {}).conversations.map((c) => c.id);
-  assert.deepEqual(ids.sort(), ['warp:c-bad', 'warp:c-full', 'warp:c-kid', 'warp:c-old']);
+  assert.deepEqual(ids.sort(), ['warp:c-bad', 'warp:c-full', 'warp:c-half', 'warp:c-kid', 'warp:c-old']);
 });
 
 function runFeed(h, args) {

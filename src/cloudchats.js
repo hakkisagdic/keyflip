@@ -25,9 +25,12 @@ const APPS = Object.keys(HOSTS);
 const PAGE = 100;
 const MAX_PAGES = 1000;
 const PARALLEL = 4;
-const TIMEOUT_MS = 60000;
-const RETRIES = 3;
+const TIMEOUT_MS = 30000;
+const RETRIES = 2;
 const MAX_WAIT_MS = 60000;
+// A pull ends after this long, and after this many failures in a row; the next one goes on where it stopped.
+const MAX_PULL_MS = 30 * 60000;
+const MAX_FAILURES = 5;
 const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
 // An id names a file, and it comes from a server.
@@ -47,10 +50,14 @@ class CloudError extends Error {
   }
 }
 
+// The pull has used up its time. Says nothing about the chat it was at.
+class OutOfTime extends CloudError {}
+
 function dirOf(ctx, app) {
   return path.join(ctx.configDir, 'cloud-chats', app);
 }
 
+const isId = (v) => typeof v === 'string' && ID.test(v);
 const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
 function iso(v) {
@@ -84,6 +91,7 @@ async function getJson(net, app, route, query) {
   const headers = { Authorization: 'Bearer ' + net.key, Accept: 'application/json' };
   if (app === 'warp' && net.team) headers['X-Warp-Team-Uid'] = net.team;
   for (let attempt = 0; ; attempt++) {
+    if (net.clock() >= net.deadline) throw new OutOfTime('the time for one pull is over');
     let res = null;
     let why;
     try {
@@ -107,18 +115,21 @@ async function getJson(net, app, route, query) {
   }
 }
 
-// Every item of a paged list. `pick` gives { items, next } for one answer; a cursor that comes back twice ends it.
-async function* pages(net, app, route, query, pick) {
+// Every item of a paged list. `pick` gives { items, next, more } for one answer. A list that cannot be followed to its
+// end (a cursor that comes back, or none where more is promised) stops there, and with `whole` it is an error.
+async function* pages(net, app, route, query, pick, whole) {
   const seen = new Set();
   let cursor = null;
   for (let n = 0; n < MAX_PAGES; n++) {
-    const { items, next } = pick(await getJson(net, app, route, Object.assign({}, query, { cursor: cursor })));
+    const { items, next, more } = pick(await getJson(net, app, route, Object.assign({}, query, { cursor: cursor })));
     if (!Array.isArray(items)) throw new CloudError('unexpected answer from ' + route.replace(/[^/]{20,}/g, '…'));
     yield* items;
-    if (!next || seen.has(next)) return;
+    if (!next && !more) return;
+    if (!next || seen.has(next)) break;
     seen.add(next);
     cursor = next;
   }
+  if (whole) throw new CloudError('the pages end before the last one');
 }
 
 // ---- Warp ----
@@ -155,6 +166,10 @@ const warpSource = {
       items: a && a.runs,
       next: a && a.page_info && a.page_info.has_next_page !== false ? a.page_info.next_cursor : null,
     }))) {
+      if (!run) {
+        yield {};
+        continue;
+      }
       yield {
         ref: run.run_id,
         // One conversation can go on over several runs; the newest run comes first and stands for all.
@@ -201,6 +216,10 @@ const droidSource = {
       items: a && a.sessions,
       next: a && a.pagination && a.pagination.hasMore ? a.pagination.nextCursor : null,
     }))) {
+      if (!s) {
+        yield {};
+        continue;
+      }
       yield {
         ref: s.sessionId,
         id: s.sessionId,
@@ -215,11 +234,12 @@ const droidSource = {
   },
   async messages(net, chat) {
     const all = [];
-    for await (const m of pages(net, 'droid', '/sessions/' + chat.ref + '/messages', { limit: PAGE }, (a) => ({
-      items: a && a.messages,
-      next: a && a.pagination && a.pagination.hasMore ? a.pagination.nextCursor : null,
-    })))
-      all.push(m);
+    const pick = (a) => {
+      const more = !!(a && a.pagination && a.pagination.hasMore);
+      return { items: a && a.messages, next: more ? a.pagination.nextCursor : null, more: more };
+    };
+    for await (const m of pages(net, 'droid', '/sessions/' + chat.ref + '/messages', { limit: PAGE }, pick, true))
+      if (m) all.push(m);
     // The order of a page is not documented.
     all.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || (a.seq || 0) - (b.seq || 0));
     const first = all.find((m) => m.role === 'user' && str(m.userMessageSource));
@@ -276,19 +296,37 @@ function save(file, chat, messages) {
   if (at) fs.utimesSync(file, new Date(at), new Date(at));
 }
 
-// Copies the chats of one app updated since `opts.sinceMs`. `net` is { key, fetch, team?, sleep? }. Returns
-// { listed, saved, unchanged, partial, empty, failed, more }: `partial` chats have the prompt but not the answers,
-// because the vendor did not give the conversation; `more` says that `opts.limit` ended the pull early. A chat that is
-// unchanged since the last pull is not asked for again. Throws CloudError when the list itself cannot be read.
+// Copies the chats of one app updated since `opts.sinceMs`. `net` is { key, fetch, team?, sleep?, clock? }. Returns
+//   listed, unchanged   chats seen, and those not asked for again because they did not change since the last pull
+//   saved               whole conversations written
+//   partial             chats written with the prompt only: the vendor did not give the conversation
+//   kept                chats that changed but could not be read whole: the whole copy of before stays as it is
+//   empty, failed       chats without messages, and chats that could not be read and have no copy
+//   more                `opts.limit` ended the pull early
+//   stopped, left       why the pull gave up (null when it did not), and how many chats it had still to ask for
+// `opts.onProgress(done, total)` is called after each chat. Throws CloudError when the list itself cannot be read.
 async function pull(ctx, app, net, opts) {
   const source = SOURCES[app];
-  const asked = Object.assign({ now: Date.now() }, net);
-  const out = { listed: 0, saved: 0, unchanged: 0, partial: 0, empty: 0, failed: 0, more: false };
+  const asked = Object.assign({ now: Date.now(), clock: Date.now }, net);
+  asked.deadline = asked.clock() + MAX_PULL_MS;
+  const out = {
+    listed: 0,
+    unchanged: 0,
+    saved: 0,
+    partial: 0,
+    kept: 0,
+    empty: 0,
+    failed: 0,
+    more: false,
+    stopped: null,
+    left: 0,
+  };
+  const fileOf = (chat) => path.join(dirOf(ctx, app), chat.id + '.jsonl');
   const seen = new Set();
   const chatOfRun = new Map();
   const wanted = [];
   for await (const chat of source.list(asked, opts)) {
-    if (!ID.test(String(chat.id)) || !ID.test(String(chat.ref))) {
+    if (!isId(chat.id) || !isId(chat.ref)) {
       out.failed++;
       continue;
     }
@@ -296,7 +334,7 @@ async function pull(ctx, app, net, opts) {
     if (seen.has(chat.id)) continue;
     seen.add(chat.id);
     out.listed++;
-    const had = readHead(path.join(dirOf(ctx, app), chat.id + '.jsonl'));
+    const had = readHead(fileOf(chat));
     if (had && !had.partial && chat.updatedAt && had.updatedAt === chat.updatedAt) {
       out.unchanged++;
       continue;
@@ -307,42 +345,68 @@ async function pull(ctx, app, net, opts) {
     }
     wanted.push(chat);
   }
+
   let at = 0;
-  const work = async function () {
-    while (at < wanted.length) {
-      const chat = wanted[at++];
-      let messages = [];
-      chat.app = app;
-      chat.partial = false;
-      if (chat.parentId) chat.parentId = chatOfRun.get(chat.parentId) || chat.parentId;
-      if (chat.parentId === chat.id) chat.parentId = null;
-      try {
-        messages = await source.messages(asked, chat);
-      } catch (e) {
-        if (!(e instanceof CloudError)) throw e;
-        chat.partial = true;
+  let done = 0;
+  let failures = 0; // in a row
+  const one = async function (chat) {
+    let messages = [];
+    let error = null;
+    chat.app = app;
+    if (chat.parentId) chat.parentId = chatOfRun.get(chat.parentId) || chat.parentId;
+    if (chat.parentId === chat.id) chat.parentId = null;
+    try {
+      messages = await source.messages(asked, chat);
+    } catch (e) {
+      if (!(e instanceof CloudError)) throw e;
+      if (e instanceof OutOfTime) {
+        out.stopped = e.message;
+        out.left++;
+        return;
       }
-      if (!messages.length && chat.prompt) {
-        chat.partial = true;
-        messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
-        if (chat.outcome) messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
+      error = e;
+    }
+    // A missing conversation (404) is about this one chat; the other errors will meet the next chat too.
+    if (!error) failures = 0;
+    else if (error.status !== 404) failures++;
+    if (error && (error.status === 401 || failures >= MAX_FAILURES) && !out.stopped) out.stopped = error.message;
+
+    chat.partial = !messages.length;
+    if (chat.partial) {
+      const had = readHead(fileOf(chat));
+      if (had && !had.partial) {
+        out.kept++;
+        return;
       }
+      if (chat.prompt) messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
+      if (chat.prompt && chat.outcome)
+        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
       if (!messages.length) {
-        out[chat.partial ? 'failed' : 'empty']++;
-        continue;
+        out[error ? 'failed' : 'empty']++;
+        return;
       }
-      save(path.join(dirOf(ctx, app), chat.id + '.jsonl'), chat, messages);
-      out.saved++;
-      if (chat.partial) out.partial++;
+    }
+    save(fileOf(chat), chat, messages);
+    out[chat.partial ? 'partial' : 'saved']++;
+  };
+  const work = async function () {
+    while (at < wanted.length && !out.stopped) {
+      await one(wanted[at++]);
+      done++;
+      if (opts.onProgress) opts.onProgress(done, wanted.length);
     }
   };
   await Promise.all(Array.from({ length: PARALLEL }, work));
+  out.left += wanted.length - at;
   return out;
 }
 
 // The ids of the chats that this machine has in the app's own store, which holds more of them than a copy does.
-function localIds(ctx, app) {
-  if (app === 'droid') return new Set(droid.discover(ctx).map((s) => s.sessionId));
+function localIds(ctx, app, copies) {
+  if (app === 'droid') {
+    const local = droid.discover(ctx).filter((s) => copies.has(s.sessionId) && droid.hasMessages(s.path));
+    return new Set(local.map((s) => s.sessionId));
+  }
   return new Set(
     warp
       .discover(ctx)
@@ -361,7 +425,7 @@ function discover(ctx, app) {
     return [];
   }
   if (!names.length) return [];
-  const local = localIds(ctx, app);
+  const local = localIds(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length))));
   const out = [];
   names.forEach((name) => {
     const id = name.slice(0, -'.jsonl'.length);

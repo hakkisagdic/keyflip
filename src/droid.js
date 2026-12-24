@@ -43,6 +43,20 @@ function readHeader(file) {
   }
 }
 
+// Does the file hold a message near its start? An empty file, or one with only its header, is no conversation.
+function hasMessages(file) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(16 * HEAD_BYTES);
+    return /"type"\s*:\s*"message"/.test(buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0)));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== -1) fs.closeSync(fd);
+  }
+}
+
 // Every session file, sub-agents included: [{ path, sessionId, title, cwd, parentId }].
 function discover(ctx) {
   const out = [];
@@ -123,4 +137,4 @@ function parse(input) {
   return out;
 }
 
-export { root, discover, parse };
+export { root, discover, hasMessages, parse };

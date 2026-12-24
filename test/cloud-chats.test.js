@@ -131,7 +131,18 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
   const ctx = makeCtx();
   const s = stub(warpRoutes());
   const r = await cloudchats.pull(ctx, 'warp', s.net, { sinceMs: SINCE, limit: 500 });
-  assert.deepStrictEqual(r, { listed: 3, saved: 3, unchanged: 0, partial: 1, empty: 0, failed: 1, more: false });
+  assert.deepStrictEqual(r, {
+    listed: 3,
+    unchanged: 0,
+    saved: 2,
+    partial: 1,
+    kept: 0,
+    empty: 0,
+    failed: 1,
+    more: false,
+    stopped: null,
+    left: 0,
+  });
   assert.strictEqual(s.calls[0].url.searchParams.get('updated_after'), '2026-12-01T00:00:00.000Z');
   s.calls.forEach((c) => {
     assert.strictEqual(c.init.method, 'GET');
@@ -213,12 +224,105 @@ test('a cloud copy steps back when this machine has the same Droid session', asy
   await cloudchats.pull(ctx, 'droid', stub(droidRoutes()).net, { sinceMs: SINCE, limit: 500 });
   const dir = path.join(ctx.home, '.factory', 'sessions', '-p');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'd-1.jsonl'), '{"type":"session_start","id":"d-1","title":"yerel"}\n');
-  const found = conversations.discover(ctx, { apps: ['droid'] }).filter((x) => x.sessionId === 'd-1');
-  assert.deepStrictEqual(
-    found.map((x) => x.kind),
-    ['droid-session'],
-  );
+  const kinds = (body) => {
+    fs.writeFileSync(path.join(dir, 'd-1.jsonl'), body);
+    const found = conversations.discover(ctx, { apps: ['droid'] }).filter((x) => x.sessionId === 'd-1');
+    return found.map((x) => x.kind).sort();
+  };
+  const head = '{"type":"session_start","id":"d-1","title":"yerel"}\n';
+  const said = '{"type":"message","message":{"role":"user","content":"yerel"}}\n';
+  assert.deepStrictEqual(kinds(head + said), ['droid-session']);
+  // A local file without a conversation in it does not hide the whole copy.
+  assert.deepStrictEqual(kinds(''), ['cloud-chat']);
+  assert.ok(kinds(head).includes('cloud-chat'));
+});
+
+test('conv pull: a whole copy is never replaced by a partial one', async () => {
+  const later = () => () => ({
+    runs: [run({ run_id: 'r-1', conversation_id: 'c-1', prompt: 'kısa', updated_at: '2026-12-21T00:00:00Z' })],
+    page_info: {},
+  });
+  const answers = [401, 403, 404, 429, 500].map((status) => () => new Response('', { status: status }));
+  answers.push({ conversation_id: 'c-1', steps: [] });
+  for (const answer of answers) {
+    const ctx = makeCtx();
+    await cloudchats.pull(ctx, 'warp', stub(warpRoutes()).net, { sinceMs: SINCE, limit: 500 });
+    const file = path.join(cloudchats.dirOf(ctx, 'warp'), 'c-1.jsonl');
+    const before = [fs.readFileSync(file, 'utf8'), fs.statSync(file).mtimeMs];
+    const s = stub({ [RUNS]: later(), [RUNS + '/r-1/conversation']: answer });
+    const r = await cloudchats.pull(ctx, 'warp', s.net, { sinceMs: SINCE, limit: 500 });
+    assert.deepStrictEqual([r.kept, r.saved, r.partial, r.failed], [1, 0, 0, 0]);
+    assert.deepStrictEqual([fs.readFileSync(file, 'utf8'), fs.statSync(file).mtimeMs], before);
+    // It still counts as changed, so the next pull that gets the conversation brings it up to date.
+    const again = stub(Object.assign(warpRoutes(), { [RUNS]: later() }));
+    assert.strictEqual((await cloudchats.pull(ctx, 'warp', again.net, { sinceMs: SINCE, limit: 500 })).saved, 1);
+    assert.ok(fs.readFileSync(file, 'utf8').includes('2026-12-21T00:00:00.000Z'));
+  }
+
+  // Factory: the second page of messages fails, or is promised and not named.
+  const more = (cursor) => ({ messages: [msg('user', 'yarım', 1)], pagination: { hasMore: true, nextCursor: cursor } });
+  const newer = { sessions: [session('d-1', { updatedAt: NOW - 1 })], pagination: { hasMore: false } };
+  const halves = [
+    (url) => (url.searchParams.get('cursor') ? new Response('', { status: 500 }) : more('p2')),
+    () => more(null),
+    () => more('same'),
+  ];
+  for (const half of halves) {
+    const ctx = makeCtx();
+    await cloudchats.pull(ctx, 'droid', stub(droidRoutes()).net, { sinceMs: SINCE, limit: 500 });
+    const file = path.join(cloudchats.dirOf(ctx, 'droid'), 'd-1.jsonl');
+    const before = fs.readFileSync(file, 'utf8');
+    const s = stub({ [SESSIONS]: newer, [SESSIONS + '/d-1/messages']: half });
+    assert.strictEqual((await cloudchats.pull(ctx, 'droid', s.net, { sinceMs: SINCE, limit: 500 })).kept, 1);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  }
+});
+
+test('conv pull: gives up after failures in a row, at a refused key and when its time is over', async () => {
+  const many = Array.from({ length: 60 }, (_, i) => run({ run_id: 'r-' + i, prompt: 'p' + i }));
+  const list = { runs: many, page_info: {} };
+  const answering = (status) => {
+    const s = stub({ [RUNS]: list });
+    const inner = s.net.fetch;
+    s.net.fetch = (href, init) =>
+      href.includes('/conversation') ? Promise.resolve(new Response('', { status: status })) : inner(href, init);
+    return s;
+  };
+  const down = await cloudchats.pull(makeCtx(), 'warp', answering(503).net, { limit: 500 });
+  assert.strictEqual(down.stopped, 'HTTP 503');
+  assert.ok(down.left > 45, String(down.left));
+  assert.strictEqual(down.left + down.partial, 60);
+  const refused = await cloudchats.pull(makeCtx(), 'warp', answering(401).net, { limit: 500 });
+  assert.strictEqual(refused.stopped, 'HTTP 401');
+  assert.ok(refused.left >= 56);
+  // A conversation that is missing says nothing about the next one.
+  const missing = await cloudchats.pull(makeCtx(), 'warp', answering(404).net, { limit: 500 });
+  assert.deepStrictEqual([missing.stopped, missing.partial, missing.left], [null, 60, 0]);
+
+  let now = 0;
+  const slow = answering(404);
+  slow.net.clock = () => (now += 60000);
+  const seen = [];
+  const late = await cloudchats.pull(makeCtx(), 'warp', slow.net, { limit: 500, onProgress: (d, t) => seen.push(t) });
+  assert.match(late.stopped, /time for one pull is over/);
+  assert.strictEqual(late.left + late.partial, 60);
+  assert.ok(late.partial > 0 && seen.every((t) => t === 60));
+});
+
+test('conv pull: an empty item in an answer is counted and passed over', async () => {
+  const warp = warpRoutes();
+  const runs = warp[RUNS];
+  warp[RUNS] = (url) => {
+    const a = runs(url);
+    return Object.assign(a, { runs: [null].concat(a.runs) });
+  };
+  const w = await cloudchats.pull(makeCtx(), 'warp', stub(warp).net, { sinceMs: SINCE, limit: 500 });
+  assert.deepStrictEqual([w.saved, w.partial, w.failed], [2, 1, 3]);
+  const droid = droidRoutes();
+  droid[SESSIONS] = { sessions: [null, session('d-1'), { sessionId: null }], pagination: { hasMore: false } };
+  droid[SESSIONS + '/d-1/messages'].messages.unshift(null);
+  const d = await cloudchats.pull(makeCtx(), 'droid', stub(droid).net, { sinceMs: SINCE, limit: 500 });
+  assert.deepStrictEqual([d.saved, d.failed], [1, 2]);
 });
 
 test('conv pull: waits on 429, stops at a refused key, and quotes neither the key nor the answer', async () => {

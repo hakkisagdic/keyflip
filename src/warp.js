@@ -257,7 +257,7 @@ function readConversations(file, hasWal) {
       try {
         conv.tasks.push(decodeTask(Buffer.isBuffer(r.task) ? r.task : Buffer.from(String(r.task), 'latin1')));
       } catch {
-        /* a newer or damaged task: the prompts in ai_queries still stand in for it */
+        conv.damaged = true; // or newer than this reader: the prompts in ai_queries still stand in for it
       }
     });
     rows(handle, budget, 'ai_queries', ['conversation_id', 'start_ts', 'input', 'working_directory'], (r) => {
@@ -275,14 +275,18 @@ function readConversations(file, hasWal) {
       out.reason = 'the Warp database is past the read budget';
       return out;
     }
+    let lost = 0;
     convs.forEach((conv, id) => {
-      // A child task is a sub-agent working for the root task; its turns are not the person's chat.
-      const roots = conv.tasks.filter((t) => !t.child);
-      const use = roots.length ? roots : conv.tasks;
+      // A child task is a sub-agent working for the root task; its turns are never the person's chat, also when the
+      // root task cannot be read. Then the prompts stand in for it.
+      const use = conv.tasks.filter((t) => !t.child);
       let messages = [].concat(...use.map((t) => t.messages));
       if (!messages.length)
         messages = conv.queries.slice().sort((a, b) => String(a.ts || '').localeCompare(String(b.ts || '')));
-      if (!messages.length) return;
+      if (!messages.length) {
+        if (conv.tasks.length || conv.damaged) lost++;
+        return;
+      }
       const at = messages.map((m) => m.ts).filter(Boolean);
       const cwds = messages.concat(conv.queries).map((m) => m.cwd);
       const parent = conv.data.parent_conversation_id || conv.data.parent_agent_id;
@@ -299,6 +303,7 @@ function readConversations(file, hasWal) {
         size: messages.reduce((n, m) => n + Buffer.byteLength(m.text), 0),
       });
     });
+    if (lost && !out.warning) out.warning = lost + ' Warp conversation(s) hold no task that could be read';
     return out;
   } finally {
     handle.close();

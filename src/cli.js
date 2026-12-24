@@ -12769,11 +12769,20 @@ async function cmdConvPull(ctx, args, f) {
     }
     keys++;
     const net = { key: key, fetch: globalThis.fetch, team: flagVal(args, '--warp-team') || null };
+    let told = Date.now();
+    const onProgress = function (done, total) {
+      if (JSON_MODE || Date.now() - told < 5000) return;
+      told = Date.now();
+      process.stderr.write(app + ': ' + done + ' of ' + total + '\n');
+    };
     try {
       report[app] = await _cloudchats.pull(ctx, app, net, {
         sinceMs: f.sinceMs || _convindex.parseSince('21d'),
         limit: max.value,
+        onProgress: onProgress,
       });
+      // The copies are not up to date, and a caller should know.
+      if (report[app].stopped || report[app].kept) bad++;
     } catch (e) {
       if (!(e instanceof _cloudchats.CloudError)) throw e;
       bad++;
@@ -12796,10 +12805,14 @@ async function cmdConvPull(ctx, args, f) {
         ' copied, ' +
         r.unchanged +
         ' unchanged' +
-        (r.partial ? ', ' + r.partial + ' of the copied with the prompt only' : '') +
+        (r.partial ? ', ' + r.partial + ' with the prompt only' : '') +
+        (r.kept ? ', ' + r.kept + ' changed but could not be read whole (the older copy stays)' : '') +
         (r.empty ? ', ' + r.empty + ' without messages' : '') +
         (r.failed ? ', ' + r.failed + ' could not be read' : '') +
-        (r.more ? ' · more are waiting: run it again' : ''),
+        (r.more ? ' · more are waiting: run it again' : '') +
+        (r.stopped
+          ? '\n  ' + style.warn('stopped: ' + r.stopped) + ', ' + r.left + ' not asked for; run it again'
+          : ''),
     );
   });
 }
