@@ -10,6 +10,8 @@ def out_dir(name):
     out = Path(name).resolve()
     if any((d / ".git").exists() for d in (out, *out.parents)):
         sys.exit(f"refused: {name} is inside a git work tree")
+    if any((d / "meta.json").exists() for d in (out, *out.parents)):
+        sys.exit(f"refused: {name} is inside keyflip's index")
     if not out.is_dir():
         sys.exit(f"{name} does not exist: run sample.js first")
     return out

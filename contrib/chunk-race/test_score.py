@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import common  # noqa: E402
 import embed  # noqa: E402
 import score  # noqa: E402
 import split  # noqa: E402
@@ -224,6 +225,15 @@ class Pipeline(TempCase):
             self.assertEqual(r.returncode, 1)
             self.assertIn("git work tree", r.stderr)
         self.assertEqual([p.name for p in repo.iterdir()], [".git"])
+
+    def test_no_output_inside_the_index(self):
+        index = Path(self.index)
+        before = sorted(index.rglob("*"))
+        for out in (index, index / "x"):
+            self.assertIn("keyflip's index", self.sample(out, ok=False).stderr)
+        self.assertEqual(sorted(index.rglob("*")), before)
+        with self.assertRaisesRegex(SystemExit, "keyflip's index"):
+            common.out_dir(index)
         self.sample(self.out)
         self.assertIn("already", self.sample(self.out, ok=False).stderr)
 

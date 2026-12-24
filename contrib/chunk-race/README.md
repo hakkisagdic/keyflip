@@ -4,7 +4,7 @@
 other ways on your own conversations and questions, before the whole index is embedded again.
 
 **The outputs hold private conversations.** Keep them outside every repository; each step refuses an output directory
-inside a git work tree. The steps print counts and ids, never text. `embed.py` talks to a server on this machine only.
+inside a git work tree or keyflip's index. The steps print counts and ids, never text. `embed.py` talks to a server on this machine only.
 
 ## The steps
 
@@ -69,7 +69,8 @@ every question with all of them and keeps the best 60 conversations per question
 then sorts them together with the conversations of a run: `vectors in the whole index`. Nothing is embedded for it.
 
 - Left out: the conversations of the sample, every listed copy of a question, what `conv forget` removed, and vector
-  files whose size does not fit their list of chunks (counted).
+  files whose size does not fit their list of chunks (counted). A conversation that changed after its vectors were made
+  is still in, with its old text; that is the same for every way.
 - It only reads the index, in groups of 8192 rows on 4 threads: about 0.5 GB of vectors in memory at a time.
 - It refuses a space of another model. It cannot see whether the server of step 4 runs that model in the same way as the
   one that filled the index did (another quantization, for example); use the same server.

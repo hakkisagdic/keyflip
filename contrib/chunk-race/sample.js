@@ -83,9 +83,7 @@ function load(id, needed) {
     // No image store is open, so reading copies nothing into it; the labels in the text are the same.
     if (src) return images.withStore(null, () => conversations.load(ctx, src, {}));
     if (!needed) return null;
-    const conv = convindex.loadFromIndex(ctx, id); // the transcript is gone, its text is still in the index
-    count.fromIndex++;
-    return conv;
+    return { ...convindex.loadFromIndex(ctx, id), fromIndex: true }; // the transcript is gone, its text is still here
   } catch {
     count.unreadable++;
     return null;
@@ -106,6 +104,7 @@ async function take(key, role) {
     tooLong.add(key);
     return false;
   }
+  if (conv.fromIndex) count.fromIndex++;
   const mask = filter ? (await filter.prepare(conv)).mask : null;
   const clean = (s) => maskSecrets(mask ? mask(s).text : s, { marker: SECRET_MARKER }).text;
   const messages = [];

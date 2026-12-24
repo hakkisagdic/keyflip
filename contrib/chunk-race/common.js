@@ -23,6 +23,7 @@ export function outDir(dir) {
   real = fs.realpathSync(real);
   for (let d = real; ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, '.git'))) fail('refused: ' + dir + ' is inside a git work tree');
+    if (fs.existsSync(path.join(d, 'meta.json'))) fail('refused: ' + dir + " is inside keyflip's index");
     if (path.dirname(d) === d) break;
   }
   const out = path.join(real, ...missing);
