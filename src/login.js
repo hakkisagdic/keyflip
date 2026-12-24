@@ -164,7 +164,8 @@ function clearLoginFailure(ctx, name) {
 // A name that is saved already means that account: a login of anyone else is refused, and nothing is written.
 // Returns { status:'captured'|'refreshed', name, email }. Throws Error with a
 // `.code` ('claude-missing'|'login-failed'|'no-cred'|'mismatch'|'name-taken'|'unverified').
-function performLogin(ctx, opts) {
+// opts.waitForPerson(fn): runs fn, the part in which a person signs in; a caller that holds the lock lets it go there.
+async function performLogin(ctx, opts) {
   opts = opts || {};
   const os = _os;
   const cp = _cp;
@@ -184,7 +185,10 @@ function performLogin(ctx, opts) {
       /* best-effort */
     }
     const args = buildLoginArgs(Object.assign({}, opts, { email: want }));
-    const r = cp.spawnSync('claude', args, { stdio: opts.stdio || 'inherit', env: env });
+    const signIn = function () {
+      return cp.spawnSync('claude', args, { stdio: opts.stdio || 'inherit', env: env });
+    };
+    const r = opts.waitForPerson ? await opts.waitForPerson(signIn) : signIn();
     if (r.error) {
       const e = new Error(
         'could not run `claude auth login` (is Claude Code installed and on PATH?): ' + r.error.message,
@@ -292,33 +296,40 @@ function extractCode(line) {
 // completes the sign-in however they like (email code, magic link, …) and pastes
 // the resulting code OR the whole redirect URL, which we feed to claude. Resolves
 // like performLogin. Interactive — for a real terminal, not the MCP server.
-function performLoginManual(ctx, opts) {
+async function performLoginManual(ctx, opts) {
   opts = opts || {};
-  return new Promise(function (resolve, reject) {
-    const want = expectedEmail(ctx, opts); // throws (rejects) before the browser opens, as in performLogin
-    const os = _os;
-    const cp = _cp;
-    const readline = _readline;
-    const exec = _exec;
-    const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-login-'));
-    const env = Object.assign({}, process.env, { CLAUDE_CONFIG_DIR: isoDir });
+  const want = expectedEmail(ctx, opts); // throws (rejects) before the browser opens, as in performLogin
+  const isoDir = fs.mkdtempSync(path.join(_os.tmpdir(), 'keyflip-login-'));
+  const env = Object.assign({}, process.env, { CLAUDE_CONFIG_DIR: isoDir });
+  try {
     try {
       _claude.writeConfig(path.join(isoDir, '.claude.json'), { hasCompletedOnboarding: true });
     } catch (e) {
       /* best-effort */
     }
     const args = buildLoginArgs(Object.assign({}, opts, { email: want }));
+    const signIn = function () {
+      return signInByHand(args, env);
+    };
+    await (opts.waitForPerson ? opts.waitForPerson(signIn) : signIn());
+    // The child finished — either the browser callback completed it, or it accepted
+    // the code we fed. Capture whatever credential it wrote.
+    return captureFromIso(ctx, isoDir, env, opts);
+  } finally {
+    cleanIsolatedKeychain(isoDir, { platform: ctx.platform, run: _exec.run });
+    try {
+      fs.rmSync(isoDir, { recursive: true, force: true });
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
 
+// Resolves when the login child has ended, however it ended.
+function signInByHand(args, env) {
+  return new Promise(function (resolve, reject) {
     let settled = false,
       rl = null;
-    function cleanup() {
-      cleanIsolatedKeychain(isoDir, { platform: ctx.platform, run: exec.run });
-      try {
-        fs.rmSync(isoDir, { recursive: true, force: true });
-      } catch (e) {
-        /* ignore */
-      }
-    }
     function done(fn, arg) {
       if (settled) return;
       settled = true;
@@ -330,27 +341,17 @@ function performLoginManual(ctx, opts) {
       fn(arg);
     }
 
-    const child = cp.spawn('claude', args, { stdio: ['pipe', 'inherit', 'inherit'], env: env });
+    const child = _cp.spawn('claude', args, { stdio: ['pipe', 'inherit', 'inherit'], env: env });
     child.on('error', function (e) {
       const err = new Error('could not run `claude auth login`: ' + e.message);
       err.code = 'claude-missing';
-      cleanup();
       done(reject, err);
     });
     child.on('exit', function () {
-      // The child finished — either the browser callback completed it, or it accepted
-      // the code we fed. Capture whatever credential it wrote.
-      try {
-        const res = captureFromIso(ctx, isoDir, env, opts);
-        cleanup();
-        done(resolve, res);
-      } catch (e) {
-        cleanup();
-        done(reject, e);
-      }
+      done(resolve);
     });
 
-    rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+    rl = _readline.createInterface({ input: process.stdin, output: process.stderr });
     rl.question(
       '\nSign in in the browser (email code, magic link, whatever). When you see a code — or land on the redirect URL — paste it here and press Enter\n(or just wait if the browser finishes on its own): ',
       function (line) {
@@ -456,6 +457,7 @@ async function performLongLived(ctx, opts) {
     print: opts.print,
     now: now,
   });
+  if (meta) meta = profiles.read(ctx.configDir, name); // the click takes minutes: the account may be removed by now
   // No profile matched up front (bare `--long-lived` or a new name): the token says who it is.
   if (!meta) {
     const em = res.email || '';

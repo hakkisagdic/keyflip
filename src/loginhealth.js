@@ -1225,7 +1225,8 @@ async function recaptureApp(ctx, deps) {
     }
   };
   const r = await underLock(ctx, function () {
-    // The automatic switch of an older kind takes no lock: what is copied must be what was identified.
+    // The lock holds back other keyflips, not the app, and Claude can be opened now: what is copied must be what was
+    // identified.
     const seen = { login: loginText(), madeAt: madeAt(live) };
     let det;
     try {

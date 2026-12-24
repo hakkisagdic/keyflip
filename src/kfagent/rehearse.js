@@ -190,13 +190,26 @@ async function rehearse(ctx, opts) {
         : ui
           ? _desktopresume.createResumeSeam({ ui: ui, notify: opts.notify, target: opts.target })
           : undefined,
+    isIgnoredSession:
+      typeof opts.isIgnoredSession === 'function'
+        ? opts.isIgnoredSession
+        : function (s) {
+            return _desktoprestart.isIgnoredBusySession(ctx, s);
+          },
   });
-  const flowOut = await runFlow(ctx, flowOpts);
+  const flowTick = function () {
+    return runFlow(ctx, flowOpts);
+  };
+  // Only the flow runs under the lock of the desktop app: the checks after it wait up to half an hour.
+  const flowOut = await (typeof opts.underLock === 'function' ? opts.underLock(flowTick) : flowTick());
   const finishedAt = now();
   const durations = computeStepDurations(flowOut && flowOut.journal, finishedAt);
 
-  const offsets =
-    Array.isArray(opts.probeOffsetsMin) && opts.probeOffsetsMin.length
+  // A flow that was put off switched nothing: there is nothing to check, and the person gets the reason now.
+  const putOff = !!(flowOut && flowOut.result === 'deferred');
+  const offsets = putOff
+    ? []
+    : Array.isArray(opts.probeOffsetsMin) && opts.probeOffsetsMin.length
       ? opts.probeOffsetsMin
       : DEFAULT_PROBE_OFFSETS_MIN;
   const identityChecks = [];
@@ -235,7 +248,7 @@ async function rehearse(ctx, opts) {
     baselineCli: baselineCli,
     identityChecks: identityChecks,
     hypothesis2: {
-      cliUnchanged: allUnchanged,
+      cliUnchanged: putOff ? null : allUnchanged,
     },
   };
 
@@ -247,6 +260,7 @@ async function rehearse(ctx, opts) {
     dryRun: false,
     target: opts.target,
     flowResult: report.flowResult,
+    reason: report.flowReason,
     stepDurations: durations.steps,
     totalDurationMs: durations.totalDurationMs,
     identityChecks: identityChecks,
@@ -330,7 +344,8 @@ function status(ctx, opts) {
 
 /**
  * Abort any open Desktop agent flow, restoring the previous login through the
- * orchestrator's rollback path when a swap has started/completed.
+ * orchestrator's rollback path when a swap has started/completed. While a session is in a turn that way back would cut
+ * it: nothing is changed then ({ ok: false, inTurn: true }), unless opts.cut says that the person agreed.
  */
 async function abort(ctx, opts) {
   opts = opts || {};
@@ -350,14 +365,15 @@ async function abort(ctx, opts) {
       return _appctl.openClaude(ctx.platform);
     };
   }
-  const res = await _desktopflow.abortFlow(ctx, flowOpts);
-  if (res && res.aborted) {
-    try {
-      _desktoprestart.clearPending(ctx);
-    } catch {
-      /* best effort */
-    }
+  if (typeof flowOpts.isIgnoredSession !== 'function') {
+    flowOpts.isIgnoredSession = function (s) {
+      return _desktoprestart.isIgnoredBusySession(ctx, s);
+    };
   }
+  const asked = Date.now();
+  const res = await _desktopflow.abortFlow(ctx, flowOpts);
+  // The request behind the flow goes with it. One for another account, or made since, was not aborted: say that it stays.
+  if (res && res.aborted) res.stillPending = _desktoprestart.dropAborted(ctx, res.journal.target, asked);
   // Also without an open flow: the accounts whose no still stood. A flow that could not be aborted keeps its no.
   if (res && res.ok) res.takenBack = _forceafter.takeBack(ctx);
   return res;

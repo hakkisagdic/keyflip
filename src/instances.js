@@ -890,11 +890,30 @@ async function launchInstance(tool, accountSlug, opts) {
 
   // Close the other copies' own pids only; never the tool's app, never with --alongside.
   const closed = [];
-  plan.closeByDir.forEach(function (entry) {
-    entry.pids.forEach(function (pid) {
-      if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
+  const closeOthers = function () {
+    plan.closeByDir.forEach(function (entry) {
+      entry.pids.forEach(function (pid) {
+        if (signalPid(pid, 'SIGTERM', opts)) closed.push(pid);
+      });
     });
-  });
+  };
+  if (plan.closePids.length && typeof opts.end === 'function') {
+    // opts.end (desktoprestart.instanceEnd) waits for the lock and can still say no: the table is read again behind it.
+    let shut;
+    try {
+      shut = await opts.end(function () {
+        plan = recheck();
+        early = settle(plan, gate);
+        if (!early) closeOthers();
+      });
+    } catch (e) {
+      if (e && typeof e === 'object' && gate) e.gate = gate;
+      throw e;
+    }
+    // With the gate's own result: the owners it held back are told that they can go on.
+    if (!shut.ok) return withGate(quitGateRefused(shut), gate);
+    if (early) return early;
+  } else closeOthers();
 
   // Launch with --user-data-dir and (when the tool defines one) a config env var. The starter is
   // injectable for tests; the real one goes through `open`.

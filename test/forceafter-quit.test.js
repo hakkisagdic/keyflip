@@ -57,7 +57,7 @@ test('every place that closes Claude passes cut() first', function () {
     'claudequit.js quitClaude',
     'cli.js quitClaudeApp',
     'desktoprestart.js processPendingAgent',
-    'desktoprestart.js processPending',
+    'desktoprestart.js processPendingFollow',
     'handover.js closeOldWhenIdle',
     'kfagent/rehearse.js rehearse',
     'kfagent/rehearse.js abort',
@@ -72,13 +72,12 @@ test('every place that closes Claude passes cut() first', function () {
     'cli.js repairCookieCapture',
     'cli.js cmdConsolidate',
     'cli.js logoutSurfaces',
-    'desktoprestart.js processPending',
+    'desktoprestart.js processPendingFollow',
     'handover.js closeOldWhenIdle',
-    'kfagent/desktopflow.js runTick',
-    'kfagent/desktopflow.js runTick',
+    'kfagent/desktopflow.js runSteps',
+    'kfagent/desktopflow.js runSteps',
     'kfagent/desktopflow.js rollbackToPrevious',
-    'menu.js switchInteractive',
-    'menu.js keysSwitch',
+    'menu.js switchLocked', // of both menus
   ]);
   callers.forEach(function (p) {
     const near = p.before.slice(-40).join('\n');
@@ -155,7 +154,7 @@ test('every place that ends a process is known, and what can end a Claude sessio
     'mcp.js null',
   ]);
   // Who closes every app: logoutSurfaces reads the no itself, and the factory reset before it deletes the no.
-  assert.deepStrictEqual(at(/closeApps: /), ['cli.js cmdLogout', 'cli.js cmdReset', 'cli.js cmdReset']);
+  assert.deepStrictEqual(at(/closeApps: /), ['cli.js cmdLogout', 'cli.js cmdReset']); // one for both kinds of reset
   places(/wipeKeyflipData\(/)
     .filter((p) => p.at === 'cli.js cmdReset')
     .forEach((p) => assert.match(p.before.slice(-20).join('\n'), KEPT_OPEN));
@@ -167,6 +166,9 @@ test('only one function tests the status of a session', function () {
     [
       'cli.js describeResult', // of a token refresh
       'forceafter.js null', // inTurn
+      'kfagent/journal.js advance', // of a step, three times: is this wait in the log already?
+      'kfagent/journal.js advance',
+      'kfagent/journal.js advance',
       'kfagent/rehearse.js status', // of a step
       'kfstate.js pendingSwitch', // of a step
       'oauth.js maybeRefreshProfile', // of a token refresh
@@ -175,6 +177,24 @@ test('only one function tests the status of a session', function () {
 });
 
 const posix = { skip: process.platform === 'win32' };
+
+// A session of the person: a process, and its file. set(status) is what Claude writes. The process ends by itself after
+// two minutes, should this one be killed before its t.after() runs.
+async function session(t, ctx, entrypoint) {
+  const p = spawn(process.execPath, ['-e', "setTimeout(() => {}, 120000); console.log('up')"], {
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  t.after(() => p.kill('SIGKILL'));
+  await once(p.stdout, 'data');
+  const dir = path.join(ctx.home, '.claude', 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  const set = (status) =>
+    fs.writeFileSync(
+      path.join(dir, p.pid + '.json'),
+      JSON.stringify({ pid: p.pid, entrypoint: entrypoint, status: status, name: 'report' }),
+    );
+  return { process: p, set: set };
+}
 
 // Claude is up, a session of it works, and the person said no to the switch to 'work' that asked about it.
 async function kept(t) {
@@ -186,18 +206,7 @@ async function kept(t) {
     delete process.env.KEYFLIP_TEST_CLAUDE;
     process.exitCode = 0;
   });
-  const p = spawn(process.execPath, ['-e', "setInterval(() => {}, 1000); console.log('up')"], {
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  t.after(() => p.kill('SIGKILL'));
-  await once(p.stdout, 'data');
-  const dir = path.join(ctx.home, '.claude', 'sessions');
-  fs.mkdirSync(dir, { recursive: true });
-  const set = (status) =>
-    fs.writeFileSync(
-      path.join(dir, p.pid + '.json'),
-      JSON.stringify({ pid: p.pid, entrypoint: 'claude-desktop', status: status, name: 'report' }),
-    );
+  const { process: p, set } = await session(t, ctx, 'claude-desktop');
   set('waiting');
   const sw = fa.newRun('work');
   const force = fa.create(ctx, { seconds: 0, notify: async () => ({ sent: true }) });
@@ -280,10 +289,19 @@ for (const args of [
     assert.match(text, /keyflip agent abort/, 'the way out');
     assert.doesNotMatch(text, /Claude Code process|closed and signed out/);
     assert.strictEqual(fa.kept(ctx, sw), true, 'the no still stands');
-    // Taken back, the same command closes everything.
+    // Taken back, the same command closes everything it names: the sessions of the desktop app go only with the app
+    // (test/desktop-guard.test.js: "... and none of the desktop app").
     await command(ctx, ['agent', 'abort']);
+    const app = args.includes('--desktop') || (args[0] === 'reset' && !args.includes('--no-desktop'));
+    let own = p;
+    if (!app) {
+      const other = await session(t, ctx, 'cli');
+      other.set('idle');
+      own = other.process;
+    }
     assert.match(await command(ctx, args), /closed 1 running Claude Code process/);
-    assert.ok(!(await lives(p)));
+    assert.ok(!(await lives(own)));
+    if (!app) assert.ok(await lives(p), 'the desktop app was not asked for');
   });
 }
 

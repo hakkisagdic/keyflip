@@ -220,6 +220,15 @@ function isNew(ctx, opts) {
   return !!live && !((opts && opts.since) > live.signedInAt) && !sameAs(ctx);
 }
 
+// For snapshotToProfile's `accept`: does the copy hold the very sign-in that was looked at (`seen`: jarTimes() of the
+// live file before)? Another one may have been made meanwhile.
+function sameSignIn(ctx, seen) {
+  return function (file) {
+    const t = file && sessionage.jarTimes(file, { run: ctx.run });
+    return (t ? t.signedInAt : null) === (seen ? seen.signedInAt : null);
+  };
+}
+
 // Save a sign-in a person made in the app. Nothing happens for one that is saved already.
 // -> { result: 'none' | 'unchanged' | 'unknown' | 'not-saved' | 'refreshed' | 'incomplete' | 'refused' | 'failed',
 //      account?, signedInAt?, reason? }
@@ -278,11 +287,7 @@ function saveNew(ctx, opts) {
   if (saved && saved.signedInAt >= live.signedInAt) return { result: 'unchanged', account: name };
   const r = appauth.snapshotToProfile(ctx, name, {
     run: ctx.run,
-    // The copy must hold the very sign-in that was looked at: another one may have been made meanwhile.
-    accept: function (file) {
-      const t = file && sessionage.jarTimes(file, { run: ctx.run });
-      return !!t && t.signedInAt === live.signedInAt;
-    },
+    accept: sameSignIn(ctx, live),
   });
   if (r && r.ok) return { result: r.cookies === 'ok' ? 'refreshed' : 'incomplete', account: name };
   if (r && r.changed) return unsure('settling');
@@ -362,6 +367,7 @@ export {
   usedSinceSaved,
   loggedAccount,
   isNew,
+  sameSignIn,
   saveNew,
   waitAndSave,
   noteVerdict,

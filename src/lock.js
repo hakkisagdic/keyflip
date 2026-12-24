@@ -1,8 +1,8 @@
 // Cross-process advisory lock so two keyflip invocations can't interleave a
 // switch (e.g. double-fired alias, the launcher app racing a terminal). The lock
 // is <configDir>/.lock holding {pid, at, token}. A lock is reclaimed only when
-// its owner is provably gone (dead pid) or absurdly old (a safety net against a
-// crashed process whose pid was later reused).
+// its owner is gone (lockowner.js: a dead pid, or a pid another program has now).
+// Age alone never makes it stale, except where the system cannot tell the two apart.
 //
 // Exclusion rests on two rules:
 // 1. The lock file is only ever CREATED when absent (hard link, or exclusive create) — never overwritten.
@@ -20,7 +20,7 @@ import { pidAlive } from './pid.js';
 import { ownerState } from './lockowner.js';
 
 // A guard is held only for a re-read and a remove (microseconds). One whose owner died is reclaimed at
-// once; one held this long by a live pid is presumed stuck (pid reused), like the lock's own staleMs.
+// once; this is its staleMs (see judge) where the system cannot tell whose pid it is.
 const GUARD_STALE_MS = 5 * 60 * 1000;
 // Guards of guards (a remover that died holding a guard whose own remover died ...) are followed this deep.
 const GUARD_DEPTH = 3;
@@ -35,8 +35,11 @@ function makeToken() {
   return process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
 }
 
-function holderContent() {
-  return JSON.stringify({ pid: process.pid, at: Date.now(), token: makeToken() });
+// A holder that needs longer than the usual few seconds says what it does and for how long at most (what, forMs).
+function holderContent(opts) {
+  const c = { pid: process.pid, at: Date.now(), token: makeToken() };
+  if (opts && opts.what && opts.forMs > 0) Object.assign(c, { what: opts.what, forMs: opts.forMs });
+  return JSON.stringify(c);
 }
 
 // The file's content, or null when there is no file. Any other error is real and is thrown.
@@ -78,10 +81,13 @@ function judge(p, raw, staleMs) {
     return { stale: true, info: null }; // non-empty and not JSON: never a whole file we wrote
   }
   if (!info || typeof info !== 'object') return { stale: true, info: null };
-  // Its number may belong to another program by now, or to a program that has ended: neither holds the lock.
-  const dead = !info.pid || ownerState(info.pid, info.at) === 'dead';
+  // Its number may belong to another program by now, or to a program that has ended: neither holds the lock. An owner
+  // that runs keeps it however long it takes: a switch can wait many minutes for a session, or for a person's answer.
+  const owner = info.pid ? ownerState(info.pid, info.at) : 'dead';
+  // Whose number it is cannot be told on Windows, nor without a time in the lock: there age is all there is to go by.
+  const blind = owner === 'unknown' && (process.platform === 'win32' || !(info.at > 0));
   const ancient = Date.now() - (info.at || 0) > staleMs;
-  return { stale: dead || ancient, info: info };
+  return { stale: owner === 'dead' || (blind && ancient), info: info };
 }
 
 // Create `p` holding `content` only if it does not exist. -> true (created) | false (it exists).
@@ -185,8 +191,22 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
   return 'busy';
 }
 
-// Acquire the mutation lock. Resolves to { release() }. Throws Error with
+// Is this the lock of a holder that asked for more time (holderContent) and still has some left?
+function stillBusy(info) {
+  return !!(info && info.forMs > 0 && Date.now() < info.at + info.forMs);
+}
+
+function waitLine(what) {
+  return 'another keyflip is ' + what + '; this command waits until that is done';
+}
+
+// A command that let its lock go in the middle of its work waits longer to get it back than one that has not started.
+const PAUSE_RETAKE_MS = 60000;
+
+// Acquire the mutation lock. Resolves to { release(), pause(fn) }. Throws Error with
 // code 'ELOCKED' if another live keyflip holds it past timeoutMs.
+// opts.what + opts.forMs: this holder needs that long. A caller without a timeoutMs of its own, or with
+// opts.onWait(what) (called once), does not count that time: its timeoutMs starts when it is over.
 async function acquire(configDir, opts) {
   opts = opts || {};
   // Per-resource locking: distinct resources (claude-cli, claude-desktop,
@@ -194,16 +214,34 @@ async function acquire(configDir, opts) {
   // CLI switch don't block each other while two CLI switches still can't race.
   const file = path.join(configDir, opts.resource ? '.lock-' + opts.resource : '.lock');
   const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : 10000;
-  // Only reclaim a *live* holder's lock after this long (a stuck/crashed-but-pid-
-  // reused process). Real mutations finish in seconds; 5 min avoids ever stealing
-  // a lock from a legitimately slow switch (app quit/reopen + token refresh).
+  // How old a lock must be to be reclaimed when nobody can tell whether its owner still runs (see judge), and the
+  // longest a patient caller waits in all.
   const staleMs = opts.staleMs !== undefined ? opts.staleMs : 5 * 60 * 1000;
   const st = { linkable: true };
   const start = Date.now();
+  const patient = opts.timeoutMs === undefined || typeof opts.onWait === 'function';
+  let until = start + timeoutMs;
+  let told = false;
   fs.mkdirSync(configDir, { recursive: true });
   let held = null;
+  let again = null; // the lock taken after a pause
+
+  // Let the lock go while fn waits (for a person, a job, a quiet moment) and take it again. The holder has to read anew
+  // what it acts on: another keyflip may have worked meanwhile.
+  async function pause(fn) {
+    released();
+    try {
+      return await fn();
+    } finally {
+      again = await acquire(configDir, Object.assign({}, opts, { timeoutMs: PAUSE_RETAKE_MS }));
+    }
+  }
 
   function released() {
+    if (again) {
+      again.release();
+      again = null;
+    }
     // Remove the lock file only if it still carries our content (token). Never deletes a lock a different
     // process now holds; 'busy' means a reclaimer is removing ours right now, which is the same outcome.
     if (held === null) return;
@@ -217,10 +255,10 @@ async function acquire(configDir, opts) {
   }
 
   for (;;) {
-    const content = holderContent();
+    const content = holderContent(opts);
     if (createExclusive(file, content, st)) {
       held = content;
-      return { release: released };
+      return { release: released, pause: pause };
     }
     const raw = readRaw(file);
     // No file: the holder let go between our create and our read. That is not a stale lock; try again.
@@ -228,7 +266,13 @@ async function acquire(configDir, opts) {
     const v = judge(file, raw, staleMs);
     if (v.gone) continue;
     if (v.stale && removeIfSame(file, raw, staleMs, st, 0) !== 'busy') continue;
-    if (Date.now() - start >= timeoutMs) {
+    // Never past staleMs in all: a row of such holders must not keep a command for ever.
+    if (patient && stillBusy(v.info)) {
+      until = Math.max(until, Math.min(Date.now() + timeoutMs, start + staleMs));
+      if (!told && opts.onWait) opts.onWait(String(v.info.what));
+      told = true;
+    }
+    if (Date.now() >= until) {
       const err = new Error(
         'another keyflip is running (lock held by pid ' + (v.info && v.info.pid) + ') — try again in a moment',
       );
@@ -271,6 +315,7 @@ export {
   EXIT_TEMPFAIL,
   isBusy,
   busyMessage,
+  waitLine,
   createExclusive,
   removeIfSame,
   readRaw,

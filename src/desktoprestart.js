@@ -22,6 +22,9 @@ import * as _notify from './notify.js';
 import * as _desktopgw from './desktopgw.js';
 import * as _config from './config.js';
 import * as _log from './log.js';
+import * as _lock from './lock.js';
+import * as _lockfile from './lockfile.js';
+import { ownerLive } from './lockowner.js';
 import * as _core from './core.js';
 import * as _profiles from './profiles.js';
 import { redact } from './redact.js';
@@ -29,6 +32,7 @@ import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _forceafter from './forceafter.js';
 import * as _switchgate from './switchgate.js';
 import * as _desktophold from './desktophold.js';
+import * as _guard from './desktopguard.js';
 import * as _usage from './usage.js';
 import * as _ledger from './ledger.js';
 import * as _claudequit from './claudequit.js';
@@ -36,9 +40,20 @@ import * as _journal from './kfagent/journal.js';
 import * as _ui from './kfagent/ui.js';
 import * as _desktopnotice from './desktopnotice.js';
 import * as _desktopresume from './desktopresume.js';
+import {
+  resumePath,
+  cleanSessionIds,
+  skippedCount,
+  readResume,
+  writeResumeRecord,
+  takeBackResume,
+} from './resumerecord.js';
 import { pidAlive } from './pid.js';
 
 const PENDING_FILE = '.desktop-restart.json';
+// Held for the moment one process reads and writes the pending record (changePending).
+const PENDING_LOCK_FILE = '.lock-desktop-restart';
+const PENDING_LOCK_WAIT_MS = 5000;
 const DESKTOP_ACCOUNT_CACHE_FILE = '.desktop-account-cache.json';
 // `source` on an account action: the desktop app's own quota raised it (autoswitch.js), so `revalidate`
 // must not retarget it to the CLI account.
@@ -69,34 +84,51 @@ const DEFERRAL_LOG_REPEAT_MS = 10 * 60 * 1000;
 // Kept on disk: the service is a new process every tick. The reason is stored as a hash, because it can name
 // the user's sessions and this folder is versioned and backed up.
 const DEFERRAL_LOG_FILE = '.desktop-deferral.json';
+// The same for the line autoswitch writes about the app's own quota: both can be written in one tick.
+const QUOTA_LOG_FILE = '.desktop-deferral-quota.json';
 const _deferralLogs = new WeakMap();
-function readDeferralLog(ctx) {
-  if (!ctx.configDir) return _deferralLogs.get(ctx) || null;
+function readDeferralLog(ctx, file) {
+  if (!ctx.configDir) return (_deferralLogs.get(ctx) || {})[file] || null;
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, DEFERRAL_LOG_FILE), 'utf8'));
+    const j = JSON.parse(fs.readFileSync(path.join(ctx.configDir, file), 'utf8'));
     return j && typeof j === 'object' && Number.isFinite(j.at) ? j : null;
   } catch {
     return null; // missing or corrupt: the next line is logged
   }
 }
-function writeDeferralLog(ctx, seen) {
+function writeDeferralLog(ctx, file, seen) {
   if (!ctx.configDir) {
-    _deferralLogs.set(ctx, seen);
+    _deferralLogs.set(ctx, Object.assign({}, _deferralLogs.get(ctx), { [file]: seen }));
     return;
   }
   try {
-    atomicWrite(path.join(ctx.configDir, DEFERRAL_LOG_FILE), JSON.stringify(seen) + '\n', 0o600);
+    atomicWrite(path.join(ctx.configDir, file), JSON.stringify(seen) + '\n', 0o600);
   } catch {
     /* best effort */
   }
 }
-function deferralLogAllowed(ctx, reason, nowMs) {
+// The two readings that move every tick while the reason stays the same: the seconds and the CPU share that
+// activityDetector and cpuDetector put in their text.
+function steadyReason(reason) {
+  return String(reason)
+    .replace(/\bwrote -?\d+s ago\b/g, 'wrote just now')
+    .replace(/\bis using \d+% CPU\b/g, 'is using CPU');
+}
+function deferralLogAllowed(ctx, reason, nowMs, file) {
   if (!ctx || typeof ctx !== 'object') return true;
-  const hash = crypto.createHash('sha256').update(String(reason), 'utf8').digest('hex');
-  const seen = readDeferralLog(ctx);
+  file = file || DEFERRAL_LOG_FILE;
+  const hash = crypto.createHash('sha256').update(steadyReason(reason), 'utf8').digest('hex');
+  const seen = readDeferralLog(ctx, file);
   if (seen && seen.reasonSha256 === hash && nowMs >= seen.at && nowMs - seen.at < DEFERRAL_LOG_REPEAT_MS) return false;
-  writeDeferralLog(ctx, { reasonSha256: hash, at: nowMs });
+  writeDeferralLog(ctx, file, { reasonSha256: hash, at: nowMs });
   return true;
+}
+// Is autoswitch's line about the app's own quota (autoswitch.js desktopSurfaceTick) worth writing? One that only
+// says that the switch still waits follows the rule above; any other always is.
+function quotaLineAllowed(ctx, dk, nowMs) {
+  if (dk.state !== 'cooldown' && !dk.pending && !dk.inFlight) return true;
+  const why = [dk.state, dk.target, dk.reason || '', dk.inFlight ? 'in progress' : ''].join(' ');
+  return deferralLogAllowed(ctx, why, nowMs, QUOTA_LOG_FILE);
 }
 function exhaustedGraceMinutesOf(ctx, deps) {
   const raw =
@@ -137,6 +169,23 @@ async function instanceClose(ctx, tool, gate) {
   if (no) return no;
   const g = await gate();
   return (g.ok && (await kept())) || g;
+}
+
+// Ends processes of an instance: act() lists the pids and signals them. For Claude that is one piece of work under the
+// general lock and behind the guard. The person named the copy, so a turn does not hold it back; their no does.
+// -> { ok: true, value: what act returned } or { ok: false, reason }
+async function instanceEnd(ctx, tool, act) {
+  if (tool !== 'claude') return { ok: true, value: await act() };
+  const l = await _lock.acquire(ctx.configDir);
+  try {
+    const shut = await _guard.guarded(ctx, { cut: true, isRunning: () => true }, async function () {
+      const keep = await keptOpen(ctx, null);
+      return keep ? { ok: false, reason: keep } : { ok: true, value: await act() };
+    });
+    return shut.answer === 'go' ? shut.value : { ok: false, reason: shut.reason };
+  } finally {
+    l.release();
+  }
 }
 function deferredOut(ctx, out, nowMs) {
   const fresh = deferralLogAllowed(ctx, out.reason, nowMs);
@@ -411,53 +460,101 @@ function readPending(ctx) {
     return null;
   }
 }
-function writePending(ctx, rec) {
-  atomicWrite(pendingPath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
+// The only writer of the pending record. fn(the record as it is now, or null) -> the record to write, null to remove
+// it, undefined to leave it. No other process writes in between, so a request made a moment ago is never overwritten or
+// removed by one that still looks at the request before it. -> what fn returned
+function changePending(ctx, fn) {
+  const file = path.join(ctx.configDir, PENDING_LOCK_FILE);
+  const mine = JSON.stringify({ pid: process.pid, at: Date.now(), token: crypto.randomUUID() });
+  const isLive = function (cur) {
+    return ownerLive(cur.pid, cur.at);
+  };
+  const until = Date.now() + PENDING_LOCK_WAIT_MS;
+  fs.mkdirSync(ctx.configDir, { recursive: true });
+  while (!_lockfile.claimLockFile(file, mine, isLive).acquired) {
+    if (Date.now() >= until) throw new Error('another keyflip holds the record of the pending desktop switch');
+    _lockfile.pause(10);
+  }
+  try {
+    const next = fn(readPending(ctx));
+    if (next) atomicWrite(pendingPath(ctx), JSON.stringify(next, null, 2) + '\n', 0o600);
+    else if (next === null) fs.rmSync(pendingPath(ctx), { force: true });
+    return next;
+  } finally {
+    _lockfile.removeLockFile(file, mine);
+  }
+}
+function accountActionOf(rec) {
+  return (
+    (rec &&
+      Array.isArray(rec.actions) &&
+      rec.actions.find(function (a) {
+        return a.kind === 'account';
+      })) ||
+    null
+  );
+}
+// Is `a` the very request `b` is? Its time and its target tell: a later request has another time, one that was
+// retargeted (revalidate) another target.
+function sameRequest(a, b) {
+  const x = accountActionOf(a);
+  const y = accountActionOf(b);
+  return !!a && !!b && a.since === b.since && (x && x.target) === (y && y.target);
+}
+// Change the request `rec` that this pass works for. A newer one in its place is left as it is. -> the record, or null
+function updatePending(ctx, rec, patch) {
+  let now = null;
+  changePending(ctx, function (live) {
+    if (!sameRequest(live, rec)) return undefined;
+    now = Object.assign({}, live, patch);
+    return now;
+  });
+  return now;
+}
+// Remove the request `rec` (left out: the one there is), which was carried out or given up. A newer one in its place
+// stays. -> was it removed?
+function clearPending(ctx, rec) {
+  const live = readPending(ctx);
+  if (rec === undefined) rec = live;
+  let removed = false;
+  if (live && sameRequest(live, rec))
+    removed =
+      changePending(ctx, function (cur) {
+        return sameRequest(cur, rec) ? null : undefined;
+      }) === null;
+  else if (live && rec) _log.log('desktop: a newer request stays: ' + _journal.sanitizeText(describe(live), ctx.home));
+  // The switch that was asked for is done or given up: what its flows knew about the agents is over.
+  if (!readPending(ctx)) {
+    const open = _journal.listOpen(ctx)[0];
+    _forceafter.sweep(ctx, open ? open.id : null);
+  }
+  return removed;
+}
+// `keyflip agent abort` ended a flow to `target`: drop the request behind it, asked before `beforeMs`.
+// -> the target of a request that stays, or null
+function dropAborted(ctx, target, beforeMs) {
+  const rec = readPending(ctx);
+  const a = accountActionOf(rec);
+  if (a && a.target === target && !(rec.since > beforeMs)) clearPending(ctx, rec);
+  const left = accountActionOf(readPending(ctx));
+  return left ? left.target : null;
 }
 // A request raised below 100% whose account has since reached 100% gets the exhausted grace too: mark its
 // account action, keeping `since` and the rest of the record (FAB-4800). -> true when the record changed.
 function markPendingExhausted(ctx, target) {
-  const rec = readPending(ctx);
-  if (!rec) return false;
-  let changed = false;
-  const actions = rec.actions.map(function (a) {
-    if (a.kind !== 'account' || a.target !== target || a.exhausted) return a;
-    changed = true;
-    return Object.assign({}, a, { exhausted: true });
+  const changed = changePending(ctx, function (rec) {
+    const a = accountActionOf(rec);
+    if (!a || a.target !== target || a.exhausted) return undefined;
+    return Object.assign({}, rec, {
+      actions: rec.actions.map(function (x) {
+        return x === a ? Object.assign({}, a, { exhausted: true }) : x;
+      }),
+    });
   });
-  if (changed) writePending(ctx, Object.assign({}, rec, { actions: actions }));
-  return changed;
-}
-function clearPending(ctx) {
-  try {
-    fs.unlinkSync(pendingPath(ctx));
-  } catch (e) {
-    /* none */
-  }
-  // The switch that was asked for is done or given up: what its flows knew about the agents is over.
-  const open = _journal.listOpen(ctx)[0];
-  _forceafter.sweep(ctx, open ? open.id : null);
+  return !!changed;
 }
 
-// ---- Desktop sessions interrupted by a restart (FAB-4800) ---------------------------------------
-// One small record next to the pending switch. A Desktop scheduled task run (see
-// docs/desktop-resume-task.md) reads it and offers to resume those sessions; nobody else consumes it.
-const RESUME_FILE = 'desktop-resume.json';
-const RESUME_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const RESUME_MAX_SESSIONS = 100;
-
-function resumePath(ctx) {
-  return path.join(ctx.configDir, RESUME_FILE);
-}
-function cleanSessionIds(list) {
-  const out = [];
-  (Array.isArray(list) ? list : []).forEach(function (v) {
-    const id = typeof v === 'string' ? v.trim() : '';
-    if (!id || id.length > 512 || /[\u0000-\u001f\u007f]/.test(id)) return;
-    if (out.indexOf(id) === -1) out.push(id);
-  });
-  return out.slice(0, RESUME_MAX_SESSIONS);
-}
+// ---- Desktop sessions interrupted by a restart (resumerecord.js) --------------------------------
 function interruptedSessionIds(d) {
   const list = d && Array.isArray(d.sessions) ? d.sessions : [];
   return cleanSessionIds(
@@ -466,98 +563,16 @@ function interruptedSessionIds(d) {
     }),
   );
 }
-function skippedCount(d) {
-  const n = d && d.skipped;
-  return typeof n === 'number' && isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-// -> { record } | { damaged: true }. A record older than 24 h is removed on read: a resume offer for
-// yesterday's sessions is noise, and stale ids could even collide with new ones. Any read error but
-// ENOENT means the record exists but cannot be trusted, so it is never reported as "no sessions".
-function readResume(ctx, opts) {
-  opts = opts || {};
-  const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  let raw;
-  try {
-    raw = fs.readFileSync(resumePath(ctx), 'utf8');
-  } catch (e) {
-    if (e && e.code === 'ENOENT') return { record: null };
-    return { damaged: true };
-  }
-  let rec;
-  try {
-    rec = JSON.parse(raw);
-  } catch (e) {
-    return { damaged: true };
-  }
-  const shapeOk =
-    rec &&
-    typeof rec === 'object' &&
-    !Array.isArray(rec) &&
-    typeof rec.at === 'number' &&
-    isFinite(rec.at) &&
-    Array.isArray(rec.sessions) &&
-    rec.sessions.every(function (s) {
-      return typeof s === 'string' && s.length > 0;
-    }) &&
-    (rec.skipped === undefined || (typeof rec.skipped === 'number' && isFinite(rec.skipped) && rec.skipped >= 0)) &&
-    (rec.from === undefined || rec.from === null || typeof rec.from === 'string') &&
-    (rec.to === undefined || rec.to === null || typeof rec.to === 'string');
-  if (!shapeOk) return { damaged: true };
-  if (now - rec.at > RESUME_MAX_AGE_MS) {
-    try {
-      fs.unlinkSync(resumePath(ctx));
-    } catch (e) {
-      /* raced */
-    }
-    return { record: null };
-  }
-  return {
-    record: {
-      at: rec.at,
-      from: rec.from === undefined ? null : rec.from,
-      to: rec.to === undefined ? null : rec.to,
-      sessions: rec.sessions.slice(),
-      skipped: rec.skipped === undefined ? 0 : Math.floor(rec.skipped),
-    },
+// A detector's answer as the list of sessions desktopguard.turnsNow reads. A busy verdict with no id must still count as
+// busy; otherwise Desktop restarts under it. Those entries carry no id, so they are counted as skipped.
+function detectedSessions(d) {
+  if (!d || !d.busy) return [];
+  const working = function (id) {
+    return { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: id, pid: process.pid };
   };
-}
-// Write only on a confirmed restart with at least one id. Never throws: a full disk or a bad config
-// must not undo a restart that already happened. A second restart inside 24 h keeps the ids of the
-// first that were not acked yet (a live union, never a replacement that drops work).
-function writeResumeRecord(ctx, data, opts) {
-  opts = opts || {};
-  if (cfg(ctx, 'desktop.resumeAfterSwitch', true) !== true) return null;
-  const at = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  const prev = readResume(ctx, { nowMs: at });
-  const previous = prev.record ? cleanSessionIds(prev.record.sessions) : [];
-  const ids = cleanSessionIds(previous.concat(data && data.sessions ? data.sessions : []));
-  if (!ids.length) return null;
-  const skipped = (prev.record ? prev.record.skipped || 0 : 0) + skippedCount(data);
-  const to = data && typeof data.to === 'string' && data.to ? data.to : null;
-  const from = data && typeof data.from === 'string' && data.from ? data.from : null;
-  const rec = { at: at, from: from, to: to, sessions: ids, skipped: skipped };
-  try {
-    atomicWrite(resumePath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
-  } catch (e) {
-    try {
-      _log.log('desktop: could not write ' + RESUME_FILE + ': ' + ((e && e.message) || e));
-    } catch {
-      /* logging is best effort */
-    }
-    return null;
-  }
-  _ledger.append(ctx, {
-    kind: 'desktop.resume-pending',
-    tool: 'claude-desktop',
-    surface: 'desktop',
-    account: to,
-    result: 'pending',
-    reason:
-      ids.length +
-      ' session(s) interrupted by the restart' +
-      (skipped ? ' (' + skipped + ' without a host session id)' : ''),
-  });
-  return rec;
+  const list = interruptedSessionIds(d).map(working);
+  for (let i = 0; i < skippedCount(d); i++) list.push(working());
+  return list.length ? list : [working()];
 }
 // Read + optional ack in one place, so the CLI can never print and ack from different snapshots.
 // -> { damaged } | { switching, sessions, at?, from?, to? }. `switching` is true while a restart or a
@@ -740,11 +755,9 @@ function outgoingBlock(ctx, rec, kinds, applyOpts) {
 // Drop a request whose outgoing login cannot be saved and say why: the keyflip log, the ledger and, for a switch
 // nobody is waiting for at a terminal, one notification per target and episode.
 async function refuseUnsaved(ctx, rec, reason, notify, applyOpts, now) {
-  const a = rec.actions.find(function (x) {
-    return x.kind === 'account';
-  });
+  const a = accountActionOf(rec);
   const target = (a && a.target) || '';
-  clearPending(ctx);
+  clearPending(ctx, rec);
   _log.log('desktop: not switched to ' + target + ': ' + reason);
   _ledger.append(ctx, {
     kind: 'switch.fail',
@@ -784,19 +797,22 @@ function isGatewayAction(a) {
 
 // Drop any legacy `gateway-*` actions from `.desktop-restart.json` while keeping `account` actions.
 function dropGatewayActions(ctx) {
-  if (!ctx || !ctx.configDir) return { dropped: false, removed: [], kept: 0 };
-  const rec = readPending(ctx);
-  if (!rec) return { dropped: false, removed: [], kept: 0 };
-  const removed = rec.actions.filter(isGatewayAction).map(function (a) {
-    return a.kind;
+  if (!ctx || !ctx.configDir || !readPending(ctx)) return { dropped: false, removed: [], kept: 0 };
+  const out = { dropped: false, removed: [], kept: 0 };
+  changePending(ctx, function (rec) {
+    if (!rec) return undefined;
+    const keep = rec.actions.filter(function (a) {
+      return !isGatewayAction(a);
+    });
+    out.kept = keep.length;
+    if (keep.length === rec.actions.length) return undefined;
+    out.dropped = true;
+    out.removed = rec.actions.filter(isGatewayAction).map(function (a) {
+      return a.kind;
+    });
+    return keep.length ? Object.assign({}, rec, { actions: keep }) : null;
   });
-  if (!removed.length) return { dropped: false, removed: [], kept: rec.actions.length };
-  const keep = rec.actions.filter(function (a) {
-    return !isGatewayAction(a);
-  });
-  if (keep.length) writePending(ctx, Object.assign({}, rec, { actions: keep }));
-  else clearPending(ctx);
-  return { dropped: true, removed: removed, kept: keep.length };
+  return out;
 }
 
 // §8.3 one-time migration: if `.desktop-restart.json` contains a legacy `gateway-off` or
@@ -979,25 +995,32 @@ function request(ctx, action, opts) {
     throw new Error("unsupported desktop restart kind: '" + ((action && action.kind) || '') + "'");
   }
   opts = opts || {};
-  const prev = readPending(ctx);
   const now = opts.nowMs !== undefined ? opts.nowMs : Date.now();
-  const actions = (prev ? prev.actions : []).filter(function (a) {
-    return !isGatewayAction(a) && groupOf(a.kind) !== groupOf(action.kind);
-  });
   const entry = Object.assign({}, action);
   if (entry.source !== undefined && !isAppSource(entry.source)) delete entry.source;
-  actions.push(entry);
-  actions.sort(function (a, b) {
-    return (ORDER[groupOf(a.kind)] || 9) - (ORDER[groupOf(b.kind)] || 9);
+  const byPerson = !_desktophold.isAutomatic(entry);
+  let result = null;
+  changePending(ctx, function (prev) {
+    const asked = accountActionOf(prev);
+    // What a person asked for waits its turn: an automatic request does not take its place. One that follows the CLI
+    // goes where the CLI went (revalidate).
+    if (asked && !byPerson && !_desktophold.isAutomatic(asked)) {
+      result = prev;
+      return undefined;
+    }
+    const actions = (prev ? prev.actions : []).filter(function (a) {
+      return !isGatewayAction(a) && groupOf(a.kind) !== groupOf(entry.kind);
+    });
+    actions.push(entry);
+    actions.sort(function (a, b) {
+      return (ORDER[groupOf(a.kind)] || 9) - (ORDER[groupOf(b.kind)] || 9);
+    });
+    // The service repeats its request every tick; a person who asks again makes a new one.
+    const same = !byPerson && prev && JSON.stringify(prev.actions) === JSON.stringify(actions);
+    result = { actions: actions, since: same ? prev.since : now, notified: same ? !!prev.notified : false };
+    return result;
   });
-  if (!actions.length) {
-    clearPending(ctx);
-    return null;
-  }
-  const same = prev && JSON.stringify(prev.actions) === JSON.stringify(actions);
-  const next = { actions: actions, since: same ? prev.since : now, notified: same ? !!prev.notified : false };
-  writePending(ctx, next);
-  return next;
+  return result;
 }
 
 // Try the pending restart now. deps (all injectable): detector, isRunning, quit, open, notify,
@@ -1166,22 +1189,23 @@ function dropAlreadyOnTarget(ctx, rec, onDesktop) {
     return !!(a && a.kind === 'account' && a.target === onDesktop);
   };
   if (!rec.actions.some(matches)) return { rec: rec, dropped: false };
-  const live = readPending(ctx);
-  if (!live || !Array.isArray(live.actions)) return { rec: null, dropped: false };
-  const rest = live.actions.filter(function (a) {
-    return !matches(a);
+  let out = { rec: null, dropped: false };
+  changePending(ctx, function (live) {
+    if (!live) return undefined;
+    const rest = live.actions.filter(function (a) {
+      return !matches(a);
+    });
+    if (rest.length === live.actions.length) {
+      out = { rec: null, dropped: false, replaced: true };
+      return undefined;
+    }
+    out = rest.length
+      ? { rec: Object.assign({}, live, { actions: rest, notified: false }), dropped: false }
+      : { rec: null, dropped: true };
+    return out.rec;
   });
-  if (rest.length === live.actions.length) {
-    return { rec: null, dropped: false, replaced: true };
-  }
-  if (!rest.length) {
-    clearPending(ctx);
-    _log.log('desktop: already on ' + onDesktop + ' — no restart needed');
-    return { rec: null, dropped: true };
-  }
-  const next = Object.assign({}, live, { actions: rest, notified: false });
-  writePending(ctx, next);
-  return { rec: next, dropped: false };
+  if (out.dropped) _log.log('desktop: already on ' + onDesktop + ' — no restart needed');
+  return out;
 }
 
 // A pending record is a promise to make Desktop follow the CLI. Before acting on it, migrate any
@@ -1196,10 +1220,10 @@ function revalidate(ctx, rec, deps, now) {
   }
   const maxAgeMs = deps.maxAgeMs !== undefined ? deps.maxAgeMs : cfg(ctx, 'desktop.pendingMaxHours', 12) * 3600 * 1000;
   if (maxAgeMs > 0 && typeof rec.since === 'number' && now - rec.since > maxAgeMs) {
-    clearPending(ctx);
-    _log.log(
-      'desktop: dropped a pending restart older than ' + Math.round(maxAgeMs / 3600000) + 'h (' + describe(rec) + ')',
-    );
+    if (clearPending(ctx, rec))
+      _log.log(
+        'desktop: dropped a pending restart older than ' + Math.round(maxAgeMs / 3600000) + 'h (' + describe(rec) + ')',
+      );
     return null;
   }
   const cli = deps.currentCli ? deps.currentCli(ctx) : currentCliAccount(ctx);
@@ -1217,26 +1241,20 @@ function revalidate(ctx, rec, deps, now) {
   });
   if (!changed) return rec;
   if (!actions.length) {
-    clearPending(ctx);
-    _log.log('desktop: dropped a pending account restart (the CLI moved to ' + cli + ', which has no desktop login)');
+    if (clearPending(ctx, rec))
+      _log.log('desktop: dropped a pending account restart (the CLI moved to ' + cli + ', which has no desktop login)');
     return null;
   }
-  const next = Object.assign({}, rec, { actions: actions, notified: false });
-  writePending(ctx, next);
-  return next;
+  return updatePending(ctx, rec, { actions: actions, notified: false });
 }
 
 // Automatic requests (autoswitch, a follow of an automatic CLI move) that would undo a manual desktop switch
-// or move the desktop to a fuller account are dropped here, whoever recorded them (desktophold.js).
+// or move the desktop to a fuller account are dropped here, whoever recorded them (desktophold.js). So is a person's
+// own request once they chose another account after it.
 // deps: desktopAccount(ctx), usedPct(name), minHoursHold. -> rec | null (nothing left)
 function dropRefusedAuto(ctx, rec, deps, now) {
   if (!rec || !Array.isArray(rec.actions)) return rec;
-  if (
-    !rec.actions.some(function (a) {
-      return a.kind === 'account' && _desktophold.isAutomatic(a);
-    })
-  )
-    return rec;
+  if (!accountActionOf(rec)) return rec;
   let current;
   const cur = function () {
     if (current !== undefined) return current;
@@ -1260,8 +1278,14 @@ function dropRefusedAuto(ctx, rec, deps, now) {
   const keep = [];
   const dropped = [];
   rec.actions.forEach(function (a) {
-    if (a.kind !== 'account' || !_desktophold.isAutomatic(a)) {
+    if (a.kind !== 'account') {
       keep.push(a);
+      return;
+    }
+    if (!_desktophold.isAutomatic(a)) {
+      const later = _desktophold.movedSince(ctx, a.target, rec.since + 1);
+      if (later) dropped.push({ a: a, why: 'a person chose ' + later + ' for the desktop after this request' });
+      else keep.push(a);
       return;
     }
     const why = _desktophold.refuseAuto(ctx, a.target, {
@@ -1276,24 +1300,68 @@ function dropRefusedAuto(ctx, rec, deps, now) {
   });
   if (!dropped.length) return rec;
   dropped.forEach(function (d) {
-    _log.log('desktop: dropped an automatic switch to ' + d.a.target + ': ' + d.why);
-    _ledger.append(ctx, {
-      kind: 'switch.fail',
-      tool: 'claude-desktop',
-      surface: 'desktop',
-      account: d.a.target,
-      owner: 'keyflip:' + (d.a.reason || 'autoswitch'),
-      result: 'refused',
-      reason: d.why,
-    });
+    noteDropped(ctx, d.a, d.why);
   });
   if (!keep.length) {
-    clearPending(ctx);
+    clearPending(ctx, rec);
     return null;
   }
-  const next = Object.assign({}, rec, { actions: keep });
-  writePending(ctx, next);
-  return next;
+  return updatePending(ctx, rec, { actions: keep });
+}
+
+function noteDropped(ctx, a, why) {
+  const kind = _desktophold.isAutomatic(a) ? 'an automatic switch' : 'the requested switch';
+  _log.log('desktop: dropped ' + kind + ' to ' + a.target + ': ' + why);
+  _ledger.append(ctx, {
+    kind: 'switch.fail',
+    tool: 'claude-desktop',
+    surface: 'desktop',
+    account: a.target,
+    owner: 'keyflip:' + (a.reason || 'autoswitch'),
+    result: 'refused',
+    reason: why,
+  });
+}
+
+// What the guard (desktopguard.js) is asked for the pending request `rec`; the same rules as dropRefusedAuto.
+function guardOf(rec, deps, now, isRunning) {
+  const a = accountActionOf(rec);
+  const auto = _desktophold.isAutomatic(a);
+  return {
+    target: a ? a.target : null,
+    since: rec.since + (auto ? 0 : 1),
+    automatic: auto,
+    nowMs: now,
+    minHours: deps.minHoursHold,
+    isRunning: isRunning,
+  };
+}
+
+// The guard did not say go: the request is dropped for a person's newer choice, else it waits. -> the answer of the tick
+function heldBack(ctx, rec, g, now) {
+  if (g.answer === 'ask') return deferredOut(ctx, { state: 'deferred', reason: g.reason, pending: rec }, now);
+  const a = accountActionOf(rec);
+  noteDropped(ctx, a, g.reason);
+  clearPending(ctx, rec);
+  return { state: 'none', dropped: true, reason: g.reason };
+}
+
+// Every action of the request, in order; the first failure stops the rest (a half-applied state is reported).
+async function applyActions(ctx, rec, kinds, applyOpts) {
+  for (let i = 0; i < rec.actions.length; i++) {
+    const a = rec.actions[i];
+    const fn = kinds[a.kind];
+    if (!fn) return { ok: false, reason: 'unknown restart action ' + a.kind };
+    let r;
+    try {
+      r = await fn(ctx, a.target, applyOpts);
+    } catch (e) {
+      r = { ok: false, reason: (e && e.message) || String(e) };
+    }
+    if (r && r.outgoingUnsaved) return r;
+    if (r && r.ok === false) return { ok: false, reason: describeAction(a) + ': ' + (r.reason || 'failed') };
+  }
+  return { ok: true };
 }
 
 // Why autoswitch asked for this restart, in words a session can read; '' for any other requester.
@@ -1406,6 +1474,23 @@ function wrapGateWithInstanceCheck(baseGate, runningInstances, fallbackNowMs) {
   };
 }
 
+// Run fn under keyflip's general lock, or not at all while another keyflip holds it: nothing is waited for, the
+// request stays and the next tick tries again.
+async function underLock(ctx, rec, now, fn) {
+  let held;
+  try {
+    held = await _lock.acquire(ctx.configDir, Object.assign({ timeoutMs: 0 }, _desktopflow.LOCK_USE));
+  } catch (e) {
+    if (!_lock.isBusy(e)) throw e;
+    return deferredOut(ctx, { state: 'deferred', reason: _desktopflow.LOCK_BUSY, pending: rec }, now);
+  }
+  try {
+    return await fn();
+  } finally {
+    held.release();
+  }
+}
+
 async function processPendingAgent(ctx, deps) {
   deps = deps || {};
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
@@ -1475,28 +1560,25 @@ async function processPendingAgent(ctx, deps) {
   if (!openFlows.length && rec) {
     let what = describe(rec);
     if (!isRunning()) {
-      for (let i = 0; i < rec.actions.length; i++) {
-        const a = rec.actions[i];
-        const fn = kinds[a.kind];
-        let r;
-        try {
-          r = fn ? await fn(ctx, a.target, applyOpts) : { ok: false, reason: 'unknown restart action ' + a.kind };
-        } catch (e) {
-          r = { ok: false, reason: (e && e.message) || String(e) };
-        }
-        if (r && r.outgoingUnsaved) return await refuseUnsaved(ctx, rec, r.reason, notify, applyOpts, now);
-        if (r && r.ok === false) {
-          clearPending(ctx);
-          return { state: 'apply-failed', reason: describeAction(a) + ': ' + (r.reason || 'failed') };
-        }
-      }
-      clearPending(ctx);
-      const accountMoved = rec.actions.some(function (act) {
-        return act.kind === 'account';
+      return await underLock(ctx, rec, now, async function () {
+        // Another keyflip may have carried out or replaced this request since it was read.
+        if (!sameRequest(readPending(ctx), rec)) return { state: 'none' };
+        // Or a person chose another account since, or Claude was opened: then the next pass closes it first.
+        const ask = Object.assign(guardOf(rec, deps, now, isRunning), { closed: true });
+        const put = await _guard.guarded(ctx, ask, function () {
+          return applyActions(ctx, rec, kinds, applyOpts);
+        });
+        if (put.answer !== 'go') return heldBack(ctx, rec, put, now);
+        const r = put.value;
+        if (r.outgoingUnsaved) return await refuseUnsaved(ctx, rec, r.reason, notify, applyOpts, now);
+        clearPending(ctx, rec);
+        if (r.ok === false) return { state: 'apply-failed', reason: r.reason };
+        const moved = accountActionOf(rec);
+        if (moved) writeDesktopAccountUnknown(ctx, deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined);
+        recordChoice(ctx, moved, now, deps);
+        _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
+        return { state: 'applied' };
       });
-      if (accountMoved) writeDesktopAccountUnknown(ctx, deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined);
-      _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
-      return { state: 'applied' };
     }
     if (!enabled) {
       const checked = dropAlreadyOnTarget(ctx, rec, once());
@@ -1511,7 +1593,7 @@ async function processPendingAgent(ctx, deps) {
             ctx && ctx.home,
           ),
         );
-        writePending(ctx, Object.assign({}, rec, { notified: true }));
+        updatePending(ctx, rec, { notified: true });
       }
       return { state: 'disabled', pending: rec };
     }
@@ -1531,14 +1613,18 @@ async function processPendingAgent(ctx, deps) {
     if (blocked) return await refuseUnsaved(ctx, rec, blocked, notify, applyOpts, now);
   }
 
-  const acctAction =
-    rec && Array.isArray(rec.actions)
-      ? rec.actions.find(function (a) {
-          return a.kind === 'account';
-        })
-      : null;
-  const target = (openFlows[0] && openFlows[0].target) || (acctAction && acctAction.target) || '';
+  const asked = accountActionOf(rec);
+  const target = (openFlows[0] && openFlows[0].target) || (asked && asked.target) || '';
   if (!target) return { state: 'none' };
+  // The request this flow carries out. One for another account came later: nothing here speaks for it or removes it,
+  // the next pass takes it up.
+  const carried = asked && asked.target === target ? rec : null;
+  const acctAction = carried ? asked : null;
+  const byPerson = !!acctAction && !_desktophold.isAutomatic(acctAction);
+  const refused = function (why) {
+    const a = acctAction || { kind: 'account', target: target, reason: 'autoswitch' };
+    return refuseUnsaved(ctx, { since: carried && carried.since, actions: [a] }, why, notify, applyOpts, now);
+  };
 
   // Never quit Claude for a switch whose result this pass cannot check. outgoingBlock already refused the request
   // of a signed-in app; what is left here is a signed-out one, and a flow another process started. A flow that
@@ -1556,9 +1642,8 @@ async function processPendingAgent(ctx, deps) {
         quiet: true,
       };
     const why = uncheckedReason(target);
-    if (flow) _journal.close(ctx, flow.id, 'not-checked', { nowMs: now, reason: why, ledger: false });
-    const asked = acctAction || { kind: 'account', target: target, reason: 'autoswitch' };
-    return await refuseUnsaved(ctx, { actions: [asked] }, why, notify, applyOpts, now);
+    if (flow) _desktopflow.endFlow(ctx, flow, 'not-checked', { nowMs: now, reason: why, ledger: false }, isRunning);
+    return await refused(why);
   }
 
   let ui = deps.ui;
@@ -1606,13 +1691,12 @@ async function processPendingAgent(ctx, deps) {
           notify: (message) => notify('desktop-restart', message),
         }));
   const flowOpts = {
+    lockWaitMs: 0, // a tick waits for nobody: the next one tries again
     hand: deps.hand === true,
-    // What is cut is on record at once, with the account the app is still on; after the switch it gets the new one.
-    onCut: (c) =>
-      writeResumeRecord(ctx, { sessions: c.sessions, skipped: c.skipped, from: c.from, to: c.from }, { nowMs: now }),
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
+    byPerson: byPerson,
     exhausted: exhausted,
     exhaustedGraceMinutes: exhaustedGraceMinutes,
     force: force,
@@ -1688,17 +1772,7 @@ async function processPendingAgent(ctx, deps) {
     flowOpts.sessions = deps.sessions;
   } else if (deps.detector && typeof deps.detector.check === 'function') {
     flowOpts.sessions = function (c) {
-      const d = deps.detector.check(c);
-      if (!d || !d.busy) return [];
-      const list = interruptedSessionIds(d).map(function (id) {
-        return { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: id, pid: process.pid };
-      });
-      // A busy verdict with no id must still reach the flow as busy; otherwise the session looks idle
-      // and Desktop restarts under it. Those entries carry no id, so desktopflow counts them skipped.
-      for (let i = 0; i < skippedCount(d); i++)
-        list.push({ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid });
-      if (!list.length) list.push({ entrypoint: 'claude-desktop', status: 'busy', pid: process.pid });
-      return list;
+      return detectedSessions(deps.detector.check(c));
     };
   }
 
@@ -1707,23 +1781,12 @@ async function processPendingAgent(ctx, deps) {
     // A quit that failed changed nothing. An automatic request stays pending and is tried again after the
     // back-off (desktopflow.QUIT_RETRY_MS) with a fresh notice and turn-edge wait; a manual one was answered
     // as failed to the person who asked, so it is dropped rather than carried out later behind their back.
-    const keep =
-      out.result === 'quit-failed' &&
-      !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE) &&
-      out.journal.target === (acctAction && acctAction.target);
-    if (!keep) {
-      clearPending(ctx);
-      _forceafter.forget(ctx, out.journal.id);
-    }
+    // Only the request this flow carried out goes: one made meanwhile, or one for another account, is still to be done.
+    const keep = out.result === 'quit-failed' && !(acctAction && acctAction.source === DESKTOP_MANUAL_SOURCE);
+    if (carried && !keep) clearPending(ctx, carried);
+    if (!keep) _forceafter.forget(ctx, out.journal.id);
   }
-  if (out && out.outgoingUnsaved) {
-    const asked =
-      acctAction && acctAction.target === out.target
-        ? acctAction
-        : { kind: 'account', target: out.target, reason: 'autoswitch' };
-    const refused = await refuseUnsaved(ctx, { actions: [asked] }, out.reason, notify, applyOpts, now);
-    return Object.assign(refused, { flowTarget: out.target });
-  }
+  if (out && out.outgoingUnsaved) return Object.assign(await refused(out.reason), { flowTarget: out.target });
   const mapped = mapAgentOutcome(out, rec);
   if (out && out.result === 'quit-failed') {
     const failedTarget = out.target || target;
@@ -1741,30 +1804,6 @@ async function processPendingAgent(ctx, deps) {
   if (out && out.target && mapped.state !== 'none') mapped.flowTarget = out.target;
   const cut = (out && out.journal && out.journal.force && out.journal.force.cut) || null;
   if (cut) mapped.cutSessions = cut.count;
-  if (
-    out &&
-    (out.result === 'completed' ||
-      out.result === 'unverified' ||
-      out.result === 'open-failed' ||
-      out.result === 'sign-in-needed') &&
-    out.journal &&
-    out.journal.steps &&
-    out.journal.steps.quit &&
-    out.journal.steps.quit.status === 'done' &&
-    Array.isArray(out.journal.busySessions) &&
-    (out.journal.busySessions.length || cut)
-  ) {
-    writeResumeRecord(
-      ctx,
-      {
-        sessions: out.journal.busySessions,
-        skipped: Math.max(0, (out.journal.busySkipped || 0) - (cut ? cut.skipped : 0)), // onCut counted those
-        from: out.journal.previous,
-        to: out.target || target,
-      },
-      { nowMs: now },
-    );
-  }
   const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   if (out && out.result === 'completed' && out.target) {
     writeDesktopAccountCache(ctx, out.target, cacheOpts);
@@ -1781,10 +1820,21 @@ async function processPendingAgent(ctx, deps) {
   ) {
     writeDesktopAccountUnknown(ctx, cacheOpts);
   }
-  // A person (CLI --only app, keyflip_switch) moved the desktop: hold it there against automatic moves.
-  if (out && out.result === 'completed' && acctAction && !_desktophold.isAutomatic(acctAction) && out.target)
-    _desktophold.recordManual(ctx, out.target, { nowMs: now, by: acctAction.reason || 'manual' });
+  // The app was there already: a choice only when a person asked (deps.person), not each time a script does.
+  if (out && out.result === 'completed' && (!mapped.alreadyOn || deps.person)) recordChoice(ctx, acctAction, now, deps);
   return mapped.state === 'deferred' ? deferredOut(ctx, mapped, now) : mapped;
+}
+
+// A person (CLI --only app, keyflip_switch) moved the desktop: hold it there against automatic moves. An account they
+// chose after that request stays their choice. `now` is when this pass began; the choice counts from the moment it is in
+// place, so that a flow another process began in between sees it. deps.asked: when the person gave the command.
+function recordChoice(ctx, action, now, deps) {
+  if (!action || _desktophold.isAutomatic(action) || _desktophold.movedSince(ctx, action.target, now + 1)) return;
+  _desktophold.recordManual(ctx, action.target, {
+    nowMs: deps.nowMs, // tests only
+    by: action.reason || 'manual',
+    asked: deps.asked,
+  });
 }
 
 // Does claude.ai keep the saved sign-in the app was opened with? The answer is remembered for the automatic switch.
@@ -1799,7 +1849,8 @@ function signInWatchOf(deps) {
   if (!watch) return undefined;
   return async function (ctx, o) {
     const ok = await watch(ctx, o);
-    _appsignin.noteVerdict(ctx, o.target, ok);
+    // Another account was put in place by hand meanwhile: what was seen says nothing about this one.
+    if (!_desktophold.movedSince(ctx, o.target, o.since)) _appsignin.noteVerdict(ctx, o.target, ok);
     return ok;
   };
 }
@@ -1826,6 +1877,19 @@ async function processPending(ctx, deps) {
   ) {
     return processPendingAgent(ctx, deps);
   }
+  if (!pend) return { state: 'none' };
+  // Read, quit, swap and reopen are one piece of work: no other keyflip changes or saves a login in between.
+  const after = { look: null };
+  const out = await underLock(ctx, pend, deps.nowMs !== undefined ? deps.nowMs : Date.now(), function () {
+    return processPendingFollow(ctx, deps, after);
+  });
+  // Looking at the open app takes most of a minute: other commands need not wait for that.
+  return after.look ? await after.look() : out;
+}
+
+// The restart that follows the CLI, with desktop.agent off. Runs under the general lock.
+// after.look: what is still to be done when the lock is free again; its answer is the one of the pass.
+async function processPendingFollow(ctx, deps, after) {
   const now = deps.nowMs !== undefined ? deps.nowMs : Date.now();
   const once = desktopAccountOnce(ctx, deps);
   const autoDeps = Object.assign({}, deps, { desktopAccount: once });
@@ -1867,41 +1931,26 @@ async function processPending(ctx, deps) {
   const kinds = deps.kinds || KINDS;
   const applyOpts = applyOptsOf(deps);
   let what = describe(rec);
-  // Every action, in order; the first failure stops the rest (a half-applied state is reported).
-  async function apply() {
-    for (let i = 0; i < rec.actions.length; i++) {
-      const a = rec.actions[i];
-      const fn = kinds[a.kind];
-      if (!fn) return { ok: false, reason: 'unknown restart action ' + a.kind };
-      let r;
-      try {
-        r = await fn(ctx, a.target, applyOpts);
-      } catch (e) {
-        r = { ok: false, reason: (e && e.message) || String(e) };
-      }
-      if (r && r.outgoingUnsaved) return r;
-      if (r && r.ok === false) return { ok: false, reason: describeAction(a) + ': ' + (r.reason || 'failed') };
-    }
-    return { ok: true };
+  // Writes the login, only while Claude is closed and the request still stands. -> the guard's answer
+  function applyClosed() {
+    const ask = Object.assign(guardOf(rec, deps, now, isRunning), { closed: true });
+    return _guard.guarded(ctx, ask, function () {
+      return applyActions(ctx, rec, kinds, applyOpts);
+    });
   }
 
   const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   // Closed app: nothing to interrupt — apply now, it starts on the new state.
   if (!isRunning()) {
-    const a = await apply();
-    if (a && a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now);
-    if (a && a.ok === false) {
-      clearPending(ctx);
-      return { state: 'apply-failed', reason: a.reason || 'apply failed' };
-    }
-    clearPending(ctx);
-    if (
-      rec.actions.some(function (act) {
-        return act.kind === 'account';
-      })
-    ) {
-      writeDesktopAccountUnknown(ctx, cacheOpts);
-    }
+    const put = await applyClosed();
+    if (put.answer !== 'go') return heldBack(ctx, rec, put, now);
+    const a = put.value;
+    if (a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now);
+    clearPending(ctx, rec);
+    if (a.ok === false) return { state: 'apply-failed', reason: a.reason };
+    const moved = accountActionOf(rec);
+    if (moved) writeDesktopAccountUnknown(ctx, cacheOpts);
+    recordChoice(ctx, moved, now, deps);
     _log.log('desktop: ' + what + ' (app was closed, no restart needed)');
     return { state: 'applied' };
   }
@@ -1913,7 +1962,7 @@ async function processPending(ctx, deps) {
   if (!enabled) {
     if (!rec.notified) {
       await notify('desktop-restart', 'Claude Desktop needs a restart to ' + what + ' (auto-restart is off).');
-      writePending(ctx, Object.assign({}, rec, { notified: true }));
+      updatePending(ctx, rec, { notified: true });
     }
     return { state: 'disabled', pending: rec };
   }
@@ -1950,7 +1999,7 @@ async function processPending(ctx, deps) {
       if (started === null) {
         started = now;
         rec = Object.assign({}, rec, { exhaustedGraceStartedAt: started });
-        writePending(ctx, rec);
+        updatePending(ctx, rec, { exhaustedGraceStartedAt: started });
         _log.log('desktop: exhausted account — busy-session grace started (' + graceMinutes + ' min)');
       }
       if (now - started >= graceMs) {
@@ -1972,7 +2021,7 @@ async function processPending(ctx, deps) {
         'desktop-restart',
         'Claude Desktop will restart to ' + what + ' as soon as it is idle (' + busyReason + ').',
       );
-      writePending(ctx, Object.assign({}, rec, { notified: true }));
+      updatePending(ctx, rec, { notified: true });
     }
     return deferredOut(ctx, { state: 'deferred', reason: busyReason, pending: rec }, now);
   }
@@ -1988,7 +2037,8 @@ async function processPending(ctx, deps) {
   });
   const gateMeta = { tool: 'claude-desktop', surface: 'desktop', account: (acct0 && acct0.target) || null };
   let gateState = null;
-  const keep = await keptOpen(ctx, gateMeta.account);
+  let clear = function () {};
+  let keep = await keptOpen(ctx, gateMeta.account);
   if (keep) return deferredOut(ctx, { state: 'deferred', reason: keep, pending: rec }, now);
   if (gate) {
     const g = await gate.tick(ctx, gateMeta, rec.gate || null, {
@@ -1997,19 +2047,45 @@ async function processPending(ctx, deps) {
       deps: deps.gateDeps,
     });
     if (g.state === 'wait') {
-      writePending(ctx, Object.assign({}, rec, { gate: g.gate }));
+      updatePending(ctx, rec, { gate: g.gate });
       return deferredOut(ctx, { state: 'deferred', reason: g.reason, pending: rec }, now);
     }
     if (g.state === 'timeout') {
-      clearPending(ctx);
+      clearPending(ctx, rec);
       await notify('desktop-restart', 'Claude Desktop was not restarted to ' + what + ': ' + g.reason + '.');
       return { state: 'critical-timeout', reason: g.reason, blocker: g.blocker };
     }
-    gate.recordQuit(ctx, gateMeta, g.check ? g.check.atRisk : [], { nowMs: now });
-    gateState = Object.assign({}, g.gate, { owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)) });
+    clear = function () {
+      gate.recordQuit(ctx, gateMeta, g.check ? g.check.atRisk : [], { nowMs: now });
+      gateState = Object.assign({}, g.gate, { owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)) });
+    };
   }
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what + '.');
-  const quitRes = await quit();
+  // This path has no journal: what the quit cuts is written down before it, and again below with the new account.
+  const cut = { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: null };
+  const resumeBefore = readResume(ctx, { nowMs: now }).record;
+  let early = null;
+  const known = detectedSessions(d);
+  const turns = {
+    seen: await _guard.turnsNow(ctx, {
+      sessions: function () {
+        return known;
+      },
+    }),
+    sessions: function (c) {
+      return detectedSessions(detector.check(c));
+    },
+  };
+  const shut = await _guard.guarded(ctx, Object.assign(guardOf(rec, deps, now, isRunning), turns), async function () {
+    keep = await keptOpen(ctx, gateMeta.account);
+    if (keep) return null;
+    clear();
+    early = interruptedIds.length ? writeResumeRecord(ctx, cut, { nowMs: now, early: true }) : null;
+    return await quit();
+  });
+  if (shut.answer !== 'go') return heldBack(ctx, rec, shut, now);
+  if (keep) return deferredOut(ctx, { state: 'deferred', reason: keep, pending: rec }, now);
+  const quitRes = shut.value;
   const waitMs = deps.waitMs !== undefined ? deps.waitMs : 20000;
   const pollMs = deps.pollMs !== undefined ? deps.pollMs : 500;
   let waited = 0;
@@ -2020,9 +2096,10 @@ async function processPending(ctx, deps) {
   if (isRunning()) {
     // It refused to quit (an unsaved-changes dialog, a hung renderer): leave it alone, keep pending,
     // say so ONCE per episode, and do not try again for a while.
+    if (early) takeBackResume(ctx, resumeBefore, { nowMs: now });
     const failed = Object.assign({}, rec, { quitFailedAt: now, notified: true });
     try {
-      writePending(ctx, failed);
+      updatePending(ctx, rec, { quitFailedAt: now, notified: true });
     } catch (e) {
       /* best effort */
     }
@@ -2071,9 +2148,15 @@ async function processPending(ctx, deps) {
       pending: failed,
     };
   }
-  const a = await apply();
+  const put = await applyClosed();
+  const a = put.answer === 'go' ? put.value : { ok: false, reason: put.reason };
   const openedAt = Date.now();
-  open(); // reopen whatever happened: the user had it open
+  if (!isRunning()) open(); // reopen whatever happened: the user had it open
+  // The restart cut these sessions, also when the login could not be swapped (then there is no new account).
+  const swapped = !(a && a.ok === false);
+  // The early record counted the sessions without an id already.
+  const done = { skipped: early ? 0 : cut.skipped, to: swapped && acct0 ? acct0.target : null };
+  writeResumeRecord(ctx, Object.assign({}, cut, done), { nowMs: now });
   if (gate && gateState) {
     try {
       gate.wake(ctx, gateMeta, gateState.owners || [], { nowMs: now });
@@ -2081,25 +2164,28 @@ async function processPending(ctx, deps) {
       /* waking is best effort */
     }
   }
+  if (put.answer !== 'go') return heldBack(ctx, rec, put, now);
   if (a && a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now);
-  if (a && a.ok === false) {
+  if (!swapped) {
     await notify(
       'desktop-restart',
       'Claude Desktop restarted, but could not ' + what + ': ' + (a.reason || 'failed') + '.',
     );
-    clearPending(ctx); // retrying a failing apply every tick would restart the app every tick
+    clearPending(ctx, rec); // retrying a failing apply every tick would restart the app every tick
     return { state: 'apply-failed', reason: a.reason || 'apply failed' };
   }
-  clearPending(ctx);
+  clearPending(ctx, rec);
   if (acct0 && acct0.target) writeDesktopAccountUnknown(ctx, cacheOpts);
-  writeResumeRecord(
-    ctx,
-    { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: acct0 && acct0.target },
-    { nowMs: now },
-  );
+  const landed = function () {
+    _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
+    recordChoice(ctx, acct0, now, deps);
+    return { state: 'restarted' };
+  };
   // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
   const watchSignIn = acct0 && acct0.target ? signInWatchOf(deps) : undefined;
-  if (watchSignIn && (await watchSignIn(ctx, { since: openedAt, target: acct0.target })) === false) {
+  if (!watchSignIn) return landed();
+  after.look = async function () {
+    if ((await watchSignIn(ctx, { since: openedAt, target: acct0.target })) !== false) return landed();
     const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target;
     _log.log('desktop: restarted to ' + what + ', but ' + reason);
     await notify(
@@ -2109,10 +2195,7 @@ async function processPending(ctx, deps) {
         ' is no longer accepted. Sign in once.',
     );
     return { state: 'sign-in-needed', reason: reason };
-  }
-  _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
-  if (acct0 && !_desktophold.isAutomatic(acct0))
-    _desktophold.recordManual(ctx, acct0.target, { nowMs: now, by: acct0.reason || 'manual' });
+  };
   return { state: 'restarted' };
 }
 
@@ -2141,7 +2224,9 @@ function appSurface(ctx, target, deps) {
 // desktop.turnWaitSeconds plus a short slack. The CLI credential is never touched. The request is
 // recorded first, so a crash or a quit that never succeeds leaves a visible pending switch and an open
 // journal, not a half-done silent state.
-// deps: everything processPendingAgent takes, plus tickMs (pause between ticks), sleep, slackSeconds.
+// It can wait half an hour, so the caller must not hold the general lock: each step that needs it takes it.
+// deps: everything processPendingAgent takes, plus tickMs (pause between ticks), sleep, slackSeconds, and asked (when the
+// person gave the command: an account chosen after that stops it, state 'stopped').
 // -> the last { state, reason?, pending? } from processPending, plus { waitedMs }.
 async function switchViaAgent(ctx, target, deps) {
   deps = deps || {};
@@ -2153,12 +2238,38 @@ async function switchViaAgent(ctx, target, deps) {
   const criticalWait =
     deps.criticalWaitSeconds !== undefined ? deps.criticalWaitSeconds : _switchgate.waitSecondsOf(ctx);
   const asking = deps.force ? deps.force.afterMs + deps.force.answerMs : 0;
-  const deadline =
-    started + Math.max(Math.max(0, turnWait) * 1000, asking) + (Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
   const tickMs = deps.tickMs !== undefined ? deps.tickMs : 2000;
   const wait = typeof deps.sleep === 'function' ? deps.sleep : sleep;
+  let said = null;
+  // Say why it waits (turn edge, switch gate) once per new reason, so a person is not left guessing.
+  const say = function (why) {
+    if (typeof deps.onDeferred !== 'function' || !why || why === said) return;
+    said = why;
+    deps.onDeferred(why);
+  };
+  // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
+  // consent, and the key is kept for this switch only.
+  const tickDeps = Object.assign(
+    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {}, hand: true },
+    deps,
+  );
+  delete tickDeps.nowFn;
+  delete tickDeps.onDeferred;
+  let busy = _journal.listOpen(ctx)[0];
+  let begun = started;
+  // Claude was reopened for it, and another keyflip looks whether it stayed signed in: that is over in a minute.
+  while (_journal.watchedElsewhere(busy)) {
+    say('another keyflip is finishing a switch of the desktop app to ' + busy.target);
+    await wait(tickMs);
+    begun = nowFn(); // that wait does not count
+    busy = _journal.listOpen(ctx)[0];
+  }
+  // A person chose another account after that switch began, so it is not made any more: let it close before this one.
+  if (busy && _desktophold.movedSince(ctx, busy.target, busy.createdAt)) {
+    await processPending(ctx, tickDeps);
+    busy = _journal.listOpen(ctx)[0];
+  }
   // Another desktop switch is already under way: never let it run in this one's name.
-  const busy = _journal.listOpen(ctx)[0];
   if (busy && busy.target !== target) {
     return {
       state: 'busy',
@@ -2168,23 +2279,28 @@ async function switchViaAgent(ctx, target, deps) {
         ') is in progress at step ' +
         busy.step +
         '; let it finish (keyflip agent status) or stop it with: keyflip agent abort',
-      waitedMs: 0,
+      waitedMs: nowFn() - started,
     };
   }
+  const deadline =
+    begun + Math.max(Math.max(0, turnWait) * 1000, asking) + (Math.max(0, criticalWait) + Math.max(0, slack)) * 1000;
   const email = _profiles.email(ctx.configDir, target) || null;
-  request(ctx, { kind: 'account', target: target, email: email, reason: 'manual', source: DESKTOP_MANUAL_SOURCE });
+  const mine = request(ctx, {
+    kind: 'account',
+    target: target,
+    email: email,
+    reason: 'manual',
+    source: DESKTOP_MANUAL_SOURCE,
+  });
+  // A choice made from here on stops the flow; one made before it, but after this command was given, stops it here.
+  const other = _guard.newerChoice(ctx, { target: target, asked: deps.asked });
+  if (other) {
+    clearPending(ctx, mine);
+    return { state: 'stopped', reason: other.reason, waitedMs: nowFn() - started };
+  }
   _forceafter.carry(ctx, { id: _forceafter.REQUEST, target: target });
   _log.log('desktop: switch to ' + target + ' requested (manual, through the agent)');
-  // The person who started this switch is here to answer a Keychain dialog: the login it replaces is read with
-  // consent, and the key is kept for this switch only.
-  const tickDeps = Object.assign(
-    { minSwitchIntervalHours: 0, enabled: true, allowKeychainPrompt: true, keyMemo: {}, hand: true },
-    deps,
-  );
-  delete tickDeps.nowFn;
-  delete tickDeps.onDeferred;
   let out;
-  let said = null;
   for (;;) {
     try {
       out = await processPending(ctx, tickDeps);
@@ -2193,11 +2309,7 @@ async function switchViaAgent(ctx, target, deps) {
       throw e;
     }
     if (!out || out.state !== 'deferred') break;
-    // Say why it waits (turn edge, switch gate) once per new reason, so a person is not left guessing.
-    if (typeof deps.onDeferred === 'function' && out.reason && out.reason !== said) {
-      said = out.reason;
-      deps.onDeferred(out.reason);
-    }
+    say(out.reason);
     // A keyflip clone (handover) blocks the quit until it is closed; waiting the turn bound does not help.
     if (/keyflip Claude instance is running/.test(String(out.reason || ''))) break;
     const open = deps.force && _journal.listOpen(ctx)[0];
@@ -2226,6 +2338,8 @@ async function switchViaAgent(ctx, target, deps) {
 const formatQuitDetailFields = _desktopflow.formatQuitDetailFields;
 
 export {
+  isIgnoredBusySession,
+  detectedSessions,
   sessionsDetector,
   activityDetector,
   cpuDetector,
@@ -2247,6 +2361,7 @@ export {
   readPending,
   markPendingExhausted,
   clearPending,
+  dropAborted,
   resumePending,
   writeResumeRecord,
   readResume,
@@ -2258,9 +2373,11 @@ export {
   DESKTOP_MANUAL_SOURCE,
   appSurface,
   switchViaAgent,
+  quotaLineAllowed,
   workingSessions,
   keptOpen,
   instanceClose,
+  instanceEnd,
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,

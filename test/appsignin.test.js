@@ -6,6 +6,7 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { PassThrough } from 'stream';
 import { spawnSync } from 'child_process';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as appauth from '../src/appauth.js';
@@ -21,6 +22,13 @@ import * as profiles from '../src/profiles.js';
 
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
 delete process.env.KEYFLIP_SAFE_STORAGE_PW;
+
+// This file ends, whatever hangs: a command that still waits after its test has failed would go on writing.
+const FILE_MS = 240000;
+setTimeout(function () {
+  console.error('test/appsignin.test.js still runs after ' + FILE_MS / 1000 + ' s: stopped');
+  process.exit(1);
+}, FILE_MS).unref();
 
 const DAY = 86400e3;
 const NOW = Date.now();
@@ -313,6 +321,8 @@ test('a restart without the agent says so too, and the automatic switch leaves t
     kinds: { account: async () => ({ ok: true }) },
     signedIn: async (_ctx, o) => {
       asked.push(o);
+      // It can take most of a minute: no lock is held.
+      (await lock.acquire(m.ctx.configDir, { timeoutMs: 0 })).release();
       return kept;
     },
   });
@@ -602,6 +612,29 @@ test('a sign-in that changes while it is being copied is not saved', function (t
   );
 });
 
+test('the re-capture of a closed app does not save a sign-in that changed while it was copied either', async function (t) {
+  const m = mac(t, byHand);
+  const own = m.ctx.run;
+  let change = true;
+  m.ctx.run = function (cmd, args) {
+    if (change && cmd === 'sqlite3' && /\.new-\d+/.test(args.join(' '))) {
+      change = false;
+      fs.writeFileSync(m.live, jar(NOW));
+      fs.utimesSync(m.live, NOW / 1000 + 60, NOW / 1000 + 60);
+    }
+    return own(cmd, args);
+  };
+  const pass = () =>
+    loginhealth.recaptureApp(m.ctx, { isAppRunning: () => false, now: NOW, readSafeStorage: async () => KEY });
+  const r = await pass();
+  assert.strictEqual(change, false, 'it was being copied');
+  assert.strictEqual(r.result, 'skipped', JSON.stringify(r));
+  assert.match(r.reason, /changed while it was being saved/);
+  assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+  assert.deepStrictEqual(await pass(), { result: 'refreshed', account: 'acct-a' }, 'the next pass saves the new file');
+  assert.strictEqual(m.saved('acct-a'), jar(NOW));
+});
+
 test('the copy made while the app is closed is dropped when a switch changed the files meanwhile', async function (t) {
   const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW - 3600e3 }));
   m.ctx.safeStoragePassword = KEY;
@@ -658,7 +691,7 @@ setTimeout(() => console.log('still running'), 3000);
 `,
   );
   fs.writeFileSync(appauth.profilePath(m.ctx, 'acct-b'), '{}');
-  const r = spawnSync(process.execPath, [file], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, [file], { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL' });
   assert.strictEqual(r.signal, 'SIGINT', r.stderr);
   assert.strictEqual(r.stdout, 'true ok\n');
   assert.strictEqual(m.saved('acct-b'), jar(NOW));
@@ -712,6 +745,106 @@ test('a rollback leaves a sign-in made by hand meanwhile where it is', async fun
   assert.strictEqual(back.app, null);
   assert.match(back.notes.join(' '), /you signed in in Claude meanwhile/);
   assert.strictEqual(fs.readFileSync(m.live, 'utf8'), jar(at));
+});
+
+const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
+// A person sits at the terminal.
+function atTerminal(t) {
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode: function () {} });
+  Object.defineProperty(process, 'stdin', { value: input, configurable: true });
+  t.after(() => Object.defineProperty(process, 'stdin', stdin));
+}
+
+test('"already on this account" is the choice of a person: a switch under way gives way to it', async function (t) {
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const there = { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: NOW - DAY, allow: true };
+  for (const [argv, said] of [
+    [['acct-b', '--only', 'app'], /desktop app is already on/],
+    [['acct-b', '--only', 'cli,app'], /is already active \(CLI \+ desktop app\)/],
+  ]) {
+    const m = mac(t, Object.assign({}, byHand, there));
+    const flow = journal.open(m.ctx, { target: 'acct-a' });
+    // A script that asks for it every hour would hold the app there for ever.
+    assert.match((await run(m, argv)).text, said);
+    assert.strictEqual(desktophold.readManual(m.ctx), null, 'a script: ' + argv.join(' '));
+    atTerminal(t);
+    assert.match((await run(m, argv.concat('--json'))).text, /alreadyActive/);
+    assert.strictEqual(desktophold.readManual(m.ctx), null, 'a program that reads the answer: ' + argv.join(' '));
+    assert.match((await run(m, argv)).text, said);
+    assert.strictEqual(desktophold.movedSince(m.ctx, 'acct-a', flow.createdAt), 'acct-b', argv.join(' '));
+    Object.defineProperty(process, 'stdin', stdin);
+  }
+});
+
+test('add does not close Claude for a login that changed while it asked', async function (t) {
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const m = mac(t, Object.assign({}, byHand, { live: NOW, allow: true }));
+  fs.writeFileSync(m.live, SIGNED_OUT); // the app has not written its session yet
+  fs.rmSync(appauth.profilePath(m.ctx, 'acct-a')); // and there is no older capture
+  fs.rmSync(appauth.profileCookiesPath(m.ctx, 'acct-a'));
+  atTerminal(t);
+  const write = process.stderr.write;
+  const running = run(m, ['add', '--app']);
+  const shown = process.stderr.write;
+  process.stderr.write = function (c, ...rest) {
+    if (/\[y\/N\] $/.test(String(c))) {
+      appConfig(m, 'acct-b'); // the person signs in to the other account
+      setImmediate(() => process.stdin.write('y\n'));
+    }
+    return shown.call(process.stderr, c, ...rest);
+  };
+  const r = await running;
+  assert.strictEqual(process.stderr.write, write);
+  assert.match(r.text, /captured as 'acct-a'/);
+  assert.match(r.text, /Claude was not closed: its login is no longer the one saved as 'acct-a'/);
+  assert.doesNotMatch(r.text, /Quitting Claude/);
+  assert.strictEqual(
+    JSON.parse(fs.readFileSync(appauth.profilePath(m.ctx, 'acct-a'), 'utf8'))['oauth:tokenCacheV2'],
+    tokenOf('acct-a'),
+  );
+});
+
+test('--only app waits for a quiet moment without the lock, and gives way to a choice made meanwhile', async function (t) {
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const real = globalThis.setTimeout; // the 2 s between two looks are made short
+  globalThis.setTimeout = (fn, ms, ...rest) => real(fn, ms === 2000 ? 100 : ms, ...rest);
+  t.after(() => (globalThis.setTimeout = real));
+  const m = mac(
+    t,
+    Object.assign({}, byHand, { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: NOW - DAY, allow: true }),
+  );
+  const dir = path.join(m.ctx.home, '.claude', 'sessions');
+  const turn = (status) =>
+    fs.writeFileSync(
+      path.join(dir, process.pid + '.json'),
+      JSON.stringify({ entrypoint: 'claude-desktop', status: status, hostSessionId: 'made-up', pid: process.pid }),
+    );
+  fs.mkdirSync(dir, { recursive: true });
+  turn('busy');
+  let over = false;
+  const running = run(m, ['acct-a', '--only', 'app', '--restart']).finally(() => (over = true));
+  let free = 0;
+  let r;
+  try {
+    for (const until = Date.now() + 1500; !over && Date.now() < until; await new Promise((r) => real(r, 20))) {
+      const l = await lock.acquire(m.ctx.configDir, { timeoutMs: 0 }).catch(() => null);
+      if (l) free++;
+      if (l) l.release();
+    }
+    assert.strictEqual(over, false, 'it waits: ' + (over ? (await running).text : ''));
+    assert.ok(free > 10, 'another keyflip gets the lock: ' + free);
+  } finally {
+    // Also when one of these failed: the turn is this process, so the command would wait for it for ten minutes.
+    desktophold.recordManual(m.ctx, 'acct-b', { by: 'menu' });
+    turn('idle');
+    r = await running;
+  }
+  assert.match(r.text, /a person chose acct-b/);
+  assert.strictEqual(fs.readFileSync(m.live, 'utf8'), jar(NOW - DAY), 'the login stays');
+  assert.strictEqual(desktoprestart.readPending(m.ctx), null);
 });
 
 // ---- a refused sign-in is not tried again by itself ----

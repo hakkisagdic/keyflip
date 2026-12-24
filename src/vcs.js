@@ -10,6 +10,7 @@
 import fs from 'fs';
 import path from 'path';
 import { run } from './exec.js';
+import { atomicWrite } from './fsutil.js';
 import * as secretpaths from './secretpaths.js';
 import { isMissing, unreadable } from './readfault.js';
 
@@ -29,6 +30,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     '.identity-cache.json',
     // per-machine runtime state: a pending Desktop restart (P5), an engaged API failover (P4)
     '.desktop-restart.json',
+    // the account a person chose for the desktop app on THIS machine (src/desktophold.js); see keepChoice
+    'desktop-manual.json',
     '.failover-state.json',
     '.failover-txn.json',
     '.failover-env.json',
@@ -260,15 +263,32 @@ function undo(ctx) {
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
   const count = git(ctx, ['rev-list', '--count', 'HEAD']);
   if (!count || parseInt(String(count.stdout || '0').trim(), 10) < 2) return { ok: false, reason: 'nothing-to-undo' };
-  const r = git(ctx, IDENT.concat(['revert', '--no-edit', 'HEAD']));
+  const r = keepChoice(ctx, function () {
+    return git(ctx, IDENT.concat(['revert', '--no-edit', 'HEAD']));
+  });
   return { ok: !!(r && r.code === 0), detail: r && r.stderr };
+}
+
+// Going back in the history moves no login, so the record of the account a person chose for the desktop app must not go
+// back either. An older keyflip versioned that file: it can still be in the commit that is taken back or read.
+function keepChoice(ctx, fn) {
+  const file = path.join(ctx.configDir, 'desktop-manual.json');
+  const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    return fn();
+  } finally {
+    if (before === null) fs.rmSync(file, { force: true });
+    else atomicWrite(file, before, 0o600);
+  }
 }
 
 // Restore the tracked files to a past ref (checkout the tree, then commit the result).
 function restore(ctx, ref) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
-  const co = git(ctx, ['checkout', String(ref), '--', '.']);
+  const co = keepChoice(ctx, function () {
+    return git(ctx, ['checkout', String(ref), '--', '.']);
+  });
   if (!co || co.code !== 0) return { ok: false, reason: 'bad-ref', detail: co && co.stderr };
   commit(ctx, 'restore ' + String(ref));
   return { ok: true };

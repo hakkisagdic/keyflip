@@ -12,6 +12,8 @@ import { pidAlive } from '../pid.js';
 
 const ID_RE = /^[A-Za-z0-9._-]+$/;
 let idSeq = 0;
+// A step that still waits for the same reason leaves one log line per this long, not one per tick.
+const WAIT_LOG_REPEAT_MS = 10 * 60 * 1000;
 
 function journalDir(ctx) {
   return path.join(ctx.configDir, 'agent', 'desktop');
@@ -177,18 +179,21 @@ function advance(ctx, id, step, update) {
   const home = ctx && ctx.home;
   const entry = {
     status: update.status || 'done',
-    at: now,
+    at: update.at !== undefined ? update.at : now, // when the step itself happened, if the caller knows
   };
   if (update.detail !== undefined && update.detail !== null) {
     entry.detail = sanitizeText(update.detail, home);
   }
   if (typeof update.startedAt === 'number') entry.startedAt = update.startedAt;
   rec.steps = rec.steps || {};
+  const before = rec.steps[step] || {};
+  const reasonBefore = rec.reason;
   rec.steps[step] = entry;
   rec.step = update.nextStep || step;
   if (update.previous !== undefined) rec.previous = update.previous;
   if (update.previousOrg !== undefined) rec.previousOrg = update.previousOrg;
   if (update.turnWaitStartedAt !== undefined) rec.turnWaitStartedAt = update.turnWaitStartedAt;
+  if (update.restoreWaitStartedAt !== undefined) rec.restoreWaitStartedAt = update.restoreWaitStartedAt;
   if (update.exhaustedGraceStartedAt !== undefined) rec.exhaustedGraceStartedAt = update.exhaustedGraceStartedAt;
   // The switch gate's memory between ticks (switchgate.tick): when it started, which jobs it saw, whose.
   if (update.gate !== undefined) rec.gate = update.gate;
@@ -221,8 +226,15 @@ function advance(ctx, id, step, update) {
     rec.decisions = Object.assign({}, rec.decisions || {}, update.decisions);
   }
   rec.updatedAt = now;
+  const repeated =
+    entry.status === 'waiting' &&
+    before.status === 'waiting' &&
+    rec.reason === reasonBefore &&
+    now >= before.loggedAt &&
+    now - before.loggedAt < WAIT_LOG_REPEAT_MS;
+  if (entry.status === 'waiting') entry.loggedAt = repeated ? before.loggedAt : now;
   const saved = writeRecord(ctx, rec);
-  stepLog(ctx, saved, step, entry.status, update.reason !== undefined ? saved.reason : null);
+  if (!repeated) stepLog(ctx, saved, step, entry.status, update.reason !== undefined ? saved.reason : null);
   ledgerStep(ctx, _ledger.DESKTOP_STEP_KINDS[step], saved, entry.status, saved.reason || entry.detail || null);
   return saved;
 }

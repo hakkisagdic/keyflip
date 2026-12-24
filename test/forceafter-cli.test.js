@@ -6,11 +6,22 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { once } from 'events';
 import { makeCtx, writeClaude } from './helpers.js';
+import * as appauth from '../src/appauth.js';
 import * as cli from '../src/cli.js';
+import * as config from '../src/config.js';
+import * as desktophold from '../src/desktophold.js';
 import * as desktoprestart from '../src/desktoprestart.js';
 import * as fa from '../src/forceafter.js';
 import * as lock from '../src/lock.js';
 import * as profiles from '../src/profiles.js';
+import * as runner from '../src/runner.js';
+
+// This file ends, whatever hangs: a command that still waits after its test has failed would go on writing.
+const FILE_MS = 240000;
+setTimeout(function () {
+  console.error('test/forceafter-cli.test.js still runs after ' + FILE_MS / 1000 + ' s: stopped');
+  process.exit(1);
+}, FILE_MS).unref();
 
 const posix = { skip: process.platform === 'win32' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -47,7 +58,8 @@ const userOf = (ctx) =>
 
 // A session of the app: a process, and its file. set(status) is what Claude writes.
 async function session(t, ctx, name) {
-  const p = spawn(process.execPath, ['-e', "setInterval(() => {}, 1000); console.log('up')"], {
+  // It ends by itself after two minutes, should this process be killed before its t.after() runs.
+  const p = spawn(process.execPath, ['-e', "setTimeout(() => {}, 120000); console.log('up')"], {
     stdio: ['ignore', 'pipe', 'ignore'],
   });
   t.after(() => p.kill('SIGKILL'));
@@ -83,12 +95,13 @@ function command(t, ctx, args) {
   t.after(restore);
   return { text: () => out.join(''), done: cli.main(args, ctx).finally(restore) };
 }
-async function until(what, pred) {
+// said(): what the command printed so far, for the report of a failure.
+async function until(what, pred, said) {
   for (let i = 0; i < 2000; i++) {
     if (pred()) return;
     await sleep(5);
   }
-  assert.fail('did not happen: ' + what);
+  assert.fail('did not happen: ' + what + (said ? '; the command said:\n' + said() : ''));
 }
 const question = (ctx) => {
   const dir = path.join(ctx.configDir, 'agent', 'cut');
@@ -157,7 +170,7 @@ test('a session that begins after the wait is asked about before it is cut', pos
   a.set('busy');
   ctx.forceAnswerMs = 60000;
   const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
-  await until('the question', () => question(ctx));
+  await until('the question', () => question(ctx), c.text);
   // The first one finishes by itself. Before the switch goes on (here it waits for the lock) another one begins.
   const l = await lock.acquire(ctx.configDir);
   a.set('idle');
@@ -181,7 +194,7 @@ test('after a no nothing is cut, not even a session that begins later', posix, a
   a.set('busy');
   ctx.forceAnswerMs = 500;
   const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
-  await until('the question', () => question(ctx));
+  await until('the question', () => question(ctx), c.text);
   assert.strictEqual(fa.keepAgents(ctx).kept.length, 1);
   await until('the no is seen', () => /waiting until they are done/.test(c.text()));
   const l = await lock.acquire(ctx.configDir);
@@ -233,6 +246,114 @@ test('stderr is no terminal: the question comes as a notice and not where nobody
   await c.done;
   assert.match(c.text(), /To wait until it is done: keyflip agent wait/);
   assert.doesNotMatch(c.text(), /Cut it and switch\?/);
+});
+
+// ---- the wait, the lock and the guard together (FAB-4800) ----
+
+// Can another keyflip have this lock? It is held for moments only, so try for a while.
+async function free(ctx, resource) {
+  for (const end = Date.now() + 5000; ; await sleep(10)) {
+    const l = await lock.acquire(ctx.configDir, { timeoutMs: 0, resource: resource }).catch(() => null);
+    if (l) return l.release();
+    assert.ok(Date.now() < end, (resource || 'the general lock') + ' is held all the time');
+  }
+}
+const chooseHome = (ctx) => void desktophold.recordManual(ctx, 'home', { by: 'menu' });
+// The pauses of `ms` between two looks are made short.
+function shortNaps(t, ms) {
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, n, ...rest) => real(fn, n === ms ? 50 : n, ...rest);
+  t.after(() => (globalThis.setTimeout = real));
+}
+
+test('an account chosen while the question is up stops the switch, though nobody answered', posix, async function (t) {
+  const ctx = machine(t);
+  const a = await session(t, ctx, 'report');
+  a.set('busy');
+  ctx.forceAnswerMs = 1000;
+  const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
+  await until('the question', () => question(ctx), c.text);
+  await free(ctx);
+  chooseHome(ctx);
+  await c.done;
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(c.text(), /a person chose home for the desktop meanwhile, so nothing was changed/);
+  assert.doesNotMatch(c.text(), /cut 1|Quitting Claude/);
+  assert.ok(alive(a.process), 'the minute was over, but the switch was not wanted any more');
+  assert.strictEqual(userOf(ctx), 'u-home');
+  assert.strictEqual(question(ctx), null);
+});
+
+for (const answer of ['another account', 'a no'])
+  test('after the wait everything is asked again before the first signal: ' + answer, posix, async function (t) {
+    const ctx = machine(t);
+    shortNaps(t, 5000);
+    const a = await session(t, ctx, 'report');
+    a.set('busy');
+    ctx.forceAnswerMs = 200;
+    // A job holds the switch back when the question is answered already: here the cut is allowed and has not begun.
+    config.set(ctx, 'desktop.criticalWaitSeconds', '30');
+    const id = 'j-20261224-130000-abcdef';
+    const dir = path.join(runner.runnerDir(ctx), 'jobs');
+    const job = { version: 1, id: id, owner: 'script:made-up', ownerName: 'made-up', tool: 'claude-desktop' };
+    Object.assign(job, { cmd: ['true'], cwd: ctx.home, criticalSelf: true, state: 'running', pid: process.pid });
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify(Object.assign(job, { startedAtMs: Date.now() })));
+    const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
+    try {
+      await until('the switch gate', () => /the switch waits/.test(c.text()));
+      assert.strictEqual(JSON.parse(fs.readFileSync(question(ctx), 'utf8')).answer, true, 'the cut is allowed');
+      await free(ctx);
+      assert.ok(alive(a.process));
+      if (answer === 'a no') assert.deepStrictEqual(fa.keepAgents(ctx), { kept: ['work'], late: [] });
+      else chooseHome(ctx);
+    } finally {
+      runner.critical(ctx, id, false);
+    }
+    if (answer === 'a no') {
+      await until('the switch waits for the agent', () => /waiting until they are done/.test(c.text()));
+      assert.ok(alive(a.process));
+      await free(ctx);
+      a.set('idle');
+    }
+    await c.done;
+    assert.ok(alive(a.process), c.text());
+    assert.doesNotMatch(c.text(), /cut 1/);
+    if (answer === 'a no') return assert.strictEqual(userOf(ctx), 'u-work', 'the agent was done');
+    assert.strictEqual(process.exitCode, 1);
+    assert.match(c.text(), /Claude was not closed: a person chose home .*nothing was changed/);
+    assert.doesNotMatch(c.text(), /Quitting Claude/);
+    assert.strictEqual(userOf(ctx), 'u-home');
+  });
+
+test('--only app: no lock is held while the question is up, and a choice made then ends it', posix, async function (t) {
+  const ctx = machine(t);
+  shortNaps(t, 2000);
+  ctx.run = () => ({ code: 1, stdout: '', stderr: '' });
+  fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+  fs.mkdirSync(ctx.appDataDir, { recursive: true });
+  for (const n of ['home', 'work']) {
+    fs.writeFileSync(appauth.profilePath(ctx, n), JSON.stringify({ 'oauth:tokenCacheV2': 'app-login-' + n }));
+    fs.writeFileSync(appauth.profileCookiesPath(ctx, n), 'sessionKey=MADE-UP');
+  }
+  // The app is signed out: a login that cannot be told from a saved one would stop the switch before any question.
+  const live = JSON.stringify({ 'oauth:tokenCacheV2': 'app-login-home' });
+  fs.writeFileSync(appauth.configPath(ctx), live);
+  const a = await session(t, ctx, 'report');
+  a.set('busy');
+  ctx.forceAnswerMs = 1500;
+  const c = command(t, ctx, ['work', '--only', 'app', '--force-after=0']);
+  await until('the question', () => question(ctx), c.text);
+  await free(ctx);
+  await free(ctx, 'claude-desktop');
+  assert.ok(alive(a.process));
+  chooseHome(ctx);
+  await c.done;
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(c.text(), /a person chose home/);
+  assert.ok(alive(a.process), c.text());
+  assert.strictEqual(fs.readFileSync(appauth.configPath(ctx), 'utf8'), live);
+  assert.strictEqual(desktoprestart.readPending(ctx), null);
 });
 
 test('--force and --force-after exclude each other', async function (t) {

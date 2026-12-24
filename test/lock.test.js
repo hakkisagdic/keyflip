@@ -8,6 +8,7 @@ import * as lock from '../src/lock.js';
 import * as profiles from '../src/profiles.js';
 import { pidAlive } from '../src/pid.js';
 import { processStartMs } from '../src/lockowner.js';
+import { LOCK_USE } from '../src/kfagent/desktopflow.js';
 import { tmpdir, makeCtx, homeEnv } from './helpers.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
@@ -42,7 +43,7 @@ test('a stale lock (dead pid) is reclaimed', async function () {
   l.release();
 });
 
-test('a stale lock (too old) is reclaimed even if pid looks alive', async function () {
+test('a stale lock (older than the process that has its pid now) is reclaimed', async function () {
   const dir = tmpdir();
   fs.writeFileSync(path.join(dir, '.lock'), JSON.stringify({ pid: process.pid, at: Date.now() - 120000 }));
   const l = await lock.acquire(dir, { timeoutMs: 1000, staleMs: 60000 });
@@ -70,9 +71,19 @@ test('a lock held by a LIVE process within staleMs is honored (not reclaimed)', 
   );
 });
 
-test('a lock stuck past staleMs is reclaimed as a deadlock safety net', async function () {
+test('a lock whose owner is alive is never stale, however old it is (FAB-4800)', { skip: !canTell }, async function () {
   const dir = tmpdir();
-  // alive pid but ancient (> staleMs) -> presumed stuck / pid-reused, reclaimable
+  const file = path.join(dir, '.lock');
+  // The oldest lock our parent, a process that runs, can have written.
+  const raw = JSON.stringify({ pid: process.ppid, at: processStartMs(process.ppid) + 1000, token: 'x' });
+  fs.writeFileSync(file, raw);
+  await assert.rejects(lock.acquire(dir, { timeoutMs: 200, staleMs: -1 }), { code: 'ELOCKED' });
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), raw, 'the lock is untouched');
+});
+
+test('a lock past staleMs whose pid was used again is reclaimed as a deadlock safety net', async function () {
+  const dir = tmpdir();
+  // our pid is alive, but this process started after the lock was written
   fs.writeFileSync(
     path.join(dir, '.lock'),
     JSON.stringify({ pid: process.pid, at: Date.now() - 10 * 60 * 1000, token: 'x' }),
@@ -204,6 +215,50 @@ test('keyflip run <account> with the general lock held exits 75 and starts nothi
   );
   assert.ok(!fs.existsSync(marker), 'claude binary was never started');
   assert.ok(!fs.existsSync(path.join(ctx.configDir, 'sessions', 'alice')), 'session dir was never created');
+});
+
+test('a holder that asked for more time is waited for, by whoever has no limit of its own or can say so (FAB-4800)', async function () {
+  const dir = tmpdir();
+  const long = { what: 'doing made-up work', forMs: 60000 };
+  const held = await lock.acquire(dir, long);
+  const told = [];
+  const waiting = lock.acquire(dir, { timeoutMs: 100, onWait: (what) => told.push(what) });
+  await assert.rejects(lock.acquire(dir, { timeoutMs: 0 }), { code: 'ELOCKED' }, 'a tick does not wait');
+  await assert.rejects(lock.acquire(dir, { timeoutMs: 300 }), { code: 'ELOCKED' }, 'nor does a silent limit');
+  held.release();
+  (await waiting).release();
+  assert.deepStrictEqual(told, ['doing made-up work'], 'said once');
+
+  // A holder that takes longer than it said is not waited for any further.
+  const slowOne = await lock.acquire(dir, { what: 'doing made-up work', forMs: 200 });
+  await assert.rejects(lock.acquire(dir, { timeoutMs: 100, onWait: () => {} }), { code: 'ELOCKED' });
+  slowOne.release();
+});
+
+test('a command of the user waits for a desktop switch with a clear line instead of failing (FAB-4800)', async function () {
+  const home = tmpdir();
+  const ctx = makeCtx({ home: home });
+  const held = await lock.acquire(ctx.configDir, LOCK_USE);
+  try {
+    const res = await new Promise(function (resolve) {
+      const child = spawn(process.execPath, [BIN, 'remove', 'no-such-account'], {
+        cwd: home,
+        env: Object.assign(homeEnv(home), { KEYFLIP_VCS: 'off', KEYFLIP_TEST_OFFLINE: '1' }),
+      });
+      let stderr = '';
+      child.stderr.on('data', function (d) {
+        stderr += d;
+        if (/waits until/.test(stderr)) held.release();
+      });
+      child.on('close', () => resolve(stderr));
+    });
+    assert.match(
+      res,
+      /^⏳ another keyflip is switching the desktop app; this command waits until that is done\n.*no such account/,
+    );
+  } finally {
+    held.release();
+  }
 });
 
 test(

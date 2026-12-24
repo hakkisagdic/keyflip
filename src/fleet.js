@@ -856,60 +856,73 @@ function applyCommand(ctx, cmd, opts) {
 // exec deferral, per-command consent, and clearing what was consumed. Shared by the CLI and the MCP
 // `keyflip_fleet_push` tool so the two surfaces cannot drift on a security-sensitive path.
 //   opts.reconcile  — a reconcileKeys() result (callers that already accepted joins pass theirs)
-//   opts.consent    — optional async (cmd) => { allowSwitch, allowSave }; called only for mutations
-//   opts.allowSwitch/allowSave — consent defaults when no callback is supplied (MCP `apply`)
+//   opts.consent    — optional async (cmd) => { allowSwitch, allowSave }; called only for mutations. It can wait for a
+//                     person while another keyflip works: everything is looked at again after it
+//   opts.allowSwitch/allowSave — consent defaults when no callback is supplied (MCP `apply`, `fleet push -y`)
 //   opts.force      — overwrite an existing account on save-account
+//   opts.onResult   — optional (result) => void, called as soon as a command is decided
 async function processInbox(ctx, b, opts) {
   opts = opts || {};
-  const reconcile = opts.reconcile || reconcileKeys(ctx, readFleet(ctx, b));
+  let reconcile = opts.reconcile || reconcileKeys(ctx, readFleet(ctx, b));
   const inbox = readInbox(ctx, b);
   const results = [];
-  const kept = []; // 'exec' commands belong to `keyflip swarm drain --allow-exec`; leave them queued
+  const decided = new Set();
+  const textOf = function (cmd) {
+    return JSON.stringify(cmd);
+  };
+  const report = function (r) {
+    results.push(r);
+    if (opts.onResult) opts.onResult(r);
+  };
+  // Take the decided commands out of the inbox. What was written there meanwhile stays for the next push.
+  const takeOut = function () {
+    const box = readInbox(ctx, b);
+    const left = box.filter(function (c) {
+      return !decided.has(textOf(c));
+    });
+    if (left.length === box.length) return;
+    if (left.length) b.write(inboxName(b.machineId), left);
+    else clearInbox(ctx, b);
+  };
+  // Why a command is not carried out, whatever the consent; null when it may be.
+  const refusal = function (cmd) {
+    if (cmd && cmd.id && wasApplied(ctx, cmd.id)) return 'skipped (already applied)';
+    if (!commandFresh(ctx, cmd)) return 'skipped (expired)';
+    const origin = checkOrigin(ctx, cmd, reconcile);
+    return origin.ok ? null : 'rejected: ' + origin.reason;
+  };
   for (let i = 0; i < inbox.length; i++) {
     const cmd = inbox[i];
+    // 'exec' commands belong to `keyflip swarm drain --allow-exec`; leave them queued
     if (cmd && cmd.type === 'exec') {
-      kept.push(cmd);
-      results.push({ ok: false, applied: 'exec', detail: 'deferred → run `keyflip swarm drain --allow-exec`' });
+      report({ ok: false, applied: 'exec', detail: 'deferred → run `keyflip swarm drain --allow-exec`' });
       continue;
     }
-    if (cmd && cmd.id && wasApplied(ctx, cmd.id)) {
-      results.push({ ok: false, applied: cmd.type, detail: 'skipped (already applied)' });
-      continue;
-    }
-    if (!commandFresh(ctx, cmd)) {
-      results.push({ ok: false, applied: cmd && cmd.type, detail: 'skipped (expired)' });
-      continue;
-    }
-    const origin = checkOrigin(ctx, cmd, reconcile);
-    if (!origin.ok) {
-      results.push({ ok: false, applied: cmd && cmd.type, detail: 'rejected: ' + origin.reason });
-      continue;
-    }
-    let consent = { allowSwitch: !!opts.allowSwitch, allowSave: !!opts.allowSave };
-    if (opts.consent && cmd && (cmd.type === 'switch' || cmd.type === 'save-account')) {
-      const c = await opts.consent(cmd);
-      if (c) consent = { allowSwitch: !!c.allowSwitch, allowSave: !!c.allowSave };
-    }
+    let why = refusal(cmd);
     const allow = {
-      allowSwitch: consent.allowSwitch,
-      allowSave: consent.allowSave,
+      allowSwitch: !!opts.allowSwitch,
+      allowSave: !!opts.allowSave,
       force: !!opts.force,
-      senderKey: origin.key,
       requireSignature: true,
     };
-    const r = applyCommand(ctx, cmd, allow);
-    if (r.ok && cmd.id) markApplied(ctx, cmd.id); // ledger EVERY applied command (incl. notes)
-    results.push(r);
-  }
-  if (kept.length) {
-    try {
-      b.write(inboxName(b.machineId), kept);
-    } catch (e) {
-      /* leave inbox as-is */
+    if (!why && opts.consent && (cmd.type === 'switch' || cmd.type === 'save-account')) {
+      takeOut(); // the person may leave at this question: what is decided so far, a no too, must hold
+      const c = (await opts.consent(cmd)) || {};
+      allow.allowSwitch = !!c.allowSwitch;
+      allow.allowSave = !!c.allowSave;
+      reconcile = reconcileKeys(ctx, readFleet(ctx, b));
+      why = refusal(cmd);
+      if (!why && !readInbox(ctx, b).map(textOf).includes(textOf(cmd)))
+        why = 'skipped (no longer in the inbox: another keyflip decided it)';
     }
-  } else if (inbox.length) {
-    clearInbox(ctx, b);
+    const r = why
+      ? { ok: false, applied: cmd && cmd.type, detail: why }
+      : applyCommand(ctx, cmd, Object.assign(allow, { senderKey: reconcile.keys[cmd.from] }));
+    if (r.ok && cmd.id) markApplied(ctx, cmd.id); // ledger EVERY applied command (incl. notes)
+    decided.add(textOf(cmd));
+    report(r);
   }
+  takeOut();
   return { results: results, reconcile: reconcile };
 }
 

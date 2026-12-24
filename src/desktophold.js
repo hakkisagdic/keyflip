@@ -38,12 +38,16 @@ function minHoursOf(ctx, opts) {
   }
 }
 
-/** Record that the desktop was switched to `target` by hand (never throws). */
+/**
+ * Record that the desktop was switched to `target` by hand (never throws). opts.asked: when the person said so, which can
+ * be long before it was done (the command waited for the lock).
+ */
 function recordManual(ctx, target, opts) {
   opts = opts || {};
   if (!ctx || !ctx.configDir || !target) return null;
   const at = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   const rec = { target: String(target), at: at, by: opts.by || 'manual' };
+  if (typeof opts.asked === 'number') rec.asked = opts.asked;
   try {
     fs.mkdirSync(ctx.configDir, { recursive: true });
     atomicWrite(holdPath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
@@ -62,6 +66,26 @@ function readManual(ctx) {
   }
 }
 
+// A record from the future: the clock was set back since. It would be newer than every command until then, so it says
+// nothing about which choice is the newest.
+function fromFuture(h, nowMs) {
+  return nowMs < h.at - 60000;
+}
+
+/** Did a person choose another account than `target` for the desktop since `sinceMs`? -> that account, or null. */
+function movedSince(ctx, target, sinceMs) {
+  const h = readManual(ctx);
+  return h && h.target !== target && h.at >= sinceMs && !fromFuture(h, Date.now()) ? h.target : null;
+}
+
+/** The same between two commands of a person, by when each was given: the newest one wins. */
+function askedAfter(ctx, target, ms) {
+  const h = readManual(ctx);
+  if (!h || h.target === target || fromFuture(h, Date.now())) return null;
+  // Nothing is done before it was asked for: a later `asked` is from before the clock was set back.
+  return (typeof h.asked === 'number' ? Math.min(h.asked, h.at) : h.at) > ms ? h.target : null;
+}
+
 /** The manual hold in force now, or null. -> { target, at, until, minHours } */
 function activeHold(ctx, opts) {
   opts = opts || {};
@@ -70,7 +94,7 @@ function activeHold(ctx, opts) {
   const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now();
   const minHours = minHoursOf(ctx, opts);
   const until = h.at + minHours * 3600 * 1000;
-  if (!minHours || nowMs >= until || nowMs < h.at - 60000) return null;
+  if (!minHours || nowMs >= until || fromFuture(h, nowMs)) return null;
   return { target: h.target, at: h.at, until: until, minHours: minHours };
 }
 
@@ -138,4 +162,15 @@ function refuseAuto(ctx, target, opts) {
   return null;
 }
 
-export { FILE, AUTO_REASONS, recordManual, readManual, activeHold, isAutomatic, refuseAuto, holdPath };
+export {
+  FILE,
+  AUTO_REASONS,
+  recordManual,
+  readManual,
+  movedSince,
+  askedAfter,
+  activeHold,
+  isAutomatic,
+  refuseAuto,
+  holdPath,
+};

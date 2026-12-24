@@ -11,6 +11,9 @@ import { fileURLToPath } from 'url';
 import { makeCtx, assertPrivateMode, homeEnv, slow } from './helpers.js';
 import * as config from '../src/config.js';
 import * as dr from '../src/desktoprestart.js';
+import * as autoswitch from '../src/autoswitch.js';
+import * as desktopflow from '../src/kfagent/desktopflow.js';
+import * as journal from '../src/kfagent/journal.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.join(__dirname, '..', 'bin', 'keyflip.js');
@@ -135,10 +138,65 @@ test('the DEFAULT detector passes the interrupted session ids on to the record (
   assert.strictEqual(rec.skipped, 1);
 });
 
-test('the guide of the resume task is there and names no home folder (FAB-4800)', function () {
+test('sessions cut by a restart whose swap failed are recorded too, with no new account (FAB-4800)', async function () {
+  for (const failed of [
+    { ok: false, reason: 'made up' },
+    { ok: false, outgoingUnsaved: true, reason: 'made up' },
+  ]) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const T = 10 * 3600 * 1000;
+    dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+    const a = fakeApp({ busy: true, sessions: ['sess-a'] });
+    a.deps.kinds = { account: () => failed };
+    const deps = Object.assign({}, a.deps, { desktopAccount: () => 'old' });
+    assert.strictEqual((await dr.processPending(ctx, Object.assign({ nowMs: T }, deps))).state, 'deferred');
+    const done = await dr.processPending(ctx, Object.assign({ nowMs: T + 4 * 60 * 1000 }, deps));
+    assert.strictEqual(done.state, 'apply-failed');
+    assert.deepStrictEqual(a.log, ['quit', 'open']);
+    const got = dr.resumePending(ctx, { nowMs: T + 5 * 60 * 1000 });
+    assert.deepStrictEqual([got.sessions, got.from, got.to], [['sess-a'], 'old', null]);
+  }
+});
+
+test('the sessions a restart cuts are written down before Claude quits, and taken back when it stays (FAB-4800)', async function () {
+  const T = 10 * 3600 * 1000;
+  const later = T + 4 * 60 * 1000;
+  for (const quits of [true, false]) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const earlier = { at: T, from: 'x', to: 'old', sessions: ['earlier'], skipped: 1 };
+    fs.writeFileSync(resumePath(ctx), JSON.stringify(earlier));
+    dr.request(ctx, { kind: 'account', target: 'gmail', exhausted: true }, { nowMs: T });
+    const a = fakeApp({ busy: true, sessions: ['sess-a'], skipped: 1 });
+    const quit = a.deps.quit;
+    let atQuit = null;
+    a.deps.quit = function () {
+      atQuit = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8')).sessions;
+      if (quits) quit();
+    };
+    const deps = Object.assign({}, a.deps, { desktopAccount: () => 'old' });
+    await dr.processPending(ctx, Object.assign({ nowMs: T }, deps));
+    const done = await dr.processPending(ctx, Object.assign({ nowMs: later }, deps));
+    assert.strictEqual(done.state, quits ? 'restarted' : 'quit-failed');
+    assert.deepStrictEqual(atQuit, ['earlier', 'sess-a'], 'a process killed from here on loses nothing');
+    const got = dr.resumePending(ctx, { nowMs: later });
+    if (quits) assert.deepStrictEqual([got.sessions, got.to, got.skipped], [['earlier', 'sess-a'], 'gmail', 2]);
+    else {
+      const left = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+      assert.deepStrictEqual([left.sessions, left.to, left.skipped], [['earlier'], 'old', 1], 'nothing was cut');
+    }
+    assert.strictEqual(ledgerEvents(ctx).filter((e) => e.kind === 'desktop.resume-pending').length, quits ? 1 : 0);
+  }
+});
+
+test('the template of the resume task is there and holds no path of a machine (FAB-4800)', function () {
   const text = fs.readFileSync(path.join(__dirname, '..', 'docs', 'desktop-resume-task.md'), 'utf8');
-  assert.ok(text.includes('keyflip desktop resume-pending'));
-  assert.doesNotMatch(text, /\/Users\/|\/home\//);
+  const prompt = text.split('\n').filter((l) => l.startsWith('>'));
+  assert.ok(prompt.length > 5, 'the instruction itself, not only words about it');
+  for (const part of ['keyflip desktop resume-pending --json', '--ack <id>', 'switching: true'])
+    assert.ok(prompt.join('\n').includes(part), part);
+  const ignored = config.get(makeCtx(), 'desktop.ignoreBusyTaskNames')[0];
+  assert.ok(text.includes('`' + ignored + '`'), 'its name is the one that never counts as busy');
+  assert.doesNotMatch(text, /\/Users\/|\/home\/|\/private\/|\/var\/|[A-Za-z]:\\/);
 });
 
 test('no record on a busy deferral, a failed quit, or desktop.resumeAfterSwitch=false', async function () {
@@ -195,7 +253,7 @@ test('resume-pending: switching, ack one/both, 24 h expiry, and a damaged record
   const switching = dr.resumePending(ctx, { nowMs: T + 1000 });
   assert.strictEqual(switching.switching, true);
   assert.deepStrictEqual(switching.sessions, []);
-  dr.clearPending(ctx);
+  dr.clearPending(ctx, dr.readPending(ctx));
 
   assert.deepStrictEqual(
     dr.resumePending(ctx, { nowMs: T + 25 * 3600 * 1000 }).sessions,
@@ -253,6 +311,125 @@ test('the journaled agent restart records ids captured at its turn edge', async 
   assert.deepStrictEqual(rec.sessions, ['agent-a', 'agent-b']);
   assert.strictEqual(rec.from, 'old');
   assert.strictEqual(rec.to, 'gmail');
+});
+
+// ---- every end of the agent's flow after the quit (FAB-4800) ----
+
+// An app whose account is spent asks for the switch itself: that goes through the agent with desktop.agent off too.
+const T0 = 10 * 3600 * 1000;
+function spentApp(ctx, over) {
+  const s = { running: true, current: 'old', log: [] };
+  dr.request(
+    ctx,
+    { kind: 'account', target: 'gmail', reason: 'autoswitch', source: dr.DESKTOP_QUOTA_SOURCE, exhausted: true },
+    { nowMs: T0 },
+  );
+  s.deps = Object.assign(
+    {
+      isRunning: () => s.running,
+      quit: () => {
+        s.log.push('quit');
+        s.running = false;
+      },
+      open: () => {
+        s.log.push('open');
+        s.running = true;
+      },
+      notify: async () => {},
+      hasDesktopLogin: () => true,
+      desktopAccount: () => s.current,
+      kinds: {
+        account: (c, target) => {
+          s.current = target;
+          return { ok: true };
+        },
+      },
+      // They work until Claude is closed; nobody has started them again after it.
+      sessions: async () =>
+        s.log.length
+          ? []
+          : [
+              { entrypoint: 'claude-desktop', status: 'busy', hostSessionId: 'cut-a', pid: 1 },
+              { entrypoint: 'claude-desktop', status: 'busy', pid: 2 },
+            ],
+      gate: false,
+      waitMs: 20,
+      openWaitMs: 20,
+      pollMs: 2,
+    },
+    over && over(s),
+  );
+  s.tick = (min) => dr.processPending(ctx, Object.assign({ nowMs: T0 + min * 60 * 1000 }, s.deps));
+  return s;
+}
+const refuse = (extra) => () => ({
+  kinds: { account: () => Object.assign({ ok: false, reason: 'made up' }, extra) },
+});
+// The app comes up on a third account; the way back works or not.
+const lands = (back) => (s) => ({
+  kinds: {
+    account: (c, target) => {
+      if (target === 'old' && !back) return { ok: false, reason: 'made up' };
+      s.current = target === 'old' ? 'old' : 'third';
+      return { ok: true };
+    },
+  },
+});
+
+for (const end of [
+  { name: 'the login could not be put in place', over: refuse(), result: 'apply-failed', to: null },
+  { name: 'the old login was not saved', over: refuse({ outgoingUnsaved: true }), result: 'apply-failed', to: null },
+  { name: 'rolled back', over: lands(true), result: 'rolled-back', to: null },
+  { name: 'stopped', over: lands(false), result: 'stopped', to: null },
+  { name: 'sign-in refused', over: () => ({ signedIn: async () => false }), result: 'sign-in-needed', to: 'gmail' },
+])
+  test('the agent records the sessions it cut, however the switch ended: ' + end.name, async function () {
+    const ctx = makeCtx({ platform: 'darwin' });
+    const s = spentApp(ctx, end.over);
+    assert.strictEqual((await s.tick(0)).state, 'deferred', 'the busy session gets its grace');
+    assert.strictEqual(fs.existsSync(resumePath(ctx)), false);
+    await s.tick(4);
+    assert.strictEqual(journal.listAll(ctx)[0].result, end.result);
+    assert.deepStrictEqual(s.log.slice(0, 2), ['quit', 'open']);
+    const got = dr.resumePending(ctx, { nowMs: T0 + 5 * 60 * 1000 });
+    assert.deepStrictEqual([got.sessions, got.skipped, got.from, got.to], [['cut-a'], 1, 'old', end.to]);
+  });
+
+test('an aborted flow records the sessions it had cut (FAB-4800)', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const s = spentApp(ctx);
+  await s.tick(0);
+  const open = s.deps.open;
+  s.deps.open = () => {
+    throw new Error('made-up crash');
+  };
+  await assert.rejects(s.tick(4), /made-up crash/);
+  s.deps.open = open;
+  const r = await desktopflow.abortFlow(ctx, {
+    isRunning: s.deps.isRunning,
+    quit: s.deps.quit,
+    open: open,
+    apply: s.deps.kinds.account,
+    detect: () => ({ profile: s.current }),
+    openWaitMs: 20,
+    pollMs: 2,
+    now: () => T0 + 5 * 60 * 1000,
+  });
+  assert.strictEqual(r.aborted, true, r.reason);
+  const rec = JSON.parse(fs.readFileSync(resumePath(ctx), 'utf8'));
+  assert.deepStrictEqual([rec.sessions, rec.from, rec.to], [['cut-a'], 'old', null]);
+});
+
+test('a tick killed in the middle of the quit records the sessions only when Claude is gone (FAB-4800)', function () {
+  for (const up of [true, false]) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    ctx.run = () => ({ code: 0, stdout: up ? '4242 /Applications/Claude.app/Contents/MacOS/Claude\n' : '1 /sbin/x\n' });
+    const j = journal.open(ctx, { target: 'gmail', nowMs: T0 });
+    journal.advance(ctx, j.id, 'turn_edge', { nextStep: 'quit', nowMs: T0, busySessions: ['cut-a'] });
+    autoswitch.closePreSwapJournalsOnTimeout(ctx, 'made up', T0 + 1000);
+    assert.strictEqual(journal.read(ctx, j.id).result, 'tick-timeout');
+    assert.strictEqual(fs.existsSync(resumePath(ctx)), !up, 'Claude running: ' + up);
+  }
 });
 
 function appDataSession(ctx, hostId, body) {

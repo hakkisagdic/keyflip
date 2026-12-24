@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { makeCtx, assertPrivateMode } from './helpers.js';
 import * as config from '../src/config.js';
+import * as log from '../src/log.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as rules from '../src/kfagent/rules.js';
 import * as desktopflow from '../src/kfagent/desktopflow.js';
@@ -164,6 +165,69 @@ test('journal: open, read, advance, close, listOpen/listAll, 0600 mode, and sing
     assert.strictEqual(closed.result, 'completed');
     assert.strictEqual(journal.listOpen(ctx).length, 0);
     assert.strictEqual(journal.listAll(ctx).length, 1);
+  });
+});
+
+test('journal: a step that still waits leaves one log line in 10 minutes, or per reason (FAB-4800)', async function () {
+  await withTempCtx(async function (ctx) {
+    log.init(ctx.configDir, false);
+    try {
+      const t0 = 1800000000000;
+      const j = journal.open(ctx, { target: 'beta', nowMs: t0 });
+      const waits = (sec, reason) =>
+        journal.advance(ctx, j.id, 'turn_edge', { status: 'waiting', nowMs: t0 + sec * 1000, reason: reason });
+      const count = () =>
+        fs
+          .readFileSync(path.join(ctx.configDir, 'logs', 'keyflip.log'), 'utf8')
+          .split('\n')
+          .filter((l) => /turn_edge waiting/.test(l)).length;
+      waits(0, 'one busy');
+      for (let sec = 2; sec < 600; sec += 60) waits(sec, 'one busy');
+      assert.strictEqual(count(), 1);
+      waits(600, 'one busy');
+      assert.strictEqual(count(), 2);
+      waits(602, 'two busy');
+      waits(604, 'two busy');
+      assert.strictEqual(count(), 3);
+      assert.strictEqual(journal.read(ctx, j.id).updatedAt, t0 + 604 * 1000, 'the record itself moves every time');
+    } finally {
+      log.init(null, false);
+    }
+  });
+});
+
+test('the journal holds the moment the app was opened, and a flow taken up later uses it (FAB-4800)', async function () {
+  await withTempCtx(async function (ctx) {
+    const app = makeFakeApp({ nowMs: Date.now() - 3600 * 1000 }); // this pass began long before the app is opened
+    let before = null;
+    let after = null;
+    const open = app.deps.open;
+    app.deps.open = function () {
+      before = Date.now();
+      open();
+    };
+    const crash = Object.assign({}, app.deps, {
+      afterStep: function (step) {
+        if (step !== 'open') return;
+        after = Date.now();
+        throw new Error('made-up crash');
+      },
+    });
+    await assert.rejects(desktopflow.runTick(ctx, crash), /made-up crash/);
+    const at = journal.listOpen(ctx)[0].steps.open.at;
+    assert.ok(at <= before && before - at < 1000 && before <= after, 'written ' + (before - at) + ' ms before open()');
+
+    // Another process finishes the flow: it looks at the app's log from that moment on.
+    const since = [];
+    const later = Object.assign({}, app.deps, {
+      signedIn: async function (_c, o) {
+        since.push(o.since);
+        return true;
+      },
+    });
+    assert.strictEqual((await desktopflow.runTick(ctx, later)).result, 'completed');
+    assert.deepStrictEqual(since, [at]);
+    assert.strictEqual(app.calls.open, 1, 'not opened again');
   });
 });
 

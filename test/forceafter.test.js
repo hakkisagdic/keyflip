@@ -405,7 +405,7 @@ test('the service does not shorten the time of a command line, and asks for itse
   await switching(ctx, { force: true, hand: true, after: 10 }).run(0);
   const flow = journal.listOpen(ctx)[0];
   assert.strictEqual(flow.force.owner.pid, process.pid);
-  const terminal = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const terminal = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
   t.after(() => terminal.kill('SIGKILL'));
   await once(terminal, 'spawn');
   journal.setForce(ctx, flow.id, { owner: { pid: terminal.pid, at: Date.now() } });
@@ -862,7 +862,8 @@ test('a wrong account after the switch: the flow stops and says so instead of cu
 // A process that looks like a Claude session of the app.
 async function agent(t, ctx, name, code) {
   const file = path.join(ctx.home, name + '.mjs');
-  fs.writeFileSync(file, code + "\nsetInterval(() => {}, 1000);\nconsole.log('up');\n");
+  // It ends by itself after two minutes, should this process be killed before its t.after() runs.
+  fs.writeFileSync(file, code + "\nsetTimeout(() => {}, 120000);\nconsole.log('up');\n");
   const p = spawn(process.execPath, [file], { stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(() => p.kill('SIGKILL'));
   await once(p.stdout, 'data');
