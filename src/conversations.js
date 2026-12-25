@@ -1455,22 +1455,29 @@ function walk(dir, depth, visit) {
   });
 }
 
+// A folder with chats is there and cannot be read: an entry of `storeIssues`.
+function folderIssue(app, dir, e) {
+  return { path: dir, app: app, error: 'the folder could not be read (' + causeOf(e) + ')' };
+}
+
 function claudeSources(ctx) {
   const root = claudeRoot(ctx);
   let dirs;
   try {
     dirs = fs.readdirSync(root, { withFileTypes: true });
   } catch {
-    return [];
+    return []; // unreadableFolders() names the root
   }
   const out = [];
+  out.issues = [];
   dirs.forEach((d) => {
     if (!d.isDirectory() || d.name.slice(-'.keyflip-bak'.length) === '.keyflip-bak') return;
     const dir = path.join(root, d.name);
     let files;
     try {
       files = fs.readdirSync(dir);
-    } catch {
+    } catch (e) {
+      if (!isMissing(e)) out.issues.push(folderIssue('claude', dir, e));
       return;
     }
     files.forEach((f) => {
@@ -1836,6 +1843,7 @@ function vscodeChatSources(ctx) {
   } catch {
     return out;
   }
+  out.issues = found.unread.map((u) => folderIssue('vscode-chat', u.path, u.error));
   found.forEach((s) => {
     const src = statSource(s.path, 'vscode-chat', {
       app: 'vscode-chat',
@@ -2064,8 +2072,7 @@ function unreadableFolders(ctx, asks) {
     try {
       fs.readdirSync(dir);
     } catch (e) {
-      if (!isMissing(e))
-        issues.push({ path: dir, app: app, error: 'the folder could not be read (' + causeOf(e) + ')' });
+      if (!isMissing(e)) issues.push(folderIssue(app, dir, e));
     }
   });
   return issues;
@@ -2075,6 +2082,7 @@ function unreadableFolders(ctx, asks) {
 function discover(ctx, opts) {
   opts = opts || {};
   const want = opts.apps && opts.apps.length ? new Set(opts.apps) : null;
+  const claudeFamily = claudeSources(ctx);
   const cursorFamily = cursorSources(ctx);
   const opencodeFamily = !want || want.has('opencode') ? opencodeSources(ctx) : [];
   const vscodeFamily = !want || want.has('vscode-chat') ? vscodeChatSources(ctx) : [];
@@ -2100,7 +2108,7 @@ function discover(ctx, opts) {
   const copied = new Set(cloudFamily.map((s) => s.app + ':' + s.sessionId));
   const notCopied = (s) => !s.cloudId || !copied.has(s.app + ':' + s.cloudId);
   const all = []
-    .concat(claudeSources(ctx))
+    .concat(claudeFamily)
     .concat(claudeSubFamily)
     .concat(codexSources(ctx))
     .concat(kiroSources(ctx))
@@ -2196,6 +2204,8 @@ function discover(ctx, opts) {
     issues.push.apply(issues, opencodeFamily.issues || []);
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
+  if (asks('claude')) issues.push.apply(issues, claudeFamily.issues || []);
+  issues.push.apply(issues, vscodeFamily.issues || []);
   issues.push.apply(issues, warpFamily.issues || []);
   cloudFamilies.forEach((family) => issues.push.apply(issues, family.issues || []));
   storeWarnings.push.apply(storeWarnings, warpFamily.storeWarnings || []);

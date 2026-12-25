@@ -513,6 +513,45 @@ test('conv verify is red and names the store when one could not be read, whole o
   );
 });
 
+test('conv verify names a chat folder of VS Code that could not be read', function () {
+  const h = home();
+  index(h);
+  const chats = path.join(h, '.config', 'Code', 'User', 'workspaceStorage', 'ws1', 'chatSessions');
+  fs.mkdirSync(path.dirname(chats), { recursive: true });
+  assert.strictEqual(verify(h).status, 0, 'a workspace without chats is no fault');
+  fs.symlinkSync(chats, chats); // a link to itself cannot be opened, also not by root
+  const red = verify(h);
+  assert.strictEqual(red.status, 1, red.stdout);
+  const v = json(red).verify;
+  assert.strictEqual(v.totals.gaps, 0);
+  assert.deepStrictEqual(
+    v.stores.map((s) => [s.app, s.path]),
+    [['vscode-chat', chats]],
+  );
+  assert.strictEqual(verify(h, ['--app', 'claude']).status, 0);
+});
+
+test('conv verify names a project folder of Claude Code that could not be read', function (t) {
+  if (process.platform === 'win32' || process.getuid() === 0) return t.skip('needs a folder this user cannot open');
+  const h = home();
+  index(h);
+  const locked = path.join(h, '.claude', 'projects', '-work-locked');
+  fs.mkdirSync(locked);
+  assert.strictEqual(verify(h).status, 0);
+  fs.chmodSync(locked, 0);
+  try {
+    const red = verify(h);
+    assert.strictEqual(red.status, 1, red.stdout);
+    assert.deepStrictEqual(
+      json(red).verify.stores.map((s) => [s.app, s.path]),
+      [['claude', locked]],
+    );
+    assert.strictEqual(verify(h, ['--app', 'codex']).status, 0);
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
+});
+
 test('K9: verify finds a missing stored image, a missing raw item and a missing chunk file', function () {
   const h = home();
   index(h);

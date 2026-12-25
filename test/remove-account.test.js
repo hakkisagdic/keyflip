@@ -3,18 +3,22 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { PassThrough } from 'stream';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx } from './helpers.js';
+import { makeCtx, tmpdir } from './helpers.js';
 import * as core from '../src/core.js';
 import * as profiles from '../src/profiles.js';
 import * as browser from '../src/browser.js';
 import * as session from '../src/session.js';
 import * as accountdir from '../src/accountdir.js';
 import * as mcp from '../src/mcp.js';
+import * as menu from '../src/menu.js';
+import * as migrate from '../src/migrate.js';
+import { HybridStore, KeychainStore, FileStore } from '../src/stores/index.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
-const blob = (n) => JSON.stringify({ claudeAiOauth: { accessToken: 'AT-' + n, refreshToken: 'RT-' + n } });
+const blob = (n) => JSON.stringify({ claudeAiOauth: { accessToken: 'FAKE-AT-' + n, refreshToken: 'FAKE-RT-' + n } });
 
 function save(ctx, name) {
   profiles.write(ctx.configDir, {
@@ -166,6 +170,8 @@ test('a parallel session keeps no login of a removed account, and its end does n
   fs.writeFileSync(path.join(dir, '.credentials.json'), blob('renewed'));
   assert.strictEqual(session.syncBack(ctx, 'work'), false);
   assert.strictEqual(ctx.store.getProfile('work'), null);
+  assert.ok(!fs.existsSync(path.join(dir, '.credentials.json')), 'the login it renewed since then goes too');
+  assert.ok(fs.existsSync(path.join(dir, 'projects', 'chat.jsonl')));
 });
 
 test('on macOS a Keychain copy that stays without consent is named; the look never asks for the value', function () {
@@ -212,4 +218,180 @@ test('the command says what stays, and does not take the login from under a para
   assert.strictEqual(yes.status, 0, yes.stdout + yes.stderr);
   assert.match(yes.stdout, /removed: work[\s\S]*still on this machine:[\s\S]*1 desktop app backup/);
   assert.deepStrictEqual(files(path.join(ctx.configDir, 'browser-sessions')), []);
+});
+
+test('a keyflip job that runs on the account stops the removal, a finished one does not', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  save(ctx, 'home');
+  const job = (state) => JSON.stringify({ account: 'work', state: state, pid: process.pid });
+  put(ctx, 'runner/jobs/j-20261201-000000-abcdef.json', job('running'));
+  assert.match(core.removalBlocker(ctx, 'work'), /a keyflip job is running on 'work'/);
+  assert.strictEqual(core.removalBlocker(ctx, 'home'), null);
+  const no = cli(ctx, ['remove', 'work', '--yes']);
+  assert.strictEqual(no.status, 1, no.stdout + no.stderr);
+  const tool = mcp.TOOLS.find((t) => t.name === 'keyflip_account_remove');
+  await assert.rejects(tool.run(ctx, { name: 'work', confirm: true }), /a keyflip job is running/);
+  assert.ok(profiles.exists(ctx.configDir, 'work'));
+  put(ctx, 'runner/jobs/j-20261201-000000-abcdef.json', job('done'));
+  assert.strictEqual(core.removalBlocker(ctx, 'work'), null);
+  put(ctx, 'pace-state.json', JSON.stringify({ starts: [{ account: 'work', attachedPid: process.pid }] }));
+  assert.match(core.removalBlocker(ctx, 'work'), /a keyflip job is running on 'work'/);
+});
+
+// The menu with piped answers: [d], then the lines.
+async function menuLine(ctx, answers) {
+  const input = new PassThrough();
+  let out = '';
+  const done = menu.runMenuLine(ctx, { input: input, out: { write: (s) => (out += s) } });
+  input.end(answers.join('\n') + '\n');
+  await done;
+  return out;
+}
+
+test('the menu asks before it deletes an account, and says what stays', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  put(ctx, 'browser-sessions/work__chrome.sql');
+  put(ctx, 'backups/config-2026-12-01T10-00-00-000Z.json');
+  const no = await menuLine(ctx, ['d', '1', '', 'q']);
+  assert.match(no, /Delete account work \(work@example\.com\)\? Its saved logins .* removed for good\. \[y\/N\]/);
+  assert.match(no, /Cancelled\./);
+  assert.ok(profiles.exists(ctx.configDir, 'work'));
+  assert.deepStrictEqual(files(path.join(ctx.configDir, 'browser-sessions')), ['work__chrome.sql']);
+  const yes = await menuLine(ctx, ['d', '1', 'y', 'q']);
+  assert.match(yes, /removed: work\n.*still on this machine:\n.*1 desktop app backup/);
+  assert.ok(!profiles.exists(ctx.configDir, 'work'));
+  assert.deepStrictEqual(files(path.join(ctx.configDir, 'browser-sessions')), []);
+});
+
+test('the menu does not take the login from under a parallel session, also one that starts at the question', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  const running = 'sessions/work/sessions/' + process.pid + '.json';
+  put(ctx, running, JSON.stringify({ pid: process.pid }));
+  const out = await menuLine(ctx, ['d', '1', 'y', 'q']);
+  assert.match(out, /Nothing was removed: a parallel session of 'work' is running/);
+  assert.doesNotMatch(out, /Delete account/);
+  fs.rmSync(path.join(ctx.configDir, running));
+
+  const input = new PassThrough();
+  let later = '';
+  const write = function (s) {
+    later += s;
+    if (/Delete account/.test(s)) {
+      put(ctx, running, JSON.stringify({ pid: process.pid }));
+      input.end('y\nq\n');
+    }
+  };
+  const done = menu.runMenuLine(ctx, { input: input, out: { write: write } });
+  input.write('d\n1\n');
+  await done;
+  assert.match(later, /Nothing was removed: a parallel session of 'work' is running/);
+  assert.ok(profiles.exists(ctx.configDir, 'work'));
+  assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('work'));
+});
+
+test('the arrow-key menu shows what stays after it has cleared the screen', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  put(ctx, 'backups/config-2026-12-01T10-00-00-000Z.json');
+  const input = new PassThrough();
+  input.isTTY = true;
+  input.setRawMode = () => input;
+  let out = '';
+  const frame = () => out.slice(out.lastIndexOf('\x1b[2J'));
+  const until = async function (re) {
+    for (let i = 0; i < 1000 && !re.test(frame()); i++) await new Promise((r) => setTimeout(r, 10));
+    assert.match(frame(), re);
+  };
+  const done = menu.runMenuKeys(ctx, { input: input, output: { write: (s) => (out += s) } });
+  input.emit('keypress', 'd', { name: 'd' });
+  await until(/Remove which/);
+  input.write('1\n');
+  await until(/\[y\/N\]/);
+  input.write('y\n');
+  await until(/No saved accounts[\s\S]*removed: work\n.*still on this machine:\n.*1 desktop app backup/);
+  input.emit('keypress', 'q', { name: 'q' });
+  await done;
+});
+
+test('the copies `keyflip migrate import` makes lose the login of the removed account and keep all others', function () {
+  // The config folder under the home folder, and outside it.
+  for (const configDir of [undefined, path.join(tmpdir(), 'kf')]) {
+    const ctx = makeCtx({ configDir: configDir });
+    const accounts = ['work', 'work2', 'my__work'];
+    accounts.forEach(function (n) {
+      save(ctx, n);
+      put(ctx, 'creds/' + n + '.cred', blob(n)); // as the file store keeps it
+    });
+    ctx.store.setProfile('provider__work', 'FAKE-KEY');
+    const bundle = { accounts: accounts.map((n) => ({ name: n })), providers: [{ name: 'work' }] };
+    const copies = [1, 2].map(function () {
+      const b = migrate.createImportBackup(ctx, {});
+      b.start(bundle);
+      return b.dir;
+    });
+    const holds = (dir, n) => files(dir).filter((f) => fs.readFileSync(path.join(dir, f), 'utf8') === blob(n)).length;
+    copies.forEach((dir) => accounts.forEach((n) => assert.strictEqual(holds(dir, n), 2, n)));
+    assert.deepStrictEqual(core.removeProfile(ctx, 'work').stays, []);
+    copies.forEach(function (dir) {
+      assert.strictEqual(holds(dir, 'work'), 0);
+      assert.strictEqual(holds(dir, 'work2'), 2);
+      assert.strictEqual(holds(dir, 'my__work'), 2);
+      assert.strictEqual(fs.readFileSync(path.join(dir, 'store', 'provider__work.cred'), 'utf8'), 'FAKE-KEY');
+    });
+  }
+});
+
+test('a login in a `keyflip migrate import` copy that may be of another account stays and is named', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const start = function () {
+    const b = migrate.createImportBackup(ctx, {});
+    b.start({ accounts: [{ name: 'work' }] });
+    return b.dir;
+  };
+  const meta = (dir) => path.join(dir, path.relative(ctx.home, ctx.configDir), 'work.json');
+  const other = start();
+  fs.writeFileSync(meta(other), JSON.stringify({ name: 'work', email: 'someone@example.org' }));
+  const damaged = start();
+  fs.writeFileSync(meta(damaged), '{"name":');
+  const stays = core.removeProfile(ctx, 'work').stays;
+  assert.deepStrictEqual(
+    stays.map((s) => s.path),
+    [path.join(other, 'store', 'work.cred'), path.join(damaged, 'store', 'work.cred')],
+  );
+  assert.match(stays[0].why, /for another address/);
+  assert.match(stays[1].why, /does not say whose/);
+  stays.forEach((s) => assert.strictEqual(fs.readFileSync(s.path, 'utf8'), blob('work')));
+});
+
+test('a saved login that the credential store could not remove is named', function () {
+  const hybrid = function (ctx, answer) {
+    const runner = () => Object.assign({ code: 0, stdout: '', stderr: '', timedOut: false }, answer);
+    return new HybridStore(
+      new KeychainStore({ account: 'tester', runner: runner }),
+      new FileStore({ credsFilePath: ctx.credsFilePath, profileCredDir: path.join(ctx.configDir, 'creds') }),
+    );
+  };
+  const removed = function (answer) {
+    const ctx = makeCtx();
+    save(ctx, 'work');
+    ctx.store = hybrid(ctx, answer);
+    return core.removeProfile(ctx, 'work').stays.map((s) => s.path);
+  };
+  const both = ['keyflip:work', 'keyflip:longlived__work'];
+  assert.deepStrictEqual(removed({ code: 0 }), []);
+  assert.deepStrictEqual(removed({ code: 44 }), [], 'no such item');
+  assert.deepStrictEqual(removed({ code: 36, stderr: 'refused' }), both);
+  assert.deepStrictEqual(removed({ code: 1, timedOut: true }), both);
+  // The file store: a folder in the place of the file cannot be unlinked.
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  ctx.store = new FileStore({ credsFilePath: ctx.credsFilePath, profileCredDir: path.join(ctx.configDir, 'creds') });
+  const file = path.join(ctx.configDir, 'creds', 'work.cred');
+  fs.mkdirSync(file, { recursive: true });
+  assert.deepStrictEqual(core.removeProfile(ctx, 'work').stays, [{ path: file, why: 'could not be removed' }]);
 });

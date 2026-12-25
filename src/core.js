@@ -15,6 +15,8 @@ import * as _ledger from './ledger.js';
 import * as _accountdir from './accountdir.js';
 import * as _browser from './browser.js';
 import * as _sync from './sync.js';
+import * as _importbackup from './importbackup.js';
+import { claudeInstances } from './platform.js';
 import * as _dupcred from './dupcred.js';
 
 /**
@@ -517,6 +519,32 @@ function resolveProfile(ctx, arg) {
   return names.indexOf(arg) !== -1 ? arg : null;
 }
 
+// What a removal takes, for the question before it (the command and the menu).
+const REMOVAL = 'Its saved logins (CLI, desktop app, browsers) and their backups are removed for good.';
+
+/**
+ * Why a profile must not be removed now unless the removal is forced: something that runs is using its login. The
+ * command, the menu and the MCP tool all ask this first.
+ * @param {import('./context.js').KeyflipContext} ctx - Application context.
+ * @param {string} name - Profile name.
+ * @returns {string | null} What uses it and what to do about it, or null.
+ */
+function removalBlocker(ctx, name) {
+  const em = profiles.email(ctx.configDir, name);
+  if ((em && em === currentEmail(ctx)) || isActive(ctx, name)) {
+    const live = claudeInstances(ctx.home);
+    if (live.length) {
+      const pids = live.map((i) => i.pid).join(', ');
+      return `'${em || name}' is the account ${live.length} running Claude session(s) are using (pid ${pids}) — close them first`;
+    }
+  }
+  if (_identity.parallelSession(ctx, name))
+    return `a parallel session of '${name}' is running (keyflip run ${name}) — close it first`;
+  if (_identity.jobAccounts(ctx)[name])
+    return `a keyflip job is running on '${name}' (see: keyflip run list) — stop it or let it end first`;
+  return null;
+}
+
 /**
  * Remove a profile: its metadata and every login keyflip saved for it (CLI, desktop app, browsers) with their
  * backups. A non-secret tombstone is recorded so historical attribution and re-add label/tier recovery work.
@@ -529,22 +557,41 @@ function removeProfile(ctx, name) {
   if (meta) {
     profiles.recordTombstone(ctx.configDir, meta, typeof ctx.now === 'function' ? ctx.now() : undefined);
   }
-  ctx.store.delProfile(name);
+  const gone = ctx.store.delProfile(name);
+  const longLived = _longtoken.storeName(name); // its one-year token, if it had one
+  let longGone;
   try {
-    ctx.store.delProfile(_longtoken.storeName(name)); // its one-year token, if it had one
+    longGone = ctx.store.delProfile(longLived);
   } catch (e) {
-    /* none stored / keychain locked — the profile itself is already gone */
+    longGone = false; // the profile itself is already gone
   }
   profiles.remove(ctx.configDir, name);
   return {
     stays: [].concat(
+      gone === false ? storeCopies(ctx, name) : [],
+      longGone === false ? storeCopies(ctx, longLived) : [],
       _capturekeep.forgetAccount(ctx, name),
       _browser.forgetAccount(ctx.configDir, name),
       _sync.forgetAccount(ctx, name, meta && meta.email),
+      _importbackup.forgetAccount(ctx, name, meta && meta.email),
       _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run }),
       desktopCopies(ctx),
     ),
   };
+}
+
+// The credential store did not confirm that the login under `slot` is gone: where a copy of it may be.
+function storeCopies(ctx, slot) {
+  const file = path.join(ctx.configDir, 'creds', slot + '.cred');
+  const inFile = ctx.store.type === 'file';
+  const out = [];
+  if (inFile || fs.existsSync(file)) out.push({ path: file, why: 'could not be removed' });
+  if (!inFile)
+    out.push({
+      path: 'keyflip:' + slot,
+      why: 'the Keychain did not confirm that this item is gone; look for it in Keychain Access',
+    });
+  return out;
 }
 
 // The copies a desktop switch makes of the app's own files carry no account name, so nobody can tell whose they are.
@@ -577,5 +624,7 @@ export {
   isActive,
   setProfileEnabled,
   resolveProfile,
+  REMOVAL,
+  removalBlocker,
   removeProfile,
 };

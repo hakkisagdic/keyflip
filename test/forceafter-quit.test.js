@@ -150,8 +150,7 @@ test('every place that ends a process is known, and what can end a Claude sessio
   assert.deepStrictEqual(at(/claudeInstances\(/), [
     'cli.js cmdRefresh',
     'cli.js logoutSurfaces',
-    'cli.js dispatch',
-    'mcp.js null',
+    'core.js removalBlocker',
   ]);
   // Who closes every app: logoutSurfaces reads the no itself, and the factory reset before it deletes the no.
   assert.deepStrictEqual(at(/closeApps: /), ['cli.js cmdLogout', 'cli.js cmdReset']); // one for both kinds of reset

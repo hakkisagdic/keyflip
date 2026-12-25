@@ -24133,31 +24133,10 @@ async function dispatch(ctx, cmd, rest) {
         return withLock(ctx, async function () {
           const n = core.resolveProfile(ctx, rest[0]);
           if (!n) return fail("no such account: '" + (rest[0] || '') + "'");
-          // Never yank the account live Claude sessions are using out from under them.
+          // Never yank the account out from under what is using it.
           const em = profiles.email(ctx.configDir, n);
-          if (((em && em === core.currentEmail(ctx)) || core.isActive(ctx, n)) && rest.indexOf('--force') === -1) {
-            const live = appctl.claudeInstances(ctx.home);
-            if (live.length) {
-              return fail(
-                "'" +
-                  em +
-                  "' is the account " +
-                  live.length +
-                  ' running Claude session(s) are using ' +
-                  '(pid ' +
-                  live
-                    .map(function (i) {
-                      return i.pid;
-                    })
-                    .join(', ') +
-                  ') — close them first, or pass --force.',
-              );
-            }
-          }
-          if (_identity.parallelSession(ctx, n) && rest.indexOf('--force') === -1)
-            return fail(
-              "a parallel session of '" + n + "' is running (keyflip run " + n + ') — close it first, or pass --force.',
-            );
+          const used = rest.indexOf('--force') === -1 ? core.removalBlocker(ctx, n) : null;
+          if (used) return fail(used + ', or pass --force.');
           // Deleting a credential is IRREVERSIBLE — confirm unless forced. Non-interactive without a
           // flag fails closed rather than silently destroying an account.
           const forced = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
@@ -24175,7 +24154,9 @@ async function dispatch(ctx, cmd, rest) {
                 'Delete account ' +
                   style.bold(n) +
                   (em ? ' (' + em + ')' : '') +
-                  '? Its saved logins (CLI, desktop app, browsers) and their backups are removed for good. [y/N] ',
+                  '? ' +
+                  core.REMOVAL +
+                  ' [y/N] ',
               ))
             ) {
               print('Cancelled.');

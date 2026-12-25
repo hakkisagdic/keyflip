@@ -616,6 +616,17 @@ function inUseAccounts(ctx, opts) {
     if (why[n] || !profiles.exists(ctx.configDir, n)) return;
     if (parallelSession(ctx, n, alive)) why[n] = 'a parallel session (keyflip run) is using it';
   });
+  const jobs = jobAccounts(ctx, alive);
+  Object.keys(jobs).forEach(function (n) {
+    if (!why[n]) why[n] = jobs[n];
+  });
+  return { names: Object.keys(why), why: why };
+}
+
+// The accounts a keyflip job runs on now -> { name: reason }.
+function jobAccounts(ctx, alive) {
+  alive = alive || pidAlive;
+  const why = Object.create(null);
   // Runner jobs on an account (`keyflip run --account`): Claude may renew that login inside the job's
   // directory, so keyflip must not renew the saved copy under it.
   const jobsDir = path.join(ctx.configDir, 'runner', 'jobs');
@@ -649,12 +660,13 @@ function inUseAccounts(ctx, opts) {
   } catch (e) {
     /* no state file: nothing attached */
   }
-  return { names: Object.keys(why), why: why };
+  return why;
 }
 
 export {
   wrongOwnerOf,
   inUseAccounts,
+  jobAccounts,
   parallelSession,
   repairIfMismatched,
   repairForced,

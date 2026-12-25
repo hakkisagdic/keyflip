@@ -49,18 +49,6 @@ class HybridStore {
     this.fallbackUntil = this.now() + this.retryMs;
     this.lastKeychainError = e;
   }
-  _profileOp(op, args) {
-    if (this.fallback) return this.file[op].apply(this.file, args);
-    try {
-      return this.kc[op].apply(this.kc, args);
-    } catch (e) {
-      if (e && e.code === 'EKEYCHAIN') {
-        this._fault(e);
-        return this.file[op].apply(this.file, args);
-      }
-      throw e;
-    }
-  }
   // `<name>.newer` next to the file copy: "the file copy was written while the Keychain failed, so it
   // is newer than whatever the Keychain still holds". Holds a timestamp only, never a secret.
   _newerPath(name) {
@@ -161,14 +149,21 @@ class HybridStore {
     atomicWrite(this._newerPath(name), new Date().toISOString() + '\n', 0o600);
     return undefined;
   }
+  // -> false when a copy may be left: the Keychain refused, did not answer or is being skipped after a fault, or the
+  // file could not be removed.
   delProfile(name) {
-    this._profileOp('delProfile', [name]);
-    try {
-      this.file.delProfile(name);
-    } catch (e) {
-      /* ignore */
+    let gone = false;
+    if (!this.fallback) {
+      try {
+        gone = this.kc.delProfile(name);
+      } catch (e) {
+        if (!(e && e.code === 'EKEYCHAIN')) throw e;
+        this._fault(e);
+      }
     }
+    if (this.file.delProfile(name) === false) gone = false;
     this._clearNewer(name);
+    return gone;
   }
 }
 
