@@ -12,11 +12,14 @@ import * as config from './config.js';
 import * as antigravity from './antigravity.js';
 import * as agyusage from './agyusage.js';
 import * as ledger from './ledger.js';
+import * as lock from './lock.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 import { writeJsonStable } from './fsutil.js';
 
 const STALE_MS = 30 * 60 * 1000;
 const NOTICE_MS = 6 * 3600 * 1000;
+// The longest that a switch with its reading and the way back takes; a command that waits for the lock is told so.
+const SWITCH_MS = 3 * 60 * 1000;
 
 function defaultRunner(cmd, args, opts) {
   const timeoutMs = (opts && opts.timeoutMs) || 5000;
@@ -173,16 +176,13 @@ async function recordLaneMove(ctx, ev, opts) {
 }
 
 async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
-  const runner = runnerOf(ctx, opts);
-  const nowMs = nowMsOf(opts);
-
-  if (await isAgyRunning(runner)) {
+  const later = function (why) {
     writePending(ctx, {
       from: fromSlug,
       to: toSlug,
       pool: pool,
       reason: (opts && opts.reason) || 'threshold',
-      requestedAt: new Date(nowMs).toISOString(),
+      requestedAt: new Date(nowMsOf(opts)).toISOString(),
     });
     return {
       surface: 'antigravity',
@@ -191,26 +191,65 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
       to: toSlug,
       pool: pool,
       pending: true,
+      reason: why,
     };
-  }
-
+  };
+  if (await isAgyRunning(runnerOf(ctx, opts))) return later('agy is running');
+  // As a switch that a person asks for: under keyflip's lock, or an account removed meanwhile would be written back.
+  const held = lock.tryAcquire(ctx.configDir, { what: 'moving agy to another account', forMs: SWITCH_MS });
+  if (!held) return later('another keyflip is at work');
   try {
-    await antigravity.switchTo(ctx, toSlug, {
+    // What was read before the lock may be old: another keyflip can have moved agy or removed the account.
+    const live = await antigravity.liveSlug(ctx, { keychain: opts && opts.keychain });
+    const there = antigravity.listCaptures(ctx).some((c) => c.slug === toSlug);
+    if (!there || (live && live !== fromSlug)) {
+      clearPending(ctx);
+      return { surface: 'antigravity', event: 'noop', reason: 'changed-meanwhile', from: fromSlug, to: toSlug };
+    }
+    return await moveAndCheck(ctx, fromSlug, toSlug, pool, opts);
+  } finally {
+    held.release();
+  }
+}
+
+// Where the logins are that a switch put aside: nobody is there to read what it says, the ledger keeps it.
+function tellAside(ctx, toSlug, result, kept, nowMs) {
+  const dirs = kept.filter(Boolean);
+  if (!dirs.length) return {};
+  const reason = 'the login in place was in no saved copy, kept in ' + dirs.join(' and ');
+  ledger.append(
+    ctx,
+    { kind: 'limit.switch', tool: 'antigravity', surface: 'service', account: toSlug, result: result, reason: reason },
+    { nowMs: nowMs },
+  );
+  return { kept: dirs };
+}
+
+// The switch itself; the caller holds the lock.
+async function moveAndCheck(ctx, fromSlug, toSlug, pool, opts) {
+  const nowMs = nowMsOf(opts);
+  let moved = null;
+  try {
+    moved = await antigravity.switchTo(ctx, toSlug, {
       keychain: opts && opts.keychain,
       skipLogout: opts && opts.skipLogout,
     });
   } catch (e) {
     clearPending(ctx);
-    return {
-      surface: 'antigravity',
-      event: 'agy-switch-failed',
-      from: fromSlug,
-      to: toSlug,
-      pool: pool,
-      verified: false,
-      rolledBack: false,
-    };
+    return Object.assign(
+      {
+        surface: 'antigravity',
+        event: 'agy-switch-failed',
+        from: fromSlug,
+        to: toSlug,
+        pool: pool,
+        verified: false,
+        rolledBack: false,
+      },
+      tellAside(ctx, toSlug, 'error', [e && e.kept], nowMs),
+    );
   }
+  const aside = moved && moved.aside;
 
   const verify = await agyusage.readUsage(ctx, {
     runner: agyRunnerOf(ctx, opts),
@@ -224,17 +263,14 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
 
   if (verify && verify.status === 'ok') {
     clearPending(ctx);
-    return {
-      surface: 'antigravity',
-      event: 'agy-switched',
-      from: fromSlug,
-      to: toSlug,
-      pool: pool,
-      verified: true,
-    };
+    return Object.assign(
+      { surface: 'antigravity', event: 'agy-switched', from: fromSlug, to: toSlug, pool: pool, verified: true },
+      tellAside(ctx, toSlug, 'ok', [aside], nowMs),
+    );
   }
 
   let rolledBack = false;
+  let backKept = null;
   if (fromSlug) {
     try {
       await antigravity.switchTo(ctx, fromSlug, {
@@ -244,6 +280,7 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
       rolledBack = true;
     } catch (e) {
       rolledBack = false;
+      backKept = e && e.kept;
     }
   }
   // The login was written and agy refused it: hold it back so the next check does not write it again. After the
@@ -256,16 +293,19 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
     held = false;
   }
   clearPending(ctx);
-  return {
-    surface: 'antigravity',
-    event: 'agy-switch-failed',
-    from: fromSlug,
-    to: toSlug,
-    pool: pool,
-    verified: false,
-    rolledBack: rolledBack,
-    held: held,
-  };
+  return Object.assign(
+    {
+      surface: 'antigravity',
+      event: 'agy-switch-failed',
+      from: fromSlug,
+      to: toSlug,
+      pool: pool,
+      verified: false,
+      rolledBack: rolledBack,
+      held: held,
+    },
+    tellAside(ctx, toSlug, 'error', [aside, backKept], nowMs),
+  );
 }
 
 // A background pass switches only with explicit Keychain consent: switchTo reads (`security -w`) and updates

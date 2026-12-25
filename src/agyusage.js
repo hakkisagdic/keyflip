@@ -505,4 +505,13 @@ async function readOnce(ctx, opts) {
   };
 }
 
-export { AGY_TIMEOUT_MS, normalizePoolName, parseUsageJson, parseCreditsJson, poolStats, readUsage, withoutOpeners };
+export {
+  AGY_TIMEOUT_MS,
+  normalizePoolName,
+  parseUsageJson,
+  parseCreditsJson,
+  poolStats,
+  readUsage,
+  withoutOpeners,
+  killGroup,
+};

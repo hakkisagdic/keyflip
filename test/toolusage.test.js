@@ -9,6 +9,7 @@ import * as ts from '../src/toolswitch.js';
 import * as profiles from '../src/profiles.js';
 import * as needshuman from '../src/needshuman.js';
 import * as ledger from '../src/ledger.js';
+import * as lock from '../src/lock.js';
 import * as savedlogin from '../src/savedlogin.js';
 
 const NOW = Date.parse('2026-12-04T10:00:00Z');
@@ -644,6 +645,50 @@ test('FAB-3513: toolswitch says where the agy login is that it put aside, whethe
   const [ok] = await ts.tick(makeCtx(), Object.assign({ adapters: { antigravity: adapter } }, base));
   assert.strictEqual(ok.state, 'switched');
   assert.match(ok.reason, /kept in \/made-up\/copy$/);
+  // The ledger cuts a long reason at its end: the place of the login stays, the text before gives way.
+  const far = '/' + 'far/'.repeat(30) + 'copy';
+  adapter.switchTo = async () => {
+    throw savedlogin.tellKept(new Error('x'.repeat(400)), far);
+  };
+  const ctx2 = makeCtx();
+  const [bad] = await ts.tick(ctx2, Object.assign({ adapters: { antigravity: adapter } }, base));
+  assert.ok(bad.reason.endsWith(far), bad.reason);
+  const [line] = ledger.query(ctx2, { kind: 'limit.switch' });
+  assert.ok(line.reason.length <= 300 && line.reason.endsWith('kept in ' + far), line.reason);
+});
+
+test('FAB-3513: toolswitch waits for another keyflip, and looks again at what it read before the lock', async () => {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const rows = [{ tool: 'codex', account: 'one', pool: 'weekly', used: 100, ageSeconds: 5 }];
+  let live = 'one';
+  let saved = ['one', 'two'];
+  let onBusy = () => {};
+  const moves = [];
+  const codex = {
+    active: async () => live,
+    accounts: () => saved.map((slug) => ({ slug })),
+    busy: () => (onBusy(), []),
+    switchTo: async (to) => {
+      assert.strictEqual(lock.tryAcquire(ctx.configDir), null, 'the switch holds the lock');
+      moves.push(to);
+    },
+  };
+  const pass = async () => (await ts.tick(ctx, { tools: ['codex'], nowMs, rows, adapters: { codex } }))[0];
+  const other = lock.tryAcquire(ctx.configDir);
+  assert.strictEqual((await pass()).state, 'deferred');
+  other.release();
+  onBusy = () => (live = 'two'); // a person has moved it
+  assert.strictEqual((await pass()).state, 'deferred');
+  live = 'one';
+  onBusy = () => (saved = ['one']); // a person has removed the target
+  assert.strictEqual((await pass()).state, 'deferred');
+  assert.deepStrictEqual(moves, []);
+  saved = ['one', 'two'];
+  onBusy = () => {};
+  assert.strictEqual((await pass()).state, 'switched');
+  assert.deepStrictEqual(moves, ['two']);
+  lock.tryAcquire(ctx.configDir).release(); // it was let go
 });
 
 test('Kiro: without opt-in readKiro skips on darwin even when run is injected; readKeychain enables it', async () => {

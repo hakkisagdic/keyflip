@@ -9,6 +9,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import * as lock from '../src/lock.js';
 import * as savedlogin from '../src/savedlogin.js';
 import * as kiro from '../src/kiro.js';
 import * as config from '../src/config.js';
@@ -2104,6 +2105,46 @@ test('FAB-3513: a removal that ends while a reading waits for the Keychain is no
     tried++;
   }
   assert.ok(tried > 2, String(tried));
+});
+
+test('FAB-3513: a removal at any moment of the automatic switch is not undone by it', async function () {
+  const rows = [{ tool: 'kiro', pool: 'monthly', used: 100, ageSeconds: 60 }];
+  // Its CLI login. The IDE login in place is of no saved account here: a switch keeps that aside and says where.
+  for (const name of ['a', 'b']) {
+    const login = '"AT-' + name + '@example.com';
+    const seen = { removed: 0, waited: 0 };
+    for (let at = 1, hit = true; hit; at++) {
+      const t = refusing(null);
+      let n = 0;
+      let gone = false;
+      hit = false;
+      const remove = function () {
+        // The command: under the lock, or not at all.
+        const held = lock.tryAcquire(t.ctx.configDir);
+        if (!held) return false;
+        kiro.removeAccount(t.ctx, name, { force: true });
+        held.release();
+        return true;
+      };
+      const run = function (cmd, args, input) {
+        if (++n === at) {
+          hit = true;
+          gone = remove();
+          seen[gone ? 'removed' : 'waited']++;
+        }
+        return t.state.run(cmd, args, input);
+      };
+      const opts = { tools: ['kiro'], nowMs: T0, rows, allowKeychainPrompt: true, kiro: t.deps({ run: run }) };
+      const [r] = await toolswitch.tick(t.ctx, opts);
+      const what = name + ', call ' + at + ': ' + r.state + ', ' + r.reason;
+      if (gone) assert.notStrictEqual(r.state, 'switched', what);
+      else assert.strictEqual(r.state, 'switched', what);
+      if (!gone) assert.ok(remove(), what);
+      assert.deepStrictEqual(filesWith(t.ctx, login), [], what);
+      assert.ok(!kiro.listAccounts(t.ctx).some((x) => x.name === name), what);
+    }
+    assert.ok(seen.removed > 1 && seen.waited > 5, name + ' ' + JSON.stringify(seen));
+  }
 });
 
 test('FAB-3513: a reading beside a keyflip that holds the lock answers, and leaves the copy for the next one', function () {

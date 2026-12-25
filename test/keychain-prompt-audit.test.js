@@ -901,9 +901,17 @@ const WRAPPER_ALLOWLIST = [
   // src/surfacesteps.js
   {
     file: 'src/surfacesteps.js',
-    fn: 'executeSwitch',
+    fn: 'moveAndCheck',
     callee: 'antigravity.switchTo',
     count: 2,
+    disposition: 'explicit',
+    reason: 'Reached only through tickSwitch -> executeSwitch; tickSwitch asks hasKeychainConsent first.',
+  },
+  {
+    file: 'src/surfacesteps.js',
+    fn: 'executeSwitch',
+    callee: 'liveSlug',
+    count: 1,
     disposition: 'explicit',
     reason: 'Reached only through tickSwitch, which asks hasKeychainConsent first (onTick and afterSwitch).',
   },

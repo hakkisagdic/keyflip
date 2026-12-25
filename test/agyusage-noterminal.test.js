@@ -187,6 +187,26 @@ test(
   },
 );
 
+test(
+  'a command line tool that is out of time is ended with what it started, while its `open` still refuses',
+  { skip: process.platform === 'win32' && 'no process groups there' },
+  async function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-slowgemini-'));
+    const pids = path.join(dir, 'pids');
+    fs.writeFileSync(path.join(dir, 'gemini'), '#!/bin/sh\nsleep 300 &\necho "$$ $!" > "' + pids + '"\nwait\n', {
+      mode: 0o755,
+    });
+    const ctx = agyCtx();
+    fs.mkdirSync(path.join(ctx.home, '.gemini'), { recursive: true });
+    const res = await withPath(dir, () => provusage.readOne(ctx, 'gemini', {}));
+    assert.strictEqual(res.status, 'unknown');
+    const ids = fs.readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+    assert.strictEqual(ids.length, 2);
+    for (let i = 0; i < 100 && ids.some(alive); i++) await new Promise((done) => setTimeout(done, 50));
+    assert.deepStrictEqual(ids.filter(alive), []);
+  },
+);
+
 // The fake agy reads its own tty column with `ps`; where ps cannot run (kit gate sandbox) the column is empty and the
 // check would assert on nothing, so the test is skipped there with the reason.
 test(

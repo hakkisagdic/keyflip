@@ -15,6 +15,7 @@ import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as ledger from './ledger.js';
 import * as _config from './config.js';
+import * as lock from './lock.js';
 import { run as execRun } from './exec.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 import { tellKept } from './savedlogin.js';
@@ -23,6 +24,9 @@ const STATE_FILE = 'toolswitch-state.json';
 const MAX_READING_AGE_S = 30 * 60;
 const DEFAULT_TOOLS = ['kiro', 'codex', 'copilot', 'antigravity'];
 const ALIAS = { agy: 'antigravity' };
+// The longest that a switch with its check of the new login takes; a command that waits for the lock is told so.
+const SWITCH_MS = 3 * 60 * 1000;
+const MAX_REASON = 300; // what the ledger keeps of a reason
 
 function statePath(ctx) {
   return path.join(ctx.configDir, STATE_FILE);
@@ -224,6 +228,15 @@ async function realAdapter(ctx, tool, opts) {
   return null;
 }
 
+// The ledger cuts a long reason at its end, and there stands where the login is that was put aside, which is what a
+// person needs of it: the text before gives way instead.
+function ledgerReason(reason, dirs) {
+  const kept = (dirs || []).filter(Boolean);
+  if (!kept.length || reason.length <= MAX_REASON) return reason;
+  const tail = '…; kept in ' + kept.join(' and ');
+  return reason.slice(0, Math.max(0, MAX_REASON - tail.length)) + tail;
+}
+
 // When a spent window ends. A reading without a time, or with one that is no date, counts for six hours.
 const UNKNOWN_RESET_MS = 6 * 3600 * 1000;
 function restUntil(row, nowMs) {
@@ -399,18 +412,38 @@ async function tick(ctx, opts) {
           'would move ' + tool + ' from ' + from + ' to ' + to + ' (' + spent.pool + ' ' + spent.used + '% used)';
         continue;
       }
-      const busy = await ad.busy();
-      if (busy && busy.length) {
+      const defer = function (why) {
         res.state = 'deferred';
-        res.reason = tool + ' is running (' + busy.join(', ') + '): moved at the next tick, never under its feet';
+        res.reason = why;
         ledger.append(
           ctx,
-          { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'deferred', reason: res.reason },
+          { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'deferred', reason: why },
           { nowMs },
         );
+      };
+      // As a switch that a person asks for: under keyflip's lock, or an account removed while the tool is asked who is
+      // signed in would be written back.
+      const held = lock.tryAcquire(ctx.configDir, { what: 'moving ' + tool + ' to another account', forMs: SWITCH_MS });
+      if (!held) {
+        defer('another keyflip is at work: ' + tool + ' is moved at the next tick');
         continue;
       }
-      const done = await ad.switchTo(to, from, nowMs);
+      let done;
+      try {
+        const busy = await ad.busy();
+        if (busy && busy.length) {
+          defer(tool + ' is running (' + busy.join(', ') + '): moved at the next tick, never under its feet');
+          continue;
+        }
+        // What was read before the lock may be old: another keyflip can have moved the tool or removed the account.
+        if ((await ad.active()) !== from || !(await ad.accounts()).some((a) => a.slug === to)) {
+          defer('the saved accounts changed meanwhile: ' + tool + ' is looked at again at the next tick');
+          continue;
+        }
+        done = await ad.switchTo(to, from, nowMs);
+      } finally {
+        held.release();
+      }
       res.state = 'switched';
       res.reason =
         'the active account was spent (' +
@@ -425,7 +458,14 @@ async function tick(ctx, opts) {
         (done && done.aside ? '; the login in place was in no saved copy, kept in ' + done.aside : '');
       ledger.append(
         ctx,
-        { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'ok', reason: res.reason },
+        {
+          kind: 'limit.switch',
+          tool: tool,
+          surface: 'agent',
+          account: to,
+          result: 'ok',
+          reason: ledgerReason(res.reason, done && [done.ideAside, done.aside]),
+        },
         { nowMs },
       );
     } catch (e) {
@@ -434,7 +474,13 @@ async function tick(ctx, opts) {
       if (e && e.kept && !res.reason.includes(e.kept)) res.reason += '…; the login in place is kept in ' + e.kept;
       ledger.append(
         ctx,
-        { kind: 'limit.switch', tool: tool, surface: 'agent', result: 'error', reason: res.reason },
+        {
+          kind: 'limit.switch',
+          tool: tool,
+          surface: 'agent',
+          result: 'error',
+          reason: ledgerReason(res.reason, [e && e.kept]),
+        },
         { nowMs },
       );
     }

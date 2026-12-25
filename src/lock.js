@@ -286,10 +286,10 @@ async function acquire(configDir, opts) {
 
 // The same lock for a step that can be left for the next time and must not wait: -> { release() }, or null when another
 // one holds it.
-function tryAcquire(configDir) {
+function tryAcquire(configDir, opts) {
   const file = path.join(configDir, '.lock');
   const st = { linkable: true };
-  const mine = holderContent();
+  const mine = holderContent(opts);
   const release = function () {
     try {
       removeIfSame(file, mine, STALE_MS, st, 0);
