@@ -2077,6 +2077,8 @@ alone: desktop moves stay with it, behind the switch gate. `keyflip daemon statu
 
 The agent's model is its own, never a subscription login: keysmith first (`agent.provider`,
 `agent.model`), then a local Ollama (`agent.ollamaModel`), then a Claude API key (`agent.apiProvider`).
+Its own decisions in a desktop switch (`agent.decisionModel`) run on the account in
+`agent.decisionProvider`, and `keyflip ledger` names the profile that paid.
 With no model reachable, renewals, readings and pacing still run; the advice and the daily summary's
 wording wait. Its task skills (`skills/agent/`: collect quotas, renew logins, desktop move, daily
 summary) are `SKILL.md` folders; a tool outside a skill's `allowed-tools` is denied, and no tool can

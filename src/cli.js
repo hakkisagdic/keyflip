@@ -10994,7 +10994,8 @@ async function cmdAgent(ctx, rest) {
   if (sub === 'ab') {
     let logPath = null;
     let armsRaw = 'A,B,C,D';
-    let endpoint = _cfg.get(ctx, 'agent.endpoint') || 'http://127.0.0.1:8787';
+    let endpoint = null;
+    let apiKey = null;
     let mismatchesPath = null;
     let k4Path = null;
     let timeoutMs = _cfg.get(ctx, 'agent.decisionTimeoutMs') || 2000;
@@ -11060,10 +11061,19 @@ async function cmdAgent(ctx, rest) {
       return fail('K4 fixture file not found: ' + k4Path);
     }
 
+    if (!endpoint) {
+      // the address and key the agent's own decisions use; an --endpoint gets no key of ours
+      const at = await (await import('./agentmodel.js')).decisionEndpoint(ctx);
+      if (!at.ok) return fail('agent.decisionProvider: ' + at.reason);
+      endpoint = at.endpoint;
+      apiKey = at.key;
+    }
+
     const report = await _kfreplay.runAb(ctx, {
       logPath: logPath,
       arms: arms,
       endpoint: endpoint,
+      apiKey: apiKey || undefined,
       timeoutMs: timeoutMs,
       mismatchesPath: mismatchesPath,
       k4Path: k4Path,

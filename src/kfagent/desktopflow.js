@@ -332,6 +332,8 @@ async function runSteps(ctx, opts, hold) {
                 applied: res.choice,
                 source: res.source,
                 shadow: res.shadow,
+                provider: res.provider,
+                reason: res.reason,
                 ms: ms,
               });
             }
