@@ -25,7 +25,9 @@ import * as ledger from './ledger.js';
 const CLI_TOKEN_SVC = 'kirocli:odic:token';
 const CLI_REG_SVC = 'kirocli:odic:device-registration';
 const SECURITY = '/usr/bin/security';
-const PROC_NAMES = ['Kiro', 'kiro_cli_desktop', 'kiro-cli'];
+// The two that renew the CLI login while they work (a chat runs in a program of its own).
+const CLI_PROCS = ['kiro-cli', 'kiro-cli-chat'];
+const PROC_NAMES = ['Kiro', 'kiro_cli_desktop'].concat(CLI_PROCS);
 
 // The helper exists because `security add-generic-password` needs the value in
 // argv (visible to every process) and `security -i` splits long lines (~4 KB),
@@ -581,6 +583,23 @@ function readWhoami(ctx, deps) {
   return askWhoami(ctx, deps).email;
 }
 
+// Asked about a login that has run out, kiro-cli renews it, and it deletes one that the service refuses. A refresh token
+// can count only once: asked while another kiro-cli renews the same login, the slower of the two is refused and could
+// delete the good one. So while one works, the login is read and not asked about.
+// -> { raw, renewing } (renewing: it runs out now, whoever uses it is about to renew it), or null: ask. One that ran out
+// long ago is used by nobody (a job with an API key runs without it).
+const RENEW_MARGIN_MS = 60 * 1000;
+const UNUSED_AFTER_MS = 10 * 60 * 1000;
+function inUse(ctx, opts) {
+  const deps = depsOf(opts);
+  if (!runningApps(ctx, deps, CLI_PROCS).some((name) => CLI_PROCS.includes(name))) return null;
+  const raw = readCliRaw(ctx, deps);
+  if (!raw.present) return null;
+  const left = Date.parse(raw.expiresAt || '') - Date.parse(nowIso(ctx, deps));
+  if (left <= -UNUSED_AFTER_MS) return null;
+  return { raw: raw, renewing: left <= RENEW_MARGIN_MS };
+}
+
 // Was the login that a switch just wrote really refused? -> the reason, or null: it was not, or nobody can say.
 // "Not logged in" alone is no verdict: kiro-cli says it for a refused login and also when it could not reach the
 // sign-in service. What it does then tells the two apart (aws/amazon-q-developer-cli, auth/builder_id.rs, the source
@@ -626,11 +645,11 @@ function clearLoginFailed(ctx, slug) {
   fs.rmSync(loginFailedPaths(ctx, slug)[0], { force: true });
 }
 
-function runningApps(ctx, deps) {
+function runningApps(ctx, deps, names) {
   if (deps.running) return deps.running.slice();
   if (ctx.platform !== 'darwin') return [];
   const found = [];
-  PROC_NAMES.forEach(function (name) {
+  (names || PROC_NAMES).forEach(function (name) {
     const r = deps.run('/usr/bin/pgrep', ['-x', name], undefined, { timeoutMs: 5000 });
     if (r && r.code === 0) found.push(name);
   });
@@ -779,12 +798,12 @@ function notInHand(cli) {
   return null;
 }
 
-// The IDE login an account has before one that is only believed to be the same person's takes its place: one copy,
-// next to it.
-function keepEarlierIde(ctx, slug) {
+// The login an account has before one that is only believed to be the same person's takes its place: one copy, next to
+// it. kind: 'cli' | 'ide'.
+function keepEarlier(ctx, slug, kind) {
   const parts = ['token', 'registration'].map((part) => ({
-    text: readText(path.join(accountDir(ctx, slug), 'ide-' + part + '.json')),
-    dest: path.join(accountDir(ctx, slug), 'ide-' + part + '.earlier.json'),
+    text: readText(path.join(accountDir(ctx, slug), kind + '-' + part + '.json')),
+    dest: path.join(accountDir(ctx, slug), kind + '-' + part + '.earlier.json'),
   }));
   if (!parts.some((p) => p.text)) return; // nothing takes the place of the copy that is there
   parts.forEach(function (p) {
@@ -829,14 +848,15 @@ function cliAccounts(ctx, deps, registration) {
 
 // The account names a capture kept, for items that are gone now. -> { token, registration }, or null. A control
 // character is refused: the name becomes part of a line for `security -i`. A capture made before keyflip kept them has
-// none: then those of the account saved last count. They are names of the items, not of a Kiro account: a switch
-// writes every login under the names it finds.
+// none: then those read last count. They are names of the items, not of a Kiro account: a switch writes every login under
+// the names it finds. Saving an IDE login alone reads no names, so it does not make old ones newer.
+const namesReadAt = (m) => String((m && (m.cliAccountsAt || m.updatedAt)) || '');
 function savedAccounts(ctx, slug) {
   const ok = (s) => typeof s === 'string' && !!s && !/[\u0000-\u001f\u007f]/.test(s);
   const others = listAccounts(ctx)
     .filter((a) => a.name !== slug)
     .map((a) => readMeta(ctx, a.name))
-    .sort((a, b) => String((b && b.updatedAt) || '').localeCompare(String((a && a.updatedAt) || '')));
+    .sort((a, b) => namesReadAt(b).localeCompare(namesReadAt(a)));
   const a = [readMeta(ctx, slug)]
     .concat(others)
     .map((m) => m && m.cliAccounts)
@@ -1035,14 +1055,46 @@ function nameForLive(ctx, liveCli, liveIde) {
   return null;
 }
 
-// The saved account of the CLI login in place: by its e-mail, else by the login itself. A copy that says another e-mail
-// is not taken for it.
+// The saved account of the CLI login in place: by the login itself, else by its e-mail. A copy that says another e-mail
+// is not taken for it. -> { name, guess } or null; guess: several accounts have that e-mail, with different logins, and
+// none has this one, so the first is only believed to be it.
 function ownerOfCli(ctx, email, liveCli) {
-  const named = email ? nameForEmail(ctx, email) : null;
-  if (named) return named;
-  const slug = nameForLive(ctx, liveCli, null);
-  const saved = slug ? listAccounts(ctx).filter((a) => a.name === slug)[0] : null;
-  return slug && !(email && saved && saved.email) ? slug : null;
+  const mail = normalizeEmail(email);
+  const accounts = listAccounts(ctx).map((a) => ({ name: a.name, email: normalizeEmail(a.email) }));
+  const same = accounts.find((a) => {
+    const b = !mail || !a.email || a.email === mail ? loadBundle(ctx, a.name) : null;
+    return !!b && sameLogin(b.cli, liveCli, 'refresh_token');
+  });
+  if (same) return { name: same.name, guess: false };
+  const named = mail ? accounts.filter((a) => a.email === mail) : [];
+  const logins = named.map((a) => (loadBundle(ctx, a.name) || {}).cli);
+  const guess = logins.some((cli, i) => i > 0 && !sameLogin(cli, logins[0], 'refresh_token'));
+  return named.length ? { name: named[0].name, guess: guess } : null;
+}
+
+// Kiro renews its login where it stands, and the saved copy falls behind: once its refresh token no longer counts, a
+// later switch to it ends at a sign-in. So a login that just answered is saved again. No guess between two accounts.
+// raw: the login in place, email: whose it is, when kiro-cli said so. -> the account renewed, or null. Never throws.
+function renewCopy(ctx, raw, email, opts) {
+  try {
+    const owner = raw && raw.present ? ownerOfCli(ctx, email, raw) : null;
+    if (!owner || owner.guess) return null;
+    const meta = readMeta(ctx, owner.name) || {};
+    const kept = loadBundle(ctx, owner.name);
+    if (meta.cliAccounts && kept && kept.cli && kept.cli.token === raw.token) return null;
+    captureAccount(ctx, {
+      name: owner.name,
+      email: normalizeEmail(email) || null,
+      cli: raw,
+      surfaces: ['cli'],
+      require: ['cli'],
+      source: 'renewed',
+      deps: opts,
+    });
+    return owner.name;
+  } catch {
+    return null; // the older copy stays
+  }
 }
 
 function loadBundle(ctx, slug) {
@@ -1096,6 +1148,16 @@ function summarize(surface) {
   };
 }
 
+// One login saved under two names is one refresh token in two files: when it was renewed, both get the new one. -> the
+// other names of the login that `slug` has saved, when `cli` is newer.
+function twinsOf(ctx, slug, cli) {
+  const old = loadBundle(ctx, slug);
+  if (!old || !old.cli || old.cli.token === cli.token) return [];
+  return listAccounts(ctx)
+    .map((a) => a.name)
+    .filter((name) => name !== slug && sameLogin((loadBundle(ctx, name) || {}).cli, old.cli, 'refresh_token'));
+}
+
 function captureAccount(ctx, opts) {
   opts = opts || {};
   // A switch hands over its own deps as they are: the copy of the old login goes through the same programs.
@@ -1106,10 +1168,11 @@ function captureAccount(ctx, opts) {
   const required = Array.isArray(opts.require) ? opts.require : [];
   if (!wantCli && !wantIde) throw err('nothing to capture (pick cli and/or ide)', 'KIRO_USAGE');
 
-  const cli = opts.cli || (wantCli ? readCliRaw(ctx, deps) : { present: false });
+  let cli = opts.cli || (wantCli ? readCliRaw(ctx, deps) : { present: false });
   const ide = opts.ide || (wantIde ? readIdeRaw(ctx) : { present: false });
   // Without its registration a token cannot be renewed: such a login is not a capture, and not half of one either.
-  const cliOk = wantCli && cli.present && !!cli.registration && !cli.registrationUnreadable && !cli.registrationCorrupt;
+  const whole = (c) => c.present && !!c.registration && !c.registrationUnreadable && !c.registrationCorrupt;
+  const cliOk = wantCli && whole(cli);
   const ideOk = wantIde && ide.present && !!ide.registration && !ide.registrationUnreadable && !ide.registrationCorrupt;
   if (wantCli && required.indexOf('cli') !== -1 && !cliOk) {
     throw err(
@@ -1145,7 +1208,12 @@ function captureAccount(ctx, opts) {
 
   let email = normalizeEmail(opts.email);
   // null = the caller has asked already and got no answer: not asked twice.
-  if (!email && opts.email === undefined) email = readWhoami(ctx, deps);
+  if (!email && opts.email === undefined) {
+    email = readWhoami(ctx, deps);
+    // kiro-cli may have renewed the login to answer: the one read before is spent then and is no copy of anything.
+    const after = cliOk && !opts.cli ? readCliRaw(ctx, deps) : null;
+    if (after && whole(after)) cli = after;
+  }
   let slug;
   if (opts.name) slug = resolveNamedSlug(ctx, opts.name, email);
   else if (email) slug = autoSlug(ctx, email);
@@ -1167,13 +1235,20 @@ function captureAccount(ctx, opts) {
   const captured = { cli: false, ide: false };
   let accounts = null;
   if (cliOk) {
+    const twins = opts.source && !opts.guess ? twinsOf(ctx, slug, cli) : [];
     try {
       accounts = opts.cliAccounts || cliAccounts(ctx, deps);
     } catch (e) {
       /* the login is saved without the names */
     }
-    atomicWrite(path.join(dir, 'cli-token.json'), cli.token, 0o600);
-    atomicWrite(path.join(dir, 'cli-registration.json'), cli.registration, 0o600);
+    [slug].concat(twins).forEach(function (name) {
+      atomicWrite(path.join(accountDir(ctx, name), 'cli-token.json'), cli.token, 0o600);
+      atomicWrite(path.join(accountDir(ctx, name), 'cli-registration.json'), cli.registration, 0o600);
+    });
+    twins.forEach(function (name) {
+      const cliMeta = Object.assign({}, readMeta(ctx, name).cli, { expiresAt: cli.expiresAt || null });
+      writeJsonStable(metaPath(ctx, name), Object.assign(readMeta(ctx, name), { cli: cliMeta }), 0o600);
+    });
     captured.cli = true;
   }
   if (ideOk) {
@@ -1210,6 +1285,7 @@ function captureAccount(ctx, opts) {
         }
       : prev.ide || null,
     cliAccounts: accounts || prev.cliAccounts || null, // names of the two Keychain items, no secret: see savedAccounts
+    cliAccountsAt: accounts ? at : prev.cliAccounts ? namesReadAt(prev) : null,
     userId: prev.userId || null,
   };
   writeJsonStable(metaPath(ctx, slug), meta, 0o600);
@@ -1324,6 +1400,15 @@ function switchAccount(ctx, target, opts) {
   }
 
   const running = runningApps(ctx, deps);
+  // Before kiro-cli is asked anything: a running one may be renewing the login, see inUse.
+  if (running.length && !opts.force && !opts.dryRun) {
+    throw err(
+      'quit ' +
+        running.join(' and ') +
+        ' before switching (they hold the session), or pass --force. Kiro may rewrite the token on exit.',
+      'KIRO_RUNNING',
+    );
+  }
   const liveIde = readIdeRaw(ctx);
   // Only what this switch replaces is read: an IDE-only one leaves the CLI login alone, and the Keychain too.
   const ideOwner = liveIde.present ? nameForLive(ctx, null, liveIde) : null;
@@ -1365,20 +1450,11 @@ function switchAccount(ctx, target, opts) {
   };
   if (opts.dryRun) return { dryRun: true, plan: plan };
 
-  if (running.length && !opts.force) {
-    throw err(
-      'quit ' +
-        running.join(' and ') +
-        ' before switching (they hold the session), or pass --force. Kiro may rewrite the token on exit.',
-      'KIRO_RUNNING',
-    );
-  }
-
   // Preserve the outgoing account first (its refresh token may have rotated since capture).
   let capturedOutgoing = null;
   const savedAs = { cli: null, ide: null };
   const notSaved = { cli: '', ide: '' };
-  const saveOutgoing = function (surfaces, name, email) {
+  const saveOutgoing = function (surfaces, name, email, guess) {
     try {
       const c = captureAccount(ctx, {
         name: name,
@@ -1387,6 +1463,7 @@ function switchAccount(ctx, target, opts) {
         ide: liveIde,
         surfaces: surfaces,
         source: 'live-outgoing',
+        guess: guess,
         cliAccounts: askedAccounts,
         deps: deps,
       });
@@ -1397,24 +1474,28 @@ function switchAccount(ctx, target, opts) {
     }
   };
   if (liveCli.present || liveIde.present) {
-    const cliOwner = (liveCli.present && (liveCli.owner || ownerOfCli(ctx, liveWho, liveCli))) || undefined;
+    const found = liveCli.present && !liveCli.owner ? ownerOfCli(ctx, liveWho, liveCli) : null;
+    const cliOwner = (liveCli.present && (liveCli.owner || (found && found.name))) || undefined;
+    if (found && found.guess) keepEarlier(ctx, found.name, 'cli');
     // An IDE login that is known goes to its own account, one that is not to the CLI's: most often both are one
     // person. That is a guess, so it is made only when the IDE login is replaced, and what that account had stays.
     const ideApart = liveIde.present && (!liveCli.present || (!!ideOwner && ideOwner !== cliOwner));
     const ideAlong = liveIde.present && !ideApart && (!!ideOwner || !!bundle.ide);
-    if (ideAlong && !ideOwner && cliOwner) keepEarlierIde(ctx, cliOwner);
-    if (liveCli.present) saveOutgoing(ideAlong ? ['cli', 'ide'] : ['cli'], cliOwner, liveWho);
+    if (ideAlong && !ideOwner && cliOwner) keepEarlier(ctx, cliOwner, 'ide');
+    if (liveCli.present) saveOutgoing(ideAlong ? ['cli', 'ide'] : ['cli'], cliOwner, liveWho, !!found && found.guess);
     if (ideApart) saveOutgoing(['ide'], ideOwner || undefined, null);
     bundle = loadBundle(ctx, slug) || bundle;
   }
   // Every login this switch replaces must be in a saved copy, word for word, before the first delete or write. One
   // that is only next to it (the IDE login of a CLI switch) is saved when it can be and stops nothing.
+  // Nor does a CLI login that the service refused just now and that no saved account has: it opens nothing any more.
   const replaced = [];
   if (bundle.cli) replaced.push({ kind: 'cli', label: 'CLI', live: liveCli, there: !!liveCli.present });
   if (bundle.ide)
     replaced.push({ kind: 'ide', label: 'IDE', live: liveIde, there: liveIde.present || !!liveIde.bytes });
   for (const r of replaced) {
     if (!r.there || (savedAs[r.kind] && savedExactly(ctx, savedAs[r.kind], r.kind, r.live))) continue;
+    if (r.kind === 'cli' && liveRefused) continue;
     const why = notSaved[r.kind] || (r.live.present ? 'it has no usable registration' : 'it could not be understood');
     throw err(
       'Kiro was not switched, nothing was changed: the ' +
@@ -1530,9 +1611,10 @@ function switchAccount(ctx, target, opts) {
     // whoami may have refreshed the token; fold the rotated value back into the
     // capture so the bundle never lags its own chain.
     let refreshed = false;
-    if (verified) {
+    // Without an answer the token may have been renewed all the same; with --force another Kiro may have written it.
+    if (verified || (!opts.noVerify && bundle.cli && !running.length)) {
       try {
-        clearLoginFailed(ctx, slug);
+        if (verified) clearLoginFailed(ctx, slug);
         const fresh = readCliRaw(ctx, deps);
         if (fresh.present && fresh.token !== bundle.cli.token) {
           captureAccount(ctx, {
@@ -1648,11 +1730,16 @@ function status(ctx, deps) {
   const at = nowIso(ctx, deps);
   // kiro-cli reads the login itself to answer who is signed in: the same consent as a read by keyflip.
   const mayRead = canReadKeychain || ctx.platform !== 'darwin';
-  const liveWho = mayRead ? readWhoami(ctx, deps) : null;
+  const used = mayRead ? inUse(ctx, deps) : null;
+  let liveWho = mayRead && !used ? readWhoami(ctx, deps) : null;
+  if (used) {
+    const slug = nameForLive(ctx, used.raw, null);
+    liveWho = slug ? normalizeEmail((readMeta(ctx, slug) || {}).email) : null;
+  }
   /** @type {any} */
   let liveCliSummary = null;
   if (mayRead) {
-    const cli = readCliRaw(ctx, deps);
+    const cli = used ? used.raw : readCliRaw(ctx, deps);
     liveCliSummary = cli.present ? summaryOfRawCli(cli, at) : null;
   } else if (keychainExists(ctx, CLI_TOKEN_SVC, deps)) {
     liveCliSummary = { expiresAt: null, expired: false, bytes: null, registration: null, keychainSkipped: true };
@@ -1862,6 +1949,7 @@ function importLegacy(ctx, slugs, opts) {
           }
         : prev.ide || null,
       cliAccounts: prev.cliAccounts || null,
+      cliAccountsAt: prev.cliAccounts ? namesReadAt(prev) : null,
       userId: prev.userId || null,
     };
     writeJsonStable(metaPath(ctx, slug), meta, 0o600);
@@ -1894,6 +1982,8 @@ export {
   readCliRaw,
   checkLogin,
   readIdeRaw,
+  inUse,
+  renewCopy,
   ensureHelper,
   listAccounts,
   loadBundle,

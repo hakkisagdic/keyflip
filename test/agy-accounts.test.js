@@ -218,6 +218,140 @@ test('agy readAgy: reads once, then not again inside 10 minutes; an unsaved logi
   );
 });
 
+// ---- FAB-3513: no path puts a stale login in the place of a working one, or loses one ----
+const savedAgy = (ctx, slug) =>
+  fs.readFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', slug, 'token.json'), 'utf8');
+async function agyTwo() {
+  const ctx = makeCtx();
+  const kc = fakeKc(blob('b@x.com'));
+  await agy.capture(ctx, 'b', { keychain: kc.adapter });
+  kc.st.cur = blob('a@x.com');
+  await agy.capture(ctx, 'a', { keychain: kc.adapter });
+  return { ctx, kc, opts: { keychain: kc.adapter } };
+}
+
+test('FAB-3513: agy switch to the account that is signed in keeps its newer login', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const old = savedAgy(ctx, 'a');
+  const again = blob('a@x.com', 'AT-2', 'RT-2'); // signed in again since the capture
+  kc.st.cur = again;
+  const r = await agy.switchTo(ctx, 'a', opts);
+  assert.deepStrictEqual([r.already, kc.st.writes], [true, 0]);
+  assert.strictEqual(kc.st.cur, again);
+  assert.strictEqual(savedAgy(ctx, 'a'), again, 'the saved copy is the newer one now');
+  // a login that cannot be renewed does not stand in the way of a saved one that can, nor go over it
+  const weak = 'go-keyring-base64:' + Buffer.from(JSON.stringify({ id_token_email: 'a@x.com' })).toString('base64');
+  kc.st.cur = weak;
+  assert.strictEqual((await agy.switchTo(ctx, 'a', opts)).already, false);
+  assert.strictEqual(kc.st.cur, again);
+  // a person's --force writes the saved copy
+  fs.writeFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'a', 'token.json'), old);
+  await agy.switchTo(ctx, 'a', Object.assign({ force: true }, opts));
+  assert.strictEqual(kc.st.cur, old);
+});
+
+test('FAB-3513: agy switch writes nothing while the login in place is not saved, not readable or cannot be saved', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const stays = async (re) => {
+    const cur = kc.st.cur;
+    await assert.rejects(agy.switchTo(ctx, 'b', opts), re);
+    assert.deepStrictEqual([kc.st.cur, kc.st.writes], [cur, 0]);
+  };
+  for (const cur of [blob('new@x.com'), 'not-a-login']) {
+    kc.st.cur = cur;
+    await stays(/nothing was changed: agy is signed in as .* not saved: `keyflip antigravity capture/);
+  }
+  // a refused or locked Keychain is not "signed out"
+  kc.st.cur = blob('a@x.com');
+  const read = kc.adapter.read;
+  kc.adapter.read = async () => ({ found: false, error: 'User interaction is not allowed' });
+  await stays(/could not be read/);
+  kc.adapter.read = read;
+  // the save fails (a folder where the file belongs)
+  kc.st.cur = blob('a@x.com', 'AT-2', 'RT-2');
+  const file = path.join(ctx.configDir, 'surfaces', 'antigravity', 'a', 'token.json');
+  fs.rmSync(file);
+  fs.mkdirSync(path.join(file, 'x'), { recursive: true });
+  await stays(/could not be saved to "a" first/);
+  // a damaged saved copy is no login
+  fs.rmSync(file, { recursive: true });
+  fs.writeFileSync(file, kc.st.cur);
+  const good = savedAgy(ctx, 'b');
+  fs.writeFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'b', 'token.json'), good.slice(0, 40));
+  await stays(/is damaged/);
+  fs.writeFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'b', 'token.json'), good);
+  // --force: a person gives up the login that is not saved
+  kc.st.cur = blob('new@x.com');
+  await agy.switchTo(ctx, 'b', Object.assign({ force: true }, opts));
+  assert.strictEqual(kc.st.cur, good);
+});
+
+test('FAB-3513: agy switch says whether the previous login is really back', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const real = kc.adapter.write;
+  kc.adapter.write = async () => {
+    throw new Error('denied');
+  };
+  await assert.rejects(agy.switchTo(ctx, 'b', opts), /denied; the previous login is still in place$/);
+  let n = 0;
+  kc.adapter.write = async (v) => {
+    if (n++) throw new Error('denied');
+    return real(blob('stranger@x.com'), v);
+  };
+  await assert.rejects(agy.switchTo(ctx, 'b', opts), /did not read back .* could NOT be put back$/);
+});
+
+test('FAB-3513: agy capture does not write one account over the saved login of another', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const old = savedAgy(ctx, 'b');
+  kc.st.cur = blob('new@x.com');
+  await assert.rejects(agy.capture(ctx, 'b', opts), /"b" is already saved for b@x\.com .* choose another name/);
+  assert.strictEqual(savedAgy(ctx, 'b'), old);
+  kc.st.cur = blob('b@x.com', 'AT-2', 'RT-2');
+  await agy.capture(ctx, 'b', opts);
+  assert.strictEqual(savedAgy(ctx, 'b'), kc.st.cur);
+});
+
+test('FAB-3513: a reading that worked renews the saved copy, one that did not leaves it', async () => {
+  const { ctx, kc } = await agyTwo();
+  const old = savedAgy(ctx, 'a');
+  kc.st.cur = blob('a@x.com', 'AT-2', 'RT-2');
+  const deps = (runner) => ({ keychain: kc.adapter, agyRunner: runner, agyCredits: false, force: true });
+  await tu.readAgy(
+    ctx,
+    deps(async () => ({ code: 1, stdout: '', stderr: 'not logged in' })),
+  );
+  assert.strictEqual(savedAgy(ctx, 'a'), old);
+  assert.strictEqual((await tu.readAgy(ctx, deps(okRunner(0.1, 0.5)))).status, 'ok');
+  assert.strictEqual(savedAgy(ctx, 'a'), kc.st.cur);
+  // another account signed in while agy was reading: it is not this account's login
+  const moved = async (c, a) => ((kc.st.cur = blob('b@x.com', 'AT-9', 'RT-9')), okRunner(0.1, 0.5)(c, a));
+  const kept = savedAgy(ctx, 'a');
+  await tu.readAgy(ctx, deps(moved));
+  assert.strictEqual(savedAgy(ctx, 'a'), kept);
+  // on macOS without consent the Keychain is not read for it
+  const asked = [];
+  const run = async (cmd, args) => (asked.push(args), { code: 0, stdout: blob('a@x.com', 'AT-3'), stderr: '' });
+  assert.strictEqual(await agy.renewCopy(ctx, 'a', { platform: 'darwin', env: {}, run: run }), false);
+  assert.deepStrictEqual(asked, []);
+});
+
+test('FAB-3513: one refusal after a switch is asked about again before the login is held back', async () => {
+  const slow = { code: 1, stdout: '', stderr: 'Authentication required' };
+  for (const [answers, status, refused, runs] of [
+    [[slow, null], 'ok', undefined, 2],
+    [[slow, slow], 'unknown', true, 2],
+    [[slow, { code: 1, stdout: '', stderr: '', timedOut: true }], 'unknown', undefined, 2],
+    [[{ code: 1, stdout: '', stderr: '', timedOut: true }], 'unknown', undefined, 1],
+  ]) {
+    let n = 0;
+    const runner = async (c, a) => answers[n++] || okRunner(0.1, 0.5)(c, a);
+    const opts = { runner: runner, writeMeta: false, includeCredits: false, confirmRefusal: true };
+    const r = await agyusage.readUsage(null, opts);
+    assert.deepStrictEqual([r.status, r.refused, n], [status, refused, runs]);
+  }
+});
+
 // ---- Qoder slot ----
 function fakeQoder(ctx) {
   const file = path.join(ctx.home, '.qoder-cli', 'auth.dat');

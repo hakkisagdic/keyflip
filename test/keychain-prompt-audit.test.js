@@ -209,7 +209,7 @@ const WRAPPER_ALLOWLIST = [
   // src/agyusage.js
   {
     file: 'src/agyusage.js',
-    fn: 'readUsage',
+    fn: 'readOnce',
     callee: 'liveSlug',
     count: 1,
     disposition: 'gated',
@@ -610,9 +610,27 @@ const WRAPPER_ALLOWLIST = [
     file: 'src/kiro.js',
     fn: 'captureAccount',
     callee: 'readCliRaw',
+    count: 2,
+    disposition: 'explicit',
+    reason:
+      'Explicit `kiro capture`, before and after kiro-cli is asked (it may renew the login). A switch and renewCopy ' +
+      'hand over the login they read.',
+  },
+  {
+    file: 'src/kiro.js',
+    fn: 'renewCopy',
+    callee: 'captureAccount',
     count: 1,
     disposition: 'explicit',
-    reason: 'Explicit `kiro capture` (or outgoing capture during `kiro switch`).',
+    reason: 'Saves the login its caller (toolusage.readKiro, gated) read already: no read of its own.',
+  },
+  {
+    file: 'src/kiro.js',
+    fn: 'inUse',
+    callee: 'readCliRaw',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Read in place of asking a second kiro-cli; both callers (status, toolusage.readKiro) are gated on darwin.',
   },
   {
     file: 'src/kiro.js',
@@ -644,10 +662,19 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/kiro.js',
     fn: 'status',
+    callee: 'inUse',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /mayRead\s*\?\s*inUse\(/,
+    reason: 'The same gate as the read it stands for.',
+  },
+  {
+    file: 'src/kiro.js',
+    fn: 'status',
     callee: 'readWhoami',
     count: 1,
     disposition: 'gated',
-    guardPattern: /mayRead\s*\?\s*readWhoami\(/,
+    guardPattern: /mayRead\s*&&\s*!used\s*\?\s*readWhoami\(/,
     reason: '`kiro-cli user whoami` reads the login itself: default `kiro.status` on darwin never starts it.',
   },
   {
@@ -873,6 +900,15 @@ const WRAPPER_ALLOWLIST = [
     guardPattern: /antigravity\.liveSlug\(ctx,\s*\{\s*keychain:\s*opts\.keychain\s*\}\)/,
     reason: 'Delegates to liveSlug -> liveIdentity, which skips Keychain on darwin unless opted in.',
   },
+  {
+    file: 'src/surfacesteps.js',
+    fn: 'onTick',
+    callee: 'antigravity.renewCopy',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /antigravity\.renewCopy\(ctx,\s*active,\s*\{\s*keychain:\s*opts\.keychain\s*\}\)/,
+    reason: 'renewCopy reads only where liveIdentity may (kcAllowed): skipped on darwin unless opted in.',
+  },
   // src/switchfacts.js
   {
     file: 'src/switchfacts.js',
@@ -930,6 +966,24 @@ const WRAPPER_ALLOWLIST = [
     guardPattern: /if\s*\(\s*!kcAllowed\s*&&\s*plat\s*===\s*'darwin'\s*\)/,
     reason:
       'Skips on darwin unless explicit readKeychain/allowKeychainPrompt/env opt-in (injected run is not consent).',
+  },
+  {
+    file: 'src/toolusage.js',
+    fn: 'readKiro',
+    callee: 'inUse',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /if\s*\(\s*!kcAllowed\s*&&\s*plat\s*===\s*'darwin'\s*\)/,
+    reason: 'After the same gate as the read it stands for.',
+  },
+  {
+    file: 'src/toolusage.js',
+    fn: 'readAgy',
+    callee: 'antigravity.renewCopy',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /antigravity\.renewCopy\(ctx,\s*slug,\s*\{\s*keychain:\s*deps\.keychain\s*\}\)/,
+    reason: 'renewCopy reads only where liveIdentity may (kcAllowed): skipped on darwin unless opted in.',
   },
   {
     file: 'src/toolusage.js',
@@ -1260,6 +1314,8 @@ const WRAPPER_RULES = [
   { callee: 'antigravity.switchTo', re: /_?antigravity\.switchTo\s*\(|\bagy\.switchTo\s*\(/ },
   { callee: 'readCliRaw', re: /\breadCliRaw\s*\(/ },
   { callee: 'keychainRead', re: /\bkeychainRead\s*\(/ },
+  { callee: 'inUse', re: /\binUse\s*\(/ },
+  { callee: 'antigravity.renewCopy', re: /_?antigravity\.renewCopy\s*\(|\bagy\.renewCopy\s*\(/ },
   { callee: 'readWhoami', re: /\breadWhoami\s*\(/ },
   { callee: 'askWhoami', re: /\baskWhoami\s*\(/ },
   { callee: 'captureAccount', re: /(?<!\.)\bcaptureAccount\s*\(/, onlyFile: (rel) => rel === 'src/kiro.js' },

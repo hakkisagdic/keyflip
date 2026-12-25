@@ -626,6 +626,8 @@ keyflip therefore keeps one saved copy per Google account and moves the Keychain
   agy when the active account's Gemini pool is spent, never while `agy` runs (the move waits), never to an account
   whose own last reading is spent. A move saves the live login back first (agy refreshes its token in the
   Keychain), writes the target, reads the Keychain back and compares the e-mail; a miss puts the previous login back.
+  A login in place that is not saved stops the switch (`--force` replaces it), and the account that is signed in
+  already keeps its live login, which is newer than the saved one.
 
 **Qoder** has a provider slot, not yet a second account. `qodercli` has no usage command and keeps no usage file,
 so there is no quota reading and the agent never moves it on its own until a reader exists. To add an account:

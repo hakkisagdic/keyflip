@@ -82,6 +82,24 @@ test('agy reading: normal path still parses the usage JSON', async function () {
   assert.strictEqual(res.groups.gemini.windows['5h'].left, 50);
 });
 
+test('FAB-3513: agy reading: a failed silent login opens no sign-in page', async function () {
+  const seen = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-opened-')), 'opened.txt');
+  const where = seen + '.dir';
+  // agy 1.5.26 and later start `open <sign-in page>` without a terminal too
+  const dir = fakeAgy(
+    'for o in open xdg-open; do "$o" https://example.invalid/sign-in; done\n' +
+      'dirname "$(command -v open)" > "' +
+      where +
+      '"\necho "Authentication required" >&2\nexit 1',
+  );
+  for (const name of ['open', 'xdg-open'])
+    fs.writeFileSync(path.join(dir, name), '#!/bin/sh\necho "$1" >> "' + seen + '"\n', { mode: 0o755 });
+  const res = await withPath(dir, () => agyusage.readUsage(null, OPTS));
+  assert.deepStrictEqual([res.status, res.refused], ['unknown', true]);
+  assert.strictEqual(fs.existsSync(seen), false, 'no page was opened');
+  assert.strictEqual(fs.existsSync(fs.readFileSync(where, 'utf8').trim()), false, 'the temp folder is gone');
+});
+
 // The fake agy reads its own tty column with `ps`; where ps cannot run (kit gate sandbox) the column is empty and the
 // check would assert on nothing, so the test is skipped there with the reason.
 test(

@@ -219,6 +219,7 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
     },
     slug: toSlug,
     timeoutMs: opts && opts.timeoutMs,
+    confirmRefusal: true,
   });
 
   if (verify && verify.status === 'ok') {
@@ -376,6 +377,7 @@ async function onTick(ctx, opts) {
   if (!usageRes || usageRes.status !== 'ok') {
     return { antigravity: { surface: 'antigravity', event: 'unknown', account: active }, event: 'unknown' };
   }
+  await antigravity.renewCopy(ctx, active, { keychain: opts.keychain });
 
   const gem = agyusage.poolStats(usageRes, 'gemini');
   const cg = agyusage.poolStats(usageRes, 'claude_gpt');

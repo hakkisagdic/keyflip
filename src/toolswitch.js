@@ -165,7 +165,12 @@ async function realAdapter(ctx, tool, opts) {
           throw new Error('antigravity switch requires explicit Keychain consent on macOS');
         }
         await agy.switchTo(ctx, slug, kc);
-        const v = await agyusage.readUsage(ctx, { runner: runner, slug: slug, includeCredits: false });
+        const v = await agyusage.readUsage(ctx, {
+          runner: runner,
+          slug: slug,
+          includeCredits: false,
+          confirmRefusal: true,
+        });
         if (v && v.status === 'ok') return;
         let backErr = null;
         if (from) {

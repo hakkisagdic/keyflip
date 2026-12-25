@@ -468,6 +468,7 @@ test('a kiro-cli call out of time leaves no waiting child', { skip: !POSIX }, as
   fs.writeFileSync(fake, '#!/bin/sh\n/bin/sleep 60 &\necho $! > "' + pidFile + '"\nwait\n', { mode: 0o755 });
   const seen = [];
   const run = function (cmd, args, input, opts) {
+    if (cmd === '/usr/bin/pgrep') return { code: 1, stdout: '' };
     seen.push(opts);
     // through /bin/sh: macOS may hold a program file it has never seen for seconds at its first start
     return execRun('/bin/sh', [cmd].concat(args), input, Object.assign({}, opts, { timeoutMs: 1500 }));
@@ -489,6 +490,47 @@ test('a kiro-cli call out of time leaves no waiting child', { skip: !POSIX }, as
   if (!ok) process.kill(pid, 'SIGKILL');
   assert.ok(ok, 'the child of the timed-out call is gone');
   assert.strictEqual(r.state, 'unknown');
+});
+
+test('FAB-3513: quota reader: a login that answered is saved again; a working kiro-cli is not raced', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain('a');
+  let busy = false;
+  const run = (cmd, args, input) =>
+    cmd === '/usr/bin/pgrep' && busy ? { code: 0, stdout: '1\n' } : kc.run(cmd, args, input);
+  const body = { usageBreakdownList: [{ currentUsageWithPrecision: 1, usageLimitWithPrecision: 10 }] };
+  const fetch = async () => ({ ok: true, status: 200, json: async () => body });
+  const deps = { run: run, fetch: fetch, readKeychain: true, platform: 'darwin' };
+  const put = (n, ends) =>
+    (kc.kv[kiro.CLI_TOKEN_SVC] = JSON.stringify({
+      access_token: 'FAKE-AT-' + n,
+      refresh_token: 'FAKE-RT-' + n,
+      expires_at: new Date(Date.now() + ends * 60 * 1000).toISOString(),
+    }));
+  const saved = () => kiro.loadBundle(ctx, 'a').cli.token;
+  const asked = () => kc.calls.filter((k) => k === 'kiro-cli').length;
+  const first = put(1, 60);
+  kiro.captureAccount(ctx, { run: run, kiroCli: 'kiro-cli', running: [] });
+
+  // refused by the service: the copy stays
+  let live = put(2, 60);
+  await toolusage.readKiro(ctx, Object.assign({}, deps, { fetch: async () => ({ ok: false, status: 403 }) }));
+  assert.strictEqual(saved(), first);
+  assert.strictEqual((await toolusage.readKiro(ctx, deps)).used, 10);
+  assert.strictEqual(saved(), live);
+
+  // a kiro-cli works: it renews the login itself. Read as it is, not at all while it runs out.
+  busy = true;
+  const n = asked();
+  assert.strictEqual((await toolusage.readKiro(ctx, deps)).used, 10);
+  live = put(3, -1);
+  const r = await toolusage.readKiro(ctx, deps);
+  assert.deepStrictEqual([r.state, asked()], ['unknown', n]);
+  assert.match(r.reason, /kiro-cli is running and renews it now/);
+  // run out long ago: the one that works does not use it
+  put(4, -30);
+  await toolusage.readKiro(ctx, deps);
+  assert.strictEqual(asked(), n + 1);
 });
 
 test('quota reader: a refused read is not told as "signed out"', async function () {

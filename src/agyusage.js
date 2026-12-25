@@ -4,6 +4,9 @@
 // windows (5h, weekly) into { used, left, resetsAt }, and writes lastUsage (never secrets)
 // into the active capture's meta.json.
 import { spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { withUserBin } from './exec.js';
 import { liveSlug, writeLastUsage } from './antigravity.js';
 import * as loginhold from './loginhold.js';
@@ -14,6 +17,27 @@ const AGY_TIMEOUT_MS = 60000;
 // terminal it opens an interactive browser OAuth on the owner's screen (5 Dec 2026, several times). A reading must
 // therefore never give agy a controlling terminal: the child starts in its own session (detached => setsid on POSIX)
 // with stdin closed. A detached child is not reaped with us, so the timeout ends the whole process group.
+// Since 1.5.26 agy starts `open <sign-in page>` even without a terminal, so the first `open` on its PATH is one that
+// refuses. No refusing `open`, no reading: a slow Keychain is enough to make the silent login fail.
+const OPENERS = ['open', 'xdg-open'];
+function refusingOpeners() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-no-open-'));
+  OPENERS.forEach(function (name) {
+    fs.writeFileSync(path.join(dir, name), '#!/bin/sh\necho "a keyflip reading opens no page" >&2\nexit 1\n', {
+      mode: 0o755,
+    });
+  });
+  return dir;
+}
+
+function removeOpeners(dir) {
+  try {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* a few bytes in the temp folder */
+  }
+}
+
 const KILL_GRACE_MS = 1500;
 const REAP_WAIT_MS = 1000;
 // A caller with a time budget gets its answer, and no process left behind, before the budget ends: the request to end
@@ -46,14 +70,21 @@ function defaultRunner(cmd, args, opts) {
   return new Promise(function (resolve) {
     let child;
     const posix = process.platform !== 'win32';
+    let shims = null;
     try {
+      const env = Object.assign({}, withUserBin(opts && opts.env) || process.env);
+      if (posix) {
+        shims = refusingOpeners();
+        env.PATH = shims + path.delimiter + (env.PATH || '');
+      }
       child = spawn(cmd, args || [], {
         detached: posix,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: withUserBin(opts && opts.env),
+        env: env,
         cwd: opts && opts.cwd,
       });
     } catch (e) {
+      removeOpeners(shims);
       resolve({ code: 1, stdout: '', stderr: '', error: e, timedOut: false });
       return;
     }
@@ -90,12 +121,16 @@ function defaultRunner(cmd, args, opts) {
         error: spawnError,
         timedOut: timedOut,
       };
-      if (!posix || !child.pid) return resolve(result);
+      const done = function () {
+        removeOpeners(shims);
+        resolve(result);
+      };
+      if (!posix || !child.pid) return done();
       killGroup(child.pid, 'SIGKILL');
       // answer only once the group is really gone (a killed child stays a zombie until it is reaped)
       const until = Date.now() + Math.min(REAP_WAIT_MS, graceMs);
       const poll = function () {
-        if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
+        if (!groupAlive(child.pid) || Date.now() >= until) return done();
         setTimeout(poll, 20);
       };
       poll();
@@ -331,8 +366,18 @@ function isLoginRefusal(res) {
 }
 
 // -> { status: 'ok' | 'unknown', readAt, credits, groups, windows, reason?, refused? }. refused: true only when agy
-// itself turned the login away.
+// itself turned the login away. opts.confirmRefusal: after a switch, one refusal is asked about again a little later:
+// a Keychain that answers slowly makes agy refuse a good login, and a refusal holds it back for a day.
+const REFUSAL_WAIT_MS = 10 * 1000;
 async function readUsage(ctx, opts) {
+  const first = await readOnce(ctx, opts);
+  if (!opts || !opts.confirmRefusal || first.refused !== true) return first;
+  const waitMs = process.env.KEYFLIP_TEST_OFFLINE === '1' ? 0 : REFUSAL_WAIT_MS;
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  return readOnce(ctx, opts);
+}
+
+async function readOnce(ctx, opts) {
   opts = opts || {};
   const runner = typeof opts.runner === 'function' ? opts.runner : defaultRunner;
   const timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : AGY_TIMEOUT_MS;

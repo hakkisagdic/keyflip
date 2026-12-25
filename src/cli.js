@@ -21376,8 +21376,13 @@ async function cmdAntigravity(ctx, rest) {
     }
     const slug = _antigravity.resolveCapture(ctx, positional[0]);
     if (!slug) return fail("no such Antigravity account: '" + positional[0] + "' (see `keyflip antigravity list`)");
-    const r = await _antigravity.switchTo(ctx, slug, {});
-    print(style.ok('✓') + ' switched Antigravity to ' + style.bold(slug));
+    const r = await _antigravity.switchTo(ctx, slug, { force: force });
+    print(
+      style.ok('✓') +
+        (r.already
+          ? ' Antigravity is on ' + style.bold(slug) + ' already; its login stays as it is'
+          : ' switched Antigravity to ' + style.bold(slug)),
+    );
     jsonOut(r);
     return;
   }
