@@ -3026,7 +3026,12 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      return backup.restore(ctx, args.which);
+      const l = await lock.acquire(ctx.configDir);
+      try {
+        return backup.restore(ctx, args.which);
+      } finally {
+        l.release();
+      }
     },
   },
 
@@ -3774,13 +3779,22 @@ const TOOLS = [
       needConfirm(args);
       const fleet = _fleet;
       const b = fleet.bus(ctx, { passphrase: fs.readFileSync(String(args.passphrase_file), 'utf8').trim() });
-      const status = fleet.publish(ctx, b, { withSecrets: !!args.with_secrets });
-      const reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
-      const outcome = await fleet.processInbox(ctx, b, {
-        reconcile: reconcile,
-        allowSwitch: !!args.apply,
-        allowSave: !!args.apply,
-      });
+      // Like `keyflip fleet push`: it can switch the CLI login and writes down what was carried out here.
+      const l = await lock.acquire(ctx.configDir);
+      let status;
+      let reconcile;
+      let outcome;
+      try {
+        status = fleet.publish(ctx, b, { withSecrets: !!args.with_secrets });
+        reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
+        outcome = await fleet.processInbox(ctx, b, {
+          reconcile: reconcile,
+          allowSwitch: !!args.apply,
+          allowSave: !!args.apply,
+        });
+      } finally {
+        l.release();
+      }
       // Counts only — never echo the status (or creds, with with_secrets) back into the transcript.
       return {
         published: {
@@ -7175,7 +7189,13 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const r = vcs.undo(ctx);
+      const l = await lock.acquire(ctx.configDir);
+      let r;
+      try {
+        r = vcs.undo(ctx);
+      } finally {
+        l.release();
+      }
       if (!r.ok) throw new Error('cannot undo: ' + (r.reason || 'unknown'));
       return { undone: true };
     },
@@ -7194,7 +7214,13 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const r = vcs.restore(ctx, String(args.ref));
+      const l = await lock.acquire(ctx.configDir);
+      let r;
+      try {
+        r = vcs.restore(ctx, String(args.ref));
+      } finally {
+        l.release();
+      }
       if (!r.ok) throw new Error('restore failed: ' + (r.reason || 'unknown'));
       return { restored: args.ref };
     },
