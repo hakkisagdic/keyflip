@@ -2172,7 +2172,8 @@ yakalaman kusursuzdur ve keyflip tarafında hiçbir değişiklik olmadan *sanki*
 gelmiş gibi görünür. `keyflip doctor` kurulu paketin tarihini okur ve "uygulama GÜNCELLENDİ
 <tarih> (vX)…" der, bozuk bir yakalama ima etmek yerine. `keyflip add --dry-run` ise bir yakalamanın
 *ne* kaydedeceğini ve uygulamanın kavanozunda şu an kullanılabilir bir oturum olup olmadığını hiçbir
-şey yazmadan gösterir.
+şey yazmadan gösterir. Mac'te Keychain penceresi açmaz; uygulamanın hangi hesapta olduğunu da okuması için
+`--read-keychain` ekleyin.
 
 > Deneysel: uygulama kapalıyken `config.json` girişini yeniden yazar. Kayıtlı
 > token tamamen süresi dolmuşsa uygulama yeniden giriş isteyebilir; o hesabı

@@ -1672,14 +1672,14 @@ async function processPendingAgent(ctx, deps) {
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   // The setting is for switches that nobody started on a command line. One of those keeps the time given there (or
-  // none) when its terminal is gone and this pass goes on with it.
-  const handFlow = !!(flow && flow.force && flow.force.hand);
+  // none) when its terminal is gone and this pass goes on with it, or begins it: the request says so then.
+  const hand = flow ? !!(flow.force && flow.force.hand) && flow.force : (acctAction && acctAction.hand) || null;
   const forceSeconds = deps.hand
     ? null
-    : !handFlow
+    : !hand
       ? forceAfterOf(ctx)
-      : typeof flow.force.afterMs === 'number'
-        ? flow.force.afterMs / 1000
+      : typeof hand.afterMs === 'number'
+        ? hand.afterMs / 1000
         : null;
   const force =
     deps.force ||
@@ -1692,7 +1692,7 @@ async function processPendingAgent(ctx, deps) {
         }));
   const flowOpts = {
     lockWaitMs: 0, // a tick waits for nobody: the next one tries again
-    hand: deps.hand === true,
+    hand: deps.hand === true || (!flow && !!hand),
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
@@ -1850,7 +1850,7 @@ function signInWatchOf(deps) {
   return async function (ctx, o) {
     const ok = await watch(ctx, o);
     // Another account was put in place by hand meanwhile: what was seen says nothing about this one.
-    if (!_desktophold.movedSince(ctx, o.target, o.since)) _appsignin.noteVerdict(ctx, o.target, ok);
+    if (!_desktophold.movedSince(ctx, o.target, o.since)) _appsignin.noteVerdict(ctx, o.target, ok, o.since);
     return ok;
   };
 }
@@ -2151,7 +2151,7 @@ async function processPendingFollow(ctx, deps, after) {
   const put = await applyClosed();
   const a = put.answer === 'go' ? put.value : { ok: false, reason: put.reason };
   const openedAt = Date.now();
-  if (!isRunning()) open(); // reopen whatever happened: the user had it open
+  if (!isRunning()) await open(); // reopen whatever happened: the user had it open
   // The restart cut these sessions, also when the login could not be swapped (then there is no new account).
   const swapped = !(a && a.ok === false);
   // The early record counted the sessions without an id already.
@@ -2181,11 +2181,27 @@ async function processPendingFollow(ctx, deps, after) {
     recordChoice(ctx, acct0, now, deps);
     return { state: 'restarted' };
   };
+  // An app that did not come up says nothing about the sign-in: its cookies lie there untouched.
+  const openWaitMs = deps.openWaitMs !== undefined ? deps.openWaitMs : 15000;
+  for (let ms = 0; !isRunning() && ms < openWaitMs; ms += pollMs) await sleep(pollMs);
+  if (!isRunning()) {
+    const why = 'Claude Desktop did not reopen after the restart to ' + what;
+    _log.log('desktop: ' + why);
+    await notify('desktop-restart', why + '. Open it yourself.');
+    return { state: 'open-failed', reason: why };
+  }
   // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
   const watchSignIn = acct0 && acct0.target ? signInWatchOf(deps) : undefined;
   if (!watchSignIn) return landed();
   after.look = async function () {
-    if ((await watchSignIn(ctx, { since: openedAt, target: acct0.target })) !== false) return landed();
+    const kept = await watchSignIn(ctx, { since: openedAt, target: acct0.target });
+    // The lock was free meanwhile. What the app shows after another switch by hand is no answer about this one.
+    const chosen = _desktophold.movedSince(ctx, acct0.target, openedAt);
+    if (chosen) {
+      _log.log('desktop: restarted to ' + what + '; a person chose ' + chosen + ' since');
+      return { state: 'restarted' };
+    }
+    if (kept !== false) return landed();
     const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target;
     _log.log('desktop: restarted to ' + what + ', but ' + reason);
     await notify(
@@ -2291,6 +2307,7 @@ async function switchViaAgent(ctx, target, deps) {
     email: email,
     reason: 'manual',
     source: DESKTOP_MANUAL_SOURCE,
+    hand: { afterMs: deps.force ? deps.force.afterMs : null }, // for the service, when this command ends without a flow
   });
   // A choice made from here on stops the flow; one made before it, but after this command was given, stops it here.
   const other = _guard.newerChoice(ctx, { target: target, asked: deps.asked });

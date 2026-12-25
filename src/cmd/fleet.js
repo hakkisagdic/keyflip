@@ -410,8 +410,9 @@ export function makeCmdFleet(deps) {
           print('   ' + (r.ok ? style.ok('✓') : style.dim('•')) + ' inbox: ' + r.applied + ' — ' + r.detail);
         },
       });
+      // Here, not only by the lock: that writes no history for a command that ends with an exit code, nor for a note.
+      keepHistory();
       if (outcome.inboxError) {
-        keepHistory(); // the lock writes no history for a command that ends with an exit code
         process.exitCode = 1;
         if (!JSON_MODE) print('   ' + style.warn('⚠') + ' ' + outcome.inboxError);
       }

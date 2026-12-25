@@ -780,12 +780,14 @@ function acceptJoins(ctx, b, codes) {
 // cleared after processing, a hostile peer can RE-INJECT a captured command. So we (1) reject
 // commands older than a max age and (2) remember applied command ids and never re-run one. The
 // ledger is a bounded, per-machine file — never an account (see profiles.RESERVED_FILES).
+const APPLIED_FILE = 'fleet-applied.json';
+const APPLIED_MAX = 1000; // bounded ledger
 function appliedPath(ctx) {
-  return path.join(ctx.configDir, 'fleet-applied.json');
+  return path.join(ctx.configDir, APPLIED_FILE);
 }
-function loadApplied(ctx) {
+function loadApplied(ctx, file) {
   try {
-    const a = JSON.parse(fs.readFileSync(appliedPath(ctx), 'utf8'));
+    const a = JSON.parse(fs.readFileSync(file || appliedPath(ctx), 'utf8'));
     return a && Array.isArray(a.ids) ? a.ids : [];
   } catch (e) {
     return [];
@@ -799,12 +801,23 @@ function markApplied(ctx, id) {
   let ids = loadApplied(ctx);
   if (ids.indexOf(id) !== -1) return;
   ids.push(id);
-  if (ids.length > 1000) ids = ids.slice(-1000); // bounded ledger
+  if (ids.length > APPLIED_MAX) ids = ids.slice(-APPLIED_MAX);
   try {
     _fsutil.atomicWrite(appliedPath(ctx), JSON.stringify({ ids: ids }), 0o600);
   } catch (e) {
     /* best-effort */
   }
+}
+// Add the ids of an older copy of the list (`file`, from a backup) to the ones known here, as the older ones.
+// -> was there such a copy?
+function addApplied(ctx, file) {
+  const old = loadApplied(ctx, file);
+  if (!old.length) return false;
+  const ids = loadApplied(ctx);
+  const all = old.filter((id) => ids.indexOf(id) === -1).concat(ids);
+  if (all.length > ids.length)
+    _fsutil.atomicWrite(appliedPath(ctx), JSON.stringify({ ids: all.slice(-APPLIED_MAX) }), 0o600);
+  return true;
 }
 const CMD_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // ignore inbox commands older than a week
 function commandFresh(ctx, cmd) {
@@ -1073,6 +1086,8 @@ export {
   processInbox,
   wasApplied,
   markApplied,
+  addApplied,
+  APPLIED_FILE,
   commandFresh,
   accountFrom,
   newReplies,
