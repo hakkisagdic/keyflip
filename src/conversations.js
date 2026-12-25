@@ -7,6 +7,7 @@
 //           ~/.kiro/sessions/<hash>/sess_*/messages.jsonl        (Kiro IDE)
 //   cursor  <Cursor>/User/**/state.vscdb  cursorDiskKV rows       (editor + cursor-agent, via cursor.js)
 //   archive <configDir>/archive/<cwd-key>/<session>.jsonl.gz     (`keyflip sessions archive`, kind claude-archive)
+//   slack   <conv.slackDir>/<channel>/YYYY-MM-DD.json[l]           (a folder of exported days, via slackdays.js; off by default)
 //   foreign opencode / Qoder / Gemini / Copilot / Aider / Command Code via foreign.js
 //
 // The shape is deliberately small so transfer, export and retrieval never have to
@@ -36,6 +37,7 @@ import * as opencode from './opencode.js';
 import * as vscodechat from './vscodechat.js';
 import * as cowork from './cowork.js';
 import * as traycerchat from './traycerchat.js';
+import * as slackdays from './slackdays.js';
 import * as droid from './droid.js';
 import * as warp from './warp.js';
 import * as cloudchats from './cloudchats.js';
@@ -1318,6 +1320,25 @@ function parseTraycer(input, src, opts) {
   return withFallbackTitle(conv, fileUuid);
 }
 
+function parseSlackDay(ctx, input, src, warnings) {
+  const messages = normalizeMessages(slackdays.parse(ctx, input, src.path, warnings));
+  const conv = makeConv({
+    id: 'slack:' + src.idHint,
+    app: 'slack',
+    surface: src.surface,
+    title: src.title,
+    createdAt: messages.length ? messages[0].ts : null,
+    updatedAt: messages.length ? messages[messages.length - 1].ts : new Date(src.mtimeMs).toISOString(),
+    messages: messages,
+    path: src.path,
+    mtimeMs: src.mtimeMs,
+    size: src.size,
+  });
+  // Own messages that hold only harness text are dropped above. Also then the day is unreadable, not empty.
+  if (!conv.messages.length) throw new Error(slackdays.noMessage(src.path));
+  return conv;
+}
+
 function parseDroidSession(input, src, opts) {
   const parsed = droid.parse(input);
   const messages = normalizeMessages(parsed.messages);
@@ -1902,6 +1923,37 @@ function traycerSources(ctx) {
   return out;
 }
 
+// One conversation per channel and day of the folder `conv.slackDir` names. `noMessage` marks the issue of a day file
+// that is there and gives no message, but is not among the sources: empty, or passed over for the .json of the same day.
+function slackSources(ctx) {
+  const out = [];
+  const found = slackdays.discover(ctx);
+  out.issues = found.issues.map((i) => Object.assign({ app: 'slack' }, i));
+  const givesNone = (file) =>
+    out.issues.push({ app: 'slack', path: file, error: slackdays.noMessage(file), noMessage: true });
+  found.days.forEach((d) => {
+    // two channel names may fold into one id ("satış" and "satıs"): the hash keeps them apart
+    const channel = d.channel.normalize('NFC');
+    const plain = safeId(channel);
+    const name =
+      plain === channel ? plain : plain + '-' + crypto.createHash('sha1').update(channel).digest('hex').slice(0, 6);
+    const src = statSource(d.path, 'slack-day', {
+      app: 'slack',
+      surface: 'chat',
+      idHint: name + ':' + d.day,
+      title: '#' + channel + ' ' + d.day,
+    });
+    if (d.passedOver) givesNone(d.passedOver);
+    if (!src) {
+      if (fs.existsSync(d.path)) givesNone(d.path);
+      return;
+    }
+    if (d.passedOver) src.passedOver = d.passedOver;
+    out.push(src);
+  });
+  return out;
+}
+
 // Factory's Droid CLI. A session that another one called is that one's sub-agent.
 function droidSources(ctx) {
   const out = [];
@@ -2066,6 +2118,7 @@ function discover(ctx, opts) {
         ? qoderSubagentSources(ctx)
         : [];
   const traycerFamily = !want || want.has('traycer') ? traycerSources(ctx) : [];
+  const slackFamily = !want || want.has('slack') ? slackSources(ctx) : [];
   const asks = (app) => !want || want.has(app) || want.has(app + '-subagent') || want.has(app + ' (subagent)');
   const droidFamily = asks('droid') ? droidSources(ctx) : [];
   const warpFamily = asks('warp') ? warpSources(ctx) : [];
@@ -2084,6 +2137,7 @@ function discover(ctx, opts) {
     .concat(vscodeFamily)
     .concat(coworkFamily)
     .concat(traycerFamily)
+    .concat(slackFamily)
     .concat(droidFamily.filter(notCopied))
     .concat(warpFamily.filter(notCopied))
     .concat(cloudFamily)
@@ -2171,6 +2225,7 @@ function discover(ctx, opts) {
     issues.push.apply(issues, opencodeFamily.issues || []);
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
+  issues.push.apply(issues, slackFamily.issues || []);
   issues.push.apply(issues, warpFamily.issues || []);
   cloudFamilies.forEach((family) => issues.push.apply(issues, family.issues || []));
   storeWarnings.push.apply(storeWarnings, warpFamily.storeWarnings || []);
@@ -2225,6 +2280,7 @@ function load(ctx, src, opts) {
   else if (src.kind === 'vscode-chat') conv = parseVscodeChat(input, src, opts);
   else if (src.kind === 'cowork-audit') conv = parseCoworkAudit(input, src, opts);
   else if (src.kind === 'traycer-chat') conv = parseTraycer(input, src, opts);
+  else if (src.kind === 'slack-day') conv = parseSlackDay(ctx, input, src, warnings);
   else if (src.kind === 'droid-session') conv = parseDroidSession(input, src, opts);
   else if (src.kind === 'cloud-chat') conv = parseCloudChat(input, src, opts);
   else conv = parseForeignSource(input, src, opts);
@@ -2386,6 +2442,7 @@ export {
   liveOfArchived,
   qoderSubagentSources,
   traycerSources,
+  slackSources,
   droidSources,
   warpSources,
   cloudSources,

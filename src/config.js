@@ -471,6 +471,16 @@ SCHEMA['conv.extraOpencodeDbs'] = {
   default: [],
   help: 'opencode databases outside the known folders, to index as well: absolute paths (a file, or the folder that holds opencode.db), separated by commas or as a JSON array.',
 };
+SCHEMA['conv.slackDir'] = {
+  type: 'string',
+  default: '',
+  help: 'Folder with Slack days to index as conversations of the app "slack": <folder>/<channel>/YYYY-MM-DD.json (Slack\'s own export) or .jsonl (one message per line). Absolute path; empty = off. keyflip only reads it. After a change of names in its users.json run `keyflip conv index --force`.',
+};
+SCHEMA['conv.slackMe'] = {
+  type: 'string',
+  default: '',
+  help: "Your name or user id in the files of conv.slackDir, comma-separated when there are several: those messages count as typed by you (--mine), the others carry their author's name. After a change run `keyflip conv index --force`.",
+};
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',
   default: 0,
