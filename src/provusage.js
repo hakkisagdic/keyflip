@@ -54,6 +54,8 @@ function resolveDeps(deps) {
   deps = deps || {};
   return {
     runner: deps.runner || defaultRunner,
+    // Only an injected one: without it agyusage runs `agy` in its own way, which gives it no terminal.
+    agyRunner: typeof deps.runner === 'function' ? deps.runner : undefined,
     // fetch defaults to NULL (fail-closed), NOT the global fetch: an 'api' provider reads a
     // real token from env into an Authorization header, so implicitly defaulting to the global
     // fetch would send the user's live provider tokens over the network from any caller (incl.
@@ -678,7 +680,7 @@ const antigravityProvider = {
   },
   read: async function (ctx, deps) {
     const res = await _agyusage.readUsage(ctx, {
-      runner: deps.runner,
+      runner: deps.agyRunner,
       now: deps.now,
       timeoutMs: _agyusage.AGY_TIMEOUT_MS,
     });

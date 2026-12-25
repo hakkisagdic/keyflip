@@ -6,7 +6,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as agyusage from '../src/agyusage.js';
-import { psSkipReason, slow } from './helpers.js';
+import * as provusage from '../src/provusage.js';
+import { makeCtx, psSkipReason, slow } from './helpers.js';
 
 const USAGE = {
   status: 'SUCCESS',
@@ -140,4 +141,41 @@ test('agy reading: on timeout the whole process group is gone, the result is unk
   ids.forEach(function (pid) {
     assert.strictEqual(alive(pid), false, 'pid ' + pid + ' is still alive');
   });
+});
+
+// `keyflip usage --providers`, `quota --live`, the TUI and keyflip_provider_usage read through provusage. They handed
+// their own runner over, so agy ran in keyflip's session and none of what agyusage keeps from it held.
+test('agy reading: provusage starts agy the way agyusage does', { skip: psSkipReason() }, async function () {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-agyprov-'));
+  const dir = fakeAgy(
+    [
+      '[ "$(ps -o pgid= -p $$ | tr -d " ")" = "$$" ] && own=own-group || own=shared-group',
+      'if read line; then rd=data; else rd=eof; fi',
+      'open https://example.invalid/sign-in 2>/dev/null && page=opened || page=refused',
+      'echo "$own $rd $page" >> "$FAKE_AGY_OUT"',
+      "cat <<'EOF2'",
+      JSON.stringify(USAGE),
+      'EOF2',
+    ].join('\n'),
+  );
+  // stands in for the system's `open`: no page can open from here
+  fs.writeFileSync(path.join(dir, 'open'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const ctx = makeCtx();
+  fs.mkdirSync(path.join(ctx.home, '.gemini', 'antigravity-cli'), { recursive: true });
+  const seen = async function (name, read) {
+    const out = path.join(work, name);
+    process.env.FAKE_AGY_OUT = out;
+    try {
+      const res = await withPath(dir, read);
+      assert.strictEqual(res.status, 'ok', name);
+    } finally {
+      delete process.env.FAKE_AGY_OUT;
+    }
+    return Array.from(new Set(fs.readFileSync(out, 'utf8').trim().split('\n')));
+  };
+  const direct = await seen('agyusage', () => agyusage.readUsage(null, OPTS));
+  assert.match(direct.join(), /^own-group eof \w+$/);
+  assert.deepStrictEqual(await seen('readOne', () => provusage.readOne(ctx, 'antigravity', {})), direct);
+  const all = async () => (await provusage.readAll(ctx, {})).filter((p) => p.id === 'antigravity')[0];
+  assert.deepStrictEqual(await seen('readAll', all), direct);
 });
