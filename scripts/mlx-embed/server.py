@@ -32,6 +32,10 @@ PAD_MULTIPLE = 16
 CACHE_LIMIT_BYTES = 2 * 10**9
 # float16 is fast; float32 is for a machine where a text's vector depends on the other texts of its batch.
 PRECISIONS = ("float16", "float32")
+# --double-check: two passes of one text agree at this cosine; a text that never agrees with itself in
+# DOUBLE_CHECK_PASSES passes gets no vector (the request fails) rather than a wrong one.
+DOUBLE_CHECK_COSINE = 0.9999
+DOUBLE_CHECK_PASSES = 5
 REQUIRED_MODEL_FILES = ("config.json", "model.safetensors", "tokenizer.json")
 # Largest body keyflip sends: at most 512 texts a request (conv.embedBatch and --embed-batch
 # stop at 512, src/config.js and src/cli.js), each cut to 6000 UTF-16 units
@@ -193,6 +197,14 @@ def cosine(a, b):
     if not math.isfinite(score):
         raise RuntimeError("cosine is not finite; one vector holds NaN or infinity")
     return score
+
+
+def same_vector(a, b):
+    """True when two passes of one text agree; NaN or infinity agrees with nothing."""
+    try:
+        return cosine(a, b) >= DOUBLE_CHECK_COSINE
+    except RuntimeError:
+        return False
 
 
 def pad_to_multiple(n, multiple=PAD_MULTIPLE):
@@ -616,8 +628,11 @@ class EmbedService:
         max_text_tokens=MAX_TEXT_TOKENS,
         max_texts=MAX_BATCH_TEXTS,
         log_fn=None,
+        double_check=False,
     ):
         self.backend = backend
+        self.double_check = bool(double_check)
+        self.recomputed = 0
         self.model_name = model_name
         self.hold_files = list(hold_files or [])
         self.hold_poll_sec = max(0.02, float(hold_poll_sec))
@@ -723,8 +738,44 @@ class EmbedService:
             "idle_unload_s": self.idle_unload_s,
             "batch_tokens": self.batch_tokens,
             "precision": getattr(self.backend, "precision", None),
+            "double_check": self.double_check,
+            "recomputed": self.recomputed,
             "max_text_tokens": self.max_text_tokens,
         }
+
+    def _predict(self, ids_rows, mask_rows):
+        """One batch. With double_check every row is computed until two passes agree.
+
+        On one Mac about 1 % of the vectors of a long run were wrong, a different few each time, and
+        the same request gave the right ones when it was sent again (FAB-4935). The cause is not known,
+        so the check does not depend on it: a wrong vector does not repeat, two passes tell it apart.
+        """
+        results = self.backend.predict(ids_rows, mask_rows)
+        if not self.double_check:
+            return results
+        seen = [[vec] for vec in results]
+        open_rows = list(range(len(results)))
+        for number in range(1, DOUBLE_CHECK_PASSES):
+            again = self.backend.predict(
+                [ids_rows[i] for i in open_rows], [mask_rows[i] for i in open_rows]
+            )
+            if len(again) != len(open_rows):
+                raise RuntimeError(f"backend returned {len(again)} vectors for {len(open_rows)} inputs")
+            left = []
+            for i, vec in zip(open_rows, again):
+                if any(same_vector(vec, old) for old in seen[i]):
+                    results[i] = vec
+                else:
+                    seen[i].append(vec)
+                    left.append(i)
+            if number == 1:
+                self.recomputed += len(left)
+            open_rows = left
+            if not open_rows:
+                return results
+        raise RuntimeError(
+            f"{len(open_rows)} text(s) gave another vector in each of {DOUBLE_CHECK_PASSES} passes"
+        )
 
     def embed_texts(self, texts):
         t0 = time.perf_counter()
@@ -777,7 +828,7 @@ class EmbedService:
                         pad = padded_len - len(row_ids)
                         ids_rows.append(row_ids + [self.backend.pad_token_id] * pad)
                         mask_rows.append([1] * len(row_ids) + [0] * pad)
-                    results = self.backend.predict(ids_rows, mask_rows)
+                    results = self._predict(ids_rows, mask_rows)
                     if len(results) != len(indices):
                         raise RuntimeError(
                             f"backend returned {len(results)} vectors for {len(indices)} inputs"
@@ -1675,6 +1726,53 @@ def _st_batch_effect(record_log):
         assert (low > 0.9999999) == sound, low
 
 
+def _st_double_check(record_log):
+    """A vector that is wrong once is replaced; one that never repeats fails the request."""
+
+    class FlakyBackend(FakeBackend):
+        """Every call numbered in `bad` returns its last row wrong, each time in another way."""
+
+        def __init__(self, bad):
+            super().__init__()
+            self.bad = bad
+            self.count = 0
+
+        def predict(self, ids_rows, mask_rows):
+            vectors = super().predict(ids_rows, mask_rows)
+            if self.count in self.bad:
+                vectors[-1] = [x + 0.2 * ((i + self.count) % 5) for i, x in enumerate(vectors[-1])]
+            self.count += 1
+            return vectors
+
+    texts = ["alpha bravo", "charlie delta echo", "golf hotel india juliett"]
+    plain = EmbedService(FakeBackend(), idle_unload_s=0.0, log_fn=record_log)
+    want = plain.embed_texts(texts)
+    plain.request_stop()
+
+    def run(bad, double_check):
+        backend = FlakyBackend(bad)
+        svc = EmbedService(backend, idle_unload_s=0.0, log_fn=record_log, double_check=double_check)
+        try:
+            got = svc.embed_texts(texts)
+        except RuntimeError as exc:
+            got = str(exc)
+        finally:
+            svc.request_stop()
+        return got, [call["count"] for call in backend.calls], svc.health()["recomputed"]
+
+    got, calls, recomputed = run({0}, False)
+    assert got != want and calls == [3], "the fake must show the fault without the check"
+    assert run(set(), True) == (want, [3, 3], 0), "a sound batch is computed twice, no more"
+    for bad in ({0}, {1}):
+        got, calls, recomputed = run(bad, True)
+        assert got == want and calls == [3, 3, 1] and recomputed == 1, (bad, calls, recomputed)
+    got, calls, recomputed = run({0, 1, 2}, True)
+    assert got == want and calls == [3, 3, 1, 1, 1], calls
+    got, calls, recomputed = run(set(range(DOUBLE_CHECK_PASSES)), True)
+    assert isinstance(got, str) and "1 text(s) gave another vector" in got, got
+    assert not same_vector([float("nan"), 1.0], [float("nan"), 1.0]), "NaN agrees with nothing"
+
+
 def run_self_test():
     logs = []
     log_lock = threading.Lock()
@@ -1892,6 +1990,7 @@ def run_self_test():
 
     _st_verify_index()
     _st_batch_effect(record_log)
+    _st_double_check(record_log)
     _st_content_length()
 
     # Idle unload: the model leaves memory after --idle-unload-s without work.
@@ -2034,6 +2133,11 @@ def main():
         help="Arithmetic of the encoder; float32 is slower and takes twice the memory (default float16)",
     )
     parser.add_argument(
+        "--double-check",
+        action="store_true",
+        help="Compute every batch twice and a text again until two passes agree; half the speed (default off)",
+    )
+    parser.add_argument(
         "--idle-unload-s",
         type=float,
         default=300.0,
@@ -2102,6 +2206,7 @@ def main():
         hold_files=args.hold_file,
         idle_unload_s=args.idle_unload_s,
         batch_tokens=args.batch_tokens,
+        double_check=args.double_check,
     )
     try:
         server = EmbedHTTPServer((LOOPBACK_HOST, args.port), svc)
@@ -2115,7 +2220,7 @@ def main():
     sys.stderr.write(
         f"[mlx-embed] listening on {LOOPBACK_HOST}:{server.server_address[1]} "
         f"model={args.model_name} batch_tokens={args.batch_tokens} precision={args.precision} "
-        f"idle_unload_s={args.idle_unload_s}\n"
+        f"double_check={args.double_check} idle_unload_s={args.idle_unload_s}\n"
     )
     sys.stderr.flush()
     serve_until_stopped(server, svc, backend, lock)

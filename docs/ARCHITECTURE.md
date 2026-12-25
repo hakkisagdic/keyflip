@@ -208,7 +208,7 @@ Specialized features spanning automation, monitoring, and system integration.
 | `backup.js` | Profile backup and restore |
 | `brain.js` | Intelligent decision engine |
 | `budget.js` | Usage budget management |
-| `cost.js` | Cost tracking and estimation: `rateCard`/`costBreakdown` (cache read 0.1×, 5m write 1.25×, 1h write 2×, 200K long-context 2×/1.5×, fast 6×), unified utilization, prediction, per-repo attribution priced per transcript line |
+| `cost.js` | Cost tracking and estimation: `rateCard`/`costBreakdown` (per model: cache read 0.025× to 0.1×, 5m write 1.25×, 1h write 2×, a long-context tier, fast mode), unified utilization, prediction, per-repo attribution priced per transcript line |
 | `doctor.js` | System health diagnostics |
 | `groups.js` | Profile group management |
 | `history.js` | Command and switch history |

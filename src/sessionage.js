@@ -406,6 +406,7 @@ export {
   worst,
   profileForOrg,
   chromeToMs,
+  newest,
   jarTimes,
   sqlTimes,
   splitValues,

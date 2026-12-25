@@ -81,6 +81,12 @@ Notes:
   padded tokens (default `16384`) and `256` texts, pad every text to a multiple of `16`,
   run in float16 (`--precision float32` for the other), take the first token of the last layer and normalise in float32.
   Vectors come back in request order.
+- `--double-check` computes every batch twice and a text again until two passes agree (cosine
+  `0.9999`); after five passes without agreement the request fails with HTTP `502` instead of
+  returning a doubtful vector. It halves the speed. Use it when a long run left a few vectors
+  that a second, equal request does not repeat; `--precision` does not help there and
+  `--verify-url` does not see it. `recomputed` in `GET /health` counts the texts whose first two
+  passes differed.
 - The same text repeated in one request is computed once.
 - The worker asks MLX for a 2 GB buffer cache limit, so freed buffers are reused; without
   it batches of different lengths keep their old buffers and the process grows.
@@ -159,7 +165,7 @@ python3 scripts/mlx-embed/server.py --self-test
 The self-test covers request order, length grouping, repeated-text dedupe, the
 8,192-token `400`, the MLX feature check (also a real start with a fake MLX package that
 lacks one function), the cache calls and a failed load, the `index` check of
-`--verify-url`, the `Content-Length` limits and timeouts, idle unload, hold-file
+`--verify-url`, `--double-check` against a backend that is wrong now and then, the `Content-Length` limits and timeouts, idle unload, hold-file
 pause/resume, the single-instance lock, and `SIGTERM`. For `SIGTERM` it checks that the
 running batch finishes and that a computed answer still reaches its client. That last
 check runs the real `main()` in a child process with a fake backend.

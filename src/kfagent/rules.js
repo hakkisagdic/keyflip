@@ -139,7 +139,6 @@ async function decide(point, state, opts) {
   const modelId =
     opts.decisionModel !== undefined ? opts.decisionModel : readOptConfig(opts, 'agent.decisionModel', '');
   const shadow = opts.shadow !== undefined ? !!opts.shadow : !!readOptConfig(opts, 'agent.shadow', true);
-  const endpoint = opts.endpoint !== undefined ? opts.endpoint : readOptConfig(opts, 'agent.endpoint', '');
   const timeoutMs =
     opts.timeoutMs !== undefined ? opts.timeoutMs : readOptConfig(opts, 'agent.decisionTimeoutMs', 2000);
 
@@ -159,18 +158,36 @@ async function decide(point, state, opts) {
   }
   if (!mod || typeof mod.judge !== 'function') return base;
 
+  // The address and the key belong together: a caller's own endpoint gets the caller's key or none.
+  let endpoint = opts.endpoint;
+  let apiKey = opts.apiKey;
+  if (endpoint === undefined && opts.ctx) {
+    const at = await (await import('../agentmodel.js')).decisionEndpoint(opts.ctx, { provider: opts.provider });
+    if (!at.ok) return Object.assign({}, base, { provider: at.provider, reason: at.reason });
+    endpoint = at.endpoint;
+    if (at.provider) base.provider = at.provider;
+    if (!apiKey) apiKey = at.key;
+  }
+
   let rawAnswer;
   try {
     const judgeOpts = {
       model: modelId,
-      endpoint: endpoint,
+      endpoint: endpoint || '',
       timeoutMs: timeoutMs,
     };
     const fetchFn = opts.fetch || (opts.ctx && opts.ctx.fetch);
     if (typeof fetchFn === 'function') judgeOpts.fetch = fetchFn;
     if (opts.arm) judgeOpts.arm = opts.arm;
-    if (opts.apiKey) judgeOpts.apiKey = opts.apiKey;
-    rawAnswer = await mod.judge(point, state, judgeOpts);
+    if (apiKey) judgeOpts.apiKey = apiKey;
+    if (typeof mod.judgeDetailed === 'function') {
+      // Why there is no answer goes with the rule's choice ("HTTP 401", "timeout"), for the shadow log.
+      const d = await mod.judgeDetailed(point, state, judgeOpts);
+      rawAnswer = d && d.choice;
+      if (!rawAnswer && d && d.reason) base.reason = d.reason;
+    } else {
+      rawAnswer = await mod.judge(point, state, judgeOpts);
+    }
   } catch {
     return base;
   }
@@ -198,6 +215,7 @@ async function decide(point, state, opts) {
     model: candidate,
     shadow: false,
     source: 'model',
+    provider: base.provider,
   };
 }
 

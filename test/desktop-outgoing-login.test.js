@@ -7,7 +7,7 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, withHalfSwitch } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as dr from '../src/desktoprestart.js';
 import * as flow from '../src/kfagent/desktopflow.js';
@@ -201,6 +201,17 @@ test('a background switch with a full read saves the login under its own account
 
 test('a signed-out app has no login to save: a background switch goes on and writes no profile', async function (t) {
   const s = setup(t, { signedOut: true, running: false });
+  dr.request(s.ctx, { kind: 'account', target: 'c', reason: 'autoswitch' });
+  const r = await dr.processPending(s.ctx, s.deps);
+  assert.strictEqual(r.state, 'applied', r.reason);
+  ['a', 'b'].forEach((n) => assert.deepStrictEqual(s.saved(n), untouched(n)));
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
+});
+
+test('a background switch puts right what a failed one left, and saves the files of two accounts nowhere', async function (t) {
+  const s = setup(t, { key: true, running: false });
+  assert.strictEqual(withHalfSwitch(s.ctx, () => appauth.applyFromProfile(s.ctx, 'c')).ok, false);
+  assert.strictEqual(s.appToken(), s.liveToken);
   dr.request(s.ctx, { kind: 'account', target: 'c', reason: 'autoswitch' });
   const r = await dr.processPending(s.ctx, s.deps);
   assert.strictEqual(r.state, 'applied', r.reason);

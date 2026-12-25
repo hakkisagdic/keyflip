@@ -11,6 +11,7 @@
 // that moves pages between them, changes one of the two.
 import fs from 'fs';
 import path from 'path';
+import * as cloudchats from './cloudchats.js';
 import * as _lock from './lock.js';
 import * as sq from './sqliteread.js';
 import * as warp from './warp.js';
@@ -218,17 +219,40 @@ function writeWhole(file, text, mtime) {
   }
 }
 
-// Leaves a file alone that is the same already, and, when this chat is a part only, one that has it whole or cannot be
-// read: nobody knows what that one says.
+// Both sides are in the chat. keyflip's copies from before this was written down do not say it.
+const isWhole = (chat) =>
+  chat.whole === undefined ? !chat.partial && chat.messages.some((m) => m.role !== 'user') : chat.whole;
+
+// The chat as it is now with what only the copy of before says: Warp drops the answers of a chat that is rewound, and
+// then gives the prompts alone.
+function withBefore(before, chat) {
+  const messages = cloudchats.together(before.messages, chat.messages, cloudchats.grown);
+  if (messages === chat.messages) return chat;
+  return Object.assign({}, chat, {
+    title: chat.title || before.title,
+    cwd: chat.cwd || before.cwd,
+    whole: isWhole(chat) || isWhole(before),
+    createdAt: before.createdAt || chat.createdAt,
+    messages: messages,
+    size: messages.reduce((n, m) => n + Buffer.byteLength(m.text), 0),
+  });
+}
+
+// Writes the chat into its file, unless that has it already, or has it whole when this one is a part only. What a file
+// says that cannot be read, nobody knows, so only a whole chat takes its place, and none when it may not be opened.
+// Returns the file when it was left for that reason, else null.
 function writeChat(store, chat) {
   const file = warp.chatFile(store.chats, chat.sessionId);
-  const text = warp.chatText(chat);
-  if (statOf(file)) {
-    const before = warp.readChatHead(file);
-    if (chat.partial && !(before && before.partial)) return;
-    if (fs.readFileSync(file, 'utf8') === text) return;
+  let before = null;
+  try {
+    before = warp.loadChat({ chatFile: file });
+  } catch (e) {
+    if (e.code !== 'ENOENT' && (e.code || chat.partial || !isWhole(chat))) return file;
   }
-  writeWhole(file, text);
+  if (before && chat.partial && !before.partial) return null;
+  const text = warp.chatText(before ? withBefore(before, chat) : chat);
+  if (!before || warp.chatText(before) !== text) writeWhole(file, text);
+  return null;
 }
 
 // `list` is what the pull wrote down, `files` the chats in the folder.
@@ -251,10 +275,11 @@ function rowOf(store, list, files, unchanged) {
 }
 
 // The row of a copy that is still up to date and complete, else null.
-function upToDate(store, liveAt) {
+function upToDate(store, liveAt, stamp) {
   if (copiedUpTo(store) !== liveAt) return null;
   const list = warp.readList(store.list);
-  if (!list) return null;
+  // A chat that is no longer forgotten has to be read again.
+  if (!list || (list.forgottenAt || null) !== stamp) return null;
   const files = warp.chatFiles(store.chats);
   const have = new Set(files.filter((f) => f.head).map((f) => f.head.sessionId));
   return list.chats.every((id) => have.has(id)) ? rowOf(store, list, files, true) : null;
@@ -262,7 +287,8 @@ function upToDate(store, liveAt) {
 
 async function pullStore(store, opts) {
   const liveAt = writtenAt(store.live);
-  const same = upToDate(store, liveAt);
+  const stamp = opts.forgotten ? opts.forgotten.stamp() : null;
+  const same = upToDate(store, liveAt, stamp);
   if (same) return same;
   if (opts.onOpen) opts.onOpen();
   let found = null;
@@ -275,22 +301,35 @@ async function pullStore(store, opts) {
     privateDir(dir);
     sweep(dir);
   });
-  found.sessions.forEach((chat) => writeChat(store, chat));
+  const notMoved = [];
+  const chats = Array.from(found.sessions.values()).filter((chat) => {
+    const one = { id: chat.sessionId, path: store.list, subId: chat.sessionId, cloudId: chat.serverId };
+    one.file = warp.chatFile(store.chats, chat.sessionId);
+    const gone = opts.forgotten && opts.forgotten.leaveOut('warp', [one]);
+    if (gone) notMoved.push(...gone.notMoved);
+    return !gone;
+  });
+  const damaged = chats.map((chat) => writeChat(store, chat)).filter(Boolean);
   // Last, so that a pull that stopped half way counts as not done and the next one goes over everything again.
   const list = {
     warpCopy: 1,
-    chats: Array.from(found.sessions.keys()),
+    chats: chats.map((chat) => chat.sessionId),
+    forgottenAt: stamp,
     leftOut: found.lost,
     logUnread: found.logUnread,
   };
   writeWhole(store.list, JSON.stringify(list) + '\n', liveAt);
-  return rowOf(store, list, warp.chatFiles(store.chats), false);
+  const row = rowOf(store, list, warp.chatFiles(store.chats), false);
+  if (damaged.length) row.damaged = damaged;
+  if (notMoved.length) row.notMoved = notMoved;
+  return row;
 }
 
 // Copies the chats of every Warp file in the macOS container. One row per file: { store, chats, older, partial,
-// leftOut, unchanged, warning? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied in part;
-// `older` are only in the copies; `leftOut` could not be read. After an error every chat copied before is still whole.
-// `opts.onOpen()` is called before macOS may ask.
+// leftOut, unchanged, warning?, damaged?, notMoved? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied
+// in part; `older` are only in the copies; `leftOut` could not be read; `damaged` are the copies that cannot be read and
+// stay as they are. After an error every chat copied before is still whole. `opts.onOpen()` is called before macOS may
+// ask; `opts.forgotten` (forgottenChats in src/convforget.js) knows the chats to leave out.
 async function pull(ctx, opts) {
   const stores = warp.containerStores(ctx).filter((s) => statOf(s.live));
   if (!stores.length) return [];

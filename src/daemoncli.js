@@ -84,6 +84,7 @@ async function daemonCli(ctx, rest, io, deps) {
           (p.pid ? 'pid ' + p.pid + '  ' : '') +
           (p.lastRunAt ? 'last run ' + ago(p.lastRunAt) + '  ' : '') +
           (p.nextRunAt && p.state !== 'running' ? 'next ' + ago(p.nextRunAt) + '  ' : '') +
+          (p.failed ? 'LAST RUN FAILED (' + p.failed + '; keyflip daemon logs ' + p.name + ')  ' : '') +
           (p.restarts ? p.restarts + ' restart(s)' : ''),
       );
     });

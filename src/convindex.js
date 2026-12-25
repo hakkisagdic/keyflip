@@ -785,6 +785,16 @@ function dropSearchSummary(sourceFile) {
 
 // One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
 function leftOnDiskText(left, whose) {
+  if (left.what === 'copy')
+    return (
+      "keyflip's own copy of " +
+      whose +
+      ' is still there: ' +
+      left.file +
+      ' (' +
+      left.reason +
+      '); no answer shows it, and if it is not yours to keep, remove it yourself'
+    );
   if (left.what === 'index file') {
     return (
       'a file of ' +
@@ -3057,11 +3067,16 @@ function isForgotten(id, keys) {
 }
 
 // The only way to remove an indexed conversation on purpose: it writes conv-index/forgotten.json
-// first, drops the conversation from both index layers, and never touches the source file.
+// first, drops the conversation from both index layers, puts what `conv pull` copied of it aside, and never touches the source.
 // Without `confirm` it changes nothing and returns the plan. `--undo` un-hides it; a later build
 // brings it back from the still-present source.
 function forget(ctx, ref, opts) {
   return _convforget.forget(ctx, ref, opts || {}, forgetCore());
+}
+
+// What `conv pull` asks before it copies a chat (see forgottenChats in convforget.js).
+function forgottenChats(ctx) {
+  return _convforget.forgottenChats(ctx, forgetCore());
 }
 
 // ---- run guard -------------------------------------------------------------------------------
@@ -5399,6 +5414,7 @@ async function buildRun(ctx, opts, box) {
             { path: src.path },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
+            src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             imageFields(conv),
           );
@@ -5433,6 +5449,7 @@ async function buildRun(ctx, opts, box) {
             },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
+            src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             imageFields(conv),
           );
@@ -5499,6 +5516,7 @@ async function buildRun(ctx, opts, box) {
             },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
+            src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             imageFields(conv),
           );
@@ -5542,6 +5560,7 @@ async function buildRun(ctx, opts, box) {
         if (oldVec) entry.oldVec = oldVec;
         if (conv.parentId) entry.parentId = conv.parentId;
         if (src.subId) entry.subId = src.subId;
+        if (src.cloudId) entry.cloudId = src.cloudId;
         if (conv.capped) entry.capped = true;
         // Which account worked on it — stated if the user said so, inferred from the switch
         // timeline otherwise (and labelled as an inference).
@@ -12234,6 +12253,7 @@ export {
   forgottenPath,
   readForgotten,
   forgottenKeysOf,
+  forgottenChats,
   leftOnDiskText,
   build,
   rescrub,

@@ -2983,7 +2983,13 @@ const TOOLS = [
       needConfirm(args);
       const l = await lock.acquire(ctx.configDir);
       try {
-        return backup.restore(ctx, args.which);
+        const r = backup.restore(ctx, args.which);
+        const has = (n) => fs.existsSync(_path.join(ctx.configDir, n));
+        if (has('fleet.json') && !has('fleet-key.json'))
+          r.note =
+            'the key this machine signs its fleet commands with is private and in no backup: the next fleet push makes a ' +
+            'new one, and the other machines take it after `keyflip fleet trust <this machine> --passphrase-file <f>`';
+        return r;
       } finally {
         l.release();
       }
@@ -5142,7 +5148,7 @@ const TOOLS = [
     name: 'keyflip_cost_rates',
     title: 'Billable rate card for a model',
     description:
-      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.1x, 5-minute write 1.25x, 1-hour write 2x), the long-context tier (a prompt over 200K bills 2x input / 1.5x output on the whole request) and the fast-mode multiplier (6x). Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
+      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.025x to 0.1x by model, 5-minute write 1.25x, 1-hour write 2x), the long-context tier of a model that has one (its threshold and multipliers, on the whole request) and the fast-mode multiplier. `multipliers` holds the defaults; the card of each model says what it pays. Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
     inputSchema: { type: 'object', properties: { model: { type: 'string' } }, additionalProperties: false },
     annotations: RO,
     run: async function (ctx, args) {
@@ -7154,7 +7160,10 @@ const TOOLS = [
       } finally {
         l.release();
       }
-      if (!r.ok) throw new Error('restore failed: ' + (r.reason || 'unknown'));
+      if (!r.ok)
+        throw new Error(
+          'restore failed: ' + (r.reason || 'unknown') + (r.detail ? ' (' + String(r.detail).trim() + ')' : ''),
+        );
       return { restored: args.ref };
     },
   },

@@ -83,6 +83,20 @@ custom base URLs.
 | 2 | local Ollama | `agent.ollamaUrl` (default `http://127.0.0.1:11434/v1`), `agent.ollamaModel` (empty = off) |
 | 3 | Claude API | `agent.apiProvider` (default `claude-api`), `agent.apiModel` (default `claude-haiku-5-5`) |
 
+The decision model of the desktop flow (`agent.decisionModel`, K1-K4) is asked separately: through the profile in
+`agent.decisionProvider`, or through `agent.endpoint` with the key of `agent.provider` when both are the same address. To let the
+agent decide on one account's API key, put that key in a provider profile and name it in both places:
+
+```sh
+keyflip provider add my-api --base-url https://api.anthropic.com --key-file -
+keyflip config set agent.apiProvider my-api        # advice and the daily summary
+keyflip config set agent.decisionProvider my-api   # K1-K4
+keyflip config set agent.decisionModel claude-haiku-5-5
+keyflip config set agent.shadow false              # its answers count; true only records them
+```
+
+The profile that paid is in the `agent.tick` line of `keyflip ledger` and in `agent/shadow.jsonl`.
+
 When no source answers, `keyflipd` still renews, reads and paces; the advice and the daily summary's
 wording wait for the next tick.
 

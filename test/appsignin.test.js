@@ -778,6 +778,27 @@ test('"already on this account" is the choice of a person: a switch under way gi
   }
 });
 
+test('an app whose last switch did not finish is not "already" on the account of its token', async function (t) {
+  process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const there = { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: made, allow: true };
+  for (const argv of [['acct-b', '--only', 'app'], ['acct-b']]) {
+    const m = mac(t, Object.assign({}, byHand, there));
+    const mark = path.join(m.ctx.configDir, 'app', '.unfinished-switch');
+    fs.writeFileSync(mark, String(Date.now()));
+    const said = (await run(m, argv.concat('--dry-run'))).text;
+    assert.doesNotMatch(said, /already active —/, said);
+    assert.match(said, /desktop app login would move|login is switched again/, argv.join(' '));
+    assert.doesNotMatch((await run(m, argv)).text, /already active \(|app is already on/, argv.join(' '));
+    assert.strictEqual(
+      fs.readFileSync(m.live, 'utf8'),
+      m.saved('acct-b'),
+      'the cookies are those of the account again',
+    );
+    assert.strictEqual(fs.existsSync(mark), false);
+  }
+});
+
 test('add does not close Claude for a login that changed while it asked', async function (t) {
   process.env.KEYFLIP_TEST_CLAUDE = 'running';
   t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
