@@ -1121,6 +1121,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
 - **`conv context` is the RAG entry point.** It returns one portable, char-budgeted block (default
   12,000 chars) with stable headings, source ids, cwds and dates, and `--expand N` pulls in neighbouring
   chunks so a decision is not cut mid-thread. Nothing is uploaded; retrieval runs on your disk.
+- **Slack days can be searched next to the agent chats.** `keyflip config set conv.slackDir <folder>` names a
+  folder with `<channel>/YYYY-MM-DD.json` (Slack's own export) or `.jsonl` (one message per line, from an
+  archive script). Every channel and day becomes one conversation of the app `slack`. Name yourself in
+  `conv.slackMe`: only those messages count as yours (`--mine`), all others carry their author's name.
+  keyflip reads the folder and never talks to Slack; the setting is empty, and the source off, by default.
 - **The index keeps itself current.** `keyflip conv index --schedule [--interval N]` puts the index on a
   timer (a launchd agent on macOS, a crontab line on Linux) so `conv search` finds the chat you just had
   instead of a stale one — it runs on an **interval**, not at a nightly hour, because a daily index would

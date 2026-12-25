@@ -45,11 +45,12 @@ function speakerOf(label, rest) {
 }
 
 // [{ who, at, from, to }] of one chunk's text, from `start` on; `lead` says who was speaking there. `at` is
-// where the label begins, `from` where the words do.
-function segments(text, start, lead) {
+// where the label begins, `from` where the words do. `own`: how many of the line ends before `start` are the
+// conversation's; the splitter puts a blank line of its own there, and that one makes no label.
+function segments(text, start, lead, own) {
   const out = [];
   let cur = { who: lead, at: start, from: start, to: text.length };
-  LABEL.lastIndex = Math.max(0, start - 2); // the blank line before `start` may belong to a label
+  LABEL.lastIndex = start - own;
   let m;
   while ((m = LABEL.exec(text))) {
     cur.to = m.index;
@@ -107,9 +108,13 @@ function ownerTexts(chunks, overlap, part) {
     const text = String((c && c.text) || '');
     let start = continuation(prev, text, overlap);
     let lead = 'unknown';
-    if (start >= 0) lead = speakerAt(prevSegs, prev.length - overlap);
-    else start = Math.max(0, sameHead(prev, text));
-    const segs = segments(text, start, lead);
+    let own = 0;
+    if (start >= 0) {
+      const cut = prev.length - overlap; // the same place in the previous chunk, with what really stands before it
+      lead = speakerAt(prevSegs, cut);
+      own = /\n*$/.exec(prev.slice(Math.max(0, cut - 2), cut))[0].length;
+    } else start = Math.max(0, sameHead(prev, text));
+    const segs = segments(text, start, lead, own);
     prev = text;
     prevSegs = segs;
     return segs

@@ -1150,6 +1150,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   eski sohbete **hesap verilmez**, tahmin de verilmez; keyflip'in hesabını yönetmediği araçlar (Qoder,
   Gemini) de hesap almaz; sildiğiniz hesap asla adlandırılmaz. `conv list`te tahmin edilen adın sonunda
   `*` vardır ve açıklama satırı bunu söyler.
+- **Slack günleri ajan sohbetlerinin yanında aranabilir.** `keyflip config set conv.slackDir <klasör>`,
+  içinde `<kanal>/YYYY-MM-DD.json` (Slack'in kendi dışa aktarımı) ya da `.jsonl` (arşiv betiğinin satır satır
+  mesajları) bulunan bir klasörü gösterir. Her kanal ve gün, `slack` uygulamasının bir sohbeti olur. Kendi adınızı
+  `conv.slackMe`ye yazın: yalnız o mesajlar sizin sayılır (`--mine`), ötekiler yazanın adını taşır. keyflip
+  klasörü yalnız okur, Slack'e bağlanmaz; ayar varsayılan olarak boştur, yani kaynak kapalıdır.
 - **İndeks kendini güncel tutar.** `keyflip conv index --schedule [--interval N]` indeksi bir zamanlayıcıya
   koyar (macOS'ta launchd ajanı, Linux'ta crontab satırı) böylece `conv search` az önce yaptığınız sohbeti
   bulur, bayat olanı değil — **gece saatinde değil, aralıkla** çalışır, çünkü günlük indeks bir gün geride
