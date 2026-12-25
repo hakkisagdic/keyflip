@@ -11,6 +11,7 @@ import { spawnSync } from 'child_process';
 import os from 'os';
 import path from 'path';
 import { ownedPrefix } from './tempsweep.js';
+import './savedloginguard.js'; // no saved login is written around src/savedlogin.js
 
 // realpath: on macOS os.tmpdir() is a symlinked path (/var → /private/var); code that resolves
 // paths would otherwise disagree with the temp home it was handed.
