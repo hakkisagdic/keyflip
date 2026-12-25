@@ -12,6 +12,7 @@ import * as core from '../src/core.js';
 import * as profiles from '../src/profiles.js';
 import * as browser from '../src/browser.js';
 import * as savedlogin from '../src/savedlogin.js';
+import * as secretpaths from '../src/secretpaths.js';
 import * as session from '../src/session.js';
 import * as accountdir from '../src/accountdir.js';
 import * as mcp from '../src/mcp.js';
@@ -48,7 +49,8 @@ function files(dir) {
   return out.sort();
 }
 // All that keyflip can hold of one account's browser and desktop logins. `.ext.old` and `.ext.tmp-<pid>` are what a cut
-// save of the extension's state leaves.
+// save of the extension's state leaves; `.tmp-<pid>-<n>`, `.old` and `.unfinished-<pid>-<x>` what a cut save of the
+// desktop login does.
 const owned = (n) => [
   'browser-sessions/' + n + '__chrome.sql',
   'browser-sessions/' + n + '__chrome.meta.json',
@@ -60,6 +62,10 @@ const owned = (n) => [
   'app/' + n + '.json',
   'app/' + n + '.cookies',
   'app/' + n + '.cookies.new-4242',
+  'app/' + n + '.json.tmp-4242-1',
+  'app/' + n + '.cookies.tmp-4242-2',
+  'app/' + n + '.json.old',
+  'kept-logins/' + n + '/app/.unfinished-4242-ab/app.json',
   'capture-backups/' + n + '/app/2026-12-01T10-00-00-000Z/cookies',
   'capture-backups/' + n + '/browser/2026-12-01T10-00-00-000Z/chrome.sql',
   'capture-backups/' + n + '/cli/2026-12-01T10-00-00-000Z/cli.json',
@@ -108,8 +114,14 @@ test('removing an account takes its saved browser, desktop and backup logins, an
       '.tombstones.json',
     );
     assert.deepStrictEqual(files(ctx.configDir), want.sort(), name);
-    assert.ok(!fs.existsSync(path.join(ctx.configDir, 'capture-backups', name)), 'no empty folder is left');
+    ['capture-backups', 'kept-logins'].forEach((d) =>
+      assert.ok(!fs.existsSync(path.join(ctx.configDir, d, name)), 'no empty folder is left'),
+    );
   }
+});
+
+test('a kept login is never versioned or backed up', function () {
+  assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
 });
 
 test('the mark of a removed account becomes "not known", so the next save does not file its extension sign-in elsewhere', function () {
