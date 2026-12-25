@@ -214,7 +214,9 @@ function threadRow(t, base, file, error) {
 // One thread by exact slug, unique slug prefix, or unique title match. Throws on an ambiguous prefix
 // (the sessions.find convention) and on a corrupt file, because a caller about to WRITE must never
 // mistake damage for emptiness and overwrite the user's thread.
-function read(ctx, selection) {
+// `maskText(title)`: what a title has to match instead of the title itself (a remote client must not search what it is
+// not shown).
+function read(ctx, selection, maskText) {
   const exact = slugify(selection);
   if (SLUG_RE.test(exact)) {
     const file = path.join(dir(ctx), exact + '.json');
@@ -238,7 +240,8 @@ function read(ctx, selection) {
   if (!low) return null;
   const hits = list(ctx).filter(function (r) {
     if (r.corrupt) return false;
-    return r.slug.indexOf(low) === 0 || (r.title || '').toLowerCase().indexOf(low) !== -1;
+    const title = maskText ? maskText(r.title || '') : r.title || '';
+    return r.slug.indexOf(low) === 0 || title.toLowerCase().indexOf(low) !== -1;
   });
   if (!hits.length) return null;
   if (hits.length > 1)

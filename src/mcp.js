@@ -132,6 +132,7 @@ import * as _convwhy from './convwhy.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
+import * as _remotemask from './remotemask.js';
 import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
@@ -362,10 +363,25 @@ function convFilters(args) {
     account: a.account ? String(a.account) : null,
   };
 }
+// For a remote client (deps.remote): a text as it will be shown. It searches in that, and a text is masked before it is cut.
+const maskProse = function (s) {
+  return _remotemask.maskRemote(s, true);
+};
+const maskMessage = function (s) {
+  return _remotemask.maskRemote(s);
+};
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
-function convByRef(ctx, ref, stats) {
+function convByRef(ctx, ref, stats, remote) {
   const cat = _convindex.catalog(ctx, {});
-  const m = _conversations.matchRef(cat.conversations, ref);
+  let m = _conversations.matchRef(cat.conversations, ref);
+  // A match that came from a title counts for a remote client only when the title it is shown matches too.
+  if (remote && !(m.match && m.match.id === ref))
+    m = _conversations.matchRef(
+      cat.conversations.map(function (r) {
+        return Object.assign({}, r, { title: maskProse(r.title || '') });
+      }),
+      ref,
+    );
   if (!m.match) {
     const e = new Error(
       m.reason === 'ambiguous'
@@ -2053,9 +2069,21 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const f = convFilters(args);
-      const cat = _convindex.catalog(ctx, f);
+      const remote = !!(deps && deps.remote);
+      const cat = _convindex.catalog(ctx, remote ? Object.assign({}, f, { q: null, cwd: null }) : f);
+      if (remote) {
+        const holds = function (shown, wanted) {
+          return !wanted || shown.toLowerCase().indexOf(wanted.toLowerCase()) !== -1;
+        };
+        cat.conversations = cat.conversations.filter(function (r) {
+          return (
+            (!f.q || holds(maskProse(r.title || ''), f.q)) &&
+            (!f.cwd || holds(_remotemask.maskRemote(r.cwd || ''), f.cwd))
+          );
+        });
+      }
       const limit = Math.max(1, Math.min(500, Number(args && args.limit) || 20));
       return {
         indexed: cat.indexed,
@@ -2088,9 +2116,10 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
+      const remote = !!(deps && deps.remote);
       const loadStats = { masked: 0 };
-      const loaded = convByRef(ctx, String(args.id), loadStats);
+      const loaded = convByRef(ctx, String(args.id), loadStats, remote);
       const mc = _convmask.maskConversation(loaded);
       const conv = mc.conv;
       const maskedTotal = loadStats.masked + mc.count;
@@ -2102,7 +2131,13 @@ const TOOLS = [
         imageStore: _images.storeDir(ctx.configDir),
       });
       const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
-      const truncated = r.content.length > cap;
+      let truncated = r.content.length > cap;
+      let content = truncated ? r.content.slice(0, cap) : r.content;
+      if (remote) {
+        const start = _remotemask.maskStart(r.content, cap, true);
+        truncated = start.cut;
+        content = start.text;
+      }
       // Which account worked on it — the user's word, or the switch timeline. The agent must be
       // able to tell the two apart, so the source travels with the answer.
       const acct = _convaccounts.explain(ctx, conv);
@@ -2123,7 +2158,7 @@ const TOOLS = [
         redacted: maskedTotal + (r.redacted || 0),
         masked: maskedTotal,
         truncated: truncated,
-        content: truncated ? r.content.slice(0, cap) + '\n…[truncated by keyflip]' : r.content,
+        content: truncated ? content + '\n…[truncated by keyflip]' : content,
       };
     },
   },
@@ -2177,9 +2212,10 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
+      const remote = !!(deps && deps.remote);
       if (args.mine === true && (args.raw === true || args.images === true))
         throw new Error('mine: true keeps only what the owner typed; it does not combine with raw or images.');
       if (args.images === true) {
@@ -2195,6 +2231,7 @@ const TOOLS = [
           account: fi.account,
           apps: fi.apps,
           cwd: fi.cwd,
+          maskText: remote ? maskProse : undefined,
         });
         if (!ir.ok) {
           if (ir.reason === 'no-image-vectors')
@@ -2250,6 +2287,7 @@ const TOOLS = [
         raw: args.raw === true,
         mine: args.mine === true,
         exact: args.exact === true,
+        maskText: remote ? maskProse : undefined,
       };
       const r = await find(ctx, q, sopts, true);
       if (!r.ok) {
@@ -2275,7 +2313,8 @@ const TOOLS = [
         scan: r.scan || null,
         vectors: r.vectors || 0,
         ms: r.ms || null,
-        ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
+        // Words of the index, not of a masked text: to a remote client they would spell out a value it nearly guessed.
+        ...(r.fuzzy && !remote ? { fuzzy: r.fuzzy } : {}),
         ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(args.mine === true ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
         hits: r.hits.map(function (h) {
@@ -2339,7 +2378,7 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
@@ -2357,6 +2396,7 @@ const TOOLS = [
         limit: 12,
         perConv: 1,
         raw: args.raw === true,
+        maskText: deps && deps.remote ? maskProse : undefined,
       });
       if (!r.ok) {
         if (r.reason === 'no-vectors' && !convHasVectors(ctx))
@@ -2373,6 +2413,7 @@ const TOOLS = [
         expand: Math.max(0, Math.min(5, args.expand == null ? 1 : Number(args.expand))),
         stats: packStats,
         orderLine: _convrerank.line(r.rerank),
+        maskText: deps && deps.remote ? maskProse : undefined,
       });
       const red = convRedactText(pack, args);
       return {
@@ -2439,7 +2480,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip\'s copy of the Warp terminal\'s chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      "What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip's copy of the Warp terminal's chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -2845,9 +2886,13 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       if (!ctx.appDataDir) return { cowork: [], note: 'desktop app not present (macOS only)' };
-      const rows = _cowork.list(ctx, { search: args && args.search, limit: (args && args.limit) || 40 });
+      const rows = _cowork.list(ctx, {
+        search: args && args.search,
+        limit: (args && args.limit) || 40,
+        maskText: deps && deps.remote ? maskProse : undefined,
+      });
       return {
         cowork: rows.map(function (r) {
           return {
@@ -5027,9 +5072,14 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       args = args || {};
-      return auditview.view(ctx, { limit: args.limit, grep: args.grep, since: args.since });
+      return auditview.view(ctx, {
+        limit: args.limit,
+        grep: args.grep,
+        since: args.since,
+        maskText: deps && deps.remote ? maskMessage : undefined,
+      });
     },
   },
   {
@@ -6239,7 +6289,7 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       args = args || {};
       if (args.suggest)
         return {
@@ -6276,7 +6326,7 @@ const TOOLS = [
           stats: _threads.stats(ctx),
         };
       }
-      const t = _threads.read(ctx, String(args.slug));
+      const t = _threads.read(ctx, String(args.slug), deps && deps.remote ? maskProse : undefined);
       const idx = _threads.index(ctx);
       const assigned = _threads.assignments(ctx);
       const exp = _threads.expand(ctx, t, { index: idx, assigned: assigned });
@@ -7003,8 +7053,14 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const recall = _recall;
+      // For a remote client the snippet is cut out of the masked keepsake: a hint can stand outside the cut.
+      const snippetOf = function (h) {
+        if (!deps || !deps.remote) return h.snippet;
+        const text = memorymod.read(ctx, h.key) || '';
+        return recall.snippet(maskProse(text), recall.tokenize(String(args.query)));
+      };
       const limit = (args && args.limit) || 10;
       if (args && args.answer) {
         const ans = await recall.answer(ctx, String(args.query), { limit: (args.limit && args.limit) || 6 });
@@ -7045,7 +7101,7 @@ const TOOLS = [
                 session: h.session,
                 cwd: h.cwd,
                 score: Math.round(h.score * 1000) / 1000,
-                snippet: h.snippet,
+                snippet: snippetOf(h),
               };
             }),
           };
@@ -7060,7 +7116,7 @@ const TOOLS = [
               session: h.session,
               cwd: h.cwd,
               score: Math.round(h.score * 1000) / 1000,
-              snippet: h.snippet,
+              snippet: snippetOf(h),
             };
           }),
         };
@@ -7074,7 +7130,7 @@ const TOOLS = [
             session: h.session,
             cwd: h.cwd,
             score: Math.round(h.score * 1000) / 1000,
-            snippet: h.snippet,
+            snippet: snippetOf(h),
           };
         }),
       };
@@ -7813,7 +7869,9 @@ async function executeTool(ctx, tool, args, deps) {
   _callcount.called(ctx, 'mcp', tool.name);
   let result;
   try {
-    result = tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+    if (tool.name === 'keyflip_status') result = await tool.run(ctx, args, deps);
+    else if (deps && deps.remote) result = await tool.run(ctx, args, { remote: true });
+    else result = await tool.run(ctx, args);
   } catch (e) {
     _callcount.failed(ctx, 'mcp', tool.name);
     throw e;
@@ -7878,7 +7936,7 @@ function readAllUtf8(stream) {
 }
 
 /**
- * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments }` from stdin,
+ * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments, remote }` from stdin,
  * runs the tool directly with stale checking and delegation disabled, and writes one JSON line
  * to stdout. Any stray stdout writes while running the tool are redirected to stderr.
  */
@@ -7945,7 +8003,8 @@ async function callFromStdin(ctx, io) {
 
     const disabledTracker = _mcpstale.createTracker({ disabled: true, startedAtMs: MODULE_STARTED_AT_MS });
     try {
-      const result = await executeTool(ctx, tool, req.arguments || {}, { staleTracker: disabledTracker });
+      const deps = { staleTracker: disabledTracker, remote: req.remote === true };
+      const result = await executeTool(ctx, tool, req.arguments || {}, deps);
       writeLine({
         ok: true,
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
@@ -8053,6 +8112,7 @@ async function handle(ctx, msg, opts) {
           nowMs: opts && opts.nowMs,
           kill: opts && opts.kill,
           activeChildren: opts && opts.activeChildren,
+          remote: !!(opts && opts.remote),
         });
         _ledger.append(
           ctx,
@@ -8114,7 +8174,8 @@ async function handle(ctx, msg, opts) {
         });
       }
       try {
-        const result = await executeTool(ctx, tool, params.arguments || {}, { staleTracker: tracker });
+        const deps = { staleTracker: tracker, remote: !!(opts && opts.remote) };
+        const result = await executeTool(ctx, tool, params.arguments || {}, deps);
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
         if (notice) content.unshift({ type: 'text', text: notice });
         return respond({

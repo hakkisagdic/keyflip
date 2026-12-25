@@ -21,7 +21,8 @@ custom connector) can reach it through a tunnel or reverse proxy you put in fron
   server. Until it has, read-only tools keep working and a call that may change accounts or config is refused
   at once with the error `-32000` (`not run: ...`), so two changes never overlap. Restart the server when a
   call never ends.
-- The JSON-RPC dispatch is the same function the stdio server uses, so answers are identical.
+- The JSON-RPC dispatch is the same function the stdio server uses. What a tool answers is then masked and has a largest
+  size (see [Which tools are exposed](#which-tools-are-exposed)).
 - It listens on `127.0.0.1` only. A request whose `Host` is not an allowed host, or whose `Origin` (when
   sent) is not an allowed origin, is refused with 403 (DNS-rebinding guard).
 - Every `/mcp` request needs `Authorization: Bearer <token>`. Without one: 401 and
@@ -134,7 +135,16 @@ A tool outside the set is missing from `tools/list` and a call to it answers `un
 returns is masked before it leaves: known secret shapes everywhere, values of fields named like a credential, and in free
 text (conversations, prompts, notes, log and error lines) and command lines also what follows a password's or token's name
 and what looks like a key. E-mail
-addresses are cut to `o…@example.com`; use the account's name to refer to it.
+addresses are cut to `o…@example.com`; use the account's name to refer to it. A text is masked before it is cut
+(`max_chars`, `budget`, snippets), and `grep` of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`,
+`cwd` of the conversation tools, and a title given to `keyflip_conv_show` or `keyflip_threads` look at the masked text, so they do not answer guesses about
+a secret. With `grep` the newest 256 KB of the action log are read; `truncated` says when there is more. The content search
+(`keyflip_conv_search`, `keyflip_conv_context`, `keyflip_recall`) uses an index of the unmasked words: a signed-in client
+sees no secret there, but whether a whole word it already knows occurs.
+
+An answer holds at most 500,000 characters, a batch in all about as much. A longer one is cut and says so in
+`answerTruncated`, or at the end of its text: ask for less with a lower limit, a filter or one item.
+
 `keyflip mcp --tools <spec>` narrows the stdio server the same way; without the flag stdio still exposes every
 tool, but the flag with an empty value (`--tools ''`, `--tools=`, or `--tools` as the last word) means `readonly`
 on both transports (never "everything").
@@ -152,7 +162,8 @@ starts with `--`, and a switch with a value (`--http=1`, `--trust-proxy=yes`).
 Each remote call writes one line to keyflip's action log (`<config dir>/logs/keyflip.log`): time, client id
 and tool name. Arguments are never logged. Control characters in a logged value (CR, LF, ...) are written
 as `\uXXXX`, so a tool name cannot add a line of its own. Logins, failed logins, lockouts, registrations and revocations
-are logged too.
+are logged too. What needs no login (registrations, failed and refused logins) writes at most 20 lines of each kind an hour;
+the rest is one line with their number (`mcp-http login failed: 312 more since ...`), so a stranger cannot fill the disk.
 
 ### Denylist: read-only tools that `readonly` does not expose
 

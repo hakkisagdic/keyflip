@@ -9415,7 +9415,7 @@ function activeSources(ctx, meta, opts) {
     if (opts.sinceMs && Date.parse(s.updatedAt || '') < opts.sinceMs) return;
     if (
       opts.cwd &&
-      String(s.cwd || '')
+      String(opts.maskText ? opts.maskText(s.cwd || '') : s.cwd || '')
         .toLowerCase()
         .indexOf(String(opts.cwd).toLowerCase()) === -1
     )
@@ -9448,6 +9448,7 @@ function needles(qterms, rawQuery) {
   return Object.keys(set);
 }
 
+// opts.maskText of a search: a wider mask for a remote client, before the text is cut (a hint can stand outside the cut).
 function makeSnippet(text, terms) {
   // fold() keeps the length, so a position in `low` is a position in `text`.
   const low = _bm25.fold(text);
@@ -9839,7 +9840,7 @@ function lexical(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(maskedBody.text, need),
+      snippet: makeSnippet(opts.maskText ? opts.maskText(maskedBody.text) : maskedBody.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
@@ -10573,7 +10574,7 @@ async function semantic(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(maskedBody.text, needlesForQuery),
+      snippet: makeSnippet(opts.maskText ? opts.maskText(maskedBody.text) : maskedBody.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
@@ -10909,7 +10910,7 @@ function contextPack(ctx, query, hits, opts) {
       'source: `' + s.id + '` · updated: ' + (s.updatedAt || '?') + (s.cwd ? ' · cwd: ' + s.cwd : ''),
       '',
     ].join('\n');
-    let body = ex.text;
+    let body = opts.maskText ? opts.maskText(ex.text) : ex.text; // before the cut below, see makeSnippet
     const room = budget - used - head.length;
     // Count the source only once it is actually included: `n` drives the "no chunks" line.
     if (room < 200) break;

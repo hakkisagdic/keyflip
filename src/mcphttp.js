@@ -16,8 +16,10 @@
 //     growing waits. A burst across many sources slows every attempt; the right password is refused only while the
 //     waiting room (MAX_LOGINS_WAITING) is full, and a refusal there is not counted as a failure.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
-//     and every string in a result has its secrets and e-mail addresses masked before it leaves (maskRemote).
-//   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments.
+//     and every string in a result has its secrets and e-mail addresses masked before it leaves (src/remotemask.js),
+//     which also bounds the size of an answer.
+//   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments. What a stranger
+//     can cause (registrations, refused logins) is written a few times an hour and counted beyond that.
 import http from 'http';
 import crypto from 'crypto';
 import net from 'net';
@@ -27,11 +29,7 @@ import * as mcpexpose from './mcpexpose.js';
 import * as logmod from './log.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _config from './config.js';
-import * as _convmask from './convmask.js';
-import * as _outboundmask from './outboundmask.js';
-import * as _pii from './pii.js';
-import * as _secretscan from './secretscan.js';
-import { redact } from './redact.js';
+import { redactResponse, MAX_ANSWER } from './remotemask.js';
 
 const MAX_BODY = 1024 * 1024;
 const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
@@ -59,6 +57,10 @@ const MAX_SOURCES = 10000;
 // A call that has not finished in this time is answered with an error and the queue moves on, so one hung
 // tools/call cannot block the endpoint for every client. The call itself may still be running.
 const CALL_TIMEOUT_MS = 5 * 60 * 1000;
+// Lines a kind of event that needs no login may write to the action log in each window; the rest of the window is one
+// line with their number. The log itself has no limit, so a stranger could fill the disk with it.
+const STRANGER_LINES = 20;
+const STRANGER_WINDOW_MS = 60 * 60 * 1000;
 
 // Socket addresses and URL hostnames: URL.hostname keeps the brackets of an IPv6 literal ("[::1]").
 function isLoopback(addr) {
@@ -162,6 +164,37 @@ function logField(v, max) {
   return max && s.length > max ? s.slice(0, max) : s;
 }
 
+// The action log for events anyone can cause. write(kind, rest) logs `kind rest`; past STRANGER_LINES of a kind in the
+// window it only counts, and the number is written when the window ends, or with flush() when the server stops.
+function createStrangerLog(now, log) {
+  const kinds = new Map(); // kind -> { since, lines, more, timer }; the kinds are fixed words of this file
+  function close(kind) {
+    const e = kinds.get(kind);
+    clearTimeout(e.timer);
+    kinds.delete(kind);
+    if (e.more) log(kind + ': ' + e.more + ' more since ' + new Date(e.since).toISOString());
+  }
+  return {
+    write: function (kind, rest) {
+      const t = now();
+      if (kinds.has(kind) && t - kinds.get(kind).since >= STRANGER_WINDOW_MS) close(kind);
+      if (!kinds.has(kind)) kinds.set(kind, { since: t, lines: 0, more: 0, timer: null });
+      const e = kinds.get(kind);
+      if (e.lines < STRANGER_LINES) {
+        e.lines++;
+        return log(kind + ' ' + rest);
+      }
+      e.more++;
+      if (e.timer) return;
+      e.timer = setTimeout(close, STRANGER_WINDOW_MS - (t - e.since), kind);
+      if (e.timer.unref) e.timer.unref();
+    },
+    flush: function () {
+      Array.from(kinds.keys()).forEach(close);
+    },
+  };
+}
+
 // -> the promise, or a rejection after ms when it has not settled by then; onLate() runs right before that rejection
 function withTimeout(p, ms, onLate) {
   let timer;
@@ -186,102 +219,6 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
     return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
   });
-}
-
-// Fields that hold a credential by name, whatever the value looks like (`x-goog-api-key` in a header that a proxy rule
-// sets, `apiKey`). Only the end of the name counts: `tokenKind` and `secretName` say something about one.
-const SECRET_FIELD =
-  /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passwd|pwd|passphrase|secret|credentials?|token)$/i;
-// Fields that hold what a person or a model wrote. Their text gets the rules for free text also when it is one word.
-const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
-// Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
-// (`--password`, `kiraz`).
-const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
-// One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
-const NAMED_WORD = /=|:\/\/[^/\s]*@/;
-
-// owner@example.com -> o…@example.com: accounts stay apart in the answer, the address does not leave the machine.
-function maskEmails(s) {
-  if (s.indexOf('@') === -1) return s;
-  let out = '';
-  let at = 0;
-  _pii.detect(s, { categories: ['email'] }).forEach(function (m) {
-    if (m.start < at) return;
-    out += s.slice(at, m.start) + m.match[0] + '…' + m.match.slice(m.match.lastIndexOf('@'));
-    at = m.end;
-  });
-  return out + s.slice(at);
-}
-
-// One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
-// would take ids that later calls need. `before`: the pieces of a command line in front of it.
-function maskRemote(s, prose, before) {
-  let out = redact(s);
-  const free = prose || /\s/.test(out);
-  if (free) out = _convmask.maskConvOutput(out).text;
-  else out = _secretscan.maskSecrets(out).text;
-  // Text can hold a secret of no known shape (`password: kiraz`, also in one line of a log or an error), so it gets the
-  // rules for text that leaves the machine as well.
-  if (free || before || NAMED_WORD.test(out))
-    out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
-  return maskEmails(out);
-}
-
-function redactResult(v, depth, key, before) {
-  const secret = key !== undefined && SECRET_FIELD.test(key);
-  if (typeof v === 'string') {
-    if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
-    return maskRemote(v, key !== undefined && PROSE_FIELD.test(key), before);
-  }
-  if (!v || typeof v !== 'object') return v;
-  if (depth > 64) return null; // nothing leaves unread
-  if (Array.isArray(v)) {
-    const argv = key !== undefined && ARGV_FIELD.test(key);
-    return v.map(function (x, i) {
-      return redactResult(x, depth + 1, key, argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined);
-    });
-  }
-  const out = {};
-  Object.keys(v).forEach(function (k) {
-    // A key can be an account's address too ({ groups: { <account>: [...] } }).
-    let name = maskRemote(k, false);
-    while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
-    out[name] = redactResult(v[k], depth + 1, secret ? key : k); // `password: { value: … }`: all of it is the secret
-  });
-  return out;
-}
-
-// The text block of a tool result is its structuredContent as JSON. It is masked as the value it encodes: in the
-// JSON text a line break is the two characters \n, so a token at the start of a line would follow an `n` and no
-// rule that looks for the start of a word would see it.
-function redactContent(c) {
-  if (c && c.type === 'text' && typeof c.text === 'string' && /^\s*[{[]/.test(c.text)) {
-    let parsed;
-    try {
-      parsed = JSON.parse(c.text);
-    } catch {
-      parsed = undefined;
-    }
-    if (parsed && typeof parsed === 'object')
-      return Object.assign({}, c, { text: JSON.stringify(redactResult(parsed, 0), null, 2) });
-  }
-  return redactResult(c, 0);
-}
-
-// Mask secrets and e-mail addresses in what a tool RETURNED (content, structuredContent, every string of an error).
-// The tool list is left alone, so tools/list stays byte-identical to stdio.
-function redactResponse(r) {
-  if (!r || typeof r !== 'object') return r;
-  const out = Object.assign({}, r);
-  if (out.result && typeof out.result === 'object' && (out.result.content || out.result.structuredContent)) {
-    const content = out.result.content;
-    out.result = redactResult(Object.assign({}, out.result, { content: undefined }), 0);
-    if (content === undefined) delete out.result.content;
-    else out.result.content = Array.isArray(content) ? content.map(redactContent) : redactResult(content, 0);
-  }
-  // Every string of an error (message, data, anything nested), not only its message.
-  if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0);
-  return out;
 }
 
 function readBody(req) {
@@ -452,6 +389,7 @@ function start(ctx, opts) {
         };
   const store = mcpauth.createStore(ctx, { now: now, accessTtlMs: opts.accessTtlMs });
   const guard = createGuard(now);
+  const strangers = createStrangerLog(now, logmod.log);
   const sessions = new Map(); // id -> { clientId, lastSeen }
   const stats = { scryptInflight: 0, scryptMaxInflight: 0, scryptCalls: 0, loginsWaiting: 0, loginsMaxWaiting: 0 };
   const checkQueue = []; // resolvers of the attempts that wait for a free password check, oldest first
@@ -596,7 +534,7 @@ function start(ctx, opts) {
     } catch (e) {
       return oauthError(res, 503, 'temporarily_unavailable', e.message);
     }
-    logmod.log('mcp-http register client=' + logField(r.clientId));
+    strangers.write('mcp-http register', 'client=' + logField(r.clientId));
     sendJson(res, 201, {
       client_id: r.clientId,
       client_id_issued_at: Math.floor(r.client.createdAt / 1000),
@@ -684,7 +622,7 @@ function start(ctx, opts) {
     const source = sourceGroup(ip);
     const wait = guard.wait(source);
     if (wait > 0) {
-      logmod.log('mcp-http login refused (locked) ip=' + logField(ip));
+      strangers.write('mcp-http login refused (locked)', 'ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts. Try again later.'), {
         'Retry-After': String(Math.ceil(wait / 1000)),
       });
@@ -695,7 +633,7 @@ function start(ctx, opts) {
     const slow = guard.slow(1);
     const mustWait = slow > 0 || stats.scryptInflight >= MAX_SCRYPT_INFLIGHT;
     if (mustWait && stats.loginsWaiting >= MAX_LOGINS_WAITING) {
-      logmod.log('mcp-http login refused (busy) ip=' + logField(ip));
+      strangers.write('mcp-http login refused (busy)', 'ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), {
         'Retry-After': String(Math.max(1, Math.ceil(slow / 1000))),
       });
@@ -717,7 +655,7 @@ function start(ctx, opts) {
       else stats.scryptInflight--;
     }
     if (!ok) {
-      logmod.log('mcp-http login failed ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));
+      strangers.write('mcp-http login failed', 'ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));
       return sendHtml(res, 401, loginPage(q, client, 'Wrong password.'));
     }
     guard.ok(source);
@@ -896,7 +834,14 @@ function start(ctx, opts) {
       res.writeHead(202, baseHeaders(extra));
       return res.end();
     }
-    result = Array.isArray(result) ? result.map(redactResponse) : redactResponse(result);
+    if (Array.isArray(result)) {
+      const total = { left: MAX_ANSWER };
+      for (let i = 0; i < result.length; i++) {
+        result[i] = redactResponse(result[i], total);
+        // Masking takes the CPU: other requests get their turn between two answers.
+        await new Promise(setImmediate);
+      }
+    } else result = redactResponse(result);
     const accept = String(req.headers.accept || '');
     if (accept.indexOf('text/event-stream') !== -1 && accept.indexOf('application/json') === -1) {
       res.writeHead(200, baseHeaders(Object.assign({ 'Content-Type': 'text/event-stream' }, extra)));
@@ -975,7 +920,7 @@ function start(ctx, opts) {
       // A lasting listener: a later server error (an accept failure such as EMFILE) is logged and never
       // throws, so it cannot end the process. Only the code is written, never a request, header or token.
       server.on('error', function (e) {
-        logmod.log('mcp-http server error code=' + logField(e && e.code ? e.code : 'unknown', 100));
+        strangers.write('mcp-http server error', 'code=' + logField(e && e.code ? e.code : 'unknown', 100));
       });
       const port = server.address().port;
       try {
@@ -992,6 +937,7 @@ function start(ctx, opts) {
         resource: cfg.resource,
         stats: stats,
         close: function () {
+          strangers.flush();
           return new Promise(function (r) {
             server.close(function () {
               r();

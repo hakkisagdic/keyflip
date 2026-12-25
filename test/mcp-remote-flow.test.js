@@ -8,6 +8,8 @@ import os from 'os';
 import path from 'path';
 import http from 'http';
 import crypto from 'crypto';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as core from '../src/core.js';
 import * as threads from '../src/threads.js';
@@ -666,4 +668,236 @@ test('remote MCP tools: keyflip_recall does not spend a model call for a remote 
   const r = await _mcp.handleEnvelope(mkctx(t), msg, opts);
   assert.strictEqual(r.result.isError, true);
   assert.match(r.result.content[0].text, /answer:true is not available over remote MCP/);
+});
+
+// One tools/call as the HTTP server makes it (`remote`), or as the stdio server does.
+async function callTool(ctx, name, args, remote) {
+  const msg = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: name, arguments: args } };
+  const opts = { remote: remote, staleTracker: _mcpstale.createTracker({ disabled: true }) };
+  const r = await _mcp.handleEnvelope(ctx, msg, opts);
+  return (remote ? _mcphttp.redactResponse(r) : r).result;
+}
+
+function writeChat(ctx, sid, texts, cwd) {
+  const file = path.join(ctx.home, '.claude', 'projects', '-work-proj', sid + '.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const line = (text, i) => {
+    const role = i % 2 ? 'assistant' : 'user';
+    const at = '2026-01-01T10:00:0' + i + '.000Z';
+    const message = { role: role, content: text };
+    return JSON.stringify({ type: role, sessionId: sid, timestamp: at, cwd: cwd || '/work/proj', message: message });
+  };
+  fs.writeFileSync(file, texts.map(line).join('\n') + '\n');
+}
+
+test('remote MCP tools: a cut never takes away the word that names a secret', async function (t) {
+  const ctx = mkctx(t);
+  const sid = '11111111-2222-4333-8444-555555555555';
+  const far =
+    'The password of the staging database, which we changed on Monday after the long migration in the office, is ';
+  // What marks the first value stands behind it (`@`), what marks the second one far in front of it.
+  writeChat(ctx, sid, [
+    'word '.repeat(180) + 'clone https://user:FAKEkiraz@host.example/ now ' + 'tail '.repeat(300),
+    'ok',
+    far + 'FAKEmango2 and the zebra knows',
+  ]);
+  const tool = (n) => _mcp.TOOLS.find((x) => x.name === n);
+  await tool('keyflip_conv_index').run(ctx, { confirm: true });
+  const keepsake = path.join(ctx.configDir, 'memory', 'staging.md');
+  fs.mkdirSync(path.dirname(keepsake), { recursive: true });
+  fs.writeFileSync(keepsake, far + 'FAKEmango2 and the zebra knows');
+
+  let sawCut = 0;
+  for (let cap = 1000; cap < 1500; cap += 4) {
+    const args = { id: sid, max_chars: cap };
+    const r = (await callTool(ctx, 'keyflip_conv_show', args, true)).structuredContent;
+    assert.ok(r.truncated && r.content.length < cap + 40, 'max_chars ' + cap + ' holds');
+    assert.ok(!r.content.includes('FAKEk'), 'max_chars ' + cap + ': ' + r.content.slice(-60));
+    if ((await callTool(ctx, 'keyflip_conv_show', args)).structuredContent.content.includes('user:FAKEk')) sawCut++;
+  }
+  assert.ok(sawCut > 0, 'the caps go through the value, and stdio shows it as before');
+  for (let budget = 1000; budget < 1900; budget += 4) {
+    const args = { query: 'clone', mode: 'lexical', budget: budget };
+    const r = (await callTool(ctx, 'keyflip_conv_context', args, true)).structuredContent;
+    assert.ok(!r.context.includes('FAKEk'), 'budget ' + budget + ': ' + r.context.slice(-60));
+  }
+  const search = { query: 'zebra', mode: 'lexical' };
+  const hit = (await callTool(ctx, 'keyflip_conv_search', search, true)).structuredContent.hits[0];
+  assert.match(hit.snippet, /is \[REDACTED:secret\] and the zebra knows/);
+  assert.match((await callTool(ctx, 'keyflip_conv_search', search)).structuredContent.hits[0].snippet, /FAKEmango2/);
+  const kept = (await callTool(ctx, 'keyflip_recall', { query: 'zebra' }, true)).structuredContent.recall[0];
+  assert.match(kept.snippet, /is \[REDACTED:secret\] and the zebra knows/);
+});
+
+test('remote MCP tools: a search looks at the text it shows, so it does not answer guesses about a secret', async function (t) {
+  const ctx = makeCtx({ appDataDir: true });
+  t.after(function () {
+    logmod.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  });
+  const sid = '11111111-2222-4333-8444-555555555555';
+  writeChat(ctx, sid, ['release notes, password: FAKEkiraz', 'ok'], '/work/owner@example.test/proj');
+  await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+  logmod.init(ctx.configDir, false);
+  logmod.log('release sync failed, password: FAKEkiraz');
+  threads.create(ctx, { slug: 'one', title: 'release, password: FAKEkiraz', members: [{ sessionId: sid }] });
+  const store = path.join(ctx.appDataDir, 'local-agent-mode-sessions', sid, sid.replace('1', '2'));
+  fs.mkdirSync(store, { recursive: true });
+  const cowork = { sessionId: 'local_1', title: 'Untitled', initialMessage: 'release it, password: FAKEkiraz' };
+  // The cut of the first message at 120 characters goes through this value; its `@` stands behind the cut.
+  const late = 'word '.repeat(19) + 'https://user:FAKEkirazkiraz@host.example/';
+  [cowork, { sessionId: 'local_2', title: 'Untitled', initialMessage: late }].forEach(function (s) {
+    fs.writeFileSync(path.join(store, s.sessionId + '.json'), JSON.stringify(s));
+  });
+
+  const found = async function (name, args, remote) {
+    const r = await callTool(ctx, name, args, remote);
+    if (r.isError) return 0;
+    const s = r.structuredContent;
+    return s.entries ? s.entries.length : s.cowork ? s.cowork.length : s.total === undefined ? 1 : s.total;
+  };
+  const cases = [
+    ['keyflip_audit_log', 'grep', 1],
+    ['keyflip_conv_list', 'search', 1],
+    ['keyflip_conv_show', 'id', 1],
+    ['keyflip_threads', 'slug', 1],
+    ['keyflip_cowork', 'search', 2],
+  ];
+  for (const [name, param, guessed] of cases) {
+    assert.strictEqual(await found(name, { [param]: 'release' }, true), 1, name + ' still finds what it shows');
+    assert.strictEqual(await found(name, { [param]: 'fakek' }), guessed, name + ' on stdio looks at the text itself');
+    assert.strictEqual(await found(name, { [param]: 'fakek' }, true), 0, name + ' answers a guess');
+  }
+  // The folder filter too: an e-mail address in a path is shown cut.
+  for (const name of ['keyflip_conv_list', 'keyflip_conv_search', 'keyflip_conv_context']) {
+    const hits = async (cwd, remote) => {
+      const args = name === 'keyflip_conv_list' ? { cwd: cwd } : { query: 'release', mode: 'lexical', cwd: cwd };
+      const s = (await callTool(ctx, name, args, remote)).structuredContent;
+      return (s.conversations || s.hits || s.sources).length;
+    };
+    assert.deepStrictEqual([await hits('/work/o', true), await hits('/work/ow')], [1, 1], name);
+    assert.strictEqual(await hits('/work/ow', true), 0, name);
+  }
+  // For a word that is nearly right the search names the word it found instead: here the password.
+  const near = { query: 'fakekirap', mode: 'lexical' };
+  assert.deepStrictEqual((await callTool(ctx, 'keyflip_conv_search', near)).structuredContent.fuzzy, {
+    fakekirap: ['fakekiraz'],
+  });
+  assert.ok(!('fuzzy' in (await callTool(ctx, 'keyflip_conv_search', near, true)).structuredContent));
+});
+
+test('remote MCP tools: a call handed to newer code on disk stays a remote one', async function (t) {
+  const ctx = mkctx(t);
+  logmod.init(ctx.configDir, false);
+  logmod.log('sync failed, password: FAKEkiraz');
+  for (const remote of [true, undefined]) {
+    let sent = '';
+    const spawn = function () {
+      const child = new EventEmitter();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin = new PassThrough();
+      child.stdin.on('data', (c) => (sent += c));
+      child.stdin.on('end', async function () {
+        const input = new PassThrough();
+        input.end(sent);
+        const output = new PassThrough();
+        await _mcp.callFromStdin(ctx, { input: input, output: output });
+        child.stdout.once('end', () => child.emit('close', 0));
+        child.stdout.end(output.read());
+      });
+      return child;
+    };
+    const msg = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'keyflip_audit_log', arguments: { grep: 'fakek' } },
+    };
+    const stale = { check: () => ({ stale: true, startedAt: null, staleSince: null }) };
+    const r = await _mcp.handleEnvelope(ctx, msg, { remote: remote, staleTracker: stale, spawn: spawn, env: {} });
+    assert.strictEqual(r.result.structuredContent.entries.length, remote ? 0 : 1);
+    assert.strictEqual('remote' in JSON.parse(sent), !!remote);
+  }
+});
+
+test('remote MCP tools: an answer has a largest size, says when it was cut, and lets others in between', async function (t) {
+  const line = 'owner@example.test password: FAKEkiraz1 done\n';
+  const big = { small: 1, content: line.repeat(70000), after: 'x' };
+  const both = (v) => ({ content: [{ type: 'text', text: JSON.stringify(v, null, 2) }], structuredContent: v });
+  const answers = {
+    text: both(big),
+    rows: both({ rows: Array.from({ length: 200000 }, (_, i) => ({ id: i, title: 'row' })) }),
+    keys: both(Object.fromEntries(Array.from({ length: 200000 }, (_, i) => ['key ' + i, 1]))),
+    plain: { content: [{ type: 'text', text: line.repeat(70000) }], isError: true },
+  };
+  for (const [name, result] of Object.entries(answers)) {
+    const r = _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: result });
+    const wire = JSON.stringify(r);
+    assert.ok(wire.length < 2500000, name + ': ' + wire.length);
+    assert.ok(!wire.includes('FAKEkiraz1') && !wire.includes('owner@'), name);
+    if (name === 'plain') {
+      assert.match(r.result.content[0].text, /…\[truncated by keyflip\]$/);
+      assert.strictEqual(r.result.isError, true);
+      continue;
+    }
+    assert.match(r.result.structuredContent.answerTruncated, /most a remote client gets/);
+    assert.deepStrictEqual(JSON.parse(r.result.content[0].text), r.result.structuredContent);
+  }
+  const fits = { content: 'word '.repeat(80000) }; // the 400 000 that keyflip_conv_show may give
+  assert.deepStrictEqual(_mcphttp.redactResponse({ result: both(fits) }).result.structuredContent, fits);
+
+  // A batch shares the size, and another request is served between its answers.
+  const order = [];
+  let other;
+  const m = await machine(t, {
+    allowedTools: new Set(['keyflip_status']),
+    handleEnvelope: async (ctx, msg) => {
+      if (!Array.isArray(msg)) return { jsonrpc: '2.0', id: msg.id, result: {} };
+      other = m.req('GET', '/.well-known/oauth-protected-resource').then(() => order.push('other'));
+      return msg.map((x) => ({ jsonrpc: '2.0', id: x.id, result: both(big) }));
+    },
+  });
+  const token = _mcpauth.newStaticToken(m.ctx, 'x').token;
+  const sid = (await m.rpc(token, null, initMsg('2025-06-18'))).headers['mcp-session-id'];
+  const calls = Array.from({ length: 20 }, (_, i) => ({ jsonrpc: '2.0', id: i, method: 'tools/call', params: {} }));
+  const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token, 'Mcp-Session-Id': sid };
+  const r = await m.req('POST', '/mcp', { headers: headers, json: calls });
+  order.push('batch');
+  await other;
+  assert.deepStrictEqual(order, ['other', 'batch']);
+  assert.deepStrictEqual(
+    r.json.map((x) => x.id),
+    calls.map((x) => x.id),
+  );
+  assert.ok(r.text.length < 3000000, String(r.text.length));
+});
+
+test('remote MCP flow: a stranger cannot fill the action log', async function (t) {
+  const m = await machine(t);
+  logmod.init(m.ctx.configDir, false);
+  const log = () => fs.readFileSync(path.join(m.ctx.configDir, 'logs', 'keyflip.log'), 'utf8');
+  const count = (re) => (log().match(re) || []).length;
+  const url = authorizeUrl(await register(m)).url;
+  const knock = async function (i) {
+    const from = { 'X-Test-From': '203.0.113.9' };
+    await m.req('POST', '/register', { json: { redirect_uris: ['https://evil.example.test/' + i] }, headers: from });
+    return (await submitLogin(m, url, 'FAKE-wrong', from)).status;
+  };
+  const codes = [];
+  for (let i = 0; i < 45; i++) codes.push(await knock(i));
+  assert.strictEqual(codes.filter((c) => c === 429).length, 40);
+  assert.strictEqual(count(/mcp-http register client=/g), 20);
+  assert.strictEqual(count(/mcp-http login failed ip=203\.0\.113\.9 client=/g), 5, 'the first ones are all there');
+  assert.strictEqual(count(/mcp-http login refused \(locked\) ip=203\.0\.113\.9/g), 20);
+  assert.strictEqual(count(/ more since /g), 0);
+  // The next window starts with the number of the last one; what is left is told when the server stops.
+  m.clock.t += 60 * 60 * 1000;
+  await knock(99);
+  assert.match(log(), /mcp-http register: 26 more since 20\d\d-[^\n]+\n[^\n]*mcp-http register client=/);
+  for (let i = 0; i < 25; i++) await knock(i);
+  await m.srv.close();
+  assert.match(log(), /mcp-http register: 6 more since /);
+  assert.ok(log().split('\n').length < 110);
+  await m.start();
 });
