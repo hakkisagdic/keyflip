@@ -338,8 +338,8 @@ export function makeCmdFleet(deps) {
               ' here then ' +
               style.bold('fleet join --code') +
               ' there, or ' +
-              style.bold('fleet trust ' + p.machineId) +
-              ' if you verifed its fingerprint.',
+              style.bold('fleet trust ' + p.machineId + ' --passphrase-file <f>') +
+              ' if you verified its fingerprint.',
           );
         });
       if (!JSON_MODE)
@@ -607,7 +607,9 @@ export function makeCmdFleet(deps) {
             (r.pinned || style.dim('(unpinned)')) +
             '  ' +
             style.dim(r.status) +
-            (r.status === 'CHANGED' ? '  ' + style.warn('→ `keyflip fleet trust ' + r.machineId + '`') : ''),
+            (r.status === 'CHANGED'
+              ? '  ' + style.warn('→ `keyflip fleet trust ' + r.machineId + ' --passphrase-file <f>`')
+              : ''),
         );
       });
       return;

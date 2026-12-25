@@ -102,7 +102,8 @@ const NO_APP_LOGIN = 'no saved desktop login for this profile';
 // `choice`: what the guard is asked about a switch to the picked account (switchAccount).
 async function switchDesktopSilent(ctx, name, choice) {
   const put = await desktopguard.guarded(ctx, Object.assign({}, choice, { closed: true }), function () {
-    return appauth.applyFromProfile(ctx, name);
+    // Saves the login the app holds first, as every other switch does.
+    return desktoprestart.KINDS.account(ctx, name, { allowKeychainPrompt: true, keyMemo: {}, leaveUnknown: true });
   });
   if (put.answer === 'stop') return { ok: false, reason: put.reason };
   if (put.answer === 'ask')
@@ -160,6 +161,12 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
       p('  Claude was opened meanwhile, so nothing was changed. Choose the account again to close Claude and switch.');
       return false;
     }
+    // Closing it for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.hasProfile(ctx, name) && appauth.savedLoginProblem(ctx, name);
+    if (unusable) {
+      p('  Switch stopped, nothing was changed: ' + unusable);
+      return false;
+    }
     gq = await gateQuit(ctx, name, p, l);
     if (!gq.ok) {
       p('  Switch stopped, nothing was changed: ' + gq.reason);
@@ -193,6 +200,7 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
     appl = await switchDesktopSilent(ctx, name, choice);
     if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
     else if (appl.reason !== NO_APP_LOGIN) p('  ⚠️ desktop app NOT switched: ' + (appl.reason || 'failed'));
+    if (appl.aside) p('  ⚠️ ' + desktoprestart.asideText(appl.aside) + '.');
     const cons = consolidateSilent(ctx);
     if (cons.ok && cons.merged) p('  ↳ shared ' + cons.merged + ' session pointer(s) so every account shows them all.');
   } finally {

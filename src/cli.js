@@ -603,6 +603,12 @@ function keyForRun() {
   return scope.inputs.get(APP_KEY);
 }
 
+// A dry run writes nothing, so no entry in the history either (lockedOnce).
+function onlyPlans() {
+  const scope = heldScope();
+  if (scope) scope.dryRun = true;
+}
+
 // The lines a second run said again before the question: shown after all when it takes another way.
 function showHidden(scope) {
   if (!scope || !scope.hidden) return;
@@ -652,7 +658,7 @@ async function lockedOnce(ctx, fn, resource, yes) {
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main(). Before the lock goes: an `undo` that waits for it
     // would find no entry of this change yet and take back the one before.
-    if (ok && !refused) {
+    if (ok && !refused && !scope.dryRun) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
       } catch (e) {
@@ -1485,6 +1491,7 @@ async function cmdSwitch(ctx, rest, held) {
   // read-back says the switch did not produce a usable machine. (NOT --force, which already means
   // "swap in place without closing the app".)
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
+  if (dryRun) onlyPlans();
   const noVerify = rest.indexOf('--no-verify') !== -1;
   const rollbackOnFail = rest.indexOf('--rollback-on-fail') !== -1;
 
@@ -1735,6 +1742,7 @@ async function cmdSwitch(ctx, rest, held) {
         onDeferred: function (why) {
           print('  ↳ ' + why);
         },
+        onAside: printAside,
       });
     });
     if (out.alreadyOn) {
@@ -1810,6 +1818,9 @@ async function cmdSwitch(ctx, rest, held) {
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
     if (!instanceUserDataDir) return await switchAppViaAgent();
+    // Closing Claude for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.savedLoginProblem(ctx, name);
+    if (unusable) return fail('the desktop app was not switched, nothing was changed: ' + unusable + '.');
     const appRunning = appctl.isDesktopAppUp(ctx.platform);
     let gq = null;
     if (appRunning) {
@@ -1851,8 +1862,8 @@ async function cmdSwitch(ctx, rest, held) {
         return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
       }
     }
-    preserveOutgoingAppLogin(ctx, appKey);
-    const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    const kept = preserveOutgoingAppLogin(ctx, appKey);
+    const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
     const lagCons = consolidateAndReport(ctx);
     if (appRunning) {
       print('Reopening Claude...');
@@ -2327,6 +2338,12 @@ async function cmdSwitch(ctx, rest, held) {
   }
   // App is open and we can close it: confirm, then close -> switch -> reopen.
   if (running && manage) {
+    // Closing it for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.hasProfile(ctx, name) && appauth.savedLoginProblem(ctx, name);
+    if (unusable)
+      return fail(
+        'the switch was stopped, ' + unchanged() + ': ' + unusable + '. The CLI alone: keyflip ' + name + ' --only cli',
+      );
     const agreed = await turnsAgreed(ctx, autoYes);
     if (!autoYes) {
       if (!process.stdin.isTTY) {
@@ -2390,8 +2407,8 @@ async function cmdSwitch(ctx, rest, held) {
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-    preserveOutgoingAppLogin(ctx, appKey);
-    const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    const kept = preserveOutgoingAppLogin(ctx, appKey);
+    const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
     if (cutAgents.length || ended.length) record(ended, appl && appl.ok ? name : appRead.profile);
     const cons = consolidateAndReport(ctx);
     print('Reopening Claude...');
@@ -2420,8 +2437,8 @@ async function cmdSwitch(ctx, rest, held) {
   await refreshIfNeeded();
   const did = core.performSwitch(ctx, name);
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-  preserveOutgoingAppLogin(ctx, appKey);
-  const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+  const kept = preserveOutgoingAppLogin(ctx, appKey);
+  const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
   const cons = consolidateAndReport(ctx);
   printMoved(did, appl, manage ? '' : '. Restart Claude Code to apply.');
   await emitSwitched(did, appl, cons);
@@ -4029,6 +4046,7 @@ function cmdBudget(ctx, rest) {
 // (default ./.env) or the process environment (--env). --dry-run lists candidates, keys REDACTED.
 async function cmdImportEnv(ctx, rest) {
   const dry = rest.indexOf('--dry-run') !== -1;
+  if (dry) onlyPlans();
   const useEnv = rest.indexOf('--env') !== -1;
   const file =
     rest.filter(function (a) {
@@ -7576,6 +7594,7 @@ async function cmdMigrate(ctx, rest) {
     // Reads the streaming container record-by-record; a legacy one-string bundle
     // still imports below the safe cap (or fails with an actionable message).
     // A real import copies every file it could touch to a private backup dir first.
+    if (dryRun) onlyPlans();
     const backup = dryRun ? null : migrate.createImportBackup(ctx, { force: force });
     let res;
     try {
@@ -18276,7 +18295,7 @@ async function cmdRun(ctx, rest) {
 }
 
 // Headless account import from a RAW credentials blob (file or stdin).
-async function cmdAddToken(ctx, rest) {
+async function cmdAddToken(ctx, rest, dryRun) {
   const force = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1;
   const ti = rest.indexOf('--token');
   const srcArg = ti !== -1 && rest[ti + 1] && rest[ti + 1].indexOf('--') !== 0 ? rest[ti + 1] : null;
@@ -18320,6 +18339,12 @@ async function cmdAddToken(ctx, rest) {
   }
   if (profiles.exists(ctx.configDir, name) && !force) {
     return fail("'" + name + "' already exists — pass --force to overwrite its credentials.");
+  }
+  if (dryRun) {
+    print(style.bold('keyflip add --dry-run') + style.dim(' — nothing is written.'));
+    print('  Would import the credential as ' + style.bold("'" + name + "'") + (email ? ' (' + email + ')' : '') + '.');
+    jsonOut({ dryRun: true, surface: 'cli', account: name, email: email });
+    return;
   }
   // Risky import: confirm on a TTY; piped stdin cannot prompt, so require --force.
   if (!force) {
@@ -18681,12 +18706,20 @@ async function cmdStatus(ctx, rest) {
 }
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
+function printAside(dir) {
+  print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir) + '.');
+}
+// opts.kept: the login the app holds was saved to its account just now (preserveOutgoingAppLogin).
 async function switchDesktopLogin(ctx, name, opts) {
   opts = opts || {};
   // Only touch config.json while the app is closed.
   const ask = Object.assign(guardOf(ctx), { closed: true }, opts.instanceUserDataDir ? null : { target: name });
   const put = await _guard.guarded(ctx, ask, function () {
-    return appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+    const apply = () => appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+    // A clone has files of its own, and a rollback puts back what a switch replaced.
+    return opts.kept || opts.rollback || opts.instanceUserDataDir
+      ? apply()
+      : _desktoprestart.withAside(ctx, name, apply);
   });
   let a = put.value;
   if (put.answer === 'stop') a = { ok: false, reason: put.reason };
@@ -18698,6 +18731,7 @@ async function switchDesktopLogin(ctx, name, opts) {
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
   else if (a.reason !== NO_APP_LOGIN) print('  ⚠️ desktop app NOT switched: ' + (a.reason || 'failed'));
+  if (a.aside) printAside(a.aside);
   return a;
 }
 
@@ -18773,6 +18807,8 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (!det || det.reason || !det.org) return null;
   const cur = appauth.ownerOfLogin(ctx, det);
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
+  // Older than the saved one, which the person may have put back since (`keyflip restore-capture`): nothing to keep.
+  if (appauth.liveSignInIsOlder(ctx, cur) === true) return { ok: true, older: true };
   let r = null;
   try {
     r = appauth.snapshotToProfile(ctx, cur, { preserve: true });
@@ -18782,7 +18818,9 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (r && r.ok && r.cookies === 'ok')
     print("  ↳ kept '" + cur + "'s app login + session cookie fresh for later reads.");
   if (r && r.unfinished) print("  ↳ the app's login was not saved to '" + cur + "': " + r.reason + '.');
-  return r && r.ok ? r : null;
+  if (r && !r.ok && !r.refused && !r.unfinished)
+    print('  ' + style.warn('⚠') + " the app's login was not saved to '" + cur + "': " + r.reason + '.');
+  return r && r.ok && r.cookies === 'ok' ? r : null; // the cookie is the login
 }
 
 // Capture the desktop app's CURRENT login into a profile — fully independent of
@@ -19084,17 +19122,15 @@ const APP_NOT_READ =
 // `--app` limits it to the desktop app (use with a name when auto-detect can't
 // identify which account the app is signed into).
 async function cmdAdd(ctx, rest) {
-  if (rest.indexOf('--token') !== -1) {
-    logmod.log('add invoked');
-    return cmdAddToken(ctx, rest);
-  }
-  const appOnly = rest.indexOf('--app') !== -1;
   // #52: `add` writes to the git-versioned state repo and to a credential store, so like a switch
   // it must be plannable. --dry-run reports what it WOULD capture and stops before the first write
   // — INCLUDING the audit-log line, which is itself versioned into the state repo (same contract
   // as `keyflip <account> --dry-run`, which never logs `switch requested`).
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
-  if (!dryRun) logmod.log('add invoked');
+  if (dryRun) onlyPlans();
+  else logmod.log('add invoked');
+  if (rest.indexOf('--token') !== -1) return cmdAddToken(ctx, rest, dryRun);
+  const appOnly = rest.indexOf('--app') !== -1;
   const readKeychain = rest.indexOf('--read-keychain') !== -1; // may a dry run ask for the Keychain?
   // --as <slot>: save the app login into this slot even when the slot holds another email (explicit).
   const asIdx = rest.indexOf('--as');
