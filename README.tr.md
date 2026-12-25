@@ -1239,7 +1239,9 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   her zamanki gibi yeniden çözümlenir. Model değişince saklı metinden yeniden gömülür. Birini kaldırmanın
   tek yolu `keyflip conv forget <id> --confirm` (yalnız CLI; `--confirm` olmadan neyi kaldıracağını yazar,
   hiçbir şeyi değiştirmez; kaynak dosyaya asla dokunulmaz). O sohbetin görselleri, araç çıktıları ve kayıtlı
-  dosya yazmaları (`conv writes`) da Çöp'e gider; yarıda kesilirse sonraki `conv index` tamamlar.
+  dosya yazmaları (`conv writes`) da Çöp'e gider; `conv pull`'un ondan çıkardığı kopyalar ise
+  `<config dir>/cloud-chats/forgotten/` altına ayrılır: sonraki hiçbir pull onları yeniden yapmaz, `--undo` geri
+  koyar, orada sildiğin ise kalıcı olarak gider. Yarıda kesilirse sonraki `conv index` tamamlar.
   Yalnız adını verdiğin kayıt unutulur, aynı oturum kimliğini taşıyan başka bir kayıt değil: dosyası sonradan
   yeniden adlandırılsa, aynı diskte taşınsa ya da `sessions archive` ile arşivlense de unutulmuş kalır; ama
   kopyası (`sessions rebind`'in yaptığı da) ayrı bir sohbet sayılır, onu da unutana dek dizine girer.
