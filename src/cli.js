@@ -23421,7 +23421,15 @@ async function cmdReset(ctx, rest) {
   } catch (e) {
     /* none */
   }
-  if (!names.length && !appCount && !backupCount && !logout) {
+  // Logins of the other tools, and the copies that src/savedlogin.js kept, count too: they are deleted as well.
+  const loginDirs = ['surfaces', 'browser-sessions', 'kept-logins'].filter(function (d) {
+    try {
+      return fs.readdirSync(path.join(ctx.configDir, d)).length > 0;
+    } catch (e) {
+      return false;
+    }
+  });
+  if (!names.length && !appCount && !backupCount && !loginDirs.length && !logout) {
     print('Nothing to reset — keyflip has no saved data.');
     jsonOut({ reset: 'factory', wiped: false });
     return;
@@ -23436,6 +23444,7 @@ async function cmdReset(ctx, rest) {
       backupCount +
       '  · Keychain keyflip:*',
   );
+  if (loginDirs.length) print('  • other saved logins, and copies of replaced ones: ' + loginDirs.join(', '));
   print('  • providers, usage history, proxy/breaker state, caches, logs');
   if (logout)
     print(

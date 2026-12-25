@@ -263,6 +263,16 @@ test('reset without --force in a non-interactive shell refuses', function () {
   assert.match(run(home, ['list']).stdout, /\[1\] alice@example\.com/); // still saved
 });
 
+test('reset --force: saved logins of other tools and kept copies are data too', function () {
+  const home = setupHome();
+  const dir = path.join(home, '.config', 'keyflip', 'kept-logins', 'alpha', 'tool', 'x');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'token.json'), 'FAKE');
+  const r = run(home, ['reset', '--force']);
+  assert.match(r.stdout, /copies of replaced ones: kept-logins/);
+  assert.ok(!fs.existsSync(dir));
+});
+
 test('an unknown command exits non-zero', function () {
   const home = setupHome();
   const r = run(home, ['definitely-not-a-command']);
