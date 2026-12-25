@@ -1,0 +1,137 @@
+// A folder of Slack days as conversations (FAB-5354): the export format, an archive's JSON lines, who said it,
+// and the index on top. Temp folders only; nothing talks to Slack.
+import { test } from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { makeCtx } from './helpers.js';
+import * as config from '../src/config.js';
+import * as conversations from '../src/conversations.js';
+import * as convindex from '../src/convindex.js';
+
+const TS = Date.parse('2026-12-15T12:00:00Z') / 1000;
+
+function put(root, channel, file, content) {
+  fs.mkdirSync(path.join(root, channel), { recursive: true });
+  fs.writeFileSync(path.join(root, channel, file), content);
+}
+
+const lines = (rows) => rows.map((r) => JSON.stringify(r) + '\n').join('');
+
+function setup(me) {
+  const ctx = makeCtx();
+  const root = path.join(ctx.home, 'slack');
+  fs.mkdirSync(root, { recursive: true });
+  config.set(ctx, 'conv.slackDir', root);
+  if (me) config.set(ctx, 'conv.slackMe', me);
+  return { ctx: ctx, root: root };
+}
+
+const all = (ctx) => conversations.discover(ctx, { apps: ['slack'] });
+const read = (ctx, id) => conversations.get(ctx, id, { apps: ['slack'] });
+
+test('off by default: no folder named, no slack conversation', function () {
+  const ctx = makeCtx();
+  put(path.join(ctx.home, 'slack'), 'general', '2026-12-15.jsonl', lines([{ ts: String(TS), text: 'hi' }]));
+  assert.deepStrictEqual([...all(ctx)], []);
+});
+
+test("Slack's own export: names from users.json, plain text, no channel events, replies marked", function () {
+  const { ctx, root } = setup('U0ME');
+  fs.writeFileSync(
+    path.join(root, 'users.json'),
+    JSON.stringify([
+      { id: 'U0ME', name: 'me', profile: { display_name: 'Kim' } },
+      { id: 'U0ALI', name: 'ali', profile: { display_name: '', real_name: 'Ali Test' } },
+    ]),
+  );
+  put(
+    root,
+    'general',
+    '2026-12-15.json',
+    JSON.stringify([
+      {
+        ts: TS + 20 + '.000200',
+        user: 'U0ALI',
+        text: 'agreed, see <https://x.test/a|the page> &amp; <@U0ME>',
+        thread_ts: TS + '.000100',
+      },
+      { ts: TS + '.000100', user: 'U0ME', text: 'the launch moves to Friday', thread_ts: TS + '.000100' },
+      { ts: TS + 30 + '.0', user: 'U0ALI', subtype: 'channel_join', text: '<@U0ALI> has joined the channel' },
+      { ts: TS + 40 + '.0', subtype: 'bot_message', username: 'buildbot', text: 'build is green' },
+    ]),
+  );
+  const c = read(ctx, 'slack:general:2026-12-15');
+  assert.deepStrictEqual([c.app, c.title, c.createdAt], ['slack', '#general 2026-12-15', '2026-12-15T12:00:00.000Z']);
+  assert.deepStrictEqual(
+    c.messages.map((m) => [m.role, m.text]),
+    [
+      ['user', 'the launch moves to Friday'],
+      ['assistant', 'Ali Test (reply): agreed, see the page (https://x.test/a) & @Kim'],
+      ['assistant', 'buildbot: build is green'],
+    ],
+  );
+});
+
+test('an archive of JSON lines: its field names, a broken last line, and a day in both formats read once', function () {
+  const { ctx, root } = setup('Kim, Kim (phone)');
+  put(
+    root,
+    'yönetim',
+    '2026-12-15.jsonl',
+    lines([
+      { ts: TS + '.1', zaman: 'x', yazar: 'Kim', metin: 'KARAR: tek kanal' },
+      { ts: TS + 5 + '.1', yazar: 'uygulama', metin: 'tamam', kok: TS + '.1' },
+    ]) + '{"ts":"17',
+  );
+  put(root, 'yönetim', '2026-12-15.json', JSON.stringify([{ ts: String(TS), text: 'the older copy' }]));
+  put(root, 'yönetim', 'notes.txt', 'not a day');
+  put(root, 'yonetim', '2026-12-15.jsonl', lines([{ ts: String(TS), author: 'Ali', text: 'another channel' }]));
+  put(root, '.trash', '2026-12-15.jsonl', lines([{ ts: String(TS), author: 'Ali', text: 'gone' }]));
+  const ids = all(ctx).map((s) => 'slack:' + s.idHint);
+  assert.strictEqual(ids.length, 2);
+  assert.strictEqual(new Set(ids).size, 2, 'two channels that fold into one id stay apart');
+  const own = ids.find((x) => x !== 'slack:yonetim:2026-12-15');
+  assert.deepStrictEqual(
+    read(ctx, own).messages.map((m) => [m.role, m.text]),
+    [
+      ['user', 'KARAR: tek kanal'],
+      ['assistant', 'uygulama (reply): tamam'],
+    ],
+  );
+});
+
+test('without conv.slackMe nobody in the channel counts as you', function () {
+  const { ctx, root } = setup();
+  put(root, 'general', '2026-12-15.jsonl', lines([{ ts: String(TS), author: 'Kim', text: 'hello' }]));
+  assert.deepStrictEqual(
+    read(ctx, 'slack:general:2026-12-15').messages.map((m) => [m.role, m.text]),
+    [['assistant', 'Kim: hello']],
+  );
+});
+
+test('a folder that is not there and a day that is no export are said, not skipped in silence', function () {
+  const { ctx, root } = setup();
+  put(root, 'general', '2026-12-15.json', '{"ok":false}');
+  assert.match(conversations.list(ctx, { apps: ['slack'] }).errors[0].error, /not a Slack export day/);
+  config.set(ctx, 'conv.slackDir', path.join(ctx.home, 'gone'));
+  assert.match(all(ctx).storeIssues[0].error, /conv\.slackDir cannot be read: ENOENT/);
+  config.set(ctx, 'conv.slackDir', 'relative/folder');
+  assert.match(all(ctx).storeIssues[0].error, /not an absolute path/);
+});
+
+test('conv index takes the days in, an edited day is read again, and search finds them; --mine keeps only yours', async function () {
+  const { ctx, root } = setup('Kim');
+  const first = { ts: String(TS), author: 'Kim', text: 'the zebra rollout waits for the new certificate' };
+  put(root, 'general', '2026-12-15.jsonl', lines([first]));
+  await convindex.build(ctx, { apps: ['slack'], embed: false });
+  const hits = async (q, opts) =>
+    (await convindex.search(ctx, q, Object.assign({ limit: 5 }, opts))).hits.map((h) => h.id);
+  assert.deepStrictEqual(await hits('zebra certificate'), ['slack:general:2026-12-15']);
+  const later = { ts: String(TS + 60), author: 'Ali', text: 'the walrus migration is finished' };
+  put(root, 'general', '2026-12-15.jsonl', lines([first, later]));
+  await convindex.build(ctx, { apps: ['slack'], embed: false });
+  assert.deepStrictEqual(await hits('walrus migration'), ['slack:general:2026-12-15']);
+  assert.deepStrictEqual(await hits('walrus migration', { mine: true }), []);
+  assert.deepStrictEqual(await hits('zebra certificate', { mine: true }), ['slack:general:2026-12-15']);
+});

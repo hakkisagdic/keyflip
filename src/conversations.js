@@ -7,6 +7,7 @@
 //           ~/.kiro/sessions/<hash>/sess_*/messages.jsonl        (Kiro IDE)
 //   cursor  <Cursor>/User/**/state.vscdb  cursorDiskKV rows       (editor + cursor-agent, via cursor.js)
 //   archive <configDir>/archive/<cwd-key>/<session>.jsonl.gz     (`keyflip sessions archive`, kind claude-archive)
+//   slack   <conv.slackDir>/<channel>/YYYY-MM-DD.json[l]           (a folder of exported days, via slackdays.js; off by default)
 //   foreign opencode / Qoder / Gemini / Copilot / Aider / Command Code via foreign.js
 //
 // The shape is deliberately small so transfer, export and retrieval never have to
@@ -36,6 +37,7 @@ import * as opencode from './opencode.js';
 import * as vscodechat from './vscodechat.js';
 import * as cowork from './cowork.js';
 import * as traycerchat from './traycerchat.js';
+import * as slackdays from './slackdays.js';
 import * as droid from './droid.js';
 import * as warp from './warp.js';
 import * as cloudchats from './cloudchats.js';
@@ -1318,6 +1320,22 @@ function parseTraycer(input, src, opts) {
   return withFallbackTitle(conv, fileUuid);
 }
 
+function parseSlackDay(ctx, input, src) {
+  const messages = normalizeMessages(slackdays.parse(ctx, input, src.path));
+  return makeConv({
+    id: 'slack:' + src.idHint,
+    app: 'slack',
+    surface: src.surface,
+    title: src.title,
+    createdAt: messages.length ? messages[0].ts : null,
+    updatedAt: messages.length ? messages[messages.length - 1].ts : new Date(src.mtimeMs).toISOString(),
+    messages: messages,
+    path: src.path,
+    mtimeMs: src.mtimeMs,
+    size: src.size,
+  });
+}
+
 function parseDroidSession(input, src, opts) {
   const parsed = droid.parse(input);
   const messages = normalizeMessages(parsed.messages);
@@ -1897,6 +1915,29 @@ function traycerSources(ctx) {
   return out;
 }
 
+// One conversation per channel and day of the folder `conv.slackDir` names.
+function slackSources(ctx) {
+  const out = [];
+  const found = slackdays.discover(ctx);
+  found.days.forEach((d) => {
+    // two channel names may fold into one id ("satış" and "satıs"): the hash keeps them apart
+    const plain = safeId(d.channel);
+    const name =
+      plain === d.channel
+        ? plain
+        : plain + '-' + crypto.createHash('sha1').update(d.channel.normalize('NFC')).digest('hex').slice(0, 6);
+    const src = statSource(d.path, 'slack-day', {
+      app: 'slack',
+      surface: 'chat',
+      idHint: name + ':' + d.day,
+      title: '#' + d.channel + ' ' + d.day,
+    });
+    if (src) out.push(src);
+  });
+  if (found.issue) out.issues = [Object.assign({ app: 'slack' }, found.issue)];
+  return out;
+}
+
 // Factory's Droid CLI. A session that another one called is that one's sub-agent.
 function droidSources(ctx) {
   const out = [];
@@ -2057,6 +2098,7 @@ function discover(ctx, opts) {
         ? qoderSubagentSources(ctx)
         : [];
   const traycerFamily = !want || want.has('traycer') ? traycerSources(ctx) : [];
+  const slackFamily = !want || want.has('slack') ? slackSources(ctx) : [];
   const asks = (app) => !want || want.has(app) || want.has(app + '-subagent') || want.has(app + ' (subagent)');
   const droidFamily = asks('droid') ? droidSources(ctx) : [];
   const warpFamily = asks('warp') ? warpSources(ctx) : [];
@@ -2070,6 +2112,7 @@ function discover(ctx, opts) {
     .concat(vscodeFamily)
     .concat(coworkFamily)
     .concat(traycerFamily)
+    .concat(slackFamily)
     .concat(droidFamily)
     .concat(warpFamily)
     .concat(asks('droid') ? cloudSources(ctx, 'droid') : [])
@@ -2158,6 +2201,7 @@ function discover(ctx, opts) {
     issues.push.apply(issues, opencodeFamily.issues || []);
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
+  issues.push.apply(issues, slackFamily.issues || []);
   issues.push.apply(issues, warpFamily.issues || []);
   storeWarnings.push.apply(storeWarnings, warpFamily.storeWarnings || []);
   out.storeIssues = issues;
@@ -2211,6 +2255,7 @@ function load(ctx, src, opts) {
   else if (src.kind === 'vscode-chat') conv = parseVscodeChat(input, src, opts);
   else if (src.kind === 'cowork-audit') conv = parseCoworkAudit(input, src, opts);
   else if (src.kind === 'traycer-chat') conv = parseTraycer(input, src, opts);
+  else if (src.kind === 'slack-day') conv = parseSlackDay(ctx, input, src);
   else if (src.kind === 'droid-session') conv = parseDroidSession(input, src, opts);
   else if (src.kind === 'cloud-chat') conv = parseCloudChat(input, src, opts);
   else conv = parseForeignSource(input, src, opts);
@@ -2371,6 +2416,7 @@ export {
   liveOfArchived,
   qoderSubagentSources,
   traycerSources,
+  slackSources,
   droidSources,
   warpSources,
   cloudSources,
