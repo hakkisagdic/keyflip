@@ -51,26 +51,31 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'refresh-metrics.json',
     'refresh-state.json',
     'expired-captures.json',
-    'skill-backups/',
+    '/skill-backups/',
     'login-health.json',
     'login-notices.json',
     // B1/B2 archive store: gunzip-able CHAT HISTORY, not config. A transcript can contain anything
     // a user ever pasted, so it must not enter the versioned repo that `keyflip migrate`/`backup`
     // carry between machines. Reversible either way — `keyflip sessions unarchive` reads the files.
-    'archive/',
+    '/archive/',
     // minute samples of this machine's GPU and Neural Engine (src/compute.js)
-    'compute/',
+    '/compute/',
     // per-day call counts of this machine (src/callcount.js)
-    'calls/',
+    '/calls/',
     // What the background service and the job runner write as they work: their logs, the journal of a desktop switch
     // (an older copy opens a finished switch again), what they measured last. Nobody goes back to these, and with them
     // in it nearly every entry held a file that was changed again a minute later, so that `undo` had to refuse.
-    'agent/',
+    // A slash in front: only here at the top, not a folder of that name in a saved skill.
+    '/agent/',
     'agent-state.json',
-    'daemon/',
+    '.autoswitch-state.json',
+    '.autoswitch-warn.json',
+    'needs-human.json',
+    'desktop-resume.json', // carried out once: an older copy would continue that session again
+    '/daemon/',
     'daemon-record.json',
     'daemon-state.json',
-    'runner/',
+    '/runner/',
     'pools/*-usage.json',
     'pools/odometer.json',
     'pools/last/',
@@ -87,10 +92,11 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     '# transient runtime junk',
     '.lock',
     '.lock-*',
+    '*.json.lock',
     '.lock.*', // of a keyflip that waits for the lock, or takes a dead one away: gone again at any moment
     '*.pid',
     '*.sock',
-    'sockets/',
+    '/sockets/',
     '.DS_Store',
     '',
   ])
@@ -154,13 +160,9 @@ function ensureRepo(ctx) {
   const gi = path.join(ctx.configDir, '.gitignore');
   // REFRESH the managed .gitignore every run (not just when absent) so an already-init'd
   // repo picks up newly-added secret patterns — otherwise a stale .gitignore keeps leaking.
-  let refreshed = false;
   try {
     const cur = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf8') : null;
-    if (cur !== GITIGNORE) {
-      fs.writeFileSync(gi, GITIGNORE);
-      refreshed = true;
-    }
+    if (cur !== GITIGNORE) fs.writeFileSync(gi, GITIGNORE);
   } catch (e) {
     /* ignore */
   }
@@ -170,10 +172,10 @@ function ensureRepo(ctx) {
     git(ctx, ['config', 'user.email', 'keyflip@localhost']);
     git(ctx, ['config', 'user.name', 'keyflip']);
     commit(ctx, 'init keyflip versioning');
-  } else if (refreshed) {
-    // The .gitignore just changed on an existing repo — untrack anything now-ignored that
-    // was committed before the rule existed (e.g. app/ oauth cache leaked by an older
-    // keyflip). This stops FUTURE commits from carrying it; it does not scrub history.
+  } else {
+    // Untrack anything now-ignored that was committed before the rule existed (e.g. app/ oauth
+    // cache leaked by an older keyflip). This stops FUTURE commits from carrying it; it does not
+    // scrub history. Every time: once it failed (git's lock file was there), nothing else would.
     purgeIgnoredFromIndex(ctx);
   }
   try {
@@ -192,8 +194,9 @@ function purgeIgnoredFromIndex(ctx) {
     .split('\0')
     .filter(Boolean);
   // In parts: thousands of names (job logs an older keyflip versioned) do not fit in one command line.
+  // -f: git refuses a file that was staged and changed again since. With --cached the file itself stays either way.
   for (let i = 0; i < files.length; i += 500)
-    git(ctx, ['--literal-pathspecs', 'rm', '--cached', '-q', '--'].concat(files.slice(i, i + 500)));
+    git(ctx, ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--'].concat(files.slice(i, i + 500)));
 }
 
 // Stage everything (minus .gitignore'd secrets) and commit IF something changed. Best-effort.
@@ -297,7 +300,11 @@ function readLog(ctx, n) {
 const RECORDS = ['logs', '*.log', '*.jsonl', '.update-check.json'];
 const NEVER_VERSIONED = GITIGNORE.split('\n')
   .filter((line) => line && line[0] !== '#')
-  .map((line) => ':(exclude,icase,glob)**/' + (line.slice(-1) === '/' ? line + '**' : line));
+  .map(function (line) {
+    // As git reads such a line: one with a slash before its end holds from the top, any other one at every depth.
+    const at = line.slice(0, -1).indexOf('/') === -1 ? '**/' + line : line.replace(/^\//, '');
+    return ':(exclude,icase,glob)' + at + (line.slice(-1) === '/' ? '**' : '');
+  });
 const GOES_BACK = ['.', ':(exclude).gitignore'].concat(
   RECORDS.concat('desktop-manual.json', 'fleet-applied.json').map((p) => ':(exclude)' + p),
   NEVER_VERSIONED,
@@ -382,20 +389,22 @@ function undo(ctx) {
 }
 
 // git writes every file it changes with the mode of a new one. Run `put`, then give each file of `names` the mode it had,
-// and one that was not there the mode keyflip gives its files.
+// and one that was not there the mode keyflip gives its files (a script of a skill can still be run).
 function keepModes(ctx, names, put) {
   const at = (n) => path.join(ctx.configDir, n);
   const modes = names.map(function (n) {
     try {
       return fs.lstatSync(at(n)).mode & 0o777;
     } catch {
-      return 0o600;
+      return null;
     }
   });
   const r = put();
   names.forEach(function (n, i) {
     try {
-      if (fs.lstatSync(at(n)).isFile()) fs.chmodSync(at(n), modes[i]);
+      const st = fs.lstatSync(at(n));
+      const mode = modes[i] === null ? (st.mode & 0o100 ? 0o700 : 0o600) : modes[i];
+      if (st.isFile()) fs.chmodSync(at(n), mode);
     } catch {
       /* the entry has none of it */
     }
@@ -435,9 +444,23 @@ function restore(ctx, ref) {
   const add = git(ctx, ['add', '-A']);
   if (add && /index\.lock/.test(String(add.stderr))) return failed(add);
   commit(ctx, 'before restore ' + String(ref));
-  const open = git(ctx, ['status', '--porcelain', '-z', '--'].concat(GOES_BACK));
-  if (!open || open.code !== 0 || listed(open).length)
-    return { ok: false, reason: 'unrecorded', detail: 'a change made since the last entry could not be recorded' };
+  // Without what was changed inside another repository (a skill that was cloned here): no entry can hold that, and the
+  // checkout below does not touch it.
+  const how = ['status', '--porcelain', '-z', '--no-renames', '--ignore-submodules=dirty', '--'];
+  const open = git(ctx, how.concat(GOES_BACK));
+  const left = listed(open).map((l) => l.slice(3));
+  if (!open || open.code !== 0 || left.length) {
+    const which = left.slice(0, 3).join(', ') + (left.length > 3 ? ' and ' + (left.length - 3) + ' more' : '');
+    const why = String((add && add.code !== 0 && add.stderr) || '').split('\n')[0];
+    return {
+      ok: false,
+      reason: 'unrecorded',
+      detail:
+        'a change made since the last entry could not be recorded' +
+        (which ? ': ' + which : '') +
+        (why ? ' (' + why + ')' : ''),
+    };
+  }
   const co = keepModes(ctx, listed(held), () => git(ctx, ['checkout', id, '--'].concat(GOES_BACK)));
   if (!co || co.code !== 0) return failed(co);
   commit(ctx, 'restore ' + String(ref));

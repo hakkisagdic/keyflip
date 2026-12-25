@@ -18,6 +18,7 @@ const HAS_GIT = vcs.gitAvailable();
 function tracked(cfg) {
   return cp.execFileSync('git', ['-C', cfg, 'ls-files'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
 }
+const gitIn = (dir, args) => cp.execFileSync('git', ['-C', dir].concat(args), { stdio: 'pipe' });
 
 test('ensureRepo inits a repo + managed .gitignore; secrets are NEVER tracked', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
@@ -513,6 +514,94 @@ test("undo and restore name git's lock file when it is what stops them", functio
   }
   fs.rmSync(held);
   assert.strictEqual(vcs.undo(ctx).ok, true);
+});
+
+test("a skill's own folder named like one of keyflip's stays in the history", function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const kept = ['skills/a/runner/run.sh', 'skills/a/agent/x.md', 'skills/a/archive/y.md', 'skills/a/yarn.lock'];
+  const own = [
+    'runner/r.json',
+    'agent/a.json',
+    'archive/z.md',
+    'pools/qoder-usage.json.lock',
+    'needs-human.json',
+    'desktop-resume.json',
+    '.autoswitch-warn.json',
+  ];
+  kept.concat(own).forEach(function (rel) {
+    fs.mkdirSync(path.dirname(path.join(ctx.configDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, rel), 'ONE');
+  });
+  vcs.ensureRepo(ctx);
+  assert.deepStrictEqual(
+    vcs.tracked(ctx).filter((n) => own.indexOf(n) !== -1),
+    [],
+  );
+  kept.forEach((n) => assert.ok(vcs.tracked(ctx).indexOf(n) !== -1, n));
+  kept.forEach((n) => fs.writeFileSync(path.join(ctx.configDir, n), 'TWO'));
+  vcs.autoCommit(ctx, 'two');
+  assert.strictEqual(vcs.undo(ctx).ok, true);
+  kept.forEach((n) => assert.strictEqual(fs.readFileSync(path.join(ctx.configDir, n), 'utf8'), 'ONE', n));
+});
+
+test('a private file that could not be taken out of the history is taken out by the next command', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  const key = path.join(ctx.configDir, 'fleet-key.json');
+  // Staged, and changed again since: git asks for -f then. The list of private files is already the one of today.
+  fs.writeFileSync(key, 'STAGED');
+  gitIn(ctx.configDir, ['add', '-f', 'fleet-key.json']);
+  fs.writeFileSync(key, 'KEY');
+  vcs.autoCommit(ctx, 'next');
+  assert.ok(vcs.tracked(ctx).indexOf('fleet-key.json') === -1);
+  assert.strictEqual(fs.readFileSync(key, 'utf8'), 'KEY');
+});
+
+test('undo brings back a deleted script so that it can be run', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  if (process.platform === 'win32') return t.skip('no modes there');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  fs.writeFileSync(at('run.sh'), 'x', { mode: 0o755 });
+  fs.writeFileSync(at('v.json'), 'x', { mode: 0o600 });
+  vcs.ensureRepo(ctx);
+  fs.rmSync(at('run.sh'));
+  fs.rmSync(at('v.json'));
+  vcs.autoCommit(ctx, 'gone');
+  assert.strictEqual(vcs.undo(ctx).ok, true);
+  assert.strictEqual(fs.statSync(at('run.sh')).mode & 0o777, 0o700);
+  assert.strictEqual(fs.statSync(at('v.json')).mode & 0o777, 0o600);
+});
+
+test('restore names what it could not record, and a change inside a cloned skill does not stop it', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  const skill = at('cloned');
+  fs.mkdirSync(skill);
+  fs.writeFileSync(path.join(skill, 'a.md'), 'ONE');
+  gitIn(skill, ['init', '-q']);
+  gitIn(skill, ['add', '-A']);
+  gitIn(skill, ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'a']);
+  fs.writeFileSync(at('v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(path.join(skill, 'a.md'), 'MINE');
+  fs.writeFileSync(at('v.json'), 'TWO');
+  assert.deepStrictEqual(vcs.restore(ctx, 'HEAD'), { ok: true });
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE');
+  assert.strictEqual(fs.readFileSync(path.join(skill, 'a.md'), 'utf8'), 'MINE');
+  // A repository without a commit: git takes nothing of it.
+  fs.mkdirSync(at('empty'));
+  gitIn(at('empty'), ['init', '-q']);
+  fs.writeFileSync(at('empty/b.md'), 'x');
+  fs.writeFileSync(at('v.json'), 'THREE');
+  const r = vcs.restore(ctx, 'HEAD');
+  assert.strictEqual(r.reason, 'unrecorded');
+  assert.match(r.detail, /empty\//);
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'THREE');
 });
 
 test('disable writes a .noversion marker; isEnabled then false', function (t) {
