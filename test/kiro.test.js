@@ -144,8 +144,8 @@ function depsFor(state, extra) {
 }
 
 test('parseWhoami reads the email line and ignores the rest', function () {
-  const out = 'Logged in with IAM Identity Center.\nEmail: FreeSkynet2026@Proton.me\n\nProfile:\nfoo\n';
-  assert.strictEqual(kiro.parseWhoami(out), 'freeskynet2026@proton.me');
+  const out = 'Logged in with IAM Identity Center.\nEmail: You@Example.com\n\nProfile:\nfoo\n';
+  assert.strictEqual(kiro.parseWhoami(out), 'you@example.com');
   assert.strictEqual(kiro.parseWhoami('not logged in'), null);
 });
 
