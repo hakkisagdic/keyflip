@@ -7,6 +7,7 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { PassThrough } from 'stream';
 import { makeCtx, withHalfSwitch } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as dr from '../src/desktoprestart.js';
@@ -14,6 +15,7 @@ import * as flow from '../src/kfagent/desktopflow.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as ledger from '../src/ledger.js';
 import * as mcp from '../src/mcp.js';
+import * as menu from '../src/menu.js';
 import * as profiles from '../src/profiles.js';
 
 // Consent and a key from the developer's shell must not decide these tests.
@@ -261,4 +263,162 @@ test('keyflip_switch for all surfaces says so when the app account could not be 
   assert.ok(r.alreadyActive);
   assert.match(r.desktopApp, /could not be confirmed/);
   assert.deepStrictEqual(s.asked, []);
+});
+
+// Run fn while nothing can write `file`.
+function whileClosed(file, fn) {
+  const own = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  const closed = (name, at) =>
+    function () {
+      if (arguments[at] === file) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+      return own[name].apply(fs, arguments);
+    };
+  fs.writeFileSync = closed('writeFileSync', 0);
+  fs.renameSync = closed('renameSync', 1);
+  try {
+    return fn();
+  } finally {
+    Object.assign(fs, own);
+  }
+}
+
+// The app is on b already, with a sign-in made at `live`; b's saved one was made at `saved`.
+function onTarget(t, live, saved) {
+  const s = setup(t, { key: true, running: false });
+  const own = s.ctx.run;
+  s.ctx.run = function (cmd, args) {
+    const file = cmd === 'sqlite3' && args[0] === '-separator' && /^file:(.*)\?mode=ro$/.exec(args[2]);
+    if (!file) return own(cmd, args);
+    const made = /made=(\d+)/.exec(fs.readFileSync(file[1], 'utf8'));
+    return { code: 0, stdout: made ? (Number(made[1]) + 11644473600000) * 1000 + '\t0\n' : '', stderr: '' };
+  };
+  const jar = (ms) => 'sessionKey EXAMPLE made=' + ms;
+  fs.writeFileSync(path.join(s.ctx.appDataDir, 'Cookies'), jar(live));
+  fs.writeFileSync(appauth.profileCookiesPath(s.ctx, 'b'), jar(saved));
+  return Object.assign(s, { jar: jar, cookies: () => fs.readFileSync(path.join(s.ctx.appDataDir, 'Cookies'), 'utf8') });
+}
+const HOUR = 3600000;
+const THEN = Date.UTC(2026, 11, 1);
+
+test('a switch to the account the app is on keeps the newer sign-in, and an older one replaces no saved one', function (t) {
+  const s = onTarget(t, THEN + HOUR, THEN);
+  assert.strictEqual(dr.KINDS.account(s.ctx, 'b').ok, true);
+  assert.deepStrictEqual(s.saved('b'), { token: s.liveToken, cookies: s.jar(THEN + HOUR) });
+  assert.strictEqual(s.cookies(), s.jar(THEN + HOUR));
+
+  // `keyflip restore-capture b --surface app` put another one back: that is the one to go into the app.
+  const back = onTarget(t, THEN, THEN + HOUR);
+  assert.strictEqual(dr.KINDS.account(back.ctx, 'b').ok, true);
+  assert.deepStrictEqual(back.saved('b'), { token: SAVED_TOKEN.b, cookies: back.jar(THEN + HOUR) });
+  assert.strictEqual(back.cookies(), back.jar(THEN + HOUR));
+});
+
+test('a newer sign-in to the target that cannot be saved stops the switch', function (t) {
+  const s = onTarget(t, THEN + HOUR, THEN);
+  const r = whileClosed(appauth.profilePath(s.ctx, 'b'), () => dr.KINDS.account(s.ctx, 'b'));
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.outgoingUnsaved, true);
+  assert.match(r.reason, /could not be saved to 'b' \(.*so the app was not switched/);
+  assert.strictEqual(s.cookies(), s.jar(THEN + HOUR), 'the app keeps the only copy');
+  assert.strictEqual(s.appToken(), s.liveToken);
+});
+
+[true, false].forEach(function (agent) {
+  test(
+    'Claude is not closed for a saved login without a session cookie, ' + (agent ? 'agent' : 'restart'),
+    async function (t) {
+      const s = setup(t, { key: true });
+      fs.writeFileSync(appauth.profileCookiesPath(s.ctx, 'c'), 'no login here');
+      dr.request(s.ctx, {
+        kind: 'account',
+        target: 'c',
+        reason: agent ? 'app quota' : 'autoswitch',
+        source: agent ? dr.DESKTOP_QUOTA_SOURCE : undefined,
+      });
+      const r = await dr.processPending(s.ctx, s.deps);
+      assert.strictEqual(r.state, 'apply-failed');
+      assert.match(r.reason, /has no session cookie/);
+      assert.deepStrictEqual(s.log, [], 'neither closed nor opened');
+      assert.strictEqual(s.appToken(), s.liveToken);
+      assert.strictEqual(dr.readPending(s.ctx), null);
+    },
+  );
+});
+
+test('a flow asks for the saved login before it closes Claude', async function (t) {
+  const s = setup(t, { key: true });
+  const r = await flow.runTick(s.ctx, {
+    target: 'c',
+    isRunning: s.deps.isRunning,
+    quit: s.deps.quit,
+    open: s.deps.open,
+    savedProblem: () => 'made up',
+    sessions: () => [],
+  });
+  assert.deepStrictEqual([r.result, r.reason], ['apply-failed', 'made up']);
+  assert.deepStrictEqual(s.log, []);
+});
+
+test('a flow to the account the app is on goes on while a failed switch is unfinished', async function (t) {
+  const run = async function (mark) {
+    const s = setup(t, { key: true });
+    if (mark) fs.writeFileSync(path.join(s.ctx.configDir, 'app', '.unfinished-switch'), String(Date.now()));
+    const applied = [];
+    const r = await flow.runTick(s.ctx, {
+      target: 'b',
+      isRunning: s.deps.isRunning,
+      quit: s.deps.quit,
+      open: s.deps.open,
+      detect: () => ({ org: ORG.b, profile: 'b' }),
+      apply: (c, target) => (applied.push(target), { ok: true }),
+      sessions: () => [],
+      consolidate: () => {},
+      turnWaitSeconds: 0,
+      waitMs: 20,
+      openWaitMs: 20,
+      pollMs: 2,
+    });
+    return { r: r, applied: applied };
+  };
+  const done = await run(false);
+  assert.match(done.r.reason, /already on b/);
+  assert.deepStrictEqual(done.applied, []);
+  const half = await run(true);
+  assert.doesNotMatch(String(half.r.reason), /already on/);
+  assert.deepStrictEqual(half.applied, ['b']);
+});
+
+test('the menu saves the login the app holds before it puts another in its place', async function (t) {
+  process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const pick = async function (s) {
+    const at = profiles.list(s.ctx.configDir).indexOf('c') + 1;
+    const input = new PassThrough();
+    let out = '';
+    const done = menu.runMenuLine(s.ctx, { input: input, out: { write: (x) => ((out += x), true) } });
+    input.end(at + '\nq\n');
+    await done;
+    return out;
+  };
+  const s = setup(t, { key: true, running: false });
+  const out = await pick(s);
+  assert.match(out, /switched the Claude desktop-app login/);
+  assert.doesNotMatch(out, /was not saved/);
+  assert.deepStrictEqual(s.saved('b'), { token: s.liveToken, cookies: LIVE_COOKIES });
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
+
+  const locked = setup(t, { running: false });
+  assert.match(await pick(locked), /could not be identified \(keychain-locked\), so it was not saved/);
+  ['a', 'b'].forEach((n) => assert.deepStrictEqual(locked.saved(n), untouched(n)));
+  assert.strictEqual(locked.appToken(), SAVED_TOKEN.c, 'the person picked it');
+});
+
+test('a mark that a power cut emptied keeps its time when a later switch fails and is taken back', function (t) {
+  const s = setup(t, { key: true, running: false });
+  const mark = path.join(s.ctx.configDir, 'app', '.unfinished-switch');
+  fs.writeFileSync(mark, '');
+  fs.utimesSync(mark, THEN / 1000, THEN / 1000);
+  const r = whileClosed(path.join(s.ctx.appDataDir, 'config.json'), () => appauth.applyFromProfile(s.ctx, 'c'));
+  assert.strictEqual(r.ok, false, r.reason);
+  assert.strictEqual(Number(fs.readFileSync(mark, 'utf8')), THEN);
 });

@@ -704,10 +704,35 @@ function applyOptsOf(deps) {
   return { allowKeychainPrompt: deps.allowKeychainPrompt === true, keyMemo: deps.keyMemo || {} };
 }
 
+// Save the login the app holds to `name` before a switch replaces it. -> null, or the answer of a switch that must stop:
+// the login would be lost. Without a session cookie there is none to lose, and neither is there in the files of two
+// accounts that a failed switch left: the switch puts them right.
+function keepLogin(ctx, name) {
+  let kept = null;
+  try {
+    kept = _appauth.snapshotToProfile(ctx, name, { preserve: true });
+  } catch (e) {
+    kept = { reason: (e && e.code) || 'error' };
+  }
+  if ((kept && (kept.ok || kept.unfinished)) || !_appauth.mayHoldLogin(ctx)) return null;
+  return {
+    ok: false,
+    outgoingUnsaved: true,
+    reason:
+      "the desktop app's current login could not be saved to '" +
+      name +
+      "' (" +
+      ((kept && kept.reason) || 'error') +
+      '), so the app was not switched',
+  };
+}
+
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
 //   account -> the desktop login of profile `target`. The outgoing login is saved first; when that cannot be
 //   done nothing is written ({ ok: false, outgoingUnsaved: true }). opts.rollback puts back the login a
 //   failed switch replaced: that switch already saved the outgoing one, so an unidentified login does not stop it.
+//   opts.leaveUnknown (the menu, where a person picks): it does not stop it either, and the answer says so
+//   ({ ok: true, leftUnsaved: why }).
 const KINDS = {
   account: function (ctx, target, opts) {
     opts = opts || {};
@@ -715,42 +740,25 @@ const KINDS = {
     if (!_appauth.hasProfile(ctx, target)) return { ok: false, reason: 'no saved desktop login for this profile' };
     const out = outgoingLogin(ctx, opts);
     const why = opts.rollback ? null : stopFor(ctx, out, opts);
-    if (why) return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
+    if (why && !opts.leaveUnknown) return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
     if (out.known && out.profile && out.profile !== target) {
-      let kept = null;
-      try {
-        kept = _appauth.snapshotToProfile(ctx, out.profile, { preserve: true });
-      } catch (e) {
-        kept = { reason: (e && e.code) || 'error' };
-      }
-      // Without a session cookie there is no login to lose, and neither is there in the files of two accounts that a
-      // failed switch left: this switch puts them right. A rollback has saved it already.
-      if (!(kept && (kept.ok || kept.unfinished)) && !opts.rollback && _appauth.mayHoldLogin(ctx))
-        return {
-          ok: false,
-          outgoingUnsaved: true,
-          reason:
-            "the desktop app's current login could not be saved to '" +
-            out.profile +
-            "' (" +
-            ((kept && kept.reason) || 'error') +
-            '), so the app was not switched',
-        };
+      const lost = keepLogin(ctx, out.profile);
+      if (lost && !opts.rollback) return lost; // a rollback has saved it already
     }
     // The person may have signed in to the target by hand after a switch that failed; the cookie is only on disk now that
-    // the app is closed. That login is newer than the saved one.
-    if (out.known && out.profile === target && !opts.rollback) {
-      try {
-        _appauth.snapshotToProfile(ctx, target, { preserve: true });
-      } catch {
-        /* the saved login is put back as before */
-      }
+    // the app is closed. That login is newer than the saved one. An older one stays out: the person may have put the
+    // saved one back since (`keyflip restore-capture`).
+    if (out.known && out.profile === target && !opts.rollback && _appauth.liveSignInIsNewer(ctx, target) !== false) {
+      const lost = keepLogin(ctx, target);
+      if (lost) return lost;
     }
-    return _appauth.applyFromProfile(ctx, target);
+    const put = _appauth.applyFromProfile(ctx, target);
+    return why && put.ok ? Object.assign(put, { leftUnsaved: why }) : put;
   },
 };
 
-// Asked while the app is still open, so a switch that cannot save the outgoing login never closes it.
+// Asked while the app is still open, so a switch that cannot save the outgoing login, or has no usable one to put in its
+// place, never closes it.
 // -> the reason, or null when the switch may go on.
 function outgoingBlock(ctx, rec, kinds, applyOpts) {
   if (kinds.account !== KINDS.account) return null; // an injected apply has its own rules
@@ -758,6 +766,8 @@ function outgoingBlock(ctx, rec, kinds, applyOpts) {
     return x.kind === 'account';
   });
   if (!a || !_appauth.hasProfile(ctx, a.target)) return null;
+  const problem = _appauth.savedLoginProblem(ctx, a.target);
+  if (problem) return problem;
   const why = stopFor(ctx, outgoingLogin(ctx, applyOpts), applyOpts);
   return why ? unsavedReason(ctx, a.target, why, applyOpts) : null;
 }
@@ -1747,6 +1757,9 @@ async function processPendingAgent(ctx, deps) {
       if (typeof deps.hasDesktopLogin === 'function') return deps.hasDesktopLogin(c, t);
       if (customKinds) return true;
       return _appauth.hasProfile(c, t);
+    },
+    savedProblem: function (c, t) {
+      return typeof deps.hasDesktopLogin === 'function' || customKinds ? null : _appauth.savedLoginProblem(c, t);
     },
     reportsUnsaved: true,
     signedIn: watchSignIn,

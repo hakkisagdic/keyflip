@@ -892,6 +892,34 @@ function putBack(file, before) {
   return is();
 }
 
+// Why the saved desktop login of <name> cannot be put in place, whatever the app holds, or null. Asked before Claude is
+// closed for a switch too: closing it for a login that is refused afterwards interrupts work for nothing.
+function savedLoginProblem(ctx, name) {
+  const snap = readJSON(profilePath(ctx, name));
+  if (!snap) return 'no saved desktop login for this profile';
+  // The session cookie IS the login. Refuse to restore a snapshot without it —
+  // that would boot the app straight to the login screen (better to leave the
+  // current session in place and say why).
+  const saved = profileCookiesPath(ctx, name);
+  if (!fs.existsSync(saved) || !cookiesLookLoggedIn(saved))
+    return (
+      "saved desktop login for '" +
+      name +
+      "' has no session cookie — sign the app into that account and run 'keyflip add' again"
+    );
+  return KEYS.some((k) => typeof snap[k] === 'string') ? null : 'saved desktop login was empty';
+}
+
+// Is the app's sign-in newer than the saved one of <name>? null: the times cannot be read.
+function liveSignInIsNewer(ctx, name) {
+  const at = function (jar) {
+    const t = _sessionage.jarTimes(jar, { run: ctx.run }) || signInWithoutSqlite(jar);
+    return t ? t.signedInAt : null;
+  };
+  const [live, saved] = [at(cookiesPath(ctx)), at(profileCookiesPath(ctx, name))];
+  return live === null || saved === null ? null : live > saved;
+}
+
 // Restore profile <name>'s desktop login into config.json. App must be closed.
 // When opts.instanceUserDataDir is given, both files go into that isolated clone (Electron's safeStorage key is
 // machine-wide, so it can read them) and the main app keeps its own: the token of this account beside the main app's
@@ -901,25 +929,12 @@ function applyFromProfile(ctx, name, opts) {
   const inst = opts.instanceUserDataDir || null;
   const cp = inst ? path.join(inst, 'config.json') : configPath(ctx);
   if (!cp) return { ok: false, reason: 'no Claude desktop app data directory on this platform' };
+  const problem = savedLoginProblem(ctx, name);
+  if (problem) return { ok: false, reason: problem };
   const snap = readJSON(profilePath(ctx, name));
-  if (!snap) return { ok: false, reason: 'no saved desktop login for this profile' };
+  const savedCkPre = profileCookiesPath(ctx, name);
   const cfg = readJSON(cp) || (inst && !fs.existsSync(cp) ? {} : null); // a clone that was never opened may have none
   if (!cfg) return { ok: false, reason: 'no desktop config.json' };
-
-  // The session cookie IS the login. Refuse to restore a snapshot without it —
-  // that would boot the app straight to the login screen (better to leave the
-  // current session in place and say why).
-  const savedCkPre = profileCookiesPath(ctx, name);
-  if (!fs.existsSync(savedCkPre) || !cookiesLookLoggedIn(savedCkPre)) {
-    return {
-      ok: false,
-      reason:
-        "saved desktop login for '" +
-        name +
-        "' has no session cookie — " +
-        "sign the app into that account and run 'keyflip add' again",
-    };
-  }
 
   // Back up config.json once (keep the last few).
   let copy = null;
@@ -934,17 +949,10 @@ function applyFromProfile(ctx, name, opts) {
 
   // Restore exactly the snapshot's token keys; clear any counterpart that isn't in
   // the snapshot, so we never leave a stale V1/V2 blob from the previous account.
-  let changed = false;
   KEYS.forEach(function (k) {
-    if (typeof snap[k] === 'string') {
-      cfg[k] = snap[k];
-      changed = true;
-    } else if (k in cfg) {
-      delete cfg[k];
-      changed = true;
-    }
+    if (typeof snap[k] === 'string') cfg[k] = snap[k];
+    else delete cfg[k];
   });
-  if (!changed) return { ok: false, reason: 'saved desktop login was empty' };
 
   // The session cookies are the app's actual login: without them the app re-authenticates from the old cookie and
   // rewrites the old tokens. The two files belong together, so either both are written (a Ctrl+C waits for that) or the
@@ -963,6 +971,10 @@ function applyFromProfile(ctx, name, opts) {
   let files;
   try {
     if (mark) markBefore = readOrNull(mark);
+    // One that a power cut emptied says when only by its own time, which putting it back would make now: a sign-in made
+    // since that switch would count as older.
+    if (markBefore && !(Number(markBefore) > 0))
+      markBefore = Buffer.from(String(Math.floor(fs.statSync(mark).mtimeMs)));
     files = [
       { at: ck, data: fs.readFileSync(savedCkPre), before: readOrNull(ck) },
       { at: cp, data: JSON.stringify(cfg, null, 2), before: readOrNull(cp) },
@@ -1223,6 +1235,8 @@ export {
   activeProfileName,
   readLiveTokenCache,
   hasProfile,
+  savedLoginProblem,
+  liveSignInIsNewer,
   detectActiveOrg,
   detectAppAccount,
   canReadSafeStorage,

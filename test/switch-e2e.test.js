@@ -44,7 +44,10 @@ function machine(t, on, kind) {
   const i = ['a', 'b', 'c'].indexOf(on);
   login(ctx, on + '@x.com', 'u' + (i + 1), 'T' + on.toUpperCase(), scopes);
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
-  ['a', 'b', 'c'].forEach((n) => fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{}'));
+  ['a', 'b', 'c'].forEach(function (n) {
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{"oauth:tokenCacheV2":"x"}');
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.cookies'), 'sessionKey');
+  });
   return ctx;
 }
 const tokOf = (ctx) => JSON.parse(ctx.store.getLive()).claudeAiOauth.accessToken;

@@ -33,7 +33,8 @@ function accounts(t, cliOn, desktopLogins) {
   login(ctx, cliOn + '@x.com', 'u' + (order.indexOf(cliOn) + 1), toks[cliOn]);
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
   (desktopLogins || order).forEach(function (n) {
-    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{}');
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{"oauth:tokenCacheV2":"x"}');
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.cookies'), 'sessionKey');
   });
   return ctx;
 }

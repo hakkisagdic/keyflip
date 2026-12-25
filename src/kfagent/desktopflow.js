@@ -274,6 +274,7 @@ async function runSteps(ctx, opts, hold) {
       : function (c, target) {
           return _appauth.hasProfile(c, target);
         };
+  const savedProblem = typeof opts.savedProblem === 'function' ? opts.savedProblem : () => null;
   const consolidate =
     typeof opts.consolidate === 'function'
       ? opts.consolidate
@@ -537,6 +538,8 @@ async function runSteps(ctx, opts, hold) {
     if (!hasProfile(ctx, rec.target)) {
       return closeFlow('apply-failed', 'no saved desktop login for ' + rec.target);
     }
+    const problem = savedProblem(ctx, rec.target); // Claude is not closed for a login that cannot be put in place
+    if (problem) return closeFlow('apply-failed', problem);
     let rawPre = null;
     try {
       rawPre = await detectRaw(ctx);

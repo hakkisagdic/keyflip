@@ -673,7 +673,8 @@ test('K2: no early switch with margin 0, a reset gap within the margin, or an un
 test('K2: an early switch only writes a Claude Desktop request record, never restarts it', async function () {
   const ctx = pairEarly({ appDataDir: true });
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
-  fs.writeFileSync(path.join(ctx.configDir, 'app', 'fri.json'), '{}');
+  fs.writeFileSync(path.join(ctx.configDir, 'app', 'fri.json'), '{"oauth:tokenCacheV2":"x"}');
+  fs.writeFileSync(path.join(ctx.configDir, 'app', 'fri.cookies'), 'sessionKey');
   const calls = [];
   const run = function (cmd, args) {
     calls.push(cmd + ' ' + (args || []).join(' '));
