@@ -694,8 +694,12 @@ async function readAgy(ctx, deps) {
       };
     }
   } else {
-    if (!id.found) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
-    slug = await antigravity.liveSlug(ctx, { keychain: deps.keychain });
+    const live = id.found ? await antigravity.liveAccount(ctx, { keychain: deps.keychain }) : null;
+    // active.json is no answer to who is signed in now: the reading could go to another account.
+    if (id.error || (live && live.unanswered))
+      return { slug: null, status: 'unknown', reason: 'the Keychain did not say who is signed in to agy' };
+    if (!live) return { slug: null, status: 'signed-out', reason: 'agy is not signed in' };
+    slug = live.slug;
   }
   if (!slug)
     return {

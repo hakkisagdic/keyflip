@@ -217,6 +217,14 @@ test('agy readAgy: reads once, then not again inside 10 minutes; an unsaved logi
     (await tu.readAgy(ctx, { keychain: kc.adapter, agyRunner: runner, nowMs: now })).status,
     'signed-out',
   );
+  // The Keychain gives no answer, at the first look or only at the second: nobody is known to be signed in, nothing is read.
+  for (const answers of [0, 1]) {
+    kc.st.cur = blob('a@x.com');
+    let n = 0;
+    const mute = { read: async () => (n++ < answers ? kc.adapter.read() : { found: false, error: 'no answer' }) };
+    const r = await tu.readAgy(ctx, { keychain: mute, agyRunner: runner, force: true, nowMs: now });
+    assert.deepStrictEqual([r.slug, r.status, runs], [null, 'unknown', 1], String(answers));
+  }
 });
 
 // ---- FAB-3513: no path puts a stale login in the place of a working one, or loses one ----

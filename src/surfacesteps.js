@@ -393,7 +393,9 @@ async function onTick(ctx, opts) {
   // It was meant for the account that was spent then: somebody has chosen another one since.
   const chosen = !!(pending && pending.from && active && active !== pending.from);
   // After a day the quota that it was made for says nothing any more: it is read again first.
-  const old = !!pending && !(nowMs - Date.parse(pending.requestedAt || '') < PENDING_MAX_MS);
+  // A date that lies ahead (the clock was put back since) or cannot be read says nothing either.
+  const age = pending ? nowMs - Date.parse(pending.requestedAt || '') : 0;
+  const old = !(age >= 0 && age < PENDING_MAX_MS);
   if (pending && (chosen || old || antigravity.loginFailed(ctx, pending.to, nowMs))) {
     clearPending(ctx);
     pending = null;

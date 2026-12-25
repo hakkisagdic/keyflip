@@ -23050,27 +23050,31 @@ async function waitForOpen(ctx) {
 }
 
 // Delete ALL of keyflip's saved data: every profile secret from the credential
-// store, then the whole config dir. Shared by `clean` and `uninstall --purge`.
+// store, then the whole config dir. Shared by `reset` and `uninstall --purge`. What could not be deleted is said, and
+// the command ends with exit code 1. -> { accounts, left: [where] }
 function wipeKeyflipData(ctx) {
   const names = profiles.list(ctx.configDir);
-  names.forEach(function (n) {
-    try {
-      ctx.store.delProfile(n);
-    } catch (e) {
-      /* keychain locked / already gone */
-    }
-    try {
-      ctx.store.delProfile(longtoken.storeName(n));
-    } catch (e) {
-      /* none stored */
-    }
+  const refused = names.filter(function (n) {
+    return [n, longtoken.storeName(n)].filter((item) => {
+      try {
+        return ctx.store.delProfile(item) === false;
+      } catch (e) {
+        return true; // the Keychain is locked or gives no answer
+      }
+    }).length;
   });
   try {
     fs.rmSync(ctx.configDir, { recursive: true, force: true });
   } catch (e) {
-    /* ignore */
+    /* told below */
   }
-  return names.length;
+  const still = fs.existsSync(ctx.configDir) ? profiles.list(ctx.configDir) : null;
+  const left = (still ? [ctx.configDir] : []).concat(refused.map((n) => 'the saved login of ' + n));
+  if (left.length) {
+    process.exitCode = 1;
+    print('  ' + style.warn('⚠️') + ' some keyflip data could not be deleted and may hold logins: ' + left.join(', '));
+  }
+  return { accounts: names.filter((n) => !refused.includes(n) && !(still || []).includes(n)).length, left: left };
 }
 
 // Sign the machine OUT of Claude across every surface selected in `opts`
@@ -23407,7 +23411,7 @@ async function cmdReset(ctx, rest) {
       /* ignore */
     }
   }
-  const n = wipeKeyflipData(ctx);
+  const { accounts: n, left } = wipeKeyflipData(ctx);
   // Also sweep keyflip's stray artifacts OUTSIDE configDir (browser Cookies backups).
   if (_browser.supported(ctx.platform)) {
     try {
@@ -23423,16 +23427,12 @@ async function cmdReset(ctx, rest) {
       /* best-effort */
     }
   }
-  const left = fs.existsSync(ctx.configDir);
-  if (left) {
-    process.exitCode = 1;
-    print('  ' + style.warn('⚠️') + ' some keyflip data could not be deleted and may hold logins: ' + ctx.configDir);
-  } else print('  ✓ deleted all keyflip data (' + n + ' account(s)) and swept stray backups.');
+  if (!left.length) print('  ✓ deleted all keyflip data (' + n + ' account(s)) and swept stray backups.');
   print(
-    (left ? style.warn('⚠️') + ' Factory reset not complete.' : style.ok('✅') + ' Factory reset complete.') +
+    (left.length ? style.warn('⚠️') + ' Factory reset not complete.' : style.ok('✅') + ' Factory reset complete.') +
       (logout ? ' Signed out of: ' + (out.join(', ') || 'nothing') + '.' : ''),
   );
-  jsonOut({ reset: 'factory', wiped: !left, accountsDeleted: n, loggedOut: out });
+  jsonOut({ reset: 'factory', wiped: !left.length, accountsDeleted: n, loggedOut: out });
 }
 
 // `keyflip uninstall` — remove keyflip from this machine (npm-global or install.sh
@@ -23442,6 +23442,7 @@ async function cmdUninstall(ctx, rest) {
   logmod.log('uninstall invoked');
   const force = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
   const purge = rest.indexOf('--purge') !== -1;
+  let purged = false;
   const binPath = process.argv[1] || '';
   let real = binPath;
   try {
@@ -23488,8 +23489,9 @@ async function cmdUninstall(ctx, rest) {
 
   // Data first, so it still succeeds even if removing our own files fails midway.
   if (purge) {
-    const n = wipeKeyflipData(ctx);
-    print('  ✓ purged keyflip data (' + n + ' account(s)).');
+    const wiped = wipeKeyflipData(ctx);
+    purged = !wiped.left.length;
+    if (purged) print('  ✓ purged keyflip data (' + wiped.accounts + ' account(s)).');
   }
 
   if (method === 'npm') {
@@ -23518,7 +23520,7 @@ async function cmdUninstall(ctx, rest) {
   print(
     style.ok('✅') + ' keyflip uninstalled.' + (purge ? '' : ' (Saved data kept — re-run with --purge to remove it.)'),
   );
-  jsonOut({ uninstalled: true, method: method, purged: purge });
+  jsonOut({ uninstalled: true, method: method, purged: purged });
 }
 
 async function cmdList(ctx, rest) {

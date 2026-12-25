@@ -1039,7 +1039,7 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/toolusage.js',
     fn: 'readAgy',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'gated',
     guardPattern: /if\s*\(\s*id\.skipped\s*\)/,
