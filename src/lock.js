@@ -192,6 +192,17 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
   return 'busy';
 }
 
+// A lock of ours that could not be let go (a full disk, no free file handle). Its owner still runs, so nobody else may
+// take it away: it is tried again until it is gone. A process that ends meanwhile is a dead owner like any other.
+const AGAIN_MS = 5000;
+function letGo(file, raw, staleMs) {
+  try {
+    removeIfSame(file, raw, staleMs, { linkable: true }, 0);
+  } catch {
+    setTimeout(() => letGo(file, raw, staleMs), AGAIN_MS).unref();
+  }
+}
+
 // Is this the lock of a holder that asked for more time (holderContent) and still has some left?
 function stillBusy(info) {
   return !!(info && info.forMs > 0 && Date.now() < info.at + info.forMs);
@@ -248,11 +259,7 @@ async function acquire(configDir, opts) {
     if (held === null) return;
     const raw = held;
     held = null;
-    try {
-      removeIfSame(file, raw, staleMs, st, 0);
-    } catch {
-      /* unreadable or not removable — left for stale-reclaim */
-    }
+    letGo(file, raw, staleMs);
   }
 
   for (;;) {
@@ -290,13 +297,7 @@ function tryAcquire(configDir, opts) {
   const file = path.join(configDir, '.lock');
   const st = { linkable: true };
   const mine = holderContent(opts);
-  const release = function () {
-    try {
-      removeIfSame(file, mine, STALE_MS, st, 0);
-    } catch {
-      /* left for stale-reclaim, as in acquire */
-    }
-  };
+  const release = () => letGo(file, mine, STALE_MS);
   for (let tries = 0; tries < 5; tries++) {
     if (createExclusive(file, mine, st)) return { release: release };
     const raw = readRaw(file);

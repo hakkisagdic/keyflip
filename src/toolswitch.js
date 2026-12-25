@@ -436,8 +436,15 @@ async function tick(ctx, opts) {
           continue;
         }
         // What was read before the lock may be old: another keyflip can have moved the tool or removed the account.
-        if ((await ad.active()) !== from || !(await ad.accounts()).some((a) => a.slug === to)) {
-          defer('the saved accounts changed meanwhile: ' + tool + ' is looked at again at the next tick');
+        const now = await ad.active();
+        if (now !== from || !(await ad.accounts()).some((a) => a.slug === to)) {
+          defer(
+            (now
+              ? 'the accounts changed meanwhile: '
+              : 'which account is active could not be read again, or it is not saved any more: ') +
+              tool +
+              ' is looked at again at the next tick',
+          );
           continue;
         }
         done = await ad.switchTo(to, from, nowMs);

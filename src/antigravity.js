@@ -46,6 +46,9 @@ async function readKeychainToken(opts = {}) {
   };
 }
 
+// A write can wait for a person who answers a Keychain window, but not without an end: a switch holds keyflip's lock.
+const WRITE_MS = 60000;
+
 // Write an Antigravity OAuth token to macOS Keychain (create or update, `-U`). The value goes through
 // `security -i` on stdin, never argv. go-keyring values are base64 text, so the quoted form is exact.
 /** @param {string} token @param {any} [opts] */
@@ -57,7 +60,7 @@ async function writeKeychainToken(token, opts = {}) {
   const run = (opts && opts.run) || defaultRun;
   const script =
     "add-generic-password -s '" + KEYCHAIN_SERVICE + "' -a '" + KEYCHAIN_ACCOUNT + "' -w '" + token + "' -U\n";
-  const r = await run(SECURITY, ['-i'], script);
+  const r = await run(SECURITY, ['-i'], script, { timeoutMs: WRITE_MS });
   if (!r || r.code !== 0) throw new Error('failed to write keychain token: security exit ' + (r && r.code));
   return true;
 }
@@ -68,7 +71,8 @@ async function deleteKeychainToken(opts = {}) {
   const plat = (opts && opts.platform) || process.platform;
   if (plat !== 'darwin') return true;
   const run = (opts && opts.run) || defaultRun;
-  const r = await run(SECURITY, ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT]);
+  const args = ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT];
+  const r = await run(SECURITY, args, undefined, { timeoutMs: WRITE_MS });
   if (r && (r.code === 0 || r.code === 44)) return true; // already gone is fine
   throw new Error('failed to delete keychain token: security exit ' + (r && r.code));
 }

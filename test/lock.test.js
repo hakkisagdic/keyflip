@@ -280,6 +280,26 @@ test('tryAcquire takes a free lock or one of a dead owner, and does not wait for
   assert.ok(!fs.existsSync(file));
 });
 
+test('a lock that could not be let go is tried again: its owner runs, so nobody else may take it', async function (t) {
+  const dir = tmpdir();
+  const file = path.join(dir, '.lock');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const full = function () {
+    throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  };
+  for (const l of [lock.tryAcquire(dir), await lock.acquire(dir + '-2')]) {
+    const at = fs.existsSync(file) ? file : path.join(dir + '-2', '.lock');
+    const mocks = ['writeFileSync', 'openSync', 'linkSync'].map((m) => t.mock.method(fs, m, full));
+    l.release();
+    assert.ok(fs.existsSync(at));
+    t.mock.timers.tick(5000);
+    assert.ok(fs.existsSync(at), 'the disk is still full');
+    mocks.forEach((m) => m.mock.restore());
+    t.mock.timers.tick(5000);
+    assert.ok(!fs.existsSync(at));
+  }
+});
+
 test(
   'a lock whose process number belongs to another program now is taken at once',
   { skip: !canTell },

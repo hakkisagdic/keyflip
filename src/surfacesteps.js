@@ -379,7 +379,9 @@ async function onTick(ctx, opts) {
   });
 
   let pending = readPending(ctx);
-  if (pending && antigravity.loginFailed(ctx, pending.to, nowMs)) {
+  // It was meant for the account that was spent then: somebody has chosen another one since.
+  const chosen = !!(pending && pending.from && active && active !== pending.from);
+  if (pending && (chosen || antigravity.loginFailed(ctx, pending.to, nowMs))) {
     clearPending(ctx);
     pending = null;
   }

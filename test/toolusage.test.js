@@ -679,7 +679,10 @@ test('FAB-3513: toolswitch waits for another keyflip, and looks again at what it
   assert.strictEqual((await pass()).state, 'deferred');
   other.release();
   onBusy = () => (live = 'two'); // a person has moved it
-  assert.strictEqual((await pass()).state, 'deferred');
+  assert.match((await pass()).reason, /^the accounts changed meanwhile/);
+  onBusy = () => (live = null); // the tool gave no answer this time
+  live = 'one';
+  assert.match((await pass()).reason, /could not be read again/);
   live = 'one';
   onBusy = () => (saved = ['one']); // a person has removed the target
   assert.strictEqual((await pass()).state, 'deferred');

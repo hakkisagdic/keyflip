@@ -421,6 +421,7 @@ test('FAB-3513: the agy step switches only under the lock, and what it read befo
       readAt: new Date(NOW_MS - 2 * 60 * 1000).toISOString(),
       groups: { gemini: { windows: { weekly: { used: 10, left: 90, resetsAt: '2026-01-03T00:00:00Z' } } } },
     });
+    const fresh = [];
     const runner = async function (cmd, args) {
       if (cmd === 'pgrep') {
         if (atPgrep) await atPgrep(ctx, kc, toks);
@@ -429,12 +430,13 @@ test('FAB-3513: the agy step switches only under the lock, and what it read befo
       if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
         const isB = kc.state.current === toks.tokB;
         if (isB) assert.strictEqual(lock.tryAcquire(ctx.configDir), null, 'the way back is under the same lock');
-        return { code: 0, stdout: usagePayload(isB ? 0.9 : 0.02, 0.9), stderr: '' };
+        const left = isB || fresh.includes(kc.state.current) ? 0.9 : 0.02;
+        return { code: 0, stdout: usagePayload(left, 0.9), stderr: '' };
       }
       return { code: 1, stdout: '', stderr: '' };
     };
     const tick = () => surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
-    return { ctx, kc, toks, tick };
+    return { ctx, kc, toks, tick, fresh };
   };
 
   let s = await start(null);
@@ -450,6 +452,21 @@ test('FAB-3513: the agy step switches only under the lock, and what it read befo
   assert.strictEqual((await s.tick()).antigravity.reason, 'changed-meanwhile');
   s = await start((ctx, kc, toks) => antigravity.switchTo(ctx, 'acct-b', { keychain: kc.adapter }));
   assert.strictEqual((await s.tick()).antigravity.reason, 'changed-meanwhile');
+
+  // Put off, and then a person moved agy to a third account: the switch that was put off is of no use any more.
+  s = await start(null);
+  const third = JSON.stringify({ email: 'c@example.com', access_token: 'tok-c' });
+  s.kc.state.current = third;
+  await antigravity.capture(s.ctx, 'acct-c', { keychain: s.kc.adapter });
+  s.kc.state.current = s.toks.tokA;
+  const busy = lock.tryAcquire(s.ctx.configDir);
+  assert.strictEqual((await s.tick()).event, 'agy-switch-pending');
+  busy.release();
+  await antigravity.switchTo(s.ctx, 'acct-c', { keychain: s.kc.adapter });
+  s.fresh.push(third);
+  assert.strictEqual((await s.tick()).event, 'below');
+  assert.strictEqual(s.kc.state.current, third);
+  assert.strictEqual(surfacesteps.readPending(s.ctx), null);
 
   // The login in place is in no saved copy: where it is kept is in the answer and in the ledger.
   s = await start(null);
