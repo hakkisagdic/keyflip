@@ -1855,7 +1855,7 @@ keyflip ledger calls --days 30          # her komut ve MCP aracı kaç kez kulla
 ```
 
 - `--owner` `<araç>:<oturum-ya-da-ad>` biçimindedir; araç claude,
-  claude-desktop, kiro, agy, qoder, cursor, codex, chatgpt, script ya da other
+  claude-desktop, kiro, agy, qoder, cursor, codex, copilot, chatgpt, script ya da other
   olur. Komut iş kimliğini hemen döner; iş tablosu keyflip yapılandırma
   dizininde `runner/jobs/` altında durur ve runner yeniden başlasa da kalır
   (canlı işler yeniden sahiplenilir).

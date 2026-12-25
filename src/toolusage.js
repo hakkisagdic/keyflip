@@ -407,6 +407,45 @@ async function copilotKeychainHasToken(ctx, user, deps) {
   return findCopilotSecurityAccount(user, deps) !== null;
 }
 
+// Copilot takes no classic personal access token (ghp_).
+function copilotTakes(token) {
+  const t = String(token || '').trim();
+  return t !== '' && t.indexOf('ghp_') !== 0;
+}
+
+/**
+ * The sign-in a Copilot CLI run with this environment would use, looked for in the CLI's own order: the three token
+ * variables, its own sign-in, then the gh CLI. Reads no secret from the Keychain. -> { source } where `source` is
+ * 'unknown' when it cannot be told from here, or null when there is none.
+ */
+function copilotSignIn(ctx, deps) {
+  deps = deps || {};
+  const env = deps.env || process.env;
+  const names = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'];
+  const named = names.find((n) => copilotTakes(env[n]));
+  if (named) return { source: named };
+  // A provider of one's own needs no GitHub sign-in; another home is not read here.
+  if (env.COPILOT_PROVIDER_BASE_URL || env.COPILOT_HOME) return { source: 'unknown' };
+  const run = deps.run || execRun;
+  if ((deps.platform || (ctx && ctx.platform) || process.platform) === 'darwin') {
+    const item = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE], undefined, {
+      timeoutMs: 5000,
+    });
+    // 44: there is no such item. A Keychain that is locked or did not answer says nothing.
+    if (!item || item.code !== 44) return { source: item && item.code === 0 ? 'copilot login' : 'unknown' };
+  } else if (copilotLogin(ctx, deps)) {
+    return { source: 'copilot login' };
+  } else if (copilotConfigPresent(ctx, deps)) {
+    try {
+      JSON.parse(stripJsonLineComments(fs.readFileSync(copilotConfigPath(ctx, deps), 'utf8')));
+    } catch {
+      return { source: 'unknown' };
+    }
+  }
+  const gh = run('gh', ['auth', 'token'], undefined, { timeoutMs: 8000 });
+  return gh && gh.code === 0 && copilotTakes(gh.stdout) ? { source: 'gh' } : null;
+}
+
 function parseGhUserLogin(stdout) {
   try {
     const j = JSON.parse(String(stdout || ''));
@@ -736,6 +775,7 @@ export {
   copilotLogin,
   copilotConfigPresent,
   copilotKeychainHasToken,
+  copilotSignIn,
   extractCopilotCredits,
   parseKiro,
 };

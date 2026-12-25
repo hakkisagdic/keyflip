@@ -1858,7 +1858,7 @@ keyflip ledger calls --days 30          # how often each command and MCP tool wa
 ```
 
 - `--owner` is `<tool>:<session-or-name>`, tool one of claude, claude-desktop,
-  kiro, agy, qoder, cursor, codex, chatgpt, script or other. The command returns
+  kiro, agy, qoder, cursor, codex, copilot, chatgpt, script or other. The command returns
   the job id at once; the job table lives in `runner/jobs/` under the keyflip
   config directory and survives a restart of the runner (live jobs are
   re-adopted).
