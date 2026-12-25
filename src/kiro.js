@@ -21,6 +21,7 @@ import { helperAllowed } from './spawnguard.js';
 import * as kirohold from './kirohold.js';
 import * as loginhold from './loginhold.js';
 import * as ledger from './ledger.js';
+import * as savedlogin from './savedlogin.js';
 
 const CLI_TOKEN_SVC = 'kirocli:odic:token';
 const CLI_REG_SVC = 'kirocli:odic:device-registration';
@@ -814,23 +815,36 @@ function notInHand(cli) {
   return null;
 }
 
-// The rule for every write of a login into a saved account: only one that is known to be the same login takes the place
-// of the copy that is there. Before any other, that copy is kept next to it, one of each kind; one that cannot be read
-// cannot be kept, so nothing is written then. kind: 'cli' | 'ide'. before: the login read before kiro-cli was asked, see
-// renewedFrom. -> the function that keeps it: ask for every login that is about to be written before the first write.
-function makeRoom(ctx, slug, kind, login, before) {
-  const dir = accountDir(ctx, slug);
-  if (isSame(loginsIn(dir)[kind], login, kind, before)) return () => {};
-  const parts = ['token', 'registration'].map((part) => ({
-    text: textOrStop(path.join(dir, kind + '-' + part + '.json')),
-    dest: path.join(dir, kind + '-' + part + '.earlier.json'),
-  }));
-  if (!parts.some((p) => p.text)) return () => {}; // nothing takes the place of the copy that is there
-  return () =>
-    parts.forEach(function (p) {
-      if (p.text) atomicWrite(p.dest, p.text, 0o600);
-      else fs.rmSync(p.dest, { force: true }); // the other half of an older login is no partner for this one
-    });
+// Where a login of an account is saved, for savedlogin.js, which alone writes and removes it. kind: 'cli' | 'ide'.
+function placeOf(ctx, slug, kind, suffix) {
+  const parts = {};
+  ['token', 'registration'].forEach(function (part) {
+    parts[kind + '-' + part + '.json'] = path.join(accountDir(ctx, slug), kind + '-' + part + (suffix || '') + '.json');
+  });
+  return { account: slug, kind: 'kiro-' + kind, parts: parts };
+}
+
+// One write for savedlogin.saveAll: `login` { token, registration } as the one of `slug`.
+function writeOf(ctx, slug, kind, login, how) {
+  const next = {};
+  next[kind + '-token.json'] = login.token;
+  next[kind + '-registration.json'] = login.registration || null;
+  return { login: placeOf(ctx, slug, kind), next: next, how: how };
+}
+
+// Write them all, or none. Throws a sentence for the person when nothing was written.
+function saveLogins(ctx, writes) {
+  const r = savedlogin.saveAll(ctx, writes);
+  if (!r.ok) throw err(r.detail, r.reason === 'unreadable' ? 'KIRO_UNREADABLE' : 'KIRO_NOT_KEPT');
+  return r.saved;
+}
+
+// An older keyflip kept one login next to the saved one (`*.earlier.json`). It goes where savedlogin.js keeps them.
+function adoptEarlier(ctx, slug) {
+  ['cli', 'ide'].forEach(function (kind) {
+    const r = savedlogin.remove(ctx, placeOf(ctx, slug, kind, '.earlier'), { person: false });
+    if (!r.ok) throw err(r.detail, 'KIRO_NOT_KEPT');
+  });
 }
 
 // The one condition for replacing a live login: the saved copy holds it word for word. Asked of the files on the
@@ -1138,16 +1152,22 @@ function ownerOfCli(ctx, email, liveCli, before) {
   return { name: null, why: why };
 }
 
-// The same for an IDE login that is saved alone. The e-mail is the one of the CLI login, so it only says where to look.
-function ownerOfIde(ctx, email, ide) {
-  const saved = savedLogins(ctx).filter((a) => !a.email || a.email === normalizeEmail(email));
-  const same = saved.find((a) => isSame(a.ide, ide, 'ide'));
-  if (same) return { name: same.name };
+// Whose the IDE login in place is. Nothing in it says so, and kiro-cli speaks of the CLI login only: the IDE can be on
+// another account, and renews its login by itself. So it is an account's when that has it saved, when a person names the
+// account, or when that account is the only one there is and has none. -> { how } for savedlogin.js, or { why }, the
+// reason to write it to nobody. named: a person named the account for this login.
+function ideClaim(ctx, slug, ide, named) {
+  const saved = savedLogins(ctx);
+  const own = saved.find((a) => a.name === slug);
+  if (own && isSame(own.ide, ide, 'ide')) return { how: { owner: 'account', holds: true, same: true } };
+  if (named) return { how: { owner: 'person', holds: true } };
+  const other = saved.find((a) => isSame(a.ide, ide, 'ide'));
+  if (other) return { why: 'it is the login that is saved as ' + other.name };
   const unread = saved.filter((a) => a.unread.ide);
-  if (unread.length) return { name: null, why: unreadWhy(ctx, unread, 'ide') };
-  const named = saved.filter((a) => a.email).map((a) => a.name);
-  if (named.length > 1) return { name: null, why: 'its e-mail is that of ' + named.join(', ') };
-  return named.length ? { name: named[0] } : null;
+  if (unread.length) return { why: unreadWhy(ctx, unread, 'ide') };
+  const maybe = saved.filter((a) => a.ide || a.name !== slug).map((a) => a.name);
+  if (!maybe.length) return { how: { owner: 'account', holds: true } };
+  return { why: 'nothing saved says whose it is (' + [slug].concat(maybe.filter((n) => n !== slug)).join(', ') + '?)' };
 }
 
 function unreadWhy(ctx, unread, kind) {
@@ -1260,6 +1280,14 @@ function captureAccount(ctx, opts) {
   const required = Array.isArray(opts.require) ? opts.require : [];
   if (!wantCli && !wantIde) throw err('nothing to capture (pick cli and/or ide)', 'KIRO_USAGE');
 
+  // opts.from: a folder with a login that was kept aside. A person says whose it is, so it is written with a name only.
+  const from = opts.from ? loginsIn(path.resolve(opts.from)) : null;
+  if (from && !opts.name) throw err('say whose login it is: keyflip kiro capture <name> --from <folder>', 'KIRO_USAGE');
+  if (from && !from.cli && !from.ide) throw err('no Kiro login could be read in ' + opts.from, 'KIRO_NO_SURFACE');
+  if (from) {
+    opts = Object.assign({}, opts, { email: null });
+    ['cli', 'ide'].forEach((k) => (opts[k] = Object.assign({ present: !!from[k] }, from[k])));
+  }
   let cli = opts.cli || (wantCli ? readCliRaw(ctx, deps) : { present: false });
   const ide = opts.ide || (wantIde ? readIdeRaw(ctx) : { present: false });
   // Without its registration a token cannot be renewed: such a login is not a capture, and not half of one either.
@@ -1322,7 +1350,8 @@ function captureAccount(ctx, opts) {
   let slug;
   if (opts.name) slug = resolveNamedSlug(ctx, opts.name, email);
   else if (email) {
-    const owner = cliOk ? ownerOfCli(ctx, email, cli, before) : ownerOfIde(ctx, email, ide);
+    const ideOf = cliOk ? null : nameForLive(ctx, null, ide);
+    const owner = cliOk ? ownerOfCli(ctx, email, cli, before) : ideOf ? { name: ideOf, why: '' } : null;
     if (owner && !owner.name)
       throw err(
         'nothing was saved: it is not clear which account the Kiro login in place belongs to (' +
@@ -1352,20 +1381,36 @@ function captureAccount(ctx, opts) {
 
   const dir = accountDir(ctx, slug);
   const twins = cliOk && opts.source ? twinsOf(ctx, slug, cli) : [];
-  let rooms;
+  // A name given for both logins says whose the CLI login is. An IDE login that another account has saved stays there.
+  const ideOf = ideOk && cliOk ? nameForLive(ctx, null, ide) : null;
+  const claim = ideOk ? ideClaim(ctx, slug, ide, !!opts.name && (!ideOf || ideOf === slug)) : { why: '' };
+  if (ideOk && !claim.how && (!cliOk || required.indexOf('ide') !== -1))
+    throw err(
+      'nothing was saved: it is not clear which account the Kiro IDE login in place belongs to: ' +
+        claim.why +
+        '. Say which: keyflip kiro capture <name> --ide-only',
+      'KIRO_WHICH_ACCOUNT',
+    );
+  const cliOwner = opts.name && !opts.source ? 'person' : 'account';
+  const cliSame = known || (!!there && isSame(there.cli, cli, 'cli', before));
+  const writes = cliOk
+    ? [writeOf(ctx, slug, 'cli', cli, { owner: cliOwner, holds: true, same: cliSame })].concat(
+        twins.map((name) => writeOf(ctx, name, 'cli', cli, { owner: 'account', holds: true, same: true })),
+      )
+    : [];
+  if (claim.how) writes.push(writeOf(ctx, slug, 'ide', ide, claim.how));
+  let saved;
   try {
-    rooms = cliOk ? [slug].concat(twins).map((name) => makeRoom(ctx, name, 'cli', cli, before)) : [];
-    if (ideOk) rooms.push(makeRoom(ctx, slug, 'ide', ide));
+    adoptEarlier(ctx, slug);
+    saved = saveLogins(ctx, writes);
   } catch (e) {
-    throw err('nothing was saved: a login saved before would be written over, and ' + e.message, e.code);
+    throw err('nothing was saved: ' + e.message, e.code);
   }
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(dir, 0o700);
   } catch (e) {
     /* best effort */
   }
-  rooms.forEach((keep) => keep());
 
   const captured = { cli: false, ide: false };
   let accounts = null;
@@ -1375,21 +1420,13 @@ function captureAccount(ctx, opts) {
     } catch (e) {
       /* the login is saved without the names */
     }
-    [slug].concat(twins).forEach(function (name) {
-      atomicWrite(path.join(accountDir(ctx, name), 'cli-token.json'), cli.token, 0o600);
-      atomicWrite(path.join(accountDir(ctx, name), 'cli-registration.json'), cli.registration, 0o600);
-    });
     twins.forEach(function (name) {
       const cliMeta = Object.assign({}, readMeta(ctx, name).cli, { expiresAt: cli.expiresAt || null });
       writeJsonStable(metaPath(ctx, name), Object.assign(readMeta(ctx, name), { cli: cliMeta }), 0o600);
     });
     captured.cli = true;
   }
-  if (ideOk) {
-    atomicWrite(path.join(dir, 'ide-token.json'), ide.token, 0o600);
-    atomicWrite(path.join(dir, 'ide-registration.json'), ide.registration, 0o600);
-    captured.ide = true;
-  }
+  captured.ide = !!claim.how;
 
   const prev = readMeta(ctx, slug) || {};
   const at = nowIso(ctx, deps);
@@ -1432,8 +1469,10 @@ function captureAccount(ctx, opts) {
     meta: publicAccount(meta),
     captured: captured,
     missing: surfaces.filter(function (s) {
-      return (s === 'cli' && !captured.cli) || (s === 'ide' && !captured.ide);
+      return (s === 'cli' && !captured.cli) || (s === 'ide' && !captured.ide && !ideOk);
     }),
+    ideNotSaved: ideOk && !captured.ide ? claim.why : null,
+    kept: saved.map((x) => x.kept).filter(Boolean),
   };
 }
 
@@ -1589,6 +1628,7 @@ function switchAccount(ctx, target, opts) {
   let capturedOutgoing = null;
   const savedAs = { cli: null, ide: null };
   const notSaved = { cli: '', ide: '' };
+  let ideAside = null;
   const saveOutgoing = function (surfaces, name, email) {
     try {
       const c = captureAccount(ctx, {
@@ -1615,12 +1655,18 @@ function switchAccount(ctx, target, opts) {
     // none, and the switch stops below.
     const unclear = !!found && !found.name;
     if (unclear) notSaved.cli = found.why;
-    // An IDE login that is known goes to its own account, one that is not to the CLI's: most often both are one
-    // person. That is a guess, so it is made only when the IDE login is replaced, and what that account had stays.
-    const ideApart = liveIde.present && (!liveCli.present || (!!ideOwner && ideOwner !== cliOwner));
-    const ideAlong = liveIde.present && !ideApart && !unclear && (!!ideOwner || !!bundle.ide);
-    if (liveCli.present && !unclear) saveOutgoing(ideAlong ? ['cli', 'ide'] : ['cli'], cliOwner, liveWho);
-    if (ideApart) saveOutgoing(['ide'], ideOwner || undefined, null);
+    // An IDE login that is known goes to its own account. One that is not is nobody's: not the CLI account's either, see
+    // ideClaim. Before it is replaced it is kept aside, and the person is told where.
+    if (liveCli.present && !unclear) saveOutgoing(['cli'], cliOwner, liveWho);
+    if (ideOwner) saveOutgoing(['ide'], ideOwner, null);
+    else if (bundle.ide && liveIde.present && liveIde.registration && !liveIde.registrationCorrupt) {
+      const kept = savedlogin.keep(ctx, null, 'kiro-ide', {
+        'ide-token.json': liveIde.token,
+        'ide-registration.json': liveIde.registration,
+      });
+      if (kept.ok) ideAside = kept.kept;
+      else notSaved.ide = kept.detail;
+    }
     bundle = loadBundle(ctx, slug) || bundle;
   }
   // Every login this switch replaces must be in a saved copy, word for word, before the first delete or write. One
@@ -1636,7 +1682,12 @@ function switchAccount(ctx, target, opts) {
       there: liveIde.present || !!liveIde.bytes || !!liveIde.unreadable,
     });
   for (const r of replaced) {
-    if (!r.there || (savedAs[r.kind] && savedExactly(ctx, savedAs[r.kind], r.kind, r.live))) continue;
+    if (
+      !r.there ||
+      (r.kind === 'ide' && ideAside) ||
+      (savedAs[r.kind] && savedExactly(ctx, savedAs[r.kind], r.kind, r.live))
+    )
+      continue;
     if (r.kind === 'cli' && liveRefused) continue;
     const why =
       notSaved[r.kind] ||
@@ -1688,6 +1739,25 @@ function switchAccount(ctx, target, opts) {
       );
   }
   const wrote = [];
+  // whoami may have renewed the login this switch wrote: the saved one is spent then, and the new one goes there.
+  const foldBack = function (email) {
+    const fresh = readCliRaw(ctx, deps);
+    // Only the one that was written: somebody can have signed in again meanwhile.
+    const put = Object.assign({ present: true }, bundle.cli);
+    if (!fresh.present || fresh.token === bundle.cli.token || !renewedFrom(put, fresh)) return false;
+    captureAccount(ctx, {
+      name: slug,
+      email: bundle.meta.email || email,
+      cli: fresh,
+      surfaces: ['cli'],
+      source: 'post-switch',
+      before: put,
+      cliAccounts: snap.accounts,
+      deps: deps,
+    });
+    return true;
+  };
+  let asking = false;
   try {
     if (bundle.cli) {
       wrote.push('cli-token'); // named before the write: it deletes first, so even a failed one must be undone
@@ -1730,6 +1800,7 @@ function switchAccount(ctx, target, opts) {
     // whoami speaks for the CLI login only. An IDE-only capture cannot be checked
     // against it: the CLI is deliberately left on the outgoing account then.
     if (!opts.noVerify && bundle.cli) {
+      asking = true;
       const who = askWhoami(ctx, deps);
       shownEmail = who.email;
       const refused = shownEmail ? null : refusedWhy(who.res, bundle.cli.token, () => readCliRaw(ctx, deps));
@@ -1752,29 +1823,12 @@ function switchAccount(ctx, target, opts) {
       verified = !!(shownEmail && (!want || shownEmail === want));
     }
 
-    // whoami may have refreshed the token; fold the rotated value back into the
-    // capture so the bundle never lags its own chain.
-    let refreshed = false;
     // Without an answer the token may have been renewed all the same; with --force another Kiro may have written it.
+    let refreshed = false;
     if (verified || (!opts.noVerify && bundle.cli && !running.length)) {
       try {
         if (verified) clearLoginFailed(ctx, slug);
-        const fresh = readCliRaw(ctx, deps);
-        // Only the one that was written: somebody can have signed in again meanwhile.
-        const put = Object.assign({ present: true }, bundle.cli);
-        if (fresh.present && fresh.token !== bundle.cli.token && renewedFrom(put, fresh)) {
-          captureAccount(ctx, {
-            name: slug,
-            email: bundle.meta.email || shownEmail,
-            cli: fresh,
-            surfaces: ['cli'],
-            source: 'post-switch',
-            before: put,
-            cliAccounts: snap.accounts,
-            deps: deps,
-          });
-          refreshed = true;
-        }
+        refreshed = foldBack(shownEmail);
       } catch (e) {
         /* keep the successful switch */
       }
@@ -1794,11 +1848,19 @@ function switchAccount(ctx, target, opts) {
       verified: verified,
       email: shownEmail || bundle.meta.email || '',
       capturedOutgoing: capturedOutgoing ? capturedOutgoing.slug : null,
+      ideAside: ideAside,
       refreshed: refreshed,
     };
   } catch (e) {
     // Nothing to undo when the very first write failed (e.g. the helper could not
     // be built): saying "rolled back" there is misleading.
+    let lost = '';
+    if (asking && e && e.code !== 'KIRO_HELD')
+      try {
+        foldBack(null);
+      } catch (e2) {
+        lost = ' The login of ' + slug + ' was renewed while it was checked, and could not be saved: ' + e2.message;
+      }
     const failures = wrote.length ? rollbackAll(ctx, snap, deps, wrote) : [];
     const refused = !!e && e.refused === true;
     const suffix = !wrote.length
@@ -1822,7 +1884,7 @@ function switchAccount(ctx, target, opts) {
         reason: failures.join('; '),
       });
     }
-    const out = err((e && e.message ? e.message : String(e)) + suffix, (e && e.code) || 'KIRO_SWITCH');
+    const out = err((e && e.message ? e.message : String(e)) + suffix + lost, (e && e.code) || 'KIRO_SWITCH');
     if (refused) {
       // Hold it back, so that no background switch writes it again and ends at a sign-in window.
       let held;
@@ -1888,6 +1950,8 @@ function status(ctx, deps) {
   if (mayRead) {
     const cli = used ? used.raw : readCliRaw(ctx, deps);
     liveCliSummary = cli.present ? summaryOfRawCli(cli, at) : null;
+    // kiro-cli may have renewed the login to answer.
+    if (!used && liveWho) renewCopy(ctx, cli, liveWho, deps);
   } else if (keychainExists(ctx, CLI_TOKEN_SVC, deps)) {
     liveCliSummary = { expiresAt: null, expired: false, bytes: null, registration: null, keychainSkipped: true };
   }
@@ -2058,27 +2122,37 @@ function importLegacy(ctx, slugs, opts) {
       return;
     }
     const dir = accountDir(ctx, slug);
-    let rooms;
+    // A person named the account.
+    const writes = [];
+    const add = (kind, tok, reg) =>
+      tok &&
+      writes.push(
+        writeOf(
+          ctx,
+          slug,
+          kind,
+          { token: tok.text, registration: reg && reg.text },
+          {
+            owner: 'person',
+            holds: !!(kind === 'cli' ? tok.obj.access_token : tok.obj.accessToken),
+            same: isSame(loginsIn(dir)[kind], { present: true, token: tok.text }, kind),
+          },
+        ),
+      );
+    add('cli', cliTok, cliReg);
+    add('ide', ideTok, ideReg);
     try {
-      rooms = [
-        cliTok && makeRoom(ctx, slug, 'cli', { token: cliTok.text }),
-        ideTok && makeRoom(ctx, slug, 'ide', { token: ideTok.text }),
-      ];
+      adoptEarlier(ctx, slug);
+      saveLogins(ctx, writes);
     } catch (e) {
       skipped.push({ name: slug, reason: e.message });
       return;
     }
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
       fs.chmodSync(dir, 0o700);
     } catch (e) {
       /* best effort */
     }
-    rooms.forEach((keep) => keep && keep());
-    if (cliTok) atomicWrite(path.join(dir, 'cli-token.json'), cliTok.text, 0o600);
-    if (cliReg) atomicWrite(path.join(dir, 'cli-registration.json'), cliReg.text, 0o600);
-    if (ideTok) atomicWrite(path.join(dir, 'ide-token.json'), ideTok.text, 0o600);
-    if (ideReg) atomicWrite(path.join(dir, 'ide-registration.json'), ideReg.text, 0o600);
     const at = nowIso(ctx, deps);
     const prev = readMeta(ctx, slug) || {};
     const meta = {
@@ -2123,8 +2197,11 @@ function removeAccount(ctx, arg, opts) {
   if (!opts.force) {
     throw err("refusing to delete '" + slug + "' without --force (removes its captured tokens)", 'KIRO_CONFIRM');
   }
-  fs.rmSync(accountDir(ctx, slug), { recursive: true, force: true });
-  return { removed: slug };
+  adoptEarlier(ctx, slug);
+  const both = ['cli', 'ide'].map((kind) => placeOf(ctx, slug, kind));
+  const r = savedlogin.remove(ctx, both, { person: true, folder: accountDir(ctx, slug) });
+  if (!r.ok) throw err("Kiro account '" + slug + "' was not removed: " + r.detail, 'KIRO_NOT_REMOVED');
+  return { removed: slug, stays: r.stays };
 }
 
 export {

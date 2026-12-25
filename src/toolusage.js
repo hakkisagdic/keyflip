@@ -120,6 +120,9 @@ async function readKiro(ctx, deps) {
   if (raw.corrupt) return kiroUnknown('it could not be understood');
   if (!raw.present && !raw.missing) return kiroUnknown('the read was refused, or the Keychain is locked');
   if (!raw.present) return { reason: 'no Kiro CLI login on this machine' };
+  // kiro-cli renewed it to answer: the saved one is spent, whatever the usage service says below.
+  if (before && before.present && before.token !== raw.token)
+    kiro.renewCopy(ctx, raw, woke.email, { run: run }, before);
   const r = await getJson(
     doFetch,
     'https://q.us-east-1.amazonaws.com/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST',

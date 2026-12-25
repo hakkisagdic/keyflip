@@ -10,6 +10,7 @@ import * as agy from '../src/antigravity.js';
 import * as agyusage from '../src/agyusage.js';
 import * as tu from '../src/toolusage.js';
 import * as qoder from '../src/qoder.js';
+import * as savedlogin from '../src/savedlogin.js';
 
 // the value agy keeps: "go-keyring-base64:" + base64(JSON)
 const blob = (email, access, refresh) =>
@@ -337,6 +338,61 @@ test('FAB-3513: agy capture does not write one account over the saved login of a
   kc.st.cur = blob('b@x.com', 'AT-2', 'RT-2');
   await agy.capture(ctx, 'b', opts);
   assert.strictEqual(savedAgy(ctx, 'b'), kc.st.cur);
+});
+
+const keptAgy = (ctx, slug) =>
+  savedlogin.list(ctx, slug, 'antigravity').map((k) => fs.readFileSync(path.join(k.dir, 'token.json'), 'utf8'));
+
+test('FAB-3513: agy capture costs no account its saved login, whatever became of its files', async () => {
+  const noMail = (rt) => JSON.stringify({ token: { access_token: 'AT', refresh_token: rt } });
+  const metas = {
+    gone: (f) => fs.rmSync(f),
+    half: (f) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').slice(0, 20)),
+    'without an e-mail': (f) => fs.writeFileSync(f, JSON.stringify({ tool: 'antigravity', slug: 'b' })),
+    denied: (f) => (fs.rmSync(f), fs.mkdirSync(f)),
+  };
+  for (const [how, make] of Object.entries(metas))
+    for (const saved of [blob('b@x.com'), noMail('RT-b'), 'not a login that can be understood']) {
+      const { ctx, kc, opts } = await agyTwo();
+      const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', 'b');
+      fs.writeFileSync(path.join(dir, 'token.json'), saved);
+      make(path.join(dir, 'meta.json'));
+      kc.st.cur = blob('new@x.com');
+      const what = how + ', ' + saved.slice(0, 20);
+      const done = await agy.capture(ctx, 'b', opts).catch((e) => e);
+      if (saved.startsWith('go-')) {
+        assert.match(String(done.message), /"b" (has the login of|is already saved for) b@x\.com/, what);
+        assert.strictEqual(savedAgy(ctx, 'b'), saved, what);
+      } else {
+        assert.strictEqual(savedAgy(ctx, 'b'), kc.st.cur, what);
+        assert.deepStrictEqual(keptAgy(ctx, 'b'), [saved], what);
+      }
+    }
+});
+
+test('FAB-3513: an agy login that cannot be read is not written over, and --force keeps what it replaces', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const file = path.join(ctx.configDir, 'surfaces', 'antigravity', 'b', 'token.json');
+  const old = savedAgy(ctx, 'b');
+  kc.st.cur = blob('b@x.com', 'AT-2', 'RT-2');
+  const real = fs.readFileSync;
+  fs.readFileSync = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(file)) throw Object.assign(new Error('no'), { code: 'EACCES' });
+    return real.call(fs, p, ...rest);
+  };
+  try {
+    await assert.rejects(agy.capture(ctx, 'b', opts), /nothing was saved: .*token\.json is there and cannot be read/);
+    await assert.rejects(agy.switchTo(ctx, 'a', opts), /nothing was changed: .*cannot be read \(EACCES\)/);
+    assert.strictEqual(await agy.renewCopy(ctx, 'b', opts), false);
+  } finally {
+    fs.readFileSync = real;
+  }
+  assert.strictEqual(savedAgy(ctx, 'b'), old);
+  // --force replaces a login in place that nobody has saved: it may be the only copy.
+  const stranger = (kc.st.cur = blob('c@x.com'));
+  const r = await agy.switchTo(ctx, 'a', Object.assign({ force: true }, opts));
+  assert.deepStrictEqual(keptAgy(ctx, null), [stranger]);
+  assert.ok(String(r.aside).startsWith(savedlogin.keptDir(ctx, null, 'antigravity')));
 });
 
 test('FAB-3513: a reading that worked renews the saved copy, one that did not leaves it', async () => {

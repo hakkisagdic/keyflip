@@ -12,8 +12,9 @@
 import fs from 'fs';
 import path from 'path';
 import { run as defaultRun } from './exec.js';
-import { atomicWrite, writeJsonStable } from './fsutil.js';
+import { writeJsonStable } from './fsutil.js';
 import * as loginhold from './loginhold.js';
+import * as savedlogin from './savedlogin.js';
 
 const KEYCHAIN_SERVICE = 'gemini';
 const KEYCHAIN_ACCOUNT = 'antigravity';
@@ -103,7 +104,13 @@ function sameAccount(a, b) {
   const [x, y] = [decodeBlob(a), decodeBlob(b)];
   if (!x || !y) return false;
   if (x.email && y.email) return x.email === y.email;
-  return x.hasRefresh && y.hasRefresh && refreshOf(a) === refreshOf(b);
+  return sameLogin(a, b);
+}
+
+// The same login, gone on: not merely another one of the same account.
+function sameLogin(a, b) {
+  const [x, y] = [decodeBlob(a), decodeBlob(b)];
+  return !!x && !!y && x.hasRefresh && y.hasRefresh && refreshOf(a) === refreshOf(b);
 }
 
 function refreshOf(raw) {
@@ -312,7 +319,13 @@ async function capture(ctx, slug, opts) {
         '; choose another name',
     );
   }
-  fs.mkdirSync(dir, { recursive: true });
+  // The record of a name can be gone or damaged; the login itself says whose it is too.
+  const old = decodeBlob(readSaved(ctx, slug));
+  if (!held && old && old.email && old.email !== email)
+    throw new Error(
+      '"' + slug + '" has the login of ' + old.email + ', though its meta.json does not say so; choose another name',
+    );
+  const saved = saveLogin(ctx, slug, tokenResult.token, 'person');
 
   const nowIso = new Date().toISOString();
   const meta = {
@@ -332,7 +345,6 @@ async function capture(ctx, slug, opts) {
   if (prev && prev.email === email && prev.lastUsage) meta.lastUsage = prev.lastUsage;
 
   writeJsonStable(path.join(dir, 'meta.json'), meta);
-  atomicWrite(path.join(dir, 'token.json'), tokenResult.token, 0o600);
   // A fresh capture is a person saying "this login works": it ends a hold even when the bytes are the same.
   fs.rmSync(loginFailedPath(ctx, slug), { force: true });
   writeActive(ctx, slug, nowIso);
@@ -342,6 +354,7 @@ async function capture(ctx, slug, opts) {
     email: meta.email,
     surfaces: meta.surfaces,
     capturedAt: meta.capturedAt,
+    kept: saved.kept || null,
   };
 }
 
@@ -367,10 +380,25 @@ function saveLive(ctx, slug, token) {
   const saved = readSaved(ctx, slug);
   const [kept, live] = [decodeBlob(saved), decodeBlob(token)];
   if (saved === token || (kept && kept.hasRefresh && !(live && live.hasRefresh))) return false;
-  atomicWrite(tokenPathOf(ctx, slug), token, 0o600);
-  return true;
+  return !!saveLogin(ctx, slug, token, 'account').wrote;
 }
 
+const loginOf = (ctx, slug) => ({
+  account: slug,
+  kind: 'antigravity',
+  parts: { 'token.json': tokenPathOf(ctx, slug) },
+});
+
+// Throws a sentence for the person when nothing was written.
+function saveLogin(ctx, slug, token, owner) {
+  const same = sameLogin(readSaved(ctx, slug), token);
+  const how = { owner: owner, holds: !!String(token || '').trim(), same: same };
+  const r = savedlogin.save(ctx, loginOf(ctx, slug), { 'token.json': token }, how);
+  if (!r.ok) throw new Error('nothing was saved: ' + r.detail);
+  return r;
+}
+
+// '' when there is none. One that is there and cannot be read says nothing here; savedlogin.js does not write over it.
 function readSaved(ctx, slug) {
   try {
     return fs.readFileSync(tokenPathOf(ctx, slug), 'utf8').trim();
@@ -427,6 +455,7 @@ async function switchTo(ctx, slug, opts) {
       'the saved token of antigravity/' + slug + ' is damaged; sign in to it in agy and capture it again',
     );
   }
+  let aside = null;
   const unchanged = 'agy was not switched, nothing was changed: ';
 
   const before = await kc.read();
@@ -442,6 +471,10 @@ async function switchTo(ctx, slug, opts) {
       if (!(force && same)) saveOutgoing(ctx, before.token);
     } catch (e) {
       if (!force) throw new Error(unchanged + e.message);
+      // A person replaces it all the same. It may be the only copy, so it is kept aside.
+      const kept = savedlogin.keep(ctx, null, 'antigravity', { 'token.json': before.token });
+      if (!kept.ok) throw new Error(unchanged + kept.detail);
+      aside = kept.kept || null;
     }
   }
 
@@ -488,6 +521,7 @@ async function switchTo(ctx, slug, opts) {
     surfaces: ['cli'],
     readBack: true,
     already: already,
+    aside: aside,
   };
 }
 
@@ -591,8 +625,9 @@ function removeCapture(ctx, slug) {
   if (!fs.existsSync(dir)) {
     throw new Error('no capture for antigravity/' + slug);
   }
-  fs.rmSync(dir, { recursive: true, force: true });
-  return { removed: slug };
+  const r = savedlogin.remove(ctx, loginOf(ctx, slug), { person: true, folder: dir });
+  if (!r.ok) throw new Error('antigravity/' + slug + ' was not removed: ' + r.detail);
+  return { removed: slug, stays: r.stays };
 }
 
 export {

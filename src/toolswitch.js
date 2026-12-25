@@ -402,7 +402,7 @@ async function tick(ctx, opts) {
         );
         continue;
       }
-      await ad.switchTo(to, from, nowMs);
+      const done = await ad.switchTo(to, from, nowMs);
       res.state = 'switched';
       res.reason =
         'the active account was spent (' +
@@ -411,7 +411,9 @@ async function tick(ctx, opts) {
         spent.used +
         '% used, ' +
         (spent.source || 'reading') +
-        ')';
+        ')' +
+        // Nobody is there to read what a switch says: the row and the ledger keep it.
+        (done && done.ideAside ? '; the IDE login in place is of no saved account, kept in ' + done.ideAside : '');
       ledger.append(
         ctx,
         { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'ok', reason: res.reason },

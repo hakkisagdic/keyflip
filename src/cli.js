@@ -20709,6 +20709,17 @@ function cmdKiroApikey(ctx, args) {
   }
 }
 
+// The copies that src/savedlogin.js keeps, for the person: where they are.
+function printKeptLogins(what, dirs) {
+  dirs.forEach((d) => print(style.warn('·') + ' ' + what + d));
+}
+
+function printStayingLogins(stays) {
+  if (!stays.length) return;
+  print(style.warn('·') + ' older logins that may be somebody’s only copy are still there; delete them yourself:');
+  stays.forEach((x) => print('    ' + x.path));
+}
+
 async function cmdKiro(ctx, rest) {
   logmod.log('kiro invoked');
   if (ctx.platform !== 'darwin') {
@@ -20799,10 +20810,14 @@ async function cmdKiro(ctx, rest) {
   if (sub === 'capture' || sub === 'save') {
     const surfaces = cliOnly ? ['cli'] : ideOnly ? ['ide'] : ['cli', 'ide'];
     const required = cliOnly ? ['cli'] : ideOnly ? ['ide'] : [];
+    const fromAt = args.indexOf('--from');
+    const from = fromAt === -1 ? undefined : args[fromAt + 1];
+    if (fromAt !== -1 && !from) return fail('usage: keyflip kiro capture <name> --from <folder>');
     const r = _kiro.captureAccount(ctx, {
-      name: positional[0],
+      name: positional.filter((a) => a !== from)[0],
       surfaces: surfaces,
       require: required,
+      from: from,
     });
     print(
       style.ok('✓') +
@@ -20824,8 +20839,19 @@ async function cmdKiro(ctx, rest) {
           ' login found — that surface was left as previously captured.',
       );
     }
+    if (r.ideNotSaved) {
+      print(style.warn('·') + ' the Kiro IDE login in place was not saved: ' + r.ideNotSaved + '.');
+      print('  Say whose it is: ' + style.bold('keyflip kiro capture <name> --ide-only'));
+    }
+    printKeptLogins('the login that was saved there before is kept in ', r.kept);
     print(style.dim('  tokens live in ' + r.dir + ' (0600); meta.json holds no secrets.'));
-    jsonOut({ account: r.meta, captured: r.captured, missing: r.missing });
+    jsonOut({
+      account: r.meta,
+      captured: r.captured,
+      missing: r.missing,
+      ideNotSaved: r.ideNotSaved,
+      kept: r.kept,
+    });
     return;
   }
 
@@ -20857,6 +20883,12 @@ async function cmdKiro(ctx, rest) {
     print(style.ok('✓') + ' switched Kiro to ' + style.bold(r.target) + (r.email ? ' (' + r.email + ')' : ''));
     if (r.capturedOutgoing) {
       print('  ' + style.dim('saved the outgoing session as ') + style.bold(r.capturedOutgoing));
+    }
+    if (r.ideAside) {
+      printKeptLogins('nothing saved says whose Kiro IDE login was in place, so no account got it. It is kept in ', [
+        r.ideAside,
+      ]);
+      print('  To save it: ' + style.bold('keyflip kiro capture <name> --from ' + JSON.stringify(r.ideAside)));
     }
     if (r.refreshed) print('  ' + style.dim('the new token rotated while checking it — capture updated.'));
     if (!r.verified) {
@@ -20935,6 +20967,7 @@ async function cmdKiro(ctx, rest) {
     if (!positional[0]) return fail('usage: keyflip kiro remove <name|number> --force');
     const r = _kiro.removeAccount(ctx, positional[0], { force: force });
     print(style.ok('✓') + ' removed Kiro account ' + style.bold(r.removed));
+    printStayingLogins(r.stays);
     jsonOut(r);
     return;
   }
@@ -21500,6 +21533,7 @@ async function cmdAntigravity(ctx, rest) {
           ' (0600); meta.json holds no secrets.',
       ),
     );
+    if (r.kept) printKeptLogins('the login that was saved there before is kept in ', [r.kept]);
     jsonOut({ account: r });
     return;
   }
@@ -21527,6 +21561,7 @@ async function cmdAntigravity(ctx, rest) {
           ? ' Antigravity is on ' + style.bold(slug) + ' already; its login stays as it is'
           : ' switched Antigravity to ' + style.bold(slug)),
     );
+    if (r.aside) printKeptLogins('the login that was in place is not saved for any account; it is kept in ', [r.aside]);
     jsonOut(r);
     return;
   }
@@ -21547,6 +21582,7 @@ async function cmdAntigravity(ctx, rest) {
     }
     const r = _antigravity.removeCapture(ctx, slug);
     print(style.ok('✓') + ' removed Antigravity account ' + style.bold(r.removed));
+    printStayingLogins(r.stays);
     jsonOut(r);
     return;
   }
@@ -24227,12 +24263,7 @@ async function dispatch(ctx, cmd, rest) {
               );
             if (
               !(await confirm(
-                'Delete account ' +
-                  style.bold(n) +
-                  (em ? ' (' + em + ')' : '') +
-                  '? ' +
-                  core.REMOVAL +
-                  ' [y/N] ',
+                'Delete account ' + style.bold(n) + (em ? ' (' + em + ')' : '') + '? ' + core.REMOVAL + ' [y/N] ',
               ))
             ) {
               print('Cancelled.');

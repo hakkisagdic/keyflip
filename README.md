@@ -576,7 +576,8 @@ happened to be on screen":
 
 ```bash
 keyflip kiro status          # live CLI email/expiry + IDE expiry/hash, and saved accounts
-keyflip kiro capture [name]  # save both surfaces (--cli-only / --ide-only to narrow)
+keyflip kiro capture [name]  # save both surfaces (--cli-only / --ide-only to narrow; an IDE login of unknown owner needs the name)
+keyflip kiro capture <name> --from <folder>   # save a login that a switch kept aside under kept-logins/
 keyflip kiro switch <name|n> [--dry-run] [--force] [--no-verify]
 keyflip kiro usage [name]    # latest quota block from the IDE's own q-client.log
 keyflip kiro list            # saved accounts and each surface's expiry
