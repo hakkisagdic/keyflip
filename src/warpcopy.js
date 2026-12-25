@@ -11,6 +11,7 @@
 // that moves pages between them, changes one of the two.
 import fs from 'fs';
 import path from 'path';
+import * as cloudchats from './cloudchats.js';
 import * as _lock from './lock.js';
 import * as sq from './sqliteread.js';
 import * as warp from './warp.js';
@@ -218,17 +219,40 @@ function writeWhole(file, text, mtime) {
   }
 }
 
-// Leaves a file alone that is the same already, and, when this chat is a part only, one that has it whole or cannot be
-// read: nobody knows what that one says.
+// Both sides are in the chat. keyflip's copies from before this was written down do not say it.
+const isWhole = (chat) =>
+  chat.whole === undefined ? !chat.partial && chat.messages.some((m) => m.role !== 'user') : chat.whole;
+
+// The chat as it is now with what only the copy of before says: Warp drops the answers of a chat that is rewound, and
+// then gives the prompts alone.
+function withBefore(before, chat) {
+  const messages = cloudchats.together(before.messages, chat.messages, cloudchats.grown);
+  if (messages === chat.messages) return chat;
+  return Object.assign({}, chat, {
+    title: chat.title || before.title,
+    cwd: chat.cwd || before.cwd,
+    whole: isWhole(chat) || isWhole(before),
+    createdAt: before.createdAt || chat.createdAt,
+    messages: messages,
+    size: messages.reduce((n, m) => n + Buffer.byteLength(m.text), 0),
+  });
+}
+
+// Writes the chat into its file, unless that has it already, or has it whole when this one is a part only. What a file
+// says that cannot be read, nobody knows, so only a whole chat takes its place, and none when it may not be opened.
+// Returns the file when it was left for that reason, else null.
 function writeChat(store, chat) {
   const file = warp.chatFile(store.chats, chat.sessionId);
-  const text = warp.chatText(chat);
-  if (statOf(file)) {
-    const before = warp.readChatHead(file);
-    if (chat.partial && !(before && before.partial)) return;
-    if (fs.readFileSync(file, 'utf8') === text) return;
+  let before = null;
+  try {
+    before = warp.loadChat({ chatFile: file });
+  } catch (e) {
+    if (e.code !== 'ENOENT' && (e.code || chat.partial || !isWhole(chat))) return file;
   }
-  writeWhole(file, text);
+  if (before && chat.partial && !before.partial) return null;
+  const text = warp.chatText(before ? withBefore(before, chat) : chat);
+  if (!before || warp.chatText(before) !== text) writeWhole(file, text);
+  return null;
 }
 
 // `list` is what the pull wrote down, `files` the chats in the folder.
@@ -275,7 +299,7 @@ async function pullStore(store, opts) {
     privateDir(dir);
     sweep(dir);
   });
-  found.sessions.forEach((chat) => writeChat(store, chat));
+  const damaged = Array.from(found.sessions.values(), (chat) => writeChat(store, chat)).filter(Boolean);
   // Last, so that a pull that stopped half way counts as not done and the next one goes over everything again.
   const list = {
     warpCopy: 1,
@@ -284,13 +308,15 @@ async function pullStore(store, opts) {
     logUnread: found.logUnread,
   };
   writeWhole(store.list, JSON.stringify(list) + '\n', liveAt);
-  return rowOf(store, list, warp.chatFiles(store.chats), false);
+  const row = rowOf(store, list, warp.chatFiles(store.chats), false);
+  return damaged.length ? Object.assign(row, { damaged: damaged }) : row;
 }
 
 // Copies the chats of every Warp file in the macOS container. One row per file: { store, chats, older, partial,
-// leftOut, unchanged, warning? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied in part;
-// `older` are only in the copies; `leftOut` could not be read. After an error every chat copied before is still whole.
-// `opts.onOpen()` is called before macOS may ask.
+// leftOut, unchanged, warning?, damaged? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied
+// in part; `older` are only in the copies; `leftOut` could not be read; `damaged` are the copies that cannot be read and
+// stay as they are. After an error every chat copied before is still whole. `opts.onOpen()` is called before macOS may
+// ask.
 async function pull(ctx, opts) {
   const stores = warp.containerStores(ctx).filter((s) => statOf(s.live));
   if (!stores.length) return [];

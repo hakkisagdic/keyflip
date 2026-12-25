@@ -12754,6 +12754,15 @@ function convLocalCopyText(c) {
   );
 }
 
+// The copies that `conv pull` found and could not read.
+function convDamagedText(files) {
+  if (!files || !files.length) return '';
+  return (
+    files.map((file) => '\n  ' + style.warn('left as it is, this copy cannot be read: ' + file)).join('') +
+    '\n  move such a file away and run it again to copy the chat anew'
+  );
+}
+
 function convLocalPullText(r) {
   const name = 'warp on this Mac' + (r.store === 'stable' ? '' : ' (' + r.store + ')') + ': ';
   if (r.error) return name + style.warn(r.error) + '\n  the chats copied before stay readable';
@@ -12764,7 +12773,8 @@ function convLocalPullText(r) {
     (r.partial ? ', ' + r.partial + ' of them in part only' : '') +
     (r.older ? ', ' + r.older + ' more stay readable from earlier copies' : '') +
     (r.leftOut ? '\n  ' + style.warn('left out because they could not be read: ' + r.leftOut) : '') +
-    (r.warning ? '\n  ' + style.warn(r.warning) : '')
+    (r.warning ? '\n  ' + style.warn(r.warning) : '') +
+    convDamagedText(r.damaged)
   );
 }
 
@@ -12786,7 +12796,7 @@ async function cmdConvPull(ctx, args, f) {
           onOpen: () =>
             process.stderr.write("Reading Warp's file; if macOS asks about data from other apps, click Allow.\n"),
         });
-  bad += local.filter((r) => r.error).length;
+  bad += local.filter((r) => r.error || r.damaged).length;
   for (const app of _cloudchats.APPS) {
     if (f.apps.length && f.apps.indexOf(app) === -1) continue;
     const env = _cloudchats.KEY_ENV[app];
@@ -12859,8 +12869,7 @@ async function cmdConvPull(ctx, args, f) {
         (r.stopped
           ? '\n  ' + style.warn('stopped: ' + r.stopped) + ', ' + r.left + ' not asked for; run it again'
           : '') +
-        r.damaged.map((file) => '\n  ' + style.warn('left as it is, this copy cannot be read: ' + file)).join('') +
-        (r.damaged.length ? '\n  move such a file away and run it again to copy the chat anew' : ''),
+        convDamagedText(r.damaged),
     );
   });
 }

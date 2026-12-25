@@ -375,6 +375,10 @@ function says(other, m) {
 const same = (a, b) =>
   a.role === b.role && plain(a) === plain(b) && (a.tools || []).join('\n') === (b.tools || []).join('\n');
 
+// The same message as `old`, or that one written further: a copy can be made while an answer is still coming.
+const grown = (now, old) =>
+  same(now, old) || (now.role === old.role && !!old.ts && now.ts === old.ts && plain(now).startsWith(plain(old)));
+
 // Does `more` hold every message of `less`, in the same order? Only then may it take its place: neither a date nor a
 // count tells an old copy from a chat that went on here.
 function covers(more, less, match) {
@@ -428,7 +432,7 @@ function replaces(whole, early) {
     if (!more) return false;
     return less.head.partial
       ? covers(more.messages, typed(less.messages), says)
-      : covers(more.messages, less.messages, same);
+      : covers(more.messages, less.messages, grown);
   } catch {
     return false;
   }
@@ -599,7 +603,7 @@ async function pullLocked(ctx, app, net, opts) {
     // part that this answer leaves out.
     const had = copies[0];
     if (had && had.head.partial) messages = together(typed(had.messages), messages, says);
-    else if (had) messages = together(had.messages, messages, same);
+    else if (had) messages = together(had.messages, messages, grown);
     if (!messages.length) {
       out[error ? 'failed' : 'empty']++;
       return;
@@ -732,4 +736,4 @@ function parse(input) {
   return out;
 }
 
-export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf };
+export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf, together, grown };
