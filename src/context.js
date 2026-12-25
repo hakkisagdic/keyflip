@@ -7,11 +7,12 @@ import { createStore } from './stores/index.js';
 
 /**
  * @typedef {Object} CredentialStore
+ * @property {string} [type] - The backend: 'file', 'keychain' (with files as its fallback) or 'memory'.
  * @property {() => (string | null)} getLive - Get the live credential blob.
  * @property {(blob: string) => void} setLive - Set the live credential blob.
  * @property {(name: string) => (string | null)} getProfile - Get a profile's credential blob.
  * @property {(name: string, blob: string) => void} setProfile - Set a profile's credential blob.
- * @property {(name: string) => void} delProfile - Delete a profile's credentials.
+ * @property {(name: string) => (boolean | void)} delProfile - Delete a profile's credentials; false: a copy may be left.
  */
 
 /**

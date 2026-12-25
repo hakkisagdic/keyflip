@@ -11447,7 +11447,7 @@ const CONV_USAGE = [
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
-  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps when not; a session being written now is only listed',
+  '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps, or the store that could not be read, when not; a session being written now is only listed',
   CONV_WRITES_USAGE,
   CONV_WHY_USAGE,
 ].join('\n');
@@ -12700,7 +12700,8 @@ const cmdConvWhy = makeCmdConvWhy({
   print,
 });
 // `keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]` (FAB-2914 D4): per app, what was discovered and how much of it
-// the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap;
+// the index (and its raw layer) holds; per conversation, the gaps. Ids and counts only, never text. Exit 1 on a gap, or on
+// a store that could not be read (named by its path);
 // a session being written right now, and one too large to read but unchanged since it was indexed, are listed with the
 // reason and are no gap.
 const VERIFY_GAP_LIST = 40;
@@ -12736,7 +12737,14 @@ function cmdConvVerify(ctx, args, f) {
     print(style.dim('  ' + r.totals.live + ' live transcript(s) verified up to their indexed prefix.'));
   }
   if (r.indexOnly)
-    print(style.dim('  ' + r.indexOnly + ' more conversation(s) only the index holds (their source is gone).'));
+    print(
+      style.dim(
+        '  ' +
+          r.indexOnly +
+          ' more conversation(s) only the index holds (their source is gone' +
+          (r.stores.length ? ' or was not read).' : ').'),
+      ),
+    );
   if (r.leftOut.length) {
     const LEFT_OUT = {
       writing: 'written in the last minutes, the next `keyflip conv index` picks it up',
@@ -12748,6 +12756,17 @@ function cmdConvVerify(ctx, args, f) {
     });
     const rest = r.totals.leftOut - Math.min(r.leftOut.length, VERIFY_GAP_LIST);
     if (rest > 0) print(style.dim('  … and ' + rest + ' more.'));
+  }
+  if (r.stores.length) {
+    print(
+      style.warn('⚠') + ' ' + r.stores.length + ' store(s) not read, or not all of it; what is missing is not known:',
+    );
+    r.stores.slice(0, VERIFY_GAP_LIST).forEach((s) => {
+      print('  ' + s.app + '  ' + s.path + style.dim('  (' + (s.part ? 'in part: ' : '') + s.error + ')'));
+    });
+    const rest = r.stores.length - VERIFY_GAP_LIST;
+    if (rest > 0) print(style.dim('  … and ' + rest + ' more (--json lists them).'));
+    if (!r.totals.gaps) return;
   }
   if (r.ok) {
     print(
@@ -24175,27 +24194,10 @@ async function dispatch(ctx, cmd, rest) {
         return withLock(ctx, async function () {
           const n = core.resolveProfile(ctx, rest[0]);
           if (!n) return fail("no such account: '" + (rest[0] || '') + "'");
-          // Never yank the account live Claude sessions are using out from under them.
+          // Never yank the account out from under what is using it.
           const em = profiles.email(ctx.configDir, n);
-          if (((em && em === core.currentEmail(ctx)) || core.isActive(ctx, n)) && rest.indexOf('--force') === -1) {
-            const live = appctl.claudeInstances(ctx.home);
-            if (live.length) {
-              return fail(
-                "'" +
-                  em +
-                  "' is the account " +
-                  live.length +
-                  ' running Claude session(s) are using ' +
-                  '(pid ' +
-                  live
-                    .map(function (i) {
-                      return i.pid;
-                    })
-                    .join(', ') +
-                  ') — close them first, or pass --force.',
-              );
-            }
-          }
+          const used = rest.indexOf('--force') === -1 ? core.removalBlocker(ctx, n) : null;
+          if (used) return fail(used + ', or pass --force.');
           // Deleting a credential is IRREVERSIBLE — confirm unless forced. Non-interactive without a
           // flag fails closed rather than silently destroying an account.
           const forced = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
@@ -24213,16 +24215,21 @@ async function dispatch(ctx, cmd, rest) {
                 'Delete account ' +
                   style.bold(n) +
                   (em ? ' (' + em + ')' : '') +
-                  '? Its saved credential is removed for good. [y/N] ',
+                  '? ' +
+                  core.REMOVAL +
+                  ' [y/N] ',
               ))
             ) {
               print('Cancelled.');
               return;
             }
           }
-          core.removeProfile(ctx, n);
+          const gone = core.removeProfile(ctx, n);
           logmod.log('removed profile ' + n);
           print('🗑  removed: ' + n);
+          if (gone.stays.length) print(style.warn('·') + ' still on this machine:');
+          gone.stays.forEach((s) => print('    ' + s.path + style.dim('  (' + s.why + ')')));
+          jsonOut({ removed: n, stays: gone.stays });
         });
       case 'provider':
         return cmdProvider(ctx, rest);

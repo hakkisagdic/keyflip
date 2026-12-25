@@ -28,6 +28,7 @@ import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
 import * as _config from './config.js';
+import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
 import * as _raw from './convraw.js';
 import * as _secretscan from './secretscan.js';
@@ -1477,22 +1478,29 @@ function walk(dir, depth, visit) {
   });
 }
 
+// A folder with chats is there and cannot be read: an entry of `storeIssues`.
+function folderIssue(app, dir, e) {
+  return { path: dir, app: app, error: 'the folder could not be read (' + causeOf(e) + ')' };
+}
+
 function claudeSources(ctx) {
   const root = claudeRoot(ctx);
   let dirs;
   try {
     dirs = fs.readdirSync(root, { withFileTypes: true });
   } catch {
-    return [];
+    return []; // unreadableFolders() names the root
   }
   const out = [];
+  out.issues = [];
   dirs.forEach((d) => {
     if (!d.isDirectory() || d.name.slice(-'.keyflip-bak'.length) === '.keyflip-bak') return;
     const dir = path.join(root, d.name);
     let files;
     try {
       files = fs.readdirSync(dir);
-    } catch {
+    } catch (e) {
+      if (!isMissing(e)) out.issues.push(folderIssue('claude', dir, e));
       return;
     }
     files.forEach((f) => {
@@ -1858,6 +1866,7 @@ function vscodeChatSources(ctx) {
   } catch {
     return out;
   }
+  out.issues = found.unread.map((u) => folderIssue('vscode-chat', u.path, u.error));
   found.forEach((s) => {
     const src = statSource(s.path, 'vscode-chat', {
       app: 'vscode-chat',
@@ -2098,10 +2107,36 @@ function discoveryBucket(src) {
   return src && src.surface === 'subagent' ? (src.app || 'other') + ' (subagent)' : (src && src.app) || 'other';
 }
 
+// The folder an app keeps its chats in is there and cannot be read (no permission, or macOS keeps it from this process):
+// it has no source to say so, and the app must not look like one that was never used.
+function unreadableFolders(ctx, asks) {
+  const folders = [
+    ['claude', claudeRoot(ctx)],
+    ['claude', archiveRoot(ctx)],
+    ['codex', path.join(codexRoot(ctx), 'sessions')],
+    ['kiro', path.join(kiroRoot(ctx), 'sessions')],
+    ['qoder', qoderRoot(ctx)],
+    ['cowork', cowork.coworkDir(ctx)],
+    ['traycer', path.join(traycerchat.traycerRoot(ctx), 'epic-chat-transcripts')],
+    ['droid', droid.root(ctx)],
+  ];
+  const issues = [];
+  folders.forEach(([app, dir]) => {
+    if (!dir || !asks(app)) return;
+    try {
+      fs.readdirSync(dir);
+    } catch (e) {
+      if (!isMissing(e)) issues.push(folderIssue(app, dir, e));
+    }
+  });
+  return issues;
+}
+
 // All readable sources, newest first. `apps` filters by app name when given.
 function discover(ctx, opts) {
   opts = opts || {};
   const want = opts.apps && opts.apps.length ? new Set(opts.apps) : null;
+  const claudeFamily = claudeSources(ctx);
   const cursorFamily = cursorSources(ctx);
   const opencodeFamily = !want || want.has('opencode') ? opencodeSources(ctx) : [];
   const vscodeFamily = !want || want.has('vscode-chat') ? vscodeChatSources(ctx) : [];
@@ -2128,7 +2163,7 @@ function discover(ctx, opts) {
   const copied = new Set(cloudFamily.map((s) => s.app + ':' + s.sessionId));
   const notCopied = (s) => !s.cloudId || !copied.has(s.app + ':' + s.cloudId);
   const all = []
-    .concat(claudeSources(ctx))
+    .concat(claudeFamily)
     .concat(claudeSubFamily)
     .concat(codexSources(ctx))
     .concat(kiroSources(ctx))
@@ -2215,7 +2250,7 @@ function discover(ctx, opts) {
   // another app's complaint.
   const askedCursor = !want || want.has('cursor');
   const askedOpencode = !want || want.has('opencode');
-  const issues = [];
+  const issues = unreadableFolders(ctx, asks);
   const storeWarnings = [];
   if (askedCursor) {
     issues.push.apply(issues, cursorFamily.issues || []);
@@ -2225,6 +2260,8 @@ function discover(ctx, opts) {
     issues.push.apply(issues, opencodeFamily.issues || []);
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
+  if (asks('claude')) issues.push.apply(issues, claudeFamily.issues || []);
+  issues.push.apply(issues, vscodeFamily.issues || []);
   issues.push.apply(issues, slackFamily.issues || []);
   issues.push.apply(issues, warpFamily.issues || []);
   cloudFamilies.forEach((family) => issues.push.apply(issues, family.issues || []));

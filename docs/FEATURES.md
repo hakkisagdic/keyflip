@@ -66,7 +66,7 @@ and commit `keyflip: setup` / `keyflip: onboard` to the config repo), and `refre
 | cli | `keyflip setup` / `keyflip onboard` | Interactive first-run wizards. | onboard (6), onboard-provider (5) | `partly-tested` — helpers and the non-TTY refusal only (that test touches the real HOME). |
 | cli | `keyflip login [...]` | Official sign-in in an isolated config; `--long-lived` mints a one-year token. | login (8), longtoken (17), oauth (7) | `partly-tested` — the interactive flow is untested; `--json login` runs against the real HOME. |
 | cli | `keyflip logout` | Signs out of live sessions, keeps saved accounts. | cli | `tested` |
-| cli | `keyflip remove <name> [--force]` | Deletes a saved account and its credential. | cli, core, longtoken | `tested` |
+| cli | `keyflip remove <name> [--force]` | Deletes a saved account: its logins (CLI, desktop app, browsers) and their backups. | cli, core, longtoken | `tested` |
 | cli | `keyflip enable / disable <account>` | Excludes an account from autoswitch and the proxy. | autoswitch, proxy (effect only) | `untested` — no CLI test; not in help or the catalog. |
 | cli | `keyflip browser [status/logout/capture/sync]` | The browser's claude.ai account. | browser (18), browserswitch (10), app-preserve, win-cookies (8) | `partly-tested` — no CLI test. |
 | cli | `keyflip verify [acct] [--usage] [--live]` | Reads each surface back the way its app would. | verify (11), longtoken, switch-dryrun | `partly-tested` |

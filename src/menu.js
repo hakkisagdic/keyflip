@@ -312,6 +312,7 @@ async function menuAdd(ctx, rl, p) {
   });
 }
 
+// -> the lines that say how it ended: the keys mode clears the screen right after and shows them again.
 async function menuRemove(ctx, rl, p) {
   const list = core.listProfiles(ctx);
   if (!list.length) {
@@ -336,10 +337,37 @@ async function menuRemove(ctx, rl, p) {
     p('  Invalid selection.');
     return;
   }
-  await withLock(ctx, p, async function () {
-    core.removeProfile(ctx, name);
-    p('  🗑 removed: ' + name);
+  const told = [];
+  const say = function (s) {
+    told.push(s);
+    p(s);
+  };
+  const inUse = function () {
+    const used = core.removalBlocker(ctx, name);
+    if (used) say('  Nothing was removed: ' + used + ', or run: keyflip remove ' + name + ' --force');
+    return !!used;
+  };
+  if (inUse()) return told;
+  const em = profiles.email(ctx.configDir, name);
+  // Asked before the lock is taken: no other keyflip should wait for a person's answer.
+  const yes = await ask(rl, '  Delete account ' + name + (em ? ' (' + em + ')' : '') + '? ' + core.REMOVAL + ' [y/N] ');
+  if (yes === null || !/^y(es)?$/i.test(yes.trim())) {
+    say('  Cancelled.');
+    return told;
+  }
+  await withLock(ctx, say, async function () {
+    // The yes was for the account that was there then, with nothing running on it.
+    if (!profiles.exists(ctx.configDir, name) || profiles.email(ctx.configDir, name) !== em) {
+      say("  '" + name + "' was changed meanwhile, so nothing was removed. Choose [d] again to delete it.");
+      return;
+    }
+    if (inUse()) return;
+    const gone = core.removeProfile(ctx, name);
+    say('  🗑 removed: ' + name);
+    if (gone.stays.length) say('  · still on this machine:');
+    gone.stays.forEach((s) => say('    ' + s.path + '  (' + s.why + ')'));
   });
+  return told;
 }
 
 // -------------------------------------------------------------------------
@@ -810,10 +838,12 @@ function runMenuKeys(ctx, io) {
         write((s == null ? '' : s) + '\n');
       };
       const style = stylesFor(output, ctx);
+      let told = null;
       try {
-        await fn(ctx, rl, p, style);
+        told = await fn(ctx, rl, p, style);
       } catch (err) {
-        p('  ❌ ' + (err && err.message ? err.message : err));
+        told = ['  ❌ ' + (err && err.message ? err.message : err)];
+        p(told[0]);
       } finally {
         rl.close();
       }
@@ -828,6 +858,7 @@ function runMenuKeys(ctx, io) {
       if (input.resume) input.resume();
       input.on('keypress', onKey);
       render();
+      if (told && told.length) write('\n' + told.join('\n') + '\n'); // render() cleared the screen
     }
 
     async function onKey(str, key) {

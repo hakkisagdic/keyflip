@@ -3972,12 +3972,12 @@ const TOOLS = [
     name: 'keyflip_account_remove',
     title: 'Delete a saved account',
     description:
-      'Permanently delete a saved account and its stored credential from THIS machine. IRREVERSIBLE — the credential cannot be recovered. Refuses if the account is the active one that a running Claude session is using (close it first, or force=true). Mutating + destructive — ask the user, then confirm=true.',
+      'Permanently delete a saved account and its saved logins (CLI, desktop app, browsers) with their backups from THIS machine. IRREVERSIBLE — they cannot be recovered; `stays` lists what was left and why. Refuses if the account is the active one that a running Claude session is using, or a parallel session or a keyflip job of it runs (close it first, or force=true). Mutating + destructive — ask the user, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Account name (from keyflip_list).' },
-        force: { type: 'boolean', description: 'Delete even if it is the active account in use.' },
+        force: { type: 'boolean', description: 'Delete even if something that runs is using it.' },
         confirm: confirmProp.confirm,
       },
       required: ['name', 'confirm'],
@@ -3990,20 +3990,9 @@ const TOOLS = [
       try {
         const name = core.resolveProfile(ctx, String(args.name));
         if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
-        const em = profiles.email(ctx.configDir, name);
-        if (!args.force && ((em && em === core.currentEmail(ctx)) || core.isActive(ctx, name))) {
-          const live = appctl.claudeInstances(ctx.home);
-          if (live.length)
-            throw new Error(
-              "'" +
-                em +
-                "' is the active account " +
-                live.length +
-                ' running Claude session(s) are using — close them first, or set force=true',
-            );
-        }
-        core.removeProfile(ctx, name);
-        return { removed: name };
+        const used = args.force ? null : core.removalBlocker(ctx, name);
+        if (used) throw new Error(used + ', or set force=true');
+        return { removed: name, stays: core.removeProfile(ctx, name).stays };
       } finally {
         l.release();
       }

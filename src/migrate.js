@@ -20,6 +20,7 @@ import * as _agents from './agents.js';
 import * as profiles from './profiles.js';
 import * as _backup from './backup.js';
 import * as backuprotate from './backuprotate.js';
+import * as _importbackup from './importbackup.js';
 import * as container from './migrate-container.js';
 
 const atomicWrite = fsutil.atomicWrite;
@@ -698,7 +699,7 @@ function importTargets(ctx, bundle) {
 // stamp/retention helpers are reused and the copy itself is done here.
 function createImportBackup(ctx, bopts) {
   const force = !!(bopts && bopts.force);
-  const root = path.join(ctx.configDir, 'migrate-backups');
+  const root = _importbackup.backupsRoot(ctx);
   let dir = null;
   const copied = [];
   function ensure() {
@@ -726,8 +727,7 @@ function createImportBackup(ctx, bopts) {
     }
     if (!st.isFile()) return;
     ensure();
-    let rel = path.relative(ctx.home, abs);
-    if (rel.indexOf('..') === 0 || path.isAbsolute(rel)) rel = path.join('outside-home', abs.replace(/[/\\:]/g, '_'));
+    const rel = _importbackup.relOf(ctx, abs);
     const dest = path.join(dir, rel);
     if (fs.existsSync(dest)) return;
     fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
@@ -772,9 +772,10 @@ function createImportBackup(ctx, bopts) {
       });
       ensure();
       saved.forEach(function (kv) {
-        const sdir = path.join(dir, 'store');
+        const rel = _importbackup.storeRel(kv[0]);
+        const dest = path.join(dir, rel);
+        const sdir = path.dirname(dest);
         fs.mkdirSync(sdir, { recursive: true, mode: 0o700 });
-        const dest = path.join(sdir, kv[0] + '.cred');
         fs.writeFileSync(dest, typeof kv[1] === 'string' ? kv[1] : JSON.stringify(kv[1]), { mode: 0o600 });
         try {
           fs.chmodSync(sdir, 0o700);
@@ -782,7 +783,7 @@ function createImportBackup(ctx, bopts) {
         } catch (e) {
           /* non-POSIX FS */
         }
-        copied.push(path.join('store', kv[0] + '.cred'));
+        copied.push(rel);
       });
       importTargets(ctx, bundle).forEach(copy);
     },
