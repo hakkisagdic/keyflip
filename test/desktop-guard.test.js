@@ -284,6 +284,7 @@ const SIGNALS = {
   'mcp.js': [4, 'its own children and itself'],
   'mcpstale.js': [6, 'the MCP server it started to ask it'],
   'pools.js': [1, 'the command it started'],
+  'provusage.js': [1, 'the usage command it started'],
   'proxy.js': [1, "keyflip's own proxy"],
   'proxyroutes.js': [1, 'the command it started'],
   'runner.js': [2, 'the process group of a keyflip job'],
