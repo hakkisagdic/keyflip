@@ -622,7 +622,15 @@ const WRAPPER_ALLOWLIST = [
     callee: 'captureAccount',
     count: 1,
     disposition: 'explicit',
-    reason: 'Saves the login its caller (toolusage.readKiro, gated) read already: no read of its own.',
+    reason: 'Saves the login its caller (toolusage.readKiro, gated) read already.',
+  },
+  {
+    file: 'src/kiro.js',
+    fn: 'renewCopy',
+    callee: 'readCliRaw',
+    count: 1,
+    disposition: 'explicit',
+    reason: 'Is that login still in place? Same item, same consent: its one caller, toolusage.readKiro, is gated.',
   },
   {
     file: 'src/kiro.js',

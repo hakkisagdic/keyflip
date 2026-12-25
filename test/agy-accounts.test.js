@@ -286,6 +286,27 @@ test('FAB-3513: agy switch writes nothing while the login in place is not saved,
   assert.strictEqual(kc.st.cur, good);
 });
 
+test('FAB-3513: agy login without an e-mail is known by its refresh token', async () => {
+  const ctx = makeCtx();
+  const kc = fakeKc();
+  const opts = { keychain: kc.adapter };
+  for (const n of ['b', 'a']) {
+    kc.st.cur = blob(undefined, 'AT-' + n, 'RT-' + n);
+    await agy.capture(ctx, n, opts);
+  }
+  kc.st.cur = blob(undefined, 'AT-a2', 'RT-a'); // agy renewed the access token
+  const renewed = kc.st.cur;
+  assert.strictEqual((await agy.switchTo(ctx, 'a', opts)).already, true);
+  await agy.switchTo(ctx, 'b', opts);
+  assert.strictEqual(savedAgy(ctx, 'a'), renewed);
+  assert.strictEqual(kc.st.cur, savedAgy(ctx, 'b'));
+  // another login without an e-mail is still one that is not saved
+  kc.st.cur = JSON.stringify({ auth_method: 'oauth' }); // and so is one without any token
+  await assert.rejects(agy.switchTo(ctx, 'b', opts), /which is not saved/);
+  kc.st.cur = blob(undefined, 'AT-c', 'RT-c');
+  await assert.rejects(agy.switchTo(ctx, 'b', opts), /which is not saved/);
+});
+
 test('FAB-3513: agy switch says whether the previous login is really back', async () => {
   const { ctx, kc, opts } = await agyTwo();
   const real = kc.adapter.write;
@@ -299,6 +320,12 @@ test('FAB-3513: agy switch says whether the previous login is really back', asyn
     return real(blob('stranger@x.com'), v);
   };
   await assert.rejects(agy.switchTo(ctx, 'b', opts), /did not read back .* could NOT be put back$/);
+  // --force over a login that could not be read
+  kc.adapter.read = async () => ({ found: false, error: 'User interaction is not allowed' });
+  await assert.rejects(
+    agy.switchTo(ctx, 'b', Object.assign({ force: true }, opts)),
+    /denied; the previous login could not be read, so it cannot be put back$/,
+  );
 });
 
 test('FAB-3513: agy capture does not write one account over the saved login of another', async () => {

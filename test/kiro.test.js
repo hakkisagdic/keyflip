@@ -1103,6 +1103,37 @@ test('FAB-3513: of two accounts with one e-mail the login in place is saved to t
   assert.deepStrictEqual([earlier('token'), earlier('registration')], [u.b.cliToken, u.b.cliReg]);
 });
 
+test('FAB-3513: a reading renews no copy with the login of another account that has the same e-mail', function () {
+  const t = refusing(null);
+  const deps = t.deps({ readKeychain: true });
+  // signed in as the same e-mail at another sign-in page (a personal and a company account), not saved yet
+  const other = renewed(rotated(t.b, 'org'), { start_url: 'https://other.awsapps.com/start' });
+  t.state.kv[kiro.CLI_TOKEN_SVC] = other;
+  t.state.kv[kiro.CLI_REG_SVC] = renewed(t.b.cliReg, { client_id: 'CID-org' });
+  t.state.emailByToken.set('AT-b@example.com-org', t.b.email);
+  assert.strictEqual(kiro.renewCopy(t.ctx, kiro.readCliRaw(t.ctx, deps), t.b.email, deps), null);
+  assert.deepStrictEqual(savedCli(t.ctx, 'b'), [t.b.cliToken, t.b.cliReg]);
+  // a switch has to save it: what the account had is kept next to it
+  assert.strictEqual(kiro.switchAccount(t.ctx, 'a', deps).capturedOutgoing, 'b');
+  const earlier = path.join(kiro.accountDir(t.ctx, 'b'), 'cli-token.earlier.json');
+  assert.strictEqual(fs.readFileSync(earlier, 'utf8'), t.b.cliToken);
+  // the same page: the same account signed in again
+  t.state.kv[kiro.CLI_TOKEN_SVC] = rotated(t.a, 'again');
+  t.state.kv[kiro.CLI_REG_SVC] = renewed(t.a.cliReg, { client_id: 'CID-again' });
+  assert.strictEqual(kiro.renewCopy(t.ctx, kiro.readCliRaw(t.ctx, deps), t.a.email, deps), 'a');
+});
+
+test('FAB-3513: a reading adds no CLI login to an account saved with its IDE login only', function () {
+  const ctx = makeCtx();
+  const state = fakeState();
+  const a = fixture('a@example.com');
+  seedLive(ctx, state, a);
+  const deps = depsFor(state, { readKeychain: true });
+  kiro.captureAccount(ctx, Object.assign({}, deps, { name: 'a', email: a.email, surfaces: ['ide'] }));
+  assert.strictEqual(kiro.renewCopy(ctx, kiro.readCliRaw(ctx, deps), a.email, deps), null);
+  assert.strictEqual(kiro.loadBundle(ctx, 'a').cli, null);
+});
+
 test('FAB-3513: saving only the IDE login of an account does not make its old item names the newest', function () {
   const t = loggedOut(null);
   const c = fixture('c@example.com');

@@ -533,6 +533,32 @@ test('FAB-3513: quota reader: a login that answered is saved again; a working ki
   assert.strictEqual(asked(), n + 1);
 });
 
+test('FAB-3513: quota reader: a login that left its place during the usage call is not saved over the newer copy', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain('a');
+  const put = (who, n) =>
+    (kc.kv[kiro.CLI_TOKEN_SVC] = JSON.stringify({
+      access_token: 'FAKE-AT-' + who + n,
+      refresh_token: 'FAKE-RT-' + who + n,
+      expires_at: '2099-01-01T00:00:00.000Z',
+    }));
+  const deps = { run: kc.run, readKeychain: true, platform: 'darwin' };
+  put('a', 1);
+  kiro.captureAccount(ctx, { run: kc.run, kiroCli: 'kiro-cli', running: [] });
+  put('a', 2);
+  let newest;
+  // meanwhile another keyflip has the login renewed, saves it and switches to another account
+  const fetch = async () => {
+    newest = put('a', 3);
+    kiro.captureAccount(ctx, { name: 'a', email: null, run: kc.run, running: [] });
+    put('b', 1);
+    return fetchOk();
+  };
+  await toolusage.readKiro(ctx, Object.assign({ fetch: fetch }, deps));
+  assert.ok(newest, 'the usage call was made');
+  assert.strictEqual(kiro.loadBundle(ctx, 'a').cli.token, newest);
+});
+
 test('quota reader: a refused read is not told as "signed out"', async function () {
   const ctx = makeCtx();
   const kc = fakeKeychain('a');

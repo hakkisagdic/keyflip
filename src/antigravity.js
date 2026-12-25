@@ -97,6 +97,20 @@ function decodeBlob(raw) {
   }
 }
 
+// The same account: the same e-mail, or, where a login names none, the same refresh token (Google keeps it when agy
+// renews the access token).
+function sameAccount(a, b) {
+  const [x, y] = [decodeBlob(a), decodeBlob(b)];
+  if (!x || !y) return false;
+  if (x.email && y.email) return x.email === y.email;
+  return x.hasRefresh && y.hasRefresh && refreshOf(a) === refreshOf(b);
+}
+
+function refreshOf(raw) {
+  const text = raw.trim().replace(/^go-keyring-base64:(.*)$/s, (_, b) => Buffer.from(b, 'base64').toString('utf8'));
+  return JSON.parse(text).token.refresh_token;
+}
+
 // Resolve keychain adapter: allows tests to inject an in-memory fake without touching macOS Keychain.
 /** @param {any} [opts] */
 function keychainOf(opts = {}) {
@@ -370,7 +384,9 @@ function readSaved(ctx, slug) {
 function saveOutgoing(ctx, token) {
   const was = decodeBlob(token);
   const captures = listCaptures(ctx);
-  const mine = was && was.email ? captures.filter((c) => c.email === was.email)[0] : null;
+  const mine =
+    captures.find((c) => was && was.email && c.email === was.email) ||
+    captures.find((c) => sameAccount(readSaved(ctx, c.slug), token));
   if (mine) {
     try {
       saveLive(ctx, mine.slug, token);
@@ -418,11 +434,12 @@ async function switchTo(ctx, slug, opts) {
     throw new Error(unchanged + 'the login in place could not be read (' + before.error + ')');
   }
   const was = before && before.found ? decodeBlob(before.token) : null;
-  const already = !force && !!was && !!was.email && was.email === want.email && (was.hasRefresh || !want.hasRefresh);
+  const same = !!was && sameAccount(before.token, token);
+  const already = !force && same && (was.hasRefresh || !want.hasRefresh);
   if (before && before.found) {
     try {
       // with --force the saved copy is what is asked for: the same account's live login does not go over it
-      if (!(force && was && was.email && was.email === want.email)) saveOutgoing(ctx, before.token);
+      if (!(force && same)) saveOutgoing(ctx, before.token);
     } catch (e) {
       if (!force) throw new Error(unchanged + e.message);
     }
@@ -431,6 +448,7 @@ async function switchTo(ctx, slug, opts) {
   if (!already) {
     // Whatever goes wrong from here on, the login of before is put back, and the message says whether it is there again.
     const undo = async function () {
+      if (before && before.error) return 'the previous login could not be read, so it cannot be put back';
       if (!before || !before.found) return 'there was no login before';
       const there = async () => {
         const r = await kc.read();

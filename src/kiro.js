@@ -1056,8 +1056,9 @@ function nameForLive(ctx, liveCli, liveIde) {
 }
 
 // The saved account of the CLI login in place: by the login itself, else by its e-mail. A copy that says another e-mail
-// is not taken for it. -> { name, guess } or null; guess: several accounts have that e-mail, with different logins, and
-// none has this one, so the first is only believed to be it.
+// is not taken for it. -> { name, guess } or null; guess: the first account with that e-mail is only believed to be it.
+// Several have it, with different logins, and none has this one; or the one that has it signed in at another page (one
+// person can have a personal and a company account with one e-mail).
 function ownerOfCli(ctx, email, liveCli) {
   const mail = normalizeEmail(email);
   const accounts = listAccounts(ctx).map((a) => ({ name: a.name, email: normalizeEmail(a.email) }));
@@ -1068,20 +1069,27 @@ function ownerOfCli(ctx, email, liveCli) {
   if (same) return { name: same.name, guess: false };
   const named = mail ? accounts.filter((a) => a.email === mail) : [];
   const logins = named.map((a) => (loadBundle(ctx, a.name) || {}).cli);
-  const guess = logins.some((cli, i) => i > 0 && !sameLogin(cli, logins[0], 'refresh_token'));
+  const page = (cli) => (cli && (parseJson(cli.token) || {}).start_url) || null;
+  const [had, now] = [page(logins[0]), page(liveCli)];
+  const guess =
+    (!!had && !!now && had !== now) || logins.some((cli, i) => i > 0 && !sameLogin(cli, logins[0], 'refresh_token'));
   return named.length ? { name: named[0].name, guess: guess } : null;
 }
 
 // Kiro renews its login where it stands, and the saved copy falls behind: once its refresh token no longer counts, a
 // later switch to it ends at a sign-in. So a login that just answered is saved again. No guess between two accounts.
-// raw: the login in place, email: whose it is, when kiro-cli said so. -> the account renewed, or null. Never throws.
+// raw: the login that answered, email: whose it is, when kiro-cli said so. An account without a saved CLI login gets none
+// (a switch to it leaves the CLI alone). A switch or another kiro-cli may have changed the login while it was asked: then
+// raw is older than what they saved, so it is saved only while it is still in place.
+// -> the account renewed, or null. Never throws.
 function renewCopy(ctx, raw, email, opts) {
   try {
     const owner = raw && raw.present ? ownerOfCli(ctx, email, raw) : null;
     if (!owner || owner.guess) return null;
     const meta = readMeta(ctx, owner.name) || {};
     const kept = loadBundle(ctx, owner.name);
-    if (meta.cliAccounts && kept && kept.cli && kept.cli.token === raw.token) return null;
+    if (!kept || !kept.cli || (meta.cliAccounts && kept.cli.token === raw.token)) return null;
+    if (readCliRaw(ctx, depsOf(opts)).token !== raw.token) return null;
     captureAccount(ctx, {
       name: owner.name,
       email: normalizeEmail(email) || null,
