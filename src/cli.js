@@ -12539,6 +12539,7 @@ function convReportText(ctx, r) {
     r.empty + ' empty',
     r.skipped + ' skipped',
   ];
+  if (r.unreadable) parts.push(r.unreadable + ' unreadable');
   if (r.live) parts.push(r.live + ' live (indexed up to prefix)');
   if (r.deferred) parts.push(r.deferred + ' deferred');
   if (r.rechunk) parts.push(r.rechunk + ' re-chunked (disk disagreed with the index)');
