@@ -5641,6 +5641,8 @@ async function buildRun(ctx, opts, box) {
   // Full discovery means anything absent is gone. Filtered builds must not delete the rest.
   // An empty app list is NO filter (the CLI passes []), so it must still count as a full build:
   // otherwise a deleted conversation keeps its row, chunk file and vector forever.
+  // A folder that could not be read says nothing about the files in it.
+  const unread = (sources.storeIssues || []).filter((i) => i.unread).map((i) => path.resolve(i.path) + path.sep);
   const full = !scanStop && !(opts.apps && opts.apps.length) && !opts.limitSources && !sources.truncated;
   const nowIsoForGone = () => (ctx.now && ctx.now()) || new Date().toISOString();
   if (full) {
@@ -5666,6 +5668,10 @@ async function buildRun(ctx, opts, box) {
         const goneOnly = !!s && !!sk && !claimedKeys.has(sk) && !discoveredKeys.has(sk);
         if (goneOnly && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
           next[id] = s.sourceGoneAt ? s : Object.assign({}, s, { sourceGoneAt: nowIsoForGone() });
+          return;
+        }
+        if (goneOnly && unread.some((dir) => sk.startsWith(dir)) && fs.existsSync(chunkPath(ctx, id))) {
+          next[id] = s;
           return;
         }
         if (supersededOrGone) {

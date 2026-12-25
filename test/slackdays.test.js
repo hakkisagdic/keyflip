@@ -135,3 +135,74 @@ test('conv index takes the days in, an edited day is read again, and search find
   assert.deepStrictEqual(await hits('walrus migration', { mine: true }), []);
   assert.deepStrictEqual(await hits('zebra certificate', { mine: true }), ['slack:general:2026-12-15']);
 });
+
+// ---- the folder is not always whole, and a forgotten day stays forgotten ------------------------------
+
+const DAY = 'slack:general:2026-12-15';
+const said = (text) => lines([{ ts: String(TS), author: 'Ali', text: text }]);
+async function build(ctx) {
+  const report = await convindex.build(ctx, { apps: [], embed: false });
+  return { report: report, ids: Object.keys(convindex.readMeta(ctx).sources) };
+}
+
+test('links are not followed out of the folder', { skip: process.platform === 'win32' }, function () {
+  const { ctx, root } = setup();
+  const outside = path.join(ctx.home, 'outside');
+  put(outside, 'private', '2026-12-15.jsonl', said('private'));
+  put(root, 'general', '2026-12-14.jsonl', said('hello'));
+  fs.symlinkSync(path.join(outside, 'private', '2026-12-15.jsonl'), path.join(root, 'general', '2026-12-15.jsonl'));
+  fs.symlinkSync(path.join(outside, 'private'), path.join(root, 'private'));
+  assert.deepStrictEqual(
+    all(ctx).map((s) => s.idHint),
+    ['general:2026-12-14'],
+  );
+});
+
+test('a day caught while it is being written keeps its place in the index', async function () {
+  const { ctx, root } = setup();
+  put(root, 'general', '2026-12-15.jsonl', said('the zebra rollout'));
+  await build(ctx);
+  put(root, 'general', '2026-12-15.jsonl', '{"ts":"17');
+  const r = await build(ctx);
+  assert.deepStrictEqual([r.ids, r.report.removed], [[DAY], 0]);
+  assert.match(r.report.errors[0].error, /no line of 2026-12-15\.jsonl could be read/);
+});
+
+test('a folder that is away for a while takes nothing out of the index, also with conv.keepDeleted off', async function () {
+  const { ctx, root } = setup();
+  config.set(ctx, 'conv.keepDeleted', false);
+  put(root, 'general', '2026-12-15.jsonl', said('the zebra rollout'));
+  put(root, 'general', '2026-12-16.jsonl', said('the walrus migration'));
+  await build(ctx);
+  fs.renameSync(root, root + '-away');
+  const away = await build(ctx);
+  assert.deepStrictEqual([away.ids.length, away.report.removed], [2, 0]);
+  assert.match(away.report.errors[0].error, /cannot be read: ENOENT/);
+  fs.renameSync(root + '-away', root);
+  fs.rmSync(path.join(root, 'general', '2026-12-16.jsonl'));
+  assert.deepStrictEqual((await build(ctx)).ids, [DAY], 'a day that was really deleted goes, as the setting says');
+});
+
+test('a forgotten day does not come back in the other format or from a folder that was moved', async function () {
+  const { ctx, root } = setup();
+  const text = said('the zebra rollout');
+  put(root, 'general', '2026-12-15.json', '[' + text.trim() + ']');
+  await build(ctx);
+  convindex.forget(ctx, DAY, { confirm: true });
+  put(root, 'general', '2026-12-15.jsonl', text);
+  assert.deepStrictEqual((await build(ctx)).ids, []);
+  fs.cpSync(root, root + '-new', { recursive: true });
+  config.set(ctx, 'conv.slackDir', root + '-new');
+  assert.deepStrictEqual((await build(ctx)).ids, []);
+  put(root + '-new', 'general', '2026-12-16.jsonl', text);
+  assert.deepStrictEqual((await build(ctx)).ids, ['slack:general:2026-12-16'], 'another day is not meant');
+});
+
+test('a channel name has one id, however the file system spells its letters', function () {
+  const ids = ['NFC', 'NFD'].map(function (form) {
+    const { ctx, root } = setup();
+    put(root, 'yönetim'.normalize(form), '2026-12-15.jsonl', said('hello'));
+    return all(ctx)[0].idHint;
+  });
+  assert.strictEqual(ids[0], ids[1]);
+});

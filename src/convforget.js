@@ -166,6 +166,8 @@ export function forgottenSources(ctx, keys) {
       if (has(src) || placesOf(ctx, src).some((place) => keys.has(idKey(secondId(id, place))))) return true;
       if (!keys.has(idKey(id))) return false;
       const entry = keys.get(idKey(id));
+      // A Slack day is its channel and date, wherever its file is: in the other format, in a folder that was moved.
+      if (src.app === 'slack') return true;
       return entry && entry.source ? false : null;
     },
   };

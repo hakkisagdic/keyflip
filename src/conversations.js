@@ -1921,20 +1921,19 @@ function slackSources(ctx) {
   const found = slackdays.discover(ctx);
   found.days.forEach((d) => {
     // two channel names may fold into one id ("satış" and "satıs"): the hash keeps them apart
-    const plain = safeId(d.channel);
+    const channel = d.channel.normalize('NFC');
+    const plain = safeId(channel);
     const name =
-      plain === d.channel
-        ? plain
-        : plain + '-' + crypto.createHash('sha1').update(d.channel.normalize('NFC')).digest('hex').slice(0, 6);
+      plain === channel ? plain : plain + '-' + crypto.createHash('sha1').update(channel).digest('hex').slice(0, 6);
     const src = statSource(d.path, 'slack-day', {
       app: 'slack',
       surface: 'chat',
       idHint: name + ':' + d.day,
-      title: '#' + d.channel + ' ' + d.day,
+      title: '#' + channel + ' ' + d.day,
     });
     if (src) out.push(src);
   });
-  if (found.issue) out.issues = [Object.assign({ app: 'slack' }, found.issue)];
+  out.issues = found.issues.map((i) => Object.assign({ app: 'slack' }, i));
   return out;
 }
 
