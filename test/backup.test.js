@@ -4,6 +4,9 @@ import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
 import * as backup from '../src/backup.js';
+import * as desktophold from '../src/desktophold.js';
+import * as fleet from '../src/fleet.js';
+import * as profiles from '../src/profiles.js';
 import { makeCtx } from './helpers.js';
 
 function walk(dir, base) {
@@ -66,4 +69,37 @@ test('backup.prune keeps newest 3 old backups, moves older ones to Trash, and le
   backup.create(ctx, { keep: Infinity });
   assert.strictEqual(backup.prune(ctx), 0);
   assert.strictEqual(backup.list(ctx).length, 5);
+});
+
+// FAB-4800: a restore moves no login and calls no fleet command back.
+test('restore keeps the fleet commands carried out since, brings back older ones, and leaves the chosen account', function () {
+  const ctx = makeCtx();
+  const list = path.join(ctx.configDir, 'fleet-applied.json');
+  const known = (ids) => assert.deepStrictEqual(JSON.parse(fs.readFileSync(list, 'utf8')).ids, ids);
+  profiles.write(ctx.configDir, { name: 'work', email: 'work@example.test' });
+  fleet.markApplied(ctx, 'before');
+  desktophold.recordManual(ctx, 'old-choice');
+  const snap = backup.create(ctx, { keep: Infinity });
+  assert.strictEqual(fs.existsSync(path.join(snap.path, 'desktop-manual.json')), false);
+
+  fleet.markApplied(ctx, 'since');
+  desktophold.recordManual(ctx, 'new-choice');
+  // A backup of an older keyflip has the record of the choice.
+  fs.writeFileSync(path.join(snap.path, 'desktop-manual.json'), JSON.stringify({ target: 'old-choice', at: 1 }));
+  profiles.remove(ctx.configDir, 'work');
+  assert.strictEqual(backup.restore(ctx, snap.name).files, 2);
+  assert.strictEqual(profiles.exists(ctx.configDir, 'work'), true);
+  known(['before', 'since']);
+  assert.strictEqual(desktophold.readManual(ctx).target, 'new-choice');
+
+  // The list is gone here (a reset, a new machine): what the backup knows was carried out does not run again.
+  fs.rmSync(list);
+  backup.restore(ctx, snap.name);
+  known(['before']);
+
+  // The list holds the last 1000: the ones of the backup go first.
+  const many = Array.from({ length: 1000 }, (_, i) => 'n' + i);
+  fs.writeFileSync(list, JSON.stringify({ ids: many }));
+  backup.restore(ctx, snap.name);
+  known(many);
 });

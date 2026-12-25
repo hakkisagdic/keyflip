@@ -18,10 +18,17 @@ function atomicFailure(tmp, cause) {
   );
   err.code = 'EATOMIC';
   err.tmpPath = tmp;
+  err.cause = cause;
   return err;
 }
 
 function atomicWrite(filePath, data, mode) {
+  stageWrite(filePath, data, mode).put();
+}
+
+// The two halves of atomicWrite, for files that belong together: write all of them completely beside their targets
+// first, then put them in place. -> { tmp, put() }. Who does not put a file removes tmp.
+function stageWrite(filePath, data, mode) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   // When the caller doesn't pin a mode, preserve the existing file's permission
   // bits (default 0600 for a new file) rather than silently re-setting them.
@@ -38,7 +45,21 @@ function atomicWrite(filePath, data, mode) {
   } catch (e) {
     /* ignore */
   }
-  fs.writeFileSync(tmp, data, { mode: mode });
+  try {
+    fs.writeFileSync(tmp, data, { mode: mode });
+  } catch (e) {
+    // A part of the content (a full disk): of no use, and it can hold a login.
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch (e2) {
+      /* ignore */
+    }
+    throw e;
+  }
+  return { tmp: tmp, put: () => putStaged(tmp, filePath, data, mode) };
+}
+
+function putStaged(tmp, filePath, data, mode) {
   try {
     fs.renameSync(tmp, filePath);
   } catch (e) {
@@ -207,4 +228,4 @@ function readJsonForWrite(filePath) {
   }
 }
 
-export { atomicWrite, atomicWriteChunks, sortKeys, writeJsonStable, readJsonForWrite, safeDestUnder };
+export { atomicWrite, stageWrite, atomicWriteChunks, sortKeys, writeJsonStable, readJsonForWrite, safeDestUnder };
