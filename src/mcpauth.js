@@ -27,6 +27,10 @@ const MIN_PASSWORD = 12;
 // few times. A stored hash keeps the N it was made with (verifyPassword reads it back), so a password set
 // before this change still works until the next `keyflip mcp passwd`.
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, keylen: 32 };
+// Most memory and rounds a stored hash may ask for (8 times today's cost): the numbers come from a file, and scrypt
+// throws on a memory limit past a safe integer, or tries to take whatever it is told.
+const SCRYPT_MAX_MEM = 1024 * 1024 * 1024;
+const SCRYPT_MAX_P = 16;
 const MAX_CLIENTS = 50;
 const MAX_SPENT = 500;
 
@@ -101,6 +105,7 @@ function storedHash(p) {
   // scrypt throws on parameters outside these
   if (![p.N, p.r, p.p].every((n) => Number.isSafeInteger(n) && n > 0) || p.N < 2 || !Number.isInteger(Math.log2(p.N)))
     return null;
+  if (128 * p.N * p.r > SCRYPT_MAX_MEM || p.p > SCRYPT_MAX_P) return null;
   const want = Buffer.from(p.hash, 'base64');
   return want.length === SCRYPT.keylen ? want : null;
 }
@@ -236,20 +241,27 @@ function createStore(ctx, opts) {
     const o = loadO();
     const ids = Object.keys(o.clients);
     if (ids.length >= MAX_CLIENTS) {
-      // Evict the oldest client that holds no live refresh token, so open registration cannot lock
-      // the owner out by filling the table.
+      // Evict a client that holds no live refresh token, so open registration cannot lock the owner out by filling the
+      // table: the oldest one of the source that registered the most of them. Were it the oldest of all, a stranger's
+      // registrations would push out the owner's client while the owner is still typing the password.
       const live = new Set(
         Object.keys(o.refresh).map(function (k) {
           return o.refresh[k].clientId;
         }),
       );
-      const idle = ids
-        .filter(function (id) {
-          return !live.has(id);
-        })
-        .sort(function (x, y) {
-          return o.clients[x].createdAt - o.clients[y].createdAt;
-        });
+      const perSource = new Map();
+      const from = function (id) {
+        return o.clients[id].from || '';
+      };
+      const idle = ids.filter(function (id) {
+        return !live.has(id);
+      });
+      idle.forEach(function (id) {
+        perSource.set(from(id), (perSource.get(from(id)) || 0) + 1);
+      });
+      idle.sort(function (x, y) {
+        return perSource.get(from(y)) - perSource.get(from(x)) || o.clients[x].createdAt - o.clients[y].createdAt;
+      });
       if (!idle.length) throw new Error('too many registered clients');
       delete o.clients[idle[0]];
     }
@@ -258,6 +270,7 @@ function createStore(ctx, opts) {
       name: meta.name || null,
       redirectUris: meta.redirectUris.slice(),
       createdAt: now(),
+      from: meta.from || undefined,
     };
     saveO(o);
     return { clientId: id, client: o.clients[id] };

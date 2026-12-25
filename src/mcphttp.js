@@ -12,12 +12,14 @@
 //   * OAuth: RFC 8414 metadata, RFC 7591 open registration (public clients, PKCE S256 required),
 //     /authorize behind the owner's password, exact redirect_uri match, one-use 60 s codes,
 //     rotating refresh tokens with reuse detection, RFC 7009 revocation.
-//   * Brute force: password attempts back off per SOURCE (the proxy-set client address, see sourceOf) with
+//   * Brute force: password attempts back off per SOURCE (the proxy-set client address, see sourceOf and sourceGroup) with
 //     growing waits. A burst across many sources slows every attempt; the right password is refused only while the
 //     waiting room (MAX_LOGINS_WAITING) is full, and a refusal there is not counted as a failure.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
-//     and every string in a result is passed through the secret redactor before it leaves.
-//   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments.
+//     and every string in a result has its secrets and e-mail addresses masked before it leaves (src/remotemask.js),
+//     which also bounds the size of an answer.
+//   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments. What a stranger
+//     can cause (registrations, refused logins) is written a few times an hour and counted beyond that.
 import http from 'http';
 import crypto from 'crypto';
 import net from 'net';
@@ -27,7 +29,7 @@ import * as mcpexpose from './mcpexpose.js';
 import * as logmod from './log.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _config from './config.js';
-import { redact } from './redact.js';
+import { redactResponse, MAX_ANSWER } from './remotemask.js';
 
 const MAX_BODY = 1024 * 1024;
 const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
@@ -55,6 +57,10 @@ const MAX_SOURCES = 10000;
 // A call that has not finished in this time is answered with an error and the queue moves on, so one hung
 // tools/call cannot block the endpoint for every client. The call itself may still be running.
 const CALL_TIMEOUT_MS = 5 * 60 * 1000;
+// Lines a kind of event that needs no login may write to the action log in each window; the rest of the window is one
+// line with their number. The log itself has no limit, so a stranger could fill the disk with it.
+const STRANGER_LINES = 20;
+const STRANGER_WINDOW_MS = 60 * 60 * 1000;
 
 // Socket addresses and URL hostnames: URL.hostname keeps the brackets of an IPv6 literal ("[::1]").
 function isLoopback(addr) {
@@ -73,6 +79,22 @@ function sourceOf(peer, xff, trustProxy) {
   const parts = xff.split(',');
   const last = parts[parts.length - 1].trim();
   return net.isIP(last) ? last.toLowerCase() : sock;
+}
+
+// Who a source is for counting: an IPv4 address, or the /64 of an IPv6 one. One subscriber gets a whole /64, so counted
+// by address one stranger would never reach a lock, could fill the waiting room and so keep the owner out.
+function sourceGroup(ip) {
+  if (net.isIP(ip) !== 6 || isLoopback(ip)) return ip;
+  const sides = new URL('http://[' + ip.replace(/%.*$/, '') + ']/').hostname.slice(1, -1).split('::');
+  const parts = sides.map(function (x) {
+    return x ? x.split(':') : [];
+  });
+  const all = parts[0].concat(
+    Array(sides.length > 1 ? 8 - parts[0].length - parts[1].length : 0).fill('0'),
+    parts[1] || [],
+  );
+  if (all.slice(0, 6).join(':') === '0:0:0:0:0:ffff') return ip; // an IPv4 address in IPv6 form
+  return all.slice(0, 4).join(':') + '::/64';
 }
 
 // ---- brute-force guard --------------------------------------------------------------------------
@@ -142,6 +164,37 @@ function logField(v, max) {
   return max && s.length > max ? s.slice(0, max) : s;
 }
 
+// The action log for events anyone can cause. write(kind, rest) logs `kind rest`; past STRANGER_LINES of a kind in the
+// window it only counts, and the number is written when the window ends, or with flush() when the server stops.
+function createStrangerLog(now, log) {
+  const kinds = new Map(); // kind -> { since, lines, more, timer }; the kinds are fixed words of this file
+  function close(kind) {
+    const e = kinds.get(kind);
+    clearTimeout(e.timer);
+    kinds.delete(kind);
+    if (e.more) log(kind + ': ' + e.more + ' more since ' + new Date(e.since).toISOString());
+  }
+  return {
+    write: function (kind, rest) {
+      const t = now();
+      if (kinds.has(kind) && t - kinds.get(kind).since >= STRANGER_WINDOW_MS) close(kind);
+      if (!kinds.has(kind)) kinds.set(kind, { since: t, lines: 0, more: 0, timer: null });
+      const e = kinds.get(kind);
+      if (e.lines < STRANGER_LINES) {
+        e.lines++;
+        return log(kind + ' ' + rest);
+      }
+      e.more++;
+      if (e.timer) return;
+      e.timer = setTimeout(close, STRANGER_WINDOW_MS - (t - e.since), kind);
+      if (e.timer.unref) e.timer.unref();
+    },
+    flush: function () {
+      Array.from(kinds.keys()).forEach(close);
+    },
+  };
+}
+
 // -> the promise, or a rejection after ms when it has not settled by then; onLate() runs right before that rejection
 function withTimeout(p, ms, onLate) {
   let timer;
@@ -166,33 +219,6 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
     return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
   });
-}
-
-function redactResult(v, depth) {
-  if (typeof v === 'string') return redact(v);
-  if (!v || typeof v !== 'object' || depth > 64) return v;
-  if (Array.isArray(v))
-    return v.map(function (x) {
-      return redactResult(x, depth + 1);
-    });
-  const out = {};
-  Object.keys(v).forEach(function (k) {
-    out[k] = redactResult(v[k], depth + 1);
-  });
-  return out;
-}
-
-// Mask secret shapes in what a tool RETURNED (content, structuredContent, every string of an error). The tool
-// list is left alone, so tools/list stays byte-identical to stdio.
-function redactResponse(r) {
-  if (!r || typeof r !== 'object') return r;
-  const out = Object.assign({}, r);
-  if (out.result && typeof out.result === 'object' && (out.result.content || out.result.structuredContent)) {
-    out.result = redactResult(out.result, 0);
-  }
-  // Every string of an error (message, data, anything nested), not only its message.
-  if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0);
-  return out;
 }
 
 function readBody(req) {
@@ -244,7 +270,7 @@ function oauthError(res, status, code, desc) {
 }
 
 // A redirect_uri a public client may register: https anywhere, http only to a loopback host; never a
-// fragment. Matching later is EXACT string equality against the registered value.
+// fragment. Matching later is redirectMatches().
 function validRedirectUri(u) {
   if (typeof u !== 'string' || u.length > 2000) return false;
   let p;
@@ -255,8 +281,33 @@ function validRedirectUri(u) {
   }
   if (u.indexOf('#') !== -1 || p.hash) return false; // a bare trailing # has an empty p.hash
   if (p.protocol === 'https:') return true;
-  if (p.protocol === 'http:') return p.hostname === '127.0.0.1' || p.hostname === 'localhost' || p.hostname === '[::1]';
-  return false;
+  return isLoopbackRedirect(p);
+}
+
+function isLoopbackRedirect(p) {
+  return p.protocol === 'http:' && (p.hostname === 'localhost' || isLoopback(p.hostname));
+}
+
+// Is `uri` one of the registered ones? Exact string equality, with the one exception of RFC 8252 7.3: for a http
+// loopback address the PORT is ignored, because a native client (Claude Code) listens on another free port at every
+// sign-in and keeps its registration. Scheme, host, path and query still have to be the same.
+function redirectMatches(registered, uri) {
+  if (typeof uri !== 'string') return false;
+  if (registered.indexOf(uri) !== -1) return true;
+  if (!validRedirectUri(uri)) return false;
+  const portless = function (u) {
+    const p = new URL(u);
+    if (!isLoopbackRedirect(p) || p.username || p.password) return null;
+    p.port = '';
+    return p.href;
+  };
+  const want = portless(uri);
+  return (
+    want !== null &&
+    registered.some(function (r) {
+      return validRedirectUri(r) && portless(r) === want;
+    })
+  );
 }
 
 function loginPage(q, client, message) {
@@ -307,6 +358,9 @@ function sendHtml(res, status, html, extra) {
       Object.assign(
         {
           'Content-Type': 'text/html; charset=utf-8',
+          // Not 'no-referrer': under it a browser sends `Origin: null` with the form of this very page (Fetch
+          // standard), and route() refuses that. 'same-origin' sends nothing to any other site either.
+          'Referrer-Policy': 'same-origin',
           'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
           'X-Frame-Options': 'DENY',
         },
@@ -335,6 +389,7 @@ function start(ctx, opts) {
         };
   const store = mcpauth.createStore(ctx, { now: now, accessTtlMs: opts.accessTtlMs });
   const guard = createGuard(now);
+  const strangers = createStrangerLog(now, logmod.log);
   const sessions = new Map(); // id -> { clientId, lastSeen }
   const stats = { scryptInflight: 0, scryptMaxInflight: 0, scryptCalls: 0, loginsWaiting: 0, loginsMaxWaiting: 0 };
   const checkQueue = []; // resolvers of the attempts that wait for a free password check, oldest first
@@ -366,7 +421,7 @@ function start(ctx, opts) {
     if (
       typeof value !== 'string' ||
       !value
-        .replace(/^https?:\/\//, '')
+        .replace(/^https?:(?:\/\/|$)/i, '')
         .replace(/:\d*$/, '')
         .trim()
     )
@@ -446,6 +501,7 @@ function start(ctx, opts) {
       token_endpoint_auth_methods_supported: ['none'],
       revocation_endpoint_auth_methods_supported: ['none'],
       scopes_supported: ['mcp'],
+      authorization_response_iss_parameter_supported: true, // RFC 9207: redirectWith always gets `iss`
     });
   }
   function metaPR(res) {
@@ -474,11 +530,11 @@ function start(ctx, opts) {
     const name = typeof body.client_name === 'string' ? body.client_name.slice(0, 100) : null;
     let r;
     try {
-      r = store.registerClient({ name: name, redirectUris: uris });
+      r = store.registerClient({ name: name, redirectUris: uris, from: sourceGroup(clientIp(req)) });
     } catch (e) {
       return oauthError(res, 503, 'temporarily_unavailable', e.message);
     }
-    logmod.log('mcp-http register client=' + logField(r.clientId));
+    strangers.write('mcp-http register', 'client=' + logField(r.clientId));
     sendJson(res, 201, {
       client_id: r.clientId,
       client_id_issued_at: Math.floor(r.client.createdAt / 1000),
@@ -499,30 +555,31 @@ function start(ctx, opts) {
     res.end();
   }
 
-  // Validate the authorization request. Client/redirect errors are shown, never redirected (an
-  // unverified redirect_uri must never receive anything); the rest go back to the client.
+  // Validate the authorization request. Every error is shown, never redirected: registration is open, so before the
+  // password anyone could register a client and use a link to this server to send people to an address of theirs
+  // (an open redirector, RFC 9700 4.11.2).
   function checkAuthorize(res, q) {
     const client = store.getClient(q.client_id);
     if (!client) {
       sendHtml(res, 400, '<p>Unknown client.</p>');
       return null;
     }
-    if (typeof q.redirect_uri !== 'string' || client.redirectUris.indexOf(q.redirect_uri) === -1) {
+    if (!redirectMatches(client.redirectUris, q.redirect_uri)) {
       sendHtml(res, 400, '<p>redirect_uri does not match the registered one.</p>');
       return null;
     }
-    const back = function (err, desc) {
-      redirectWith(res, q.redirect_uri, { error: err, error_description: desc, state: q.state, iss: cfg.baseUrl });
+    const refuse = function (err, desc) {
+      sendHtml(res, 400, '<p>' + esc(err) + ': ' + esc(desc) + '.</p>');
       return null;
     };
-    if (q.response_type !== 'code') return back('unsupported_response_type', 'response_type must be code');
+    if (q.response_type !== 'code') return refuse('unsupported_response_type', 'response_type must be code');
     if (
       q.code_challenge_method !== 'S256' ||
       typeof q.code_challenge !== 'string' ||
       !/^[A-Za-z0-9_-]{43}$/.test(q.code_challenge)
     )
-      return back('invalid_request', 'PKCE with code_challenge_method S256 is required');
-    if (!resourceOk(q.resource)) return back('invalid_target', 'unknown resource');
+      return refuse('invalid_request', 'PKCE with code_challenge_method S256 is required');
+    if (!resourceOk(q.resource)) return refuse('invalid_target', 'unknown resource');
     return client;
   }
 
@@ -562,9 +619,10 @@ function start(ctx, opts) {
     const client = checkAuthorize(res, q);
     if (!client) return;
     const ip = clientIp(req);
-    const wait = guard.wait(ip);
+    const source = sourceGroup(ip);
+    const wait = guard.wait(source);
     if (wait > 0) {
-      logmod.log('mcp-http login refused (locked) ip=' + logField(ip));
+      strangers.write('mcp-http login refused (locked)', 'ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts. Try again later.'), {
         'Retry-After': String(Math.ceil(wait / 1000)),
       });
@@ -575,14 +633,14 @@ function start(ctx, opts) {
     const slow = guard.slow(1);
     const mustWait = slow > 0 || stats.scryptInflight >= MAX_SCRYPT_INFLIGHT;
     if (mustWait && stats.loginsWaiting >= MAX_LOGINS_WAITING) {
-      logmod.log('mcp-http login refused (busy) ip=' + logField(ip));
+      strangers.write('mcp-http login refused (busy)', 'ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts at once. Try again.'), {
         'Retry-After': String(Math.max(1, Math.ceil(slow / 1000))),
       });
     }
     // Charge the attempt before any await, so a parallel burst from one source locks that source while its first
     // checks still run; a correct password refunds it below.
-    guard.fail(ip);
+    guard.fail(source);
     if (mustWait) await waitForCheck(slow);
     else stats.scryptInflight++;
     stats.scryptCalls++;
@@ -597,10 +655,10 @@ function start(ctx, opts) {
       else stats.scryptInflight--;
     }
     if (!ok) {
-      logmod.log('mcp-http login failed ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));
+      strangers.write('mcp-http login failed', 'ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));
       return sendHtml(res, 401, loginPage(q, client, 'Wrong password.'));
     }
-    guard.ok(ip);
+    guard.ok(source);
     const code = store.issueCode({
       clientId: q.client_id,
       redirectUri: q.redirect_uri,
@@ -685,13 +743,6 @@ function start(ctx, opts) {
   }
 
   async function mcpPost(req, res, principal) {
-    const pv = req.headers['mcp-protocol-version'];
-    if (pv && mcp.SUPPORTED_VERSIONS.indexOf(String(pv)) === -1)
-      return sendJson(res, 400, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32600, message: 'unsupported MCP-Protocol-Version' },
-      });
     let raw;
     try {
       raw = await readBody(req);
@@ -708,6 +759,16 @@ function start(ctx, opts) {
     const isInit = msgs.some(function (m) {
       return m && m.method === 'initialize';
     });
+    // `initialize` negotiates the version in its body, so a client that already names a newer one in the header gets
+    // an answer it can go on with. For anything else a 400 that is no error of the 2026-07-28 revision tells a client
+    // of that revision to fall back to `initialize`.
+    const pv = req.headers['mcp-protocol-version'];
+    if (!isInit && pv && mcp.SUPPORTED_VERSIONS.indexOf(String(pv)) === -1)
+      return sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'unsupported MCP-Protocol-Version' },
+      });
     pruneSessions();
     let sid = req.headers['mcp-session-id'];
     const extra = {};
@@ -773,7 +834,14 @@ function start(ctx, opts) {
       res.writeHead(202, baseHeaders(extra));
       return res.end();
     }
-    result = Array.isArray(result) ? result.map(redactResponse) : redactResponse(result);
+    if (Array.isArray(result)) {
+      const total = { left: MAX_ANSWER };
+      for (let i = 0; i < result.length; i++) {
+        result[i] = redactResponse(result[i], total);
+        // Masking takes the CPU: other requests get their turn between two answers.
+        await new Promise(setImmediate);
+      }
+    } else result = redactResponse(result);
     const accept = String(req.headers.accept || '');
     if (accept.indexOf('text/event-stream') !== -1 && accept.indexOf('application/json') === -1) {
       res.writeHead(200, baseHeaders(Object.assign({ 'Content-Type': 'text/event-stream' }, extra)));
@@ -852,7 +920,7 @@ function start(ctx, opts) {
       // A lasting listener: a later server error (an accept failure such as EMFILE) is logged and never
       // throws, so it cannot end the process. Only the code is written, never a request, header or token.
       server.on('error', function (e) {
-        logmod.log('mcp-http server error code=' + logField(e && e.code ? e.code : 'unknown', 100));
+        strangers.write('mcp-http server error', 'code=' + logField(e && e.code ? e.code : 'unknown', 100));
       });
       const port = server.address().port;
       try {
@@ -869,6 +937,7 @@ function start(ctx, opts) {
         resource: cfg.resource,
         stats: stats,
         close: function () {
+          strangers.flush();
           return new Promise(function (r) {
             server.close(function () {
               r();
@@ -881,4 +950,4 @@ function start(ctx, opts) {
   });
 }
 
-export { start, createGuard, validRedirectUri, redactResponse, sourceOf };
+export { start, createGuard, validRedirectUri, redactResponse, sourceOf, sourceGroup };

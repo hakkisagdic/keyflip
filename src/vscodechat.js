@@ -12,6 +12,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { uriToPath } from './cursor.js';
+import { cutText } from './transcript.js';
 import { isMissing } from './readfault.js';
 
 const MAX_MESSAGE_CHARS = 200000;
@@ -126,7 +127,7 @@ function replayState(input) {
 function clampText(text) {
   const t = String(text || '').trim();
   if (!t) return '';
-  return t.length > MAX_MESSAGE_CHARS ? t.slice(0, MAX_MESSAGE_CHARS) : t;
+  return t.length > MAX_MESSAGE_CHARS ? cutText(t, MAX_MESSAGE_CHARS) : t;
 }
 
 function extractUserText(msg) {

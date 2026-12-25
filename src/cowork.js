@@ -26,7 +26,8 @@ function toIso(t) {
   return String(t);
 }
 
-function readIndex(file) {
+// `maskText`: see list(). The first message is masked before it is cut, with enough behind the cut to see a whole value.
+function readIndex(file, maskText) {
   let j;
   try {
     j = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -34,12 +35,15 @@ function readIndex(file) {
     return null;
   }
   if (!j || !j.sessionId) return null;
+  let first = typeof j.initialMessage === 'string' ? j.initialMessage : null;
+  // With its line breaks: `password:` hides the rest of its line.
+  if (first && maskText) first = maskText(first.trimStart().slice(0, 5000));
+  if (first !== null) first = first.replace(/\s+/g, ' ').trim();
   return {
     sessionId: j.sessionId,
     cliSessionId: j.cliSessionId || null,
     title: (j.title || '').trim() || null,
-    initialMessage:
-      typeof j.initialMessage === 'string' ? j.initialMessage.replace(/\s+/g, ' ').trim().slice(0, 120) : null,
+    initialMessage: first === null ? null : first.slice(0, 120),
     cwd: j.cwd || null,
     model: j.model || null,
     account: j.emailAddress || j.accountName || null,
@@ -51,7 +55,8 @@ function readIndex(file) {
 }
 
 // List Cowork sessions across ALL accounts, newest activity first.
-// opts: { search, account, includeArchived, limit }.
+// opts: { search, account, includeArchived, limit, maskText, maskTitle }. maskText(text), maskTitle(title): what `search`
+// looks at instead of the text itself (a remote client must not search what it is not shown).
 function list(ctx, opts) {
   opts = opts || {};
   const root = coworkDir(ctx);
@@ -83,7 +88,7 @@ function list(ctx, opts) {
       }
       files.forEach(function (f) {
         if (f.indexOf('local_') !== 0 || f.slice(-5) !== '.json') return;
-        const r = readIndex(path.join(odir, f));
+        const r = readIndex(path.join(odir, f), opts.search ? opts.maskText : undefined);
         if (r) {
           r.accountUuid = a;
           // The session's own data dir (transcript, outputs) exists only in its home account.
@@ -114,13 +119,12 @@ function list(ctx, opts) {
     });
   if (opts.search) {
     const t = String(opts.search).toLowerCase();
+    const holds = function (s, masked) {
+      return (opts.maskText && s && !masked ? opts.maskText(s) : s || '').toLowerCase().indexOf(t) !== -1;
+    };
     out = out.filter(function (r) {
-      return (
-        (r.title || '').toLowerCase().indexOf(t) !== -1 ||
-        (r.initialMessage || '').toLowerCase().indexOf(t) !== -1 ||
-        (r.cwd || '').toLowerCase().indexOf(t) !== -1 ||
-        (r.account || '').toLowerCase().indexOf(t) !== -1
-      );
+      const title = opts.maskTitle ? opts.maskTitle(r.title || '') : r.title;
+      return holds(title, !!opts.maskTitle) || holds(r.initialMessage, true) || holds(r.cwd) || holds(r.account);
     });
   }
   if (opts.account)

@@ -8,6 +8,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { cutText } from './transcript.js';
 
 const MAX_MESSAGE_CHARS = 200000;
 const MAX_MESSAGES = 20000;
@@ -128,7 +129,7 @@ function cleanText(text) {
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .trim();
   if (!cleaned) return '';
-  return cleaned.length > MAX_MESSAGE_CHARS ? cleaned.slice(0, MAX_MESSAGE_CHARS) : cleaned;
+  return cleaned.length > MAX_MESSAGE_CHARS ? cutText(cleaned, MAX_MESSAGE_CHARS) : cleaned;
 }
 
 function emptyParsed(opts) {

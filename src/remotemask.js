@@ -1,0 +1,364 @@
+// What a remote MCP client gets to see (src/mcphttp.js): every string a tool returned, masked, and an answer of a bounded
+// size. The tools use maskRemote() too, where they cut or search a text for such a client (src/mcp.js): a cut made before
+// the mask can take away the word that names a secret, and a search in the plain text answers guesses about it.
+import * as _convmask from './convmask.js';
+import * as _outboundmask from './outboundmask.js';
+import * as _pii from './pii.js';
+import * as _secretscan from './secretscan.js';
+import { redact, KEY_RULES } from './redact.js';
+
+// Characters one answer may hold (its JSON is a little longer, and is sent twice: as text and as structuredContent).
+// keyflip_conv_show gives at most 400 000. Masking this many takes some 0.2 s, and nobody else is served meanwhile.
+const MAX_ANSWER = 500000;
+// What a cut text is masked with past its cut, so that a hint that follows a value (`user:value@host`) is still seen.
+// Longer than any rule looks ahead: the longest is 32 768, for the lines of a private key before its END line.
+const MARGIN = 40000;
+// What a value costs besides its characters: its quotes, comma and indent, and some of the time each one takes to mask.
+const VALUE_COST = 10;
+const CUT = '\n…[truncated by keyflip]';
+const CUT_NOTE =
+  'keyflip cut this answer at ' +
+  MAX_ANSWER +
+  ' characters, the most a remote client gets. Ask for less: a lower limit, a filter, or one item.';
+
+// Fields that hold a credential by name, whatever the value looks like (`x-goog-api-key` in a header that a proxy rule
+// sets, `apiKey`). Only the end of the name counts: `tokenKind` and `secretName` say something about one.
+const SECRET_FIELD =
+  /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passwd|pwd|passphrase|secret|credentials?|token)$/i;
+// Fields that hold what a person or a model wrote. Their text gets the rules for free text also when it is one word.
+const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
+// Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
+// (`--password`, `kiraz`).
+const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
+// One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
+const NAMED_WORD = /=|:\/\/[^/\s]*@/;
+// Fields that are stored cut, and the length from which their last word can be half of one. Labels and previews are cut at
+// 100 to 200 characters. The index cuts a title first and masks it then, and a mask is often shorter than its value, so a
+// title of any length can be a cut one.
+const CUT_FIELD = { title: 0, label: 80, preview: 80, notes: 4000 };
+// Half of a URL's user and password, and half of an e-mail address, before the sign of a cut: `…`, or the line that the
+// write store (src/writeindex.js) puts where it cut a file. What gave them away stood behind the cut.
+const HALF_URL = /(:\/\/[^\s/@"'`<>]{0,200}:)[^\s@"'`<>…]{1,400}(?=\s?(?:…|«keyflip_truncated))/g;
+const HALF_EMAIL = /(?<![\w.+-])([\w.+-])[\w.+-]{0,200}(@[\w.-]{0,200})(?=\s?(?:…|«keyflip_truncated))/g;
+// The first word behind that line can be the other half.
+const HALF_START = /(«keyflip_truncated \d+ bytes»\n)[^\s[«]\S*/g;
+// The beginning of a key before the sign of a cut is too short for the rule that knows the whole key, so there its prefix
+// is enough, whatever follows. The prefixes are read out of the rules. The `…` in `o…@example.com` is no cut.
+const CUT_SIGN = /\s?(?:…(?!@)|«keyflip_truncated)/g;
+const RUN_CHAR = /[^\s"'`<>()[\]{}…«»]/;
+const RULES = _outboundmask.KEY_RULES.concat(
+  KEY_RULES,
+  _secretscan.SECRET_PATTERNS.filter((p) => !p.proseSkip).map((p) => p.re),
+);
+const HALF_KEY = new RegExp('(?:' + RULES.flatMap(keyHeads).join('|') + ')' + RUN_CHAR.source + '+$');
+// How much text before the last word is looked at with it: a name and its `:` or `=`, or `Bearer `.
+const HEAD_CHARS = 120;
+// How far around a cut cutShown() looks. The rules for free text find the sign of a value within a few hundred characters.
+const CUT_MARGIN = 2000;
+// What a mask leaves in place of a value (`o…@example.com` for an address).
+const MARK = /\[REDACTED(?::[^\]\n]{0,40})?\]|«keyflip_redacted»|\[…\]|…/g;
+
+// owner@example.com -> o…@example.com: accounts stay apart in the answer, the address does not leave the machine.
+function maskEmails(s) {
+  if (s.indexOf('@') === -1) return s;
+  let out = '';
+  let at = 0;
+  _pii.detect(s, { categories: ['email'] }).forEach(function (m) {
+    if (m.start < at) return;
+    out += s.slice(at, m.start) + m.match[0] + '…' + m.match.slice(m.match.lastIndexOf('@'));
+    at = m.end;
+  });
+  return out + s.slice(at);
+}
+
+// One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
+// would take ids that later calls need. `before`: the pieces of a command line in front of it.
+function maskRemote(s, prose, before) {
+  let out = redact(s);
+  const free = prose || /\s/.test(out);
+  if (free) out = _convmask.maskConvOutput(out).text;
+  else out = _secretscan.maskSecrets(out).text;
+  // Text can hold a secret of no known shape (`password: kiraz`, also in one line of a log or an error), so it gets the
+  // rules for text that leaves the machine as well.
+  if (free || before || NAMED_WORD.test(out))
+    out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
+  return maskHalves(maskEmails(out));
+}
+
+// What a rule wants in front of the long part of a key, one for each alternative: `gh[pousr]_` for
+// `gh[pousr]_[A-Za-z0-9]{30,}`. The long part is the first set of characters repeated `{n,}` times, or a fixed number of
+// times from 10 on. A rule without one takes a value of any length, so also one that was cut.
+function keyHeads(re) {
+  const src = re.source;
+  const heads = [];
+  let from = 0; // where this alternative starts
+  let depth = 0;
+  let found = false;
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === '\\') i++;
+    else if (src[i] === '(') depth++;
+    else if (src[i] === ')') depth--;
+    else if (src[i] === '|' && depth === 0) {
+      from = i + 1;
+      found = false;
+    } else if (src[i] === '[') {
+      const at = i++;
+      while (src[i] !== ']') i += src[i] === '\\' ? 2 : 1;
+      if (found || !/^\{(?:\d+,|\d\d)\}/.test(src.slice(i + 1, i + 8))) continue;
+      found = true;
+      const head = src.slice(from, at) + ')'.repeat(depth);
+      // `sk-` ends many words (`task-list`): behind a small letter it counts only when that ends a `%3d`.
+      heads.push((head.startsWith('sk-(') ? '(?:(?<![a-z])|(?<=%[0-9a-f]{2}))' : '') + head);
+    }
+  }
+  return heads;
+}
+
+function maskHalfKeys(s) {
+  let out = '';
+  let at = 0;
+  for (const m of s.matchAll(CUT_SIGN)) {
+    let word = m.index;
+    while (word > at && RUN_CHAR.test(s[word - 1])) word--;
+    if (word === m.index) continue;
+    const from = Math.max(at, word - HEAD_CHARS);
+    const key = HALF_KEY.exec(s.slice(from, m.index));
+    if (!key) continue;
+    out += s.slice(at, from + key.index) + _secretscan.SECRET_MARKER;
+    at = m.index;
+  }
+  return out + s.slice(at);
+}
+
+// Values that were cut in half before they came here.
+function maskHalves(s) {
+  if (s.indexOf('…') === -1 && s.indexOf('«keyflip_truncated') === -1) return s;
+  const out = s.replace(HALF_URL, '$1' + _secretscan.SECRET_MARKER).replace(HALF_EMAIL, '$1…$2');
+  return maskHalfKeys(out).replace(HALF_START, '$1' + _secretscan.SECRET_MARKER);
+}
+
+// The masked text `out` of a field that may be stored cut (CUT_FIELD): its last word can be half a value too.
+function maskCutEnd(key, s, out) {
+  if (!Object.hasOwn(CUT_FIELD, key) || s.length < CUT_FIELD[key]) return out;
+  if (out.endsWith(_secretscan.SECRET_MARKER)) return out; // masked already
+  return maskHalves(out + '…').slice(0, -1);
+}
+
+// A title as it is shown. A search in titles looks at this.
+function maskTitle(s) {
+  return maskCutEnd('title', s, maskRemote(s, true));
+}
+
+// The values that a mask took out of `full`: [{ from, to, mark }], where `mark` stands in `masked` instead. What stands
+// between two marks is found again in `full`.
+function valuesIn(full, masked) {
+  const marks = masked.match(MARK) || [];
+  const out = [];
+  let value = null; // the one that ends where the next text is found
+  let at = 0;
+  masked.split(MARK).forEach(function (text, i) {
+    const found = text ? full.indexOf(text, at) : -1;
+    if (found !== -1) {
+      if (value) value.to = found;
+      value = null;
+      at = found + text.length;
+    }
+    if (i === marks.length) return;
+    if (!value) out.push((value = { from: at, to: full.length, mark: '' }));
+    value.mark += (found === -1 ? text : '') + marks[i];
+  });
+  return out;
+}
+
+// The first `max` characters of `s`, for a text that is stored cut. Where the cut would take away what gives a value away
+// (it goes through the value, or its `@` stands behind the cut), that value is stored masked. Everything else is stored as
+// it was written, other values too: the mask of a remote answer still knows those. `fold`: as one line.
+function cutShown(s, max, fold) {
+  const line = function (t) {
+    return fold ? t.replace(/\s+/g, ' ') : t;
+  };
+  if (line(s.slice(0, max)) === s) return s;
+  const from = Math.max(0, max - CUT_MARGIN);
+  const cut = max - from;
+  const text = s.slice(from, max + CUT_MARGIN);
+  const masked = maskRemote(text, true);
+  const all = line(masked);
+  const values = valuesIn(text, masked).filter((v) => v.from < cut);
+  const hidden = new Set(); // the values that are stored masked
+  const stored = function () {
+    let out = '';
+    let at = 0;
+    for (const v of values) {
+      if (!hidden.has(v)) continue;
+      out += text.slice(at, v.from) + v.mark;
+      at = v.to;
+    }
+    return line(out + text.slice(at, cut)).slice(0, cut);
+  };
+  // Does the mask of what is stored show only what the mask of the whole text shows?
+  const safe = function () {
+    const shown = maskRemote(stored(), true).split(MARK);
+    let at = 0;
+    return shown.every(function (part) {
+      const found = all.indexOf(part, at);
+      at = found + part.length;
+      return found !== -1;
+    });
+  };
+  // From the cut backwards: nearly always it is the last value, or none.
+  for (let i = values.length; !safe();) {
+    if (!i) return line(s.slice(0, from)) + all.slice(0, cut); // a mask that cannot be taken apart
+    hidden.add(values[--i]);
+  }
+  // A value on the way to the one that had to be masked stays as it was written.
+  for (const v of [...hidden]) {
+    hidden.delete(v);
+    if (!safe()) hidden.add(v);
+  }
+  return line(s.slice(0, from)) + stored();
+}
+
+// The part of `masked` that shows full[from, to), where `masked` is `full` masked. A mask leaves everything but the values,
+// in order, so what stands between two marks is found again in `full`. Only `masked` is ever returned: a place found too
+// early shows another part of it, never a value.
+function partOf(full, masked, from, to) {
+  let start = -1;
+  let end = masked.length;
+  let at = 0; // where to look on in `full`
+  let last = 0; // the end of the piece found before, in `masked`
+  for (let next = 0; ;) {
+    MARK.lastIndex = next;
+    const m = MARK.exec(masked);
+    const stop = m ? m.index : masked.length;
+    const found = stop > next ? full.indexOf(masked.slice(next, stop), at) : -1;
+    if (found !== -1) {
+      const until = found + stop - next;
+      if (start === -1 && until > from) start = found <= from ? next + from - found : last;
+      if (until >= to) {
+        end = found < to ? next + to - found : next;
+        break;
+      }
+      at = until;
+      last = stop;
+    }
+    if (!m) break;
+    next = stop + m[0].length;
+  }
+  return masked.slice(start === -1 ? last : start, end);
+}
+
+// The start of a text, masked, at most `max` characters of it. -> { text, cut }
+function maskStart(s, max, prose, before) {
+  if (s.length <= max + MARGIN) {
+    const all = maskRemote(s, prose, before);
+    return all.length <= max ? { text: all, cut: false } : { text: all.slice(0, max), cut: true };
+  }
+  const out = maskRemote(s.slice(0, max + MARGIN), prose, before);
+  return { text: out.slice(0, Math.max(0, Math.min(max, out.length - MARGIN))), cut: true };
+}
+
+// `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already }
+function newRoom(max) {
+  return { left: max, cut: false, names: new Map() };
+}
+
+function redactResult(v, depth, key, room, before) {
+  const secret = key !== undefined && SECRET_FIELD.test(key);
+  room.left -= VALUE_COST;
+  if (typeof v === 'string') {
+    if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
+    const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before);
+    room.left -= r.text.length;
+    if (!r.cut) return key === undefined ? r.text : maskCutEnd(key, v, r.text);
+    room.cut = true;
+    return r.text + CUT;
+  }
+  if (!v || typeof v !== 'object') return v;
+  if (depth > 64) return null; // nothing leaves unread
+  if (Array.isArray(v)) {
+    const argv = key !== undefined && ARGV_FIELD.test(key);
+    const list = [];
+    for (let i = 0; i < v.length; i++) {
+      if (room.left <= 0) {
+        room.cut = true;
+        break;
+      }
+      const lead = argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined;
+      list.push(redactResult(v[i], depth + 1, key, room, lead));
+    }
+    return list;
+  }
+  const out = {};
+  for (const k of Object.keys(v)) {
+    if (room.left <= 0) {
+      room.cut = true;
+      break;
+    }
+    // A key can be an account's address too ({ groups: { <account>: [...] } }).
+    let name = room.names.get(k);
+    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text));
+    while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
+    room.left -= name.length;
+    out[name] = redactResult(v[k], depth + 1, secret ? key : k, room); // `password: { value: … }`: all of it is the secret
+  }
+  return out;
+}
+
+// The text block of a tool result is its structuredContent as JSON. It is masked as the value it encodes: in the
+// JSON text a line break is the two characters \n, so a token at the start of a line would follow an `n` and no
+// rule that looks for the start of a word would see it.
+function redactContent(c, room) {
+  if (c && c.type === 'text' && typeof c.text === 'string' && /^\s*[{[]/.test(c.text)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(c.text);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed && typeof parsed === 'object')
+      return Object.assign({}, c, { text: JSON.stringify(redactObject(parsed, room), null, 2) });
+  }
+  return redactResult(c, 0, undefined, room);
+}
+
+function redactObject(v, room) {
+  const out = redactResult(v, 0, undefined, room);
+  if (room.cut && !Array.isArray(out)) out.answerTruncated = CUT_NOTE;
+  return out;
+}
+
+// Mask secrets and e-mail addresses in what a tool RETURNED (content, structuredContent, every string of an error), and
+// cut it at MAX_ANSWER characters. The tool list is left alone, so tools/list stays byte-identical to stdio. `total`:
+// { left } for the answers of one batch, which share that size; each gets at least room for an error.
+function redactResponse(r, total) {
+  if (!r || typeof r !== 'object') return r;
+  const limit = total ? Math.max(2000, total.left) : MAX_ANSWER;
+  const room = newRoom(limit);
+  const blocks = newRoom(limit); // the content blocks that are no copy of structuredContent
+  const out = Object.assign({}, r);
+  const res = out.result;
+  if (res && typeof res === 'object' && (res.content || res.structuredContent)) {
+    const sc = res.structuredContent;
+    const rest = Object.assign({}, res);
+    delete rest.content;
+    delete rest.structuredContent;
+    const masked = redactResult(rest, 0, undefined, newRoom(limit));
+    // mcp.js sends the same answer in both forms: it is masked once.
+    const same = sc && typeof sc === 'object' ? JSON.stringify(sc, null, 2) : null;
+    if (sc !== undefined) masked.structuredContent = redactObject(sc, room);
+    const block = function (c) {
+      if (same !== null && c && c.type === 'text' && c.text === same)
+        return Object.assign({}, c, { text: JSON.stringify(masked.structuredContent, null, 2) });
+      return redactContent(c, blocks);
+    };
+    if (res.content !== undefined)
+      masked.content = Array.isArray(res.content) ? res.content.map(block) : redactContent(res.content, blocks);
+    out.result = masked;
+  }
+  // Every string of an error (message, data, anything nested), not only its message.
+  if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0, undefined, room);
+  if (total) total.left -= 2 * limit - room.left - blocks.left;
+  return out;
+}
+
+export { maskRemote, maskTitle, maskStart, cutShown, keyHeads, partOf, redactResponse, MAX_ANSWER, CUT };

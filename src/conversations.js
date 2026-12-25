@@ -32,6 +32,7 @@ import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
 import * as _raw from './convraw.js';
 import * as _secretscan from './secretscan.js';
+import { cutShown } from './remotemask.js';
 import * as foreign from './foreign.js';
 import * as cursor from './cursor.js';
 import * as opencode from './opencode.js';
@@ -119,9 +120,10 @@ function safeStr(v, max) {
   return s ? s.slice(0, max || 400) : null;
 }
 
+// A title. It is stored cut, so what a cut would hide from the mask of a remote answer is masked here (see cutShown).
 function oneLine(v, max) {
-  const s = safeStr(v, max || 120);
-  return s ? s.replace(/\s+/g, ' ') : null;
+  const s = safeStr(v, 20000);
+  return s ? cutShown(s, max || 120, true) : null;
 }
 
 function safeId(v) {
