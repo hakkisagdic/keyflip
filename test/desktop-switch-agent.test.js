@@ -569,7 +569,8 @@ function cliHome() {
     );
     fs.writeFileSync(path.join(cfg, 'creds', n + '.cred'), '{"claudeAiOauth":{"accessToken":"T' + n + '"}}');
   });
-  fs.writeFileSync(path.join(cfg, 'app', 'a.json'), '{}');
+  fs.writeFileSync(path.join(cfg, 'app', 'a.json'), '{"oauth:tokenCacheV2":"x"}');
+  fs.writeFileSync(path.join(cfg, 'app', 'a.cookies'), 'sessionKey');
   return { home: home, cfg: cfg };
 }
 

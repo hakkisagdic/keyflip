@@ -701,7 +701,7 @@ function unsavedReason(ctx, target, why, opts) {
 
 // What an `account` action gets from the caller's deps. No consent unless the caller says so.
 function applyOptsOf(deps) {
-  return { allowKeychainPrompt: deps.allowKeychainPrompt === true, keyMemo: deps.keyMemo || {} };
+  return { allowKeychainPrompt: deps.allowKeychainPrompt === true, keyMemo: deps.keyMemo || {}, onAside: deps.onAside };
 }
 
 // Save the login the app holds to `name` before a switch replaces it. -> null, or the answer of a switch that must stop:
@@ -727,12 +727,46 @@ function keepLogin(ctx, name) {
   };
 }
 
+// Run put() (it writes the login of `target`) where no saved account is known to own the login the app holds: that one is
+// copied aside first, and put() does not run when it cannot be. -> put()'s answer, with { aside: folder } when a login
+// was replaced that way.
+function withAside(ctx, target, put) {
+  if (_appauth.savedLoginProblem(ctx, target)) return put(); // it writes nothing then, and says why
+  const left = _appauth.setAside(ctx);
+  if (left.failed)
+    return {
+      ok: false,
+      outgoingUnsaved: true,
+      reason:
+        "the desktop app's current login is saved under no account and could not be copied aside (" +
+        left.failed +
+        '), so the app was not switched',
+    };
+  const r = put();
+  if (!left.dir) return r;
+  if (r.ok) {
+    _log.log('desktop: the login that ' + target + ' replaced in the app is saved under no account; copy: ' + left.dir);
+    return Object.assign(r, { aside: left.dir });
+  }
+  fs.rmSync(left.dir, { recursive: true, force: true }); // the app still has it
+  return r;
+}
+
+// What a person is told about it.
+function asideText(dir) {
+  return (
+    'the login the app had was saved to no account. A copy of it is in ' +
+    dir +
+    '. To keep such a login as an account, run `keyflip add <new name> --app` before you switch'
+  );
+}
+
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
 //   account -> the desktop login of profile `target`. The outgoing login is saved first; when that cannot be
 //   done nothing is written ({ ok: false, outgoingUnsaved: true }). opts.rollback puts back the login a
 //   failed switch replaced: that switch already saved the outgoing one, so an unidentified login does not stop it.
-//   opts.leaveUnknown (the menu, where a person picks): it does not stop it either, and the answer says so
-//   ({ ok: true, leftUnsaved: why }).
+//   opts.leaveUnknown (the menu, where a person picks): it does not stop it either. A login that goes on without an
+//   account of its own is copied aside first; the answer has the folder ({ ok: true, aside }) and opts.onAside gets it.
 const KINDS = {
   account: function (ctx, target, opts) {
     opts = opts || {};
@@ -740,20 +774,23 @@ const KINDS = {
     if (!_appauth.hasProfile(ctx, target)) return { ok: false, reason: 'no saved desktop login for this profile' };
     const out = outgoingLogin(ctx, opts);
     const why = opts.rollback ? null : stopFor(ctx, out, opts);
-    if (why && !opts.leaveUnknown) return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
+    if (why && !opts.leaveUnknown)
+      return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
     if (out.known && out.profile && out.profile !== target) {
       const lost = keepLogin(ctx, out.profile);
       if (lost && !opts.rollback) return lost; // a rollback has saved it already
     }
     // The person may have signed in to the target by hand after a switch that failed; the cookie is only on disk now that
-    // the app is closed. That login is newer than the saved one. An older one stays out: the person may have put the
-    // saved one back since (`keyflip restore-capture`).
-    if (out.known && out.profile === target && !opts.rollback && _appauth.liveSignInIsNewer(ctx, target) !== false) {
+    // the app is closed. Or the app renewed the one it has. An older sign-in stays out: the person may have put the saved
+    // one back since (`keyflip restore-capture`).
+    if (out.known && out.profile === target && !opts.rollback && _appauth.liveSignInIsOlder(ctx, target) !== true) {
       const lost = keepLogin(ctx, target);
       if (lost) return lost;
     }
-    const put = _appauth.applyFromProfile(ctx, target);
-    return why && put.ok ? Object.assign(put, { leftUnsaved: why }) : put;
+    if (opts.rollback || (out.known && out.profile)) return _appauth.applyFromProfile(ctx, target);
+    const put = withAside(ctx, target, () => _appauth.applyFromProfile(ctx, target));
+    if (put.aside && typeof opts.onAside === 'function') opts.onAside(put.aside);
+    return put;
   },
 };
 
@@ -2410,6 +2447,8 @@ export {
   desktopProcesses,
   isMainAppRunning,
   KINDS,
+  withAside,
+  asideText,
   PENDING_FILE,
   DESKTOP_QUOTA_SOURCE,
   DESKTOP_MANUAL_SOURCE,

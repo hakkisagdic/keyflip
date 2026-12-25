@@ -610,6 +610,36 @@ test('files that an older keyflip left out of the history stay when the first co
   assert.strictEqual(vcs.undo(c.ctx).ok, true);
   assert.strictEqual(fs.readFileSync(c.at('v.json'), 'utf8'), 'TWO');
   c.stay();
+
+  // The list on disk changed twice before that entry could be made: the oldest one says what was left out.
+  const d = setUp();
+  fs.writeFileSync(d.at('.git/HEAD.lock'), '');
+  vcs.autoCommit(d.ctx, 'three');
+  fs.writeFileSync(d.at('.gitignore'), vcs.GITIGNORE + '# another\n');
+  vcs.autoCommit(d.ctx, 'three');
+  assert.strictEqual(fs.readFileSync(d.at('.git/keyflip-older-ignore'), 'utf8'), older);
+  fs.rmSync(d.at('.git/HEAD.lock'));
+  fs.writeFileSync(d.at('v.json'), 'THREE');
+  assert.strictEqual(vcs.autoCommit(d.ctx, 'three'), true);
+  assert.strictEqual(vcs.undo(d.ctx).ok, true);
+  d.stay();
+
+  // What git cannot take is left out, there and in the entries after it: it kept every one from being made.
+  const e = setUp();
+  gitIn(e.at('agent-skills/a/agent'), ['init', '-q', 'cloned']);
+  fs.writeFileSync(e.at('agent-skills/a/agent/cloned/x'), 'MINE');
+  ['THREE', 'FOUR'].forEach(function (v) {
+    fs.writeFileSync(e.at('v.json'), v);
+    assert.strictEqual(vcs.autoCommit(e.ctx, v), true, v);
+  });
+  assert.match(fs.readFileSync(e.at('.git/keyflip-left-out'), 'utf8'), /cloned/);
+  assert.strictEqual(vcs.undo(e.ctx).ok, true);
+  assert.strictEqual(fs.readFileSync(e.at('v.json'), 'utf8'), 'THREE');
+  assert.strictEqual(fs.readFileSync(e.at('agent-skills/a/agent/cloned/x'), 'utf8'), 'MINE');
+  e.stay();
+  fs.rmSync(e.at('agent-skills/a/agent/cloned'), { recursive: true });
+  vcs.autoCommit(e.ctx, 'gone');
+  assert.ok(!fs.existsSync(e.at('.git/keyflip-left-out')));
   assert.deepStrictEqual(
     fs.readdirSync(b.at('.git')).filter((n) => /^keyflip-/.test(n)),
     [],

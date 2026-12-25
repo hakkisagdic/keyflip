@@ -910,14 +910,39 @@ function savedLoginProblem(ctx, name) {
   return KEYS.some((k) => typeof snap[k] === 'string') ? null : 'saved desktop login was empty';
 }
 
-// Is the app's sign-in newer than the saved one of <name>? null: the times cannot be read.
-function liveSignInIsNewer(ctx, name) {
+// Is the app's sign-in older than the saved one of <name>? One session renewed since it was saved has the same time, and
+// what the app holds of it is the later copy: that is not older. null: the times cannot be read.
+function liveSignInIsOlder(ctx, name) {
   const at = function (jar) {
     const t = _sessionage.jarTimes(jar, { run: ctx.run }) || signInWithoutSqlite(jar);
     return t ? t.signedInAt : null;
   };
   const [live, saved] = [at(cookiesPath(ctx)), at(profileCookiesPath(ctx, name))];
-  return live === null || saved === null ? null : live > saved;
+  return live === null || saved === null ? null : live < saved;
+}
+
+// Copy the login the app holds to where no account has it (capturekeep.backupAppLogin): it is about to be replaced and
+// nobody knows, or keyflip never saved, whose it is. App must be closed.
+// -> { dir } | { none: true } (no login there, or the files of two accounts that a failed switch left)
+//  | { failed: why } (it could not be kept: do not replace it)
+function setAside(ctx) {
+  if (!mayHoldLogin(ctx) || switchUnfinished(ctx)) return { none: true };
+  const staged = path.join(ctx.configDir, 'app', '.aside-' + process.pid);
+  try {
+    copyCookieDb(cookiesPath(ctx), staged, ctx.run);
+    if (!jarHasSession(staged, ctx.run)) return { failed: 'its cookies could not be copied' };
+    const cfg = readJSON(configPath(ctx)) || {};
+    const tokens = {};
+    KEYS.forEach(function (k) {
+      if (typeof cfg[k] === 'string' && cfg[k]) tokens[k] = cfg[k];
+    });
+    const dir = _capturekeep.backupAppLogin(ctx, JSON.stringify(tokens, null, 2), fs.readFileSync(staged));
+    return dir ? { dir: dir } : { failed: 'its copy could not be written' };
+  } catch (e) {
+    return { failed: (e && e.code) || 'error' };
+  } finally {
+    dropFile(staged);
+  }
 }
 
 // Restore profile <name>'s desktop login into config.json. App must be closed.
@@ -1236,7 +1261,8 @@ export {
   readLiveTokenCache,
   hasProfile,
   savedLoginProblem,
-  liveSignInIsNewer,
+  liveSignInIsOlder,
+  setAside,
   detectActiveOrg,
   detectAppAccount,
   canReadSafeStorage,

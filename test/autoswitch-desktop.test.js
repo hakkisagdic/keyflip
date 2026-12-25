@@ -134,6 +134,13 @@ test('an account whose saved desktop sign-in claude.ai refused is not picked: th
   assert.strictEqual(r.desktop.target, 'c');
 });
 
+test('an account whose saved desktop login has no session cookie is not picked: the next best is', async function (t) {
+  const ctx = accounts(t, 'a');
+  fs.writeFileSync(path.join(ctx.configDir, 'app', 'a.cookies'), 'no login here');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.deepStrictEqual([r.desktop.state, r.desktop.target], ['requested', 'c']);
+});
+
 test('next-available picks the next profile in rotation order after the app account', async function (t) {
   const ctx = accounts(t, 'a');
   const r = await autosw.tick(ctx, opts({ strategy: 'next-available', fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));

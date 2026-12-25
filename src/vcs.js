@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { run } from './exec.js';
+import * as _log from './log.js';
 import * as secretpaths from './secretpaths.js';
 import { isMissing, unreadable } from './readfault.js';
 
@@ -221,7 +222,9 @@ function recordNewlyCovered(ctx) {
       });
     if (names.length) {
       names.push('.gitignore');
-      const add = (some, own) => must(['--literal-pathspecs', 'add', '--'].concat(some), own);
+      const add = function (some, own) {
+        if (!stage(ctx, ['--'].concat(some), own)) throw new Error('git add');
+      };
       must(['read-tree', head], env);
       parts(names, (some) => add(some, env));
       const tree = must(['write-tree'], env).trim();
@@ -251,13 +254,40 @@ function purgeIgnoredFromIndex(ctx) {
     git(ctx, ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--'].concat(files.slice(i, i + 500)));
 }
 
+// `git add` that goes on past what git cannot take: a file that cannot be read, a folder that is a repository without a
+// commit. One of them kept every entry from being made, and nothing said so. What is left out is said once in
+// keyflip.log. -> were the others staged? (No while another git holds the index.)
+function stage(ctx, what, env) {
+  const r = git(ctx, ['--literal-pathspecs', 'add', '--ignore-errors'].concat(what), undefined, env);
+  // It ends with 1 for that, and says what it left; without a word it was stopped, and nothing is staged.
+  const some = r && r.code === 1 && !r.error && !!String(r.stderr || '').trim();
+  if (!r || (r.code !== 0 && !some)) return false;
+  if (what[0] !== '-A') return true; // the entry that follows asks for everything again
+  const said = path.join(ctx.configDir, '.git', 'keyflip-left-out');
+  const now = r.code
+    ? String(r.stderr || '')
+        .split('\n')
+        .filter((l) => l && !/^(hint|warning): /.test(l))
+        .join('; ')
+    : '';
+  try {
+    const before = fs.existsSync(said) ? fs.readFileSync(said, 'utf8') : '';
+    if (now === before) return true;
+    if (now) fs.writeFileSync(said, now);
+    else fs.rmSync(said, { force: true });
+    if (now) _log.log('warning: the change history (keyflip history) goes on without what git cannot take: ' + now);
+  } catch {
+    /* the entry matters more */
+  }
+  return true;
+}
+
 // Stage everything (minus .gitignore'd secrets) and commit IF something changed. Best-effort.
 // opts.always: also when nothing changed, for work that leaves no trace in the versioned files (see undo).
 function commit(ctx, message, opts) {
   const always = !!(opts && opts.always);
   if (!isEnabled(ctx) || !isRepo(ctx) || fs.existsSync(olderList(ctx))) return false;
-  const add = git(ctx, ['add', '-A']);
-  if (!add || add.code !== 0) return false;
+  if (!stage(ctx, ['-A'])) return false;
   const st = git(ctx, ['status', '--porcelain']);
   if (!st || (!always && !String(st.stdout || '').trim())) return false; // nothing to commit
   const how = ['commit', '-q'].concat(always ? ['--allow-empty'] : []);

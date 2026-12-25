@@ -161,6 +161,12 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
       p('  Claude was opened meanwhile, so nothing was changed. Choose the account again to close Claude and switch.');
       return false;
     }
+    // Closing it for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.hasProfile(ctx, name) && appauth.savedLoginProblem(ctx, name);
+    if (unusable) {
+      p('  Switch stopped, nothing was changed: ' + unusable);
+      return false;
+    }
     gq = await gateQuit(ctx, name, p, l);
     if (!gq.ok) {
       p('  Switch stopped, nothing was changed: ' + gq.reason);
@@ -193,9 +199,8 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
     if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
     appl = await switchDesktopSilent(ctx, name, choice);
     if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
-    if (appl.leftUnsaved)
-      p('  ↳ the login it had could not be identified (' + appl.leftUnsaved + '), so it was not saved.');
     else if (appl.reason !== NO_APP_LOGIN) p('  ⚠️ desktop app NOT switched: ' + (appl.reason || 'failed'));
+    if (appl.aside) p('  ⚠️ ' + desktoprestart.asideText(appl.aside) + '.');
     const cons = consolidateSilent(ctx);
     if (cons.ok && cons.merged) p('  ↳ shared ' + cons.merged + ' session pointer(s) so every account shows them all.');
   } finally {

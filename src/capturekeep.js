@@ -25,6 +25,7 @@ const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
 const SESSION_MARKERS = ['sessionKey'];
 const UNCONFIRMED = 'unconfirmed.txt';
+const ASIDE = '.replaced'; // where a login of no known account is kept; no account can have this name
 
 function safeSegment(s) {
   return String(s == null ? '' : s).replace(/[^A-Za-z0-9._-]/g, '_') || '_';
@@ -256,6 +257,15 @@ function backupBrowserLogin(ctx, slot, browserId, sql) {
   return backup(ctx, slot, 'browser', files, { whole: true });
 }
 
+// The desktop app's login when no saved account is known to own it, before another one takes its place.
+function backupAppLogin(ctx, tokens, cookies) {
+  const files = {};
+  files[UNCONFIRMED] = 'It is not known which account this login belongs to.\n';
+  files['app.json'] = tokens;
+  files.cookies = cookies;
+  return backup(ctx, ASIDE, 'app', files, { whole: true });
+}
+
 // opts.unconfirmed: it is not known whose login this is; such a set is restored only when --from names it.
 function backupCli(ctx, account, blob, opts) {
   if (!blob) return null;
@@ -395,6 +405,7 @@ function restore(ctx, account, surface, opts) {
 }
 
 export {
+  ASIDE,
   KEEP,
   SURFACES,
   rootDir,
@@ -405,6 +416,7 @@ export {
   cliVerdict,
   backup,
   backupApp,
+  backupAppLogin,
   backupBrowser,
   backupBrowserLogin,
   backupCli,
