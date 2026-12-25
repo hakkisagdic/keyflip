@@ -294,7 +294,7 @@ SCHEMA['failover.cliTarget'] = {
 };
 SCHEMA['failover.modelIds'] = {
   type: 'string',
-  default: 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5',
+  default: 'claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5',
   help: 'Comma-separated real model IDs the gateway must serve for cli-settings.',
 };
 SCHEMA['failover.probeModels'] = {

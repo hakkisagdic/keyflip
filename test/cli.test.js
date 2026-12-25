@@ -996,7 +996,7 @@ test('cost rates prints the table, one model card, and flags an unknown model', 
     return m.id === 'claude-opus-4-8';
   });
   assert.strictEqual(opus.inputPerMTok, 5);
-  assert.strictEqual(opus.longContext.inputMult, 2);
+  assert.strictEqual(opus.longContext, null);
   assert.strictEqual(opus.fast, 6);
 
   const one = JSON.parse(run(home, ['cost', 'rates', '--json', 'claude-haiku-4-5']).stdout);
@@ -1007,6 +1007,12 @@ test('cost rates prints the table, one model card, and flags an unknown model', 
   assert.strictEqual(txt.status, 0, txt.stderr);
   assert.match(txt.stdout, /long context/);
   assert.match(txt.stdout, /fast mode/);
+  // The card shows the multipliers of the model itself, small prices in full.
+  assert.match(run(home, ['cost', 'rates', 'claude-opus-5-6']).stdout, /read 0\.05x \$0\.20 /);
+  assert.match(
+    run(home, ['cost', 'rates', 'claude-haiku-5-5']).stdout,
+    /read 0\.1x \$0\.01 [\s\S]*100K\+ prompt -> in 5x \$0\.50 · out 5x \$2\.50/,
+  );
 
   const unknown = JSON.parse(run(home, ['cost', 'rates', '--json', 'mystery-9']).stdout);
   assert.strictEqual(unknown.fallback, true);

@@ -4521,7 +4521,8 @@ async function cmdCost(ctx, rest) {
       return a.indexOf('-') !== 0;
     })[0];
     const money = function (n) {
-      return '$' + (Math.round(n * 100) / 100).toFixed(2);
+      const cents = (Math.round(n * 100) / 100).toFixed(2);
+      return '$' + (Math.abs(Number(cents) - n) < 1e-9 ? cents : String(Number(n.toFixed(4))));
     };
     const describe = function (id) {
       const c = cost.rateCard(id, table);
@@ -4536,7 +4537,9 @@ async function cmdCost(ctx, rest) {
           '/MTok',
       );
       print(
-        '  cache  read 0.1x ' +
+        '  cache  read ' +
+          c.cache.read +
+          'x ' +
           money(c.inputPerMTok * c.cache.read) +
           ' · 5m write 1.25x ' +
           money(c.inputPerMTok * c.cache.write5m) +
@@ -4546,11 +4549,16 @@ async function cmdCost(ctx, rest) {
       print(
         '  long context  ' +
           (lc
-            ? '200K+ prompt -> in 2x ' +
+            ? lc.threshold / 1000 +
+              'K+ prompt -> in ' +
+              lc.inputMult +
+              'x ' +
               money(c.inputPerMTok * lc.inputMult) +
-              ' · out 1.5x ' +
+              ' · out ' +
+              lc.outputMult +
+              'x ' +
               money(c.outputPerMTok * lc.outputMult)
-            : 'not offered'),
+            : 'no premium'),
       );
       print('  fast mode     ' + (c.fast ? c.fast + 'x on every rate' : 'not offered'));
     };

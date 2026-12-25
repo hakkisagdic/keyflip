@@ -195,7 +195,7 @@ Otomasyon, izleme ve sistem entegrasyonunu kapsayan ozellestirilmis ozellikler.
 | `backup.js` | Profil yedekleme ve geri yukleme |
 | `brain.js` | Akilli karar motoru |
 | `budget.js` | Kullanim butcesi yonetimi |
-| `cost.js` | Maliyet takibi ve tahmini: `rateCard`/`costBreakdown` (cache okuma 0.1×, 5dk yazım 1.25×, 1sa yazım 2×, 200K uzun bağlam 2×/1.5×, fast 6×), birleşik kullanım, tahmin, transkript satırı bazında repo atfı |
+| `cost.js` | Maliyet takibi ve tahmini: `rateCard`/`costBreakdown` (model başına: cache okuma 0.025×–0.1×, 5dk yazım 1.25×, 1sa yazım 2×, uzun bağlam kademesi, fast), birleşik kullanım, tahmin, transkript satırı bazında repo atfı |
 | `doctor.js` | Sistem sagligi teshisleri |
 | `groups.js` | Profil grubu yonetimi |
 | `history.js` | Komut ve degistirme gecmisi |

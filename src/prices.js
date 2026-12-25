@@ -18,7 +18,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { atomicWrite } from './fsutil.js';
-import { PRICING, PRICING_AS_OF, LONG_CONTEXT_THRESHOLD, normalizeModel } from './cost.js';
+import { PRICING, PRICING_AS_OF, normalizeModel } from './cost.js';
 
 const CACHE_FILE = 'prices-cache.json';
 const SCHEMA_VERSION = 1;
@@ -112,13 +112,13 @@ function buildRows(raw) {
       return;
     }
     const known = bundledRow(id);
-    const maxIn = typeof v.max_input_tokens === 'number' ? v.max_input_tokens : 0;
     rows[id] = {
       inputPerMTok: input,
       outputPerMTok: output,
-      // An upstream model advertising a >200K window bills the long-context
-      // premium; fast mode is never inferred from upstream data.
-      longContext: known ? !!known.longContext : maxIn > LONG_CONTEXT_THRESHOLD,
+      // The long-context premium only where the list states a price for it: a
+      // large window alone says nothing (4.6 and later models bill the standard
+      // price across 1M). Fast mode is never inferred from upstream data.
+      longContext: known ? !!known.longContext : isRate(perMTok(v.input_cost_per_token_above_200k_tokens)),
       fast: known ? !!known.fast : false,
     };
   });

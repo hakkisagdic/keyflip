@@ -1545,16 +1545,18 @@ meta JSON, so no new state file appears.
 
 `keyflip proxy stats` reports, per account: requests, fresh input/output tokens,
 cache reads/writes, and an estimated **list-price** cost. The engine bills the
-way the invoice does — cache reads at 0.1× the input rate, 5-minute cache writes
-at 1.25×, 1-hour writes at 2×, a request whose prompt passes **200K tokens** at
-2× input / 1.5× output on the whole request (cached tokens count toward the
-threshold and are uprated too), and fast mode at a flat 6×. Cost is priced **per
-request** as the proxy records it, so a long-context or fast request is not
+way the invoice does — cache reads at 0.1× the input rate (0.05× on Opus and
+Sonnet 5.5 and 5.6, 0.025× on Fable 5.1 and 5.2), 5-minute cache writes at 1.25×,
+1-hour writes at 2×, and fast mode at 2× on the 5.x models (6× on the 4.x ones).
+Models from 4.6 on cost the same across their whole context. The long-context
+tiers that do exist — Haiku 5.5 over **100K tokens**, Sonnet 4.5 over 200K —
+bill the whole request (cached tokens count toward the threshold and are uprated
+too). Cost is priced **per request** as the proxy records it, so a long-context or fast request is not
 averaged away; `keyflip cost by-project` costs each transcript line the same way.
 
 ```bash
-keyflip cost rates                  # billable table: in/out, cache tiers, 200K premium, fast mode
-keyflip cost rates claude-opus-4-8  # one model; an unknown id shows the flagged fallback card
+keyflip cost rates                  # billable table: in/out, cache tiers, long context, fast mode
+keyflip cost rates claude-opus-5-6  # one model; an unknown id shows the flagged fallback card
 keyflip proxy stats [--json]        # cache tokens + estimated spend per account
 ```
 
@@ -1660,7 +1662,7 @@ account with headroom or engages the capped `keysmith` API failover as an atomic
   gateway env (`stillCarrying`). MCP exposes `keyflip_failover` (`status|on|off`, including `surface`
   and `exhausted`) and read-only `keyflip_failover_verify`.
 - **Failover config keys (`keyflip config set failover.<key> <val>`):** `cliTarget` (`launcher`|`settings`),
-  `modelIds` (`claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5`), `probeModels` (`sonnet`),
+  `modelIds` (`claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5`), `probeModels` (`sonnet`),
   `probeTimeoutSeconds` (`90`), `probeEnabled` (`true`), `mcpConfig` (`''`), `desktopLeakGuard` (`true`),
   `keysmithUsageLog` (`~/.local/share/keysmith/usage.jsonl`).
 
