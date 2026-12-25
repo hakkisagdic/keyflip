@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import { makeCtx } from './helpers.js';
 import * as browser from '../src/browser.js';
 import * as cli from '../src/cli.js';
+import { EXTENSION_FOLLOWS } from '../src/switchplan.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const SECRET = 'FIXTURE-COOKIE-VALUE-9f3a';
@@ -538,6 +539,35 @@ test('CLI --only browser with network error prints warning, keeps exit code 0, d
   assert.ok(!/Browser claude\.ai is on:/.test(out));
   assert.strictEqual(browser.readSessionMeta(ctx.configDir, 'yahoo', 'chrome'), null);
   assertNoBrowserLeaks(out, orgMap);
+});
+
+test('CLI: a switch, a capture, a sync and the status say one line about the Claude extension, only where it is', async function () {
+  const line = 'Chrome: ' + EXTENSION_FOLLOWS + '.';
+  const commands = [
+    ['yahoo', '--only', 'browser'],
+    ['browser', 'capture', 'gmail'],
+    ['browser', 'sync', 'yahoo', '--yes'],
+    ['browser', 'status', '--no-check'],
+  ];
+  for (const argv of commands) {
+    for (const has of [true, false]) {
+      const fresh = function () {
+        const { ctx, orgMap } = makeCliBrowserCtx({ verify: async () => [{ uuid: orgMap.yahoo }] });
+        // The profile of the fake browser is the temp home.
+        const ext = path.join(ctx.home, 'Local Extension Settings', 'fcoeoabgfenejglbffodgkkbkcdhcgfn');
+        if (has) fs.mkdirSync(ext, { recursive: true });
+        return ctx;
+      };
+      const what = argv.join(' ') + (has ? ' with' : ' without');
+      const r = await runCliInProcess(argv, fresh());
+      const out = r.stdout + r.stderr;
+      assert.strictEqual(r.exitCode, 0, what + '\n' + out);
+      assert.strictEqual(out.split(line).length - 1, has ? 1 : 0, what + '\n' + out);
+      assert.doesNotMatch(out, /reconnect|extension's (?:own )?(?:saved )?sign-in|extension sign-in/i, what);
+      const json = await runCliInProcess(['--json'].concat(argv), fresh());
+      assert.doesNotMatch(json.stdout, /"extension/, what);
+    }
+  }
 });
 
 test('CLI browser status: jar without sessionKey is "not signed in"; --json skips verify unless --check', async function () {

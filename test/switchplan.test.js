@@ -160,6 +160,22 @@ test('per-browser facts become one honest line each: restore, already there, or 
   assert.match(w, /CLI login/);
 });
 
+test('the Claude extension gets one line for all browsers that have it, and none where none has it', function () {
+  const about = (browsers) => {
+    const p = plan.build(facts({ browsers: browsers }), {});
+    return p.writes.concat(p.skips, p.warns).filter((l) => /extension/i.test(l));
+  };
+  assert.deepStrictEqual(
+    about([
+      { browser: 'Chrome', action: 'sync', extension: true },
+      { browser: 'Brave', action: 'sync' },
+      { browser: 'Edge', action: 'sync', extension: true },
+    ]),
+    ['Chrome, Edge: ' + plan.EXTENSION_FOLLOWS],
+  );
+  assert.deepStrictEqual(about([{ browser: 'Chrome', action: 'sync' }]), []);
+});
+
 test('CLI + app already there but the browser lags: a browser-only switch, not a no-op', function () {
   const p = plan.build(
     facts({

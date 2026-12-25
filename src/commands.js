@@ -112,7 +112,7 @@ const CATALOG = [
     group: 'accounts',
     safe: false,
     usage: 'keyflip browser [status|logout|sync]',
-    desc: 'Check/reset/restore the browser claude.ai account so the Chrome extension connects.',
+    desc: 'Check/reset/restore the browser claude.ai account, which the Claude extension follows by itself.',
   },
   {
     name: 'kiro',

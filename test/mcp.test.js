@@ -1788,6 +1788,53 @@ test('MCP keyflip_browser_sync: described as a restart, and without confirm it t
   assert.ok(!/"synced":\["/.test(text.replace(/\\"/g, '"')), 'nothing was synced');
 });
 
+test(
+  'MCP keyflip_browser_sync: works on the browser of the context and names the login it put aside',
+  { skip: process.platform === 'win32' && 'the stand-in for claude is a shell script' },
+  async function (t) {
+    const ctx = makeCtx({ platform: 'darwin' });
+    fs.writeFileSync(
+      path.join(ctx.configDir, 'work.json'),
+      JSON.stringify({ name: 'work', email: 'work@example.com', oauthAccount: { organizationUuid: 'org-work' } }),
+    );
+    // The tool asks `claude auth status`: never the one of this machine.
+    const bin = path.join(ctx.home, 'fakebin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\necho \'{"loggedIn":false}\'\n', { mode: 0o755 });
+    const before = process.env.PATH;
+    t.after(function () {
+      process.env.PATH = before;
+    });
+    process.env.PATH = bin + path.delimiter + before;
+    const b = { id: 'chrome', name: 'Chrome', proc: 'Google Chrome', cookies: path.join(ctx.home, 'p', 'Cookies') };
+    const restored = [];
+    ctx.browser = {
+      installed: () => [b],
+      loadSession: () => 'SQL-WORK',
+      isRunning: () => false,
+      // A login of no saved account.
+      readClaudeCookies: () => ({ cookie: 'sessionKey=FAKE', org: 'org-nobody' }),
+      snapshotClaudeCookies: () => "INSERT INTO cookies VALUES('sessionKey','FAKE-row');",
+      restoreClaudeCookies: function (_b, sql) {
+        restored.push(sql);
+        return { ok: false }; // so there is nothing to wait for and to read back
+      },
+    };
+    const tool = toolByName('keyflip_browser_sync');
+    const plan = await tool.run(ctx, { name: 'work' });
+    assert.strictEqual(plan.needsConfirm, true);
+    assert.deepStrictEqual(restored, []);
+    const r = await tool.run(ctx, { name: 'work', confirm: true });
+    assert.deepStrictEqual(restored, ['SQL-WORK']);
+    assert.deepStrictEqual(r.skipped, [{ browser: 'Chrome', reason: 'restore-failed' }]);
+    assert.strictEqual(r.asides.length, 1);
+    assert.strictEqual(r.asides[0].browser, 'Chrome');
+    assert.ok(fs.existsSync(path.join(r.asides[0].path, 'chrome.sql')));
+    assert.ok(!('extensions' in r));
+    assert.ok(!JSON.stringify(r).includes('FAKE'), 'no cookie value in the answer');
+  },
+);
+
 function snapshotTree(dir) {
   if (!fs.existsSync(dir)) return [];
   const out = [];

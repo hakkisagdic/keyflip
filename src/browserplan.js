@@ -132,7 +132,7 @@ function noSessionSteps(name) {
 // Run the plan. deps: { browser, run, sleep, verifyWaitMs }. Never restores another account's session
 // (the snapshot store is keyed by account). Returns
 //   { synced: [name], skipped: [{browser, reason}], verified: bool, verify: [{browser, state, org?}],
-//     extensions: [{browser, extension, detail?}] }
+//     asides: [{browser, path}], withExtension: [name] } (the last two as in browserswitch.align)
 async function execute(ctx, name, p, deps) {
   deps = deps || {};
   const br = deps.browser || _browser;
@@ -144,8 +144,10 @@ async function execute(ctx, name, p, deps) {
         setTimeout(r, ms);
       });
     };
-  const out = { synced: [], skipped: [], verified: false, verify: [], asides: [], extensions: [] };
+  const out = { synced: [], skipped: [], verified: false, verify: [], asides: [], withExtension: [] };
   const wantOrg = targetOrg(ctx, name);
+  // Profiles of one browser share its process: it is quit once and opened again once, after all of them are written.
+  const reopen = {};
   for (let i = 0; i < p.browsers.length; i++) {
     const row = p.browsers[i];
     const b = row._b;
@@ -154,8 +156,8 @@ async function execute(ctx, name, p, deps) {
       out.skipped.push({ browser: row.browser, reason: 'no-snapshot' });
       continue;
     }
-    const was = !!br.isRunning(b, run);
-    if (was) {
+    if (!reopen[b.proc] && br.isRunning(b, run)) {
+      reopen[b.proc] = b;
       br.quit(b, run);
       for (let t = 0; t < 24 && br.isRunning(b, run); t++) await sleep(250);
     }
@@ -164,9 +166,11 @@ async function execute(ctx, name, p, deps) {
       out.skipped.push({ browser: row.browser, reason: 'did-not-quit' });
       continue;
     }
-    // The extension's own sign-in moves with the cookies (FAB-648); the account the browser is leaving
-    // keeps its own first, as in a switch.
-    let extSaved = null;
+    const left = _bs.cutRestoreLeft(ctx, b, run);
+    if (left) {
+      out.skipped.push(left);
+      continue;
+    }
     let ck = null;
     try {
       ck = br.readClaudeCookies(b, { run: run });
@@ -176,25 +180,18 @@ async function execute(ctx, name, p, deps) {
     const kept = _bs.keepLeavingLogin(ctx, ck, name, b, br, run);
     if (kept.lost) {
       out.skipped.push({ browser: row.browser, reason: 'outgoing-unsaved', detail: kept.lost });
-      if (was) br.reopen(b, run);
       continue;
     }
     if (kept.aside) out.asides.push({ browser: row.browser, path: kept.aside });
-    if (typeof br.saveLeavingExtension === 'function') {
-      const leaving = ck && _bs.signedIn(ck) ? _bs.orgOwner(ctx.configDir, ck.org) : '';
-      extSaved = _bs.saveLeavingExtension(ctx, leaving, name, b, br, run);
-    }
-    const r = br.restoreClaudeCookies(b, sql, { force: true });
+    const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
     if (!r || !r.ok) {
       out.skipped.push({ browser: row.browser, reason: 'restore-failed' });
-      if (was) br.reopen(b, run);
       continue;
     }
     out.synced.push(row.browser);
-    const ext = _bs.moveExtension(ctx, name, b, br, run, extSaved);
-    if (ext) out.extensions.push(ext);
-    if (was) br.reopen(b, run);
+    if (_browser.hasClaudeExtension(b)) out.withExtension.push(row.browser);
   }
+  Object.keys(reopen).forEach((proc) => br.reopen(reopen[proc], run));
   if (out.synced.length) {
     await sleep(deps.verifyWaitMs == null ? 3000 : deps.verifyWaitMs);
     out.synced.forEach(function (n) {

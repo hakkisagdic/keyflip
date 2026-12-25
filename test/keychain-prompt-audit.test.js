@@ -291,7 +291,7 @@ const WRAPPER_ALLOWLIST = [
     count: 2,
     disposition: 'explicit',
     reason:
-      'Explicit `keyflip browser sync` verification after restoring cookies, and before it the account whose extension sign-in is kept.',
+      'Explicit `keyflip browser sync` verification after restoring cookies, and before it the account whose login is kept.',
   },
   // src/browserswitch.js
   {

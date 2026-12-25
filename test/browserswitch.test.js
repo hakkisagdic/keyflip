@@ -134,6 +134,82 @@ test('align(): a closed browser on the other account is restored, and the outgoi
   assert.strictEqual(f.calls.opened, 0, 'a browser keyflip did not close is not opened either');
 });
 
+// ---- the Claude extension (FAB-648): it follows the cookies by itself, keyflip leaves its folders alone ----
+
+const LOCAL = 'Local Extension Settings/fcoeoabgfenejglbffodgkkbkcdhcgfn';
+// fakeBrowser() with a real, made-up profile folder. `folders`: { name: whose }.
+function withProfile(o, folders) {
+  const dir = configDir();
+  const f = fakeBrowser(Object.assign({ snapshots: { gmail: 'SQL-GMAIL' } }, o));
+  const profile = path.join(dir, 'profile', 'Default');
+  fs.mkdirSync(profile, { recursive: true });
+  f.br.installed()[0].cookies = path.join(profile, 'Cookies');
+  Object.keys(folders).forEach(function (rel) {
+    fs.mkdirSync(path.join(profile, rel), { recursive: true });
+    fs.writeFileSync(path.join(profile, rel, '000003.log'), folders[rel]);
+  });
+  const ctx = { platform: 'darwin', configDir: dir, home: dir };
+  const opts = { browser: f.br, run: f.run, sleep: noSleep, restoresTabs: () => true };
+  return {
+    f: f,
+    dir: dir,
+    align: () => bs.align(ctx, 'gmail', opts),
+    preview: () => bs.preview(ctx, 'gmail', opts)[0],
+    tree: () =>
+      fs
+        .readdirSync(profile, { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => fs.readFileSync(path.join(e.parentPath || e.path, e.name), 'utf8')),
+    has: (rel) => fs.existsSync(path.join(profile, rel)),
+  };
+}
+
+test('align(): the extension is named where its profile was written, and its folder is not touched', async function () {
+  const w = withProfile({ jar: signedInAs('yahoo') }, { [LOCAL]: 'own' });
+  assert.strictEqual(w.preview().extension, true);
+  const r = await w.align();
+  assert.deepStrictEqual([r.synced, r.withExtension], [['Chrome'], ['Chrome']]);
+  assert.deepStrictEqual(w.tree(), ['own']);
+  const saved = path.join(w.dir, 'browser-sessions');
+  assert.deepStrictEqual(fs.existsSync(saved) ? fs.readdirSync(saved) : [], [], 'no copy of it is saved');
+
+  // Nothing is written, or there is no extension: nothing to say.
+  const there = withProfile({ jar: signedInAs('gmail') }, { [LOCAL]: 'own' });
+  assert.deepStrictEqual(there.preview(), { browser: 'Chrome', action: 'already' });
+  assert.deepStrictEqual((await there.align()).withExtension, []);
+  const without = withProfile({ jar: signedInAs('yahoo') }, {});
+  assert.strictEqual('extension' in without.preview(), false);
+  assert.deepStrictEqual((await without.align()).withExtension, []);
+  const failed = withProfile({ jar: signedInAs('yahoo'), restoreFails: true }, { [LOCAL]: 'own' });
+  assert.deepStrictEqual((await failed.align()).withExtension, []);
+});
+
+test('align(): what a cut switch of an older keyflip put aside goes back first, or the profile is left alone', async function (t) {
+  for (const jar of ['yahoo', 'gmail']) {
+    const w = withProfile({ jar: signedInAs(jar) }, { [LOCAL + '.keyflip-bak']: 'own' });
+    const r = await w.align();
+    assert.deepStrictEqual(r.skipped, [], jar);
+    assert.deepStrictEqual([w.tree(), w.has(LOCAL)], [['own'], true], jar);
+  }
+  const real = fs.renameSync;
+  t.after(function () {
+    fs.renameSync = real;
+  });
+  fs.renameSync = function (a, z) {
+    if (String(a).endsWith('.keyflip-bak')) throw Object.assign(new Error('no'), { code: 'EPERM' });
+    return real(a, z);
+  };
+  for (const jar of ['yahoo', 'gmail']) {
+    const w = withProfile({ jar: signedInAs(jar) }, { [LOCAL + '.keyflip-bak']: 'own' });
+    const r = await w.align();
+    assert.deepStrictEqual([r.synced, r.already, r.skipped.length], [[], [], 1], jar);
+    assert.strictEqual(r.skipped[0].reason, 'extension-aside', jar);
+    assert.match(r.skipped[0].detail, /could not be put back: .*\(EPERM\)$/, jar);
+    assert.deepStrictEqual([w.f.calls.restored, w.f.calls.saved], [[], []], jar);
+    assert.deepStrictEqual([w.tree(), w.has(LOCAL + '.keyflip-bak')], [['own'], true], jar);
+  }
+});
+
 test('align(): an open browser that would lose its tabs is skipped, untouched', async function () {
   const dir = configDir();
   const f = fakeBrowser({ running: true, jar: signedInAs('yahoo'), snapshots: { gmail: 'SQL-GMAIL' } });

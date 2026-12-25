@@ -25,6 +25,10 @@
 // 22 days old was refused on 2026-12-23, and the switch told it only afterwards (FAB-4800).
 const OLD_SIGN_IN_DAYS = 7;
 
+// All that keyflip can say about the Claude in Chrome extension (FAB-648): it cannot see whether that is signed in.
+const EXTENSION_FOLLOWS =
+  'the Claude extension follows claude.ai by itself and asks once for an account it has not seen before';
+
 // What to know about the saved desktop sign-in BEFORE the app is closed for it, or null when it is fresh.
 // `age` is sessionage.describe()'s shape.
 function oldSignInText(target, age) {
@@ -175,24 +179,9 @@ function build(facts, opts) {
               facts.target +
               '`',
           );
-        if (b.extension === 'moves')
-          plan.writes.push('the Claude extension in ' + b.browser + ' → its saved sign-in for ' + facts.target);
-        else if (b.extension === 'no-snapshot')
-          push(
-            plan.skips,
-            'the Claude extension in ' +
-              b.browser +
-              ': no saved sign-in for this account — it stays as it is; sign in to it once, quit the browser, then ' +
-              '`keyflip browser capture ' +
-              facts.target +
-              '`',
-          );
-        else if (b.extension === 'other-account')
-          push(
-            plan.skips,
-            'the Claude extension in ' + b.browser + ' is on another account and stays there while the browser is open',
-          );
       });
+      const withExtension = facts.browsers.filter((b) => b.extension).map((b) => b.browser);
+      if (withExtension.length) push(plan.skips, withExtension.join(', ') + ': ' + EXTENSION_FOLLOWS);
     } else if (facts.browserCaptured) plan.writes.push('the browser claude.ai session → ' + facts.target);
     else
       push(plan.skips, 'no saved browser session exists for this account (capture one with `keyflip browser capture`)');
@@ -456,4 +445,4 @@ function holdForTurn(input) {
   return { hold: true, reason: turnWords(warm) };
 }
 
-export { oldSignInText, build, rollbackScope, shouldRollback, holdForTurn };
+export { EXTENSION_FOLLOWS, oldSignInText, build, rollbackScope, shouldRollback, holdForTurn };

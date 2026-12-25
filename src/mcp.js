@@ -3391,7 +3391,7 @@ const TOOLS = [
       }
       if (surfaces.indexOf('browser') !== -1 && browser.supported(ctx.platform)) {
         browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
-          const r = browser.clearClaudeCookies(b, {});
+          const r = browser.clearClaudeCookies(b, { configDir: ctx.configDir });
           if (r.ok) out.push('browser:' + b.id);
         });
       }
@@ -3531,7 +3531,7 @@ const TOOLS = [
     name: 'keyflip_browser_logout',
     title: 'Clear the browser claude.ai session',
     description:
-      'macOS and Windows. Clears the claude.ai cookies from Chromium browsers so the user can sign in as the right account and the Claude extension reconnects. Backs up each Cookies DB (reversible) and REFUSES while the browser is running (the user must quit it first). Mutating — ask the user, then confirm=true. Optional browserId=chrome|brave|edge|arc.',
+      'macOS and Windows. Clears the claude.ai cookies from Chromium browsers so the user can sign in as the right account; the Claude extension follows claude.ai by itself. Backs up each Cookies DB (reversible) and REFUSES while the browser is running (the user must quit it first). Mutating — ask the user, then confirm=true. Optional browserId=chrome|brave|edge|arc.',
     inputSchema: {
       type: 'object',
       properties: { browserId: { type: 'string' }, confirm: confirmProp.confirm },
@@ -3548,8 +3548,9 @@ const TOOLS = [
       if (!list.length) throw new Error('no matching installed browser (chrome|brave|edge|arc)');
       return {
         results: list.map(function (b) {
-          const r = browser.clearClaudeCookies(b, {});
-          return { id: b.id, ok: !!r.ok, reason: r.reason || null, backup: r.backup || null };
+          const r = browser.clearClaudeCookies(b, { configDir: ctx.configDir });
+          const reason = r.reason === 'extension-aside' ? r.detail : r.reason;
+          return { id: b.id, ok: !!r.ok, reason: reason || null, backup: r.backup || null };
         }),
       };
     },
@@ -6608,7 +6609,7 @@ const TOOLS = [
     name: 'keyflip_browser_sync',
     title: "Align the browser to an account's saved session",
     description:
-      "macOS and Windows. Restore an account's saved claude.ai browser session (captured during onboard/login) into the browser so the Claude extension reconnects as that account. This will QUIT and restart the browser (a restart that can lose tabs if the browser does not restore them). With confirm=false (or absent) it only returns the plan and touches nothing; show the plan to the user, then call again with confirm=true. Target: name, or for=cli|desktop (which surface the browser follows); when the CLI and the desktop app are on different accounts and neither is given, it refuses to guess. After a confirmed run it reads the browser session back and reports verified=true|false.",
+      "macOS and Windows. Restore an account's saved claude.ai browser session (captured during onboard/login) into the browser. The Claude extension follows claude.ai by itself and asks once for an account it has not seen before. This will QUIT and restart the browser (a restart that can lose tabs if the browser does not restore them). With confirm=false (or absent) it only returns the plan and touches nothing; show the plan to the user, then call again with confirm=true. Target: name, or for=cli|desktop (which surface the browser follows); when the CLI and the desktop app are on different accounts and neither is given, it refuses to guess. After a confirmed run it reads the browser session back and reports verified=true|false.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -6654,7 +6655,7 @@ const TOOLS = [
           hint: 'the CLI and the desktop app are on different accounts: pass for=cli, for=desktop or name',
         };
       if (!tgt.name) throw new Error('which account? pass name or for=cli|desktop');
-      const p = browserplan.plan(ctx, tgt.name, {});
+      const p = browserplan.plan(ctx, tgt.name, { browser: ctx.browser });
       if (p.noSession)
         return {
           planned: false,
@@ -6674,7 +6675,7 @@ const TOOLS = [
           browsers: browserplan.publicPlan(p).browsers,
           synced: [],
         };
-      const r = await browserplan.execute(ctx, tgt.name, p, { run: exec.run });
+      const r = await browserplan.execute(ctx, tgt.name, p, { browser: ctx.browser, run: exec.run });
       return {
         planned: true,
         confirmed: true,
@@ -6683,6 +6684,7 @@ const TOOLS = [
         skipped: r.skipped,
         verified: r.verified,
         verify: r.verify,
+        asides: r.asides,
       };
     },
   },

@@ -25,7 +25,6 @@ const RESERVED_FILES = [
   'mcp-registry',
   'mcp-sets',
   'search-summary', // beside a vector store, never an account
-  'keyflip-ext', // inside a saved browser folder
   'links',
   'installed-skills',
   'session-accounts',

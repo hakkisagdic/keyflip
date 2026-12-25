@@ -266,7 +266,8 @@ function isSupportedPlatform(br, platform) {
 }
 
 // The dry-run view of the leg: per browser, what align() WOULD do. Writes nothing, quits nothing.
-// Returns [{ browser, action: 'already'|'skip'|'sync', reason?, quit?, extension? }]; extension: extensionOutlook().
+// Returns [{ browser, action: 'already'|'skip'|'sync', reason?, quit?, extension? }]; extension: true where the leg would
+// write in a profile that has the Claude extension.
 function preview(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -276,83 +277,22 @@ function preview(ctx, name, opts) {
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   return list.map(function (b) {
     const s = inspect(ctx, name, b, wantOrg, br, effOpts);
-    const ext = s.d.action === 'skip' ? null : extensionOutlook(ctx, name, b, br, s);
-    return Object.assign({ browser: b.name }, s.d, ext ? { extension: ext } : null);
+    const ext = s.d.action === 'sync' && _browser.hasClaudeExtension(b);
+    return Object.assign({ browser: b.name }, s.d, ext ? { extension: true } : null);
   });
 }
 
-// What align() would do with the Claude extension of this browser, read from keyflip's own files: 'moves' (its saved
-// sign-in comes back), 'no-snapshot' (it stays as it is, nothing is saved), 'other-account' (it is on another account
-// and stays there while the browser is open), or null (nothing to say).
-function extensionOutlook(ctx, name, b, br, s) {
-  if (typeof br.extensionSnapshotInfo !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
-  try {
-    const present = br.extensionStorePaths(b).length > 0;
-    if (s.d.action === 'already') {
-      const owner = br.extensionOwner(ctx.configDir, b).account;
-      if (!present || !owner || owner === name) return null;
-      if (s.running) return 'other-account';
-    }
-    if (br.extensionSnapshotInfo(ctx.configDir, name, b)) return 'moves';
-    return present ? 'no-snapshot' : null;
-  } catch {
-    return null;
-  }
-}
-
-// The extension part of the leg (FAB-648). Best-effort both ways: the extension never fails a switch.
-function saveExtension(ctx, account, b, br, run) {
-  if (typeof br.snapshotExtension !== 'function') return null;
-  try {
-    return br.snapshotExtension(ctx.configDir, account, b, { run: run, auto: 'jar' });
-  } catch {
-    return null;
-  }
-}
-// Before another account comes in: what the extension holds is saved, or kept aside when nobody knows whose it is.
-function saveLeavingExtension(ctx, jarAccount, name, b, br, run) {
-  if (typeof br.saveLeavingExtension !== 'function') return null;
-  try {
-    return br.saveLeavingExtension(ctx.configDir, jarAccount, name, b, { run: run });
-  } catch (e) {
-    return { saved: null, aside: null, reason: (e && e.code) || 'error' };
-  }
-}
-// `saved` is what saveLeavingExtension said. A sign-in that is replaced without having been saved under an account is
-// reported (`unsaved`, and `aside` = where it is kept); one that could not be kept at all is not replaced.
-function moveExtension(ctx, name, b, br, run, saved) {
-  if (typeof br.switchExtension !== 'function') return null;
-  if (saved && saved.reason && !saved.saved && !saved.aside)
-    return { browser: b.name, extension: 'failed', detail: 'the sign-in it holds could not be kept: ' + saved.reason };
-  let r;
-  try {
-    r = br.switchExtension(ctx.configDir, name, b, { run: run });
-  } catch (e) {
-    r = { extension: 'failed', detail: (e && e.code) || 'error' };
-  }
-  if (!r) return null;
-  const lost = r.extension === 'restored' && saved && !saved.saved;
-  return Object.assign({ browser: b.name }, r, lost ? { unsaved: true, aside: saved.aside } : null);
-}
-
-// The cookies are on `name` already, the extension is known to be on another account: with the browser closed its saved
-// sign-in comes back as in a switch, with the browser open that is said. Null when there is nothing to do or say.
-function extensionBehind(ctx, name, b, br, run) {
-  if (typeof br.extensionOwner !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
-  try {
-    const owner = br.extensionOwner(ctx.configDir, b);
-    if (!owner || !owner.account || owner.account === name || !br.extensionStorePaths(b).length) return null;
-    if (br.isRunning(b, run)) return { browser: b.name, extension: 'other-account', detail: 'browser-running' };
-  } catch {
-    return null;
-  }
-  return moveExtension(ctx, name, b, br, run, saveLeavingExtension(ctx, '', name, b, br, run));
+// What an interrupted switch of an older keyflip left in the profile is put right before anything else is done with it.
+// Where that fails the profile is left alone: -> its row for `skipped`, or null.
+function cutRestoreLeft(ctx, b, run) {
+  const detail = _browser.undoCutRestore(ctx.configDir, b, run);
+  return detail ? { browser: b.name, reason: 'extension-aside', detail: detail } : null;
 }
 
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
 //     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
-//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'other-account'|'failed', detail?, unsaved?, aside? }] } (extensions: only profiles that have the extension)
+//     withExtension: [browserName] (the profiles written in that have the Claude extension) }
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -367,7 +307,7 @@ async function align(ctx, name, opts) {
   if (!isSupportedPlatform(br, ctx.platform) && !opts.anyPlatform) {
     return { synced: [], already: [], skipped: [], preserved: [] };
   }
-  const out = { synced: [], already: [], skipped: [], preserved: [], asides: [], unverified: [], extensions: [] };
+  const out = { synced: [], already: [], skipped: [], preserved: [], asides: [], unverified: [], withExtension: [] };
   const wantOrg = targetOrg(ctx, name);
   const list = opts.installed || br.installed(ctx.home, { platform: ctx.platform, localAppData: ctx.localAppData });
   // Several profiles of the SAME browser share one process: quit it once, restore every profile,
@@ -382,16 +322,17 @@ async function align(ctx, name, opts) {
     const sql = s.sql;
     const d = s.d;
     if (d.action === 'already') {
+      // The switch that was cut had moved the cookies first, so the same command again comes this way.
+      const left = cutRestoreLeft(ctx, b, run);
+      if (left) {
+        out.skipped.push(left);
+        continue;
+      }
       // It IS this account and signed in: keep its saved snapshot as fresh as the live one.
       try {
         br.saveSession(ctx.configDir, name, b, { run: run });
       } catch (e) {
         /* best-effort */
-      }
-      const kept = saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
-      if (!(kept && kept.ok)) {
-        const ext = extensionBehind(ctx, name, b, br, run);
-        if (ext) out.extensions.push(ext);
       }
       out.already.push(b.name);
       continue;
@@ -414,8 +355,12 @@ async function align(ctx, name, opts) {
         continue;
       }
     }
+    const left = cutRestoreLeft(ctx, b, run);
+    if (left) {
+      out.skipped.push(left);
+      continue;
+    }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
-    const outgoing = ck && signedIn(ck) ? orgOwner(ctx.configDir, ck.org) : '';
     const kept = keepLeavingLogin(ctx, ck, name, b, br, run);
     if (kept.lost) {
       out.skipped.push({ browser: b.name, reason: 'outgoing-unsaved', detail: kept.lost });
@@ -423,12 +368,10 @@ async function align(ctx, name, opts) {
     }
     if (kept.saved) out.preserved.push({ browser: b.name, account: kept.saved });
     if (kept.aside) out.asides.push({ browser: b.name, path: kept.aside });
-    const extSaved = saveLeavingExtension(ctx, outgoing, name, b, br, run);
     const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
     if (r && r.ok) {
       restored.push(b);
-      const ext = moveExtension(ctx, name, b, br, run, extSaved);
-      if (ext) out.extensions.push(ext);
+      if (_browser.hasClaudeExtension(b)) out.withExtension.push(b.name);
     } else out.skipped.push({ browser: b.name, reason: 'restore-failed' });
   }
   Object.keys(reopen).forEach(function (proc) {
@@ -619,8 +562,7 @@ function status(ctx, opts) {
 export {
   align,
   keepLeavingLogin,
-  saveLeavingExtension,
-  moveExtension,
+  cutRestoreLeft,
   preview,
   status,
   decide,

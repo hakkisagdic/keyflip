@@ -6,7 +6,7 @@
 // { file: { function: number of writes } }
 export const AROUND = {
   'accountdir.js': { syncBack: 1 },
-  'browser.js': { saveSession: 2, rmTree: 1, snapshotExtension: 9, forgetAccount: 1 },
+  'browser.js': { saveSession: 2, forgetAccount: 1 },
   'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
   'cli.js': { cmdAddToken: 1, wipeKeyflipData: 3 },
   'clisurfaces.js': { capture: 2, removeAccount: 1 },
@@ -51,11 +51,9 @@ export const OTHER = {
     restoreClaudeCookies: 1,
     clearClaudeCookies: 1,
     markSessionStale: 1,
-    copyStore: 2,
-    setExtensionOwner: 1,
-    putOwnerBack: 1,
-    undoCutRestore: 6,
-    restoreExtension: 5,
+    rmTree: 1,
+    undoCutRestore: 5,
+    forgetInNote: 2,
   },
   'chat.js': { cookieHeader: 2 },
   'chatsession.js': { tableSchemaFrom: 2, snapshotToCookieRows: 1 },
