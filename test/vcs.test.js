@@ -232,6 +232,9 @@ test('undo and restore leave the signing key and the files of the service alone,
     fs.writeFileSync(at('v.json'), 'TWO');
     fs.writeFileSync(at('agent/desktop/1.json'), 'DONE');
     fs.writeFileSync(at('fleet-key.json'), 'FAKE KEY', { mode: 0o600 });
+    fs.mkdirSync(at('pools'));
+    fs.writeFileSync(at('pools/some-usage.json'), 'measured');
+    fs.writeFileSync(at('pools/records.json'), 'typed in by a person');
     entry('the first push');
     const r = how === 'undo' ? vcs.undo(ctx) : vcs.restore(ctx, 'HEAD~1');
     assert.strictEqual(r.ok, true, r.reason);
@@ -240,7 +243,10 @@ test('undo and restore leave the signing key and the files of the service alone,
     assert.strictEqual(fs.readFileSync(at('agent/desktop/1.json'), 'utf8'), 'DONE', how);
     fs.writeFileSync(at('v.json'), 'THREE');
     vcs.autoCommit(ctx, 'three');
-    assert.deepStrictEqual(vcs.tracked(ctx).sort(), ['.gitignore', 'v.json'], how);
+    fs.mkdirSync(at('pools'), { recursive: true });
+    fs.writeFileSync(at('pools/records.json'), 'typed in again');
+    vcs.autoCommit(ctx, 'records');
+    assert.deepStrictEqual(vcs.tracked(ctx).sort(), ['.gitignore', 'pools/records.json', 'v.json'], how);
   }
 });
 
@@ -276,6 +282,20 @@ test('restore records a change that has no entry yet before it goes back', funct
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
   assert.strictEqual(vcs.undo(ctx).ok, true);
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'NOT YET RECORDED');
+});
+
+test('restore changes nothing when a change made since the last entry cannot be recorded', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  if (process.platform === 'win32' || process.getuid() === 0) return t.skip('every file can be read there');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  fs.writeFileSync(at('v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(at('v.json'), 'NOT YET RECORDED');
+  fs.writeFileSync(at('closed.json'), 'x', { mode: 0o000 });
+  const r = vcs.restore(ctx, 'HEAD');
+  assert.strictEqual(r.reason, 'unrecorded');
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'NOT YET RECORDED');
 });
 
 test('undo takes back the change it looked at, not one that another command records meanwhile', function (t) {

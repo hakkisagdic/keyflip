@@ -1562,7 +1562,7 @@ async function cmdSwitch(ctx, rest, held) {
   const appRead = liveAppLogin(ctx, appKey);
   const prevApp = appRead.profile;
   const appIsOn = function (n) {
-    return appRead.confirmed && appRead.profile === n;
+    return appRead.confirmed && appRead.profile === n && !appauth.switchUnfinished(ctx);
   };
   // "Already there" is a choice too when a person at a terminal says it: a switch of the app to another account that is
   // under way gives way to it. A script that asks every hour would hold the app here for ever.
@@ -17034,6 +17034,14 @@ function cmdBackup(ctx, rest) {
     if (!rest[1]) return fail('usage: keyflip backup restore <number|name>');
     const r = backup.restore(ctx, rest[1]);
     print(style.ok('✅') + ' restored ' + r.name + ' (' + r.files + ' files). A pre-restore safety backup was taken.');
+    const has = (n) => fs.existsSync(path.join(ctx.configDir, n));
+    if (has('fleet.json') && !has('fleet-key.json'))
+      print(
+        '  The key this machine signs its fleet commands with is private and in no backup. The next `keyflip fleet push`' +
+          ' makes a new one; the other machines take it after `keyflip fleet trust ' +
+          _fleet.identity(ctx).machineId +
+          '`.',
+      );
     jsonOut({ restored: r.name });
     return;
   }

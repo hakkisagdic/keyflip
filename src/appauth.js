@@ -403,8 +403,8 @@ function isCutShort(file) {
   }
 }
 
-// Did a switch that failed leave the files of two accounts, with no sign-in made since? `jar`: a copy of the app's
-// cookies.
+// Did a switch that failed leave the files of two accounts, with no sign-in made since? `jar`: the app's cookies or a
+// copy of them.
 function isUnfinished(ctx, jar, runner) {
   let at;
   try {
@@ -413,8 +413,31 @@ function isUnfinished(ctx, jar, runner) {
     return true;
   }
   if (at === null) return false;
-  const made = _sessionage.jarTimes(jar, { run: runner });
-  return !(made && made.signedInAt > Number(at));
+  const since = Number(String(at).trim() || NaN); // empty after a power cut: when it was is not known any more
+  let made = _sessionage.jarTimes(jar, { run: runner });
+  if (made === undefined) made = signInWithoutSqlite(jar); // no sqlite3 on this machine (Windows has none)
+  return !(made && made.signedInAt > since);
+}
+
+// jarTimes() for a machine without the sqlite3 program: the same two columns, read here. null: it cannot be read.
+function signInWithoutSqlite(jar) {
+  try {
+    const b = fs.readFileSync(jar);
+    const cols = _sqliteread.tableColumns(b, 'cookies');
+    const [host, cookie, created] = ['host_key', 'name', 'creation_utc'].map((c) => cols.indexOf(c));
+    const rows = _sqliteread
+      .readTable(b, 'cookies')
+      .filter((row) => /claude\.ai$/.test(String(row[host])) && SESSION_COOKIE_NAMES.includes(String(row[cookie])));
+    return _sessionage.newest(rows.map((row) => ({ created: row[created] })));
+  } catch {
+    return null;
+  }
+}
+
+// The same question about the app as it is now. An app that is "already on" an account by its token may still have the
+// cookies of another then.
+function switchUnfinished(ctx) {
+  return isUnfinished(ctx, cookiesPath(ctx));
 }
 
 // Copy the live Cookies DB as consistently as possible: prefer sqlite3's online
@@ -1186,6 +1209,7 @@ export {
   soleProfileOfOrg,
   snapshotToProfile,
   applyFromProfile,
+  switchUnfinished,
   signOutApp,
   pruneConfigBackups,
   activeProfileName,

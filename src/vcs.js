@@ -71,7 +71,10 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'daemon-record.json',
     'daemon-state.json',
     'runner/',
-    'pools/',
+    'pools/*-usage.json',
+    'pools/odometer.json',
+    'pools/last/',
+    'pools/pick-last.json',
     'reset-cache.json',
     'limit-watch.json',
     'breakers.json',
@@ -418,7 +421,11 @@ function restore(ctx, ref) {
   const held = git(ctx, ['diff', '--name-only', '-z', emptyTree(id), id, '--'].concat(GOES_BACK));
   if (!held || held.code !== 0) return { ok: false, reason: 'bad-ref', detail: held && held.stderr };
   if (!listed(held).length) return { ok: true };
-  commit(ctx, 'before restore ' + String(ref)); // what was changed since the last entry would be lost for good
+  // What was changed since the last entry would be lost for good.
+  commit(ctx, 'before restore ' + String(ref));
+  const open = git(ctx, ['status', '--porcelain', '-z', '--'].concat(GOES_BACK));
+  if (!open || open.code !== 0 || listed(open).length)
+    return { ok: false, reason: 'unrecorded', detail: 'a change made since the last entry could not be recorded' };
   const co = keepModes(ctx, listed(held), () => git(ctx, ['checkout', id, '--'].concat(GOES_BACK)));
   if (!co || co.code !== 0) return { ok: false, reason: 'bad-ref', detail: co && co.stderr };
   commit(ctx, 'restore ' + String(ref));

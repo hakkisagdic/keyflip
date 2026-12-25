@@ -19,6 +19,8 @@ const SKIP = secretpaths.SECRET_DIRS.concat([
   'backups',
   'logs',
   'runner',
+  'agent', // the service's own: an older copy of its journal opens a finished desktop switch again
+  'daemon',
   'ledger',
   'skill-backups',
   'archive',
