@@ -1456,6 +1456,16 @@ function stop(ctx, opts) {
   return { ok: true, path: p, existed: existed, restored: restored };
 }
 
+// Why the last run of a periodic part failed ("exit 1", "signal SIGTERM", the start error), or null. A service part
+// has no runs: one that exits is restarted, and its state says so.
+function lastRunFailure(kind, s) {
+  const e = kind === 'periodic' && s ? s.lastExit : null;
+  if (!e) return null;
+  if (e.error) return 'did not start: ' + e.error;
+  if (e.signal) return 'signal ' + e.signal;
+  return e.code ? 'exit ' + e.code : null;
+}
+
 /** Everything `keyflip daemon status` and `doctor` show. */
 function status(ctx, opts) {
   opts = opts || {};
@@ -1479,6 +1489,7 @@ function status(ctx, opts) {
       lastRunAt: s ? s.lastRunAt : null,
       nextRunAt: s ? s.nextRunAt : null,
       lastExit: s ? s.lastExit : null,
+      failed: lastRunFailure(PARTS[n].kind, s),
     };
   });
   // A legacy job still loaded next to a live daemon runs the same work twice.

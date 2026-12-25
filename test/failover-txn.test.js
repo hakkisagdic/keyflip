@@ -254,7 +254,7 @@ test('T1: engage cli-launcher: probe passes -> .failover-env.json written, setti
 
 test('T2: engage probe fails (model_not_found) -> everything rolled back, settings.json byte-identical, notify once, history failover-engage-failed', async function () {
   const ctx = makeCtx();
-  const allModelIds = ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+  const allModelIds = ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'];
   const { ksPath, gwFetch } = setupGateway(ctx, { models: allModelIds });
   config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -343,7 +343,7 @@ test('T4: cli-settings refused when gateway lacks a modelIds entry -> falls back
   const ctx = makeCtx();
   // Serves opus + sonnet, but lacks claude-haiku-5-5.
   const { ksPath, gwFetch } = setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6'],
   });
   config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -366,7 +366,7 @@ test('T4: cli-settings refused when gateway lacks a modelIds entry -> falls back
 test('T5: cli-settings writes only URL + token (no ANTHROPIC_*MODEL keys) and probe env has no ANTHROPIC_*', async function () {
   const ctx = makeCtx();
   const { ksPath, gwFetch } = setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
   });
   config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -523,7 +523,7 @@ test('T8: Desktop-leak guard: fake Desktop process started after txn with ANTHRO
   core.addCurrent(ctx);
 
   const { ksPath, gwFetch } = setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
   });
   config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -611,7 +611,7 @@ test('T8: Desktop-leak guard: fake Desktop process started after txn with ANTHRO
 test('T9: engage never creates a gateway-* pending action', async function () {
   const ctx = makeCtx({ platform: 'darwin', appDataDir: true });
   const { ksPath, gwFetch } = setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
   });
   const sp = okSpawnRecorder();
 
@@ -1381,7 +1381,7 @@ test(
   async function () {
     const ctx = makeCtx({ platform: 'darwin', appDataDir: true });
     const { ksPath, gwFetch } = setupGateway(ctx, {
-      models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+      models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
     });
     config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -1853,7 +1853,7 @@ test('A2: recoverCrashedTxn respects live pid & limit, missing backup does not d
   // (c) rollbackTxn with missing backup but backup recorded does NOT delete settings.json.
   const ctxC = makeCtx();
   logmod.init(ctxC.configDir, false);
-  setupGateway(ctxC, { models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] });
+  setupGateway(ctxC, { models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'] });
   fs.mkdirSync(path.dirname(ctxC.claudeSettingsPath), { recursive: true });
   const userSettings = JSON.stringify({ theme: 'dark', env: { KEEP: '1' } }, null, 2) + '\n';
   fs.writeFileSync(ctxC.claudeSettingsPath, userSettings, 'utf8');
@@ -1910,7 +1910,7 @@ test('A3: checkDesktopLeak on kept cli-settings preserves user settings edits, r
   const ctx = makeCtx();
   logmod.init(ctx.configDir, false);
   const { ksPath, gwFetch } = setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
   });
   config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -2012,7 +2012,7 @@ test(
   async function () {
     const ctx = makeCtx();
     const { ksPath, gwFetch } = setupGateway(ctx, {
-      models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+      models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
     });
     config.set(ctx, 'failover.cliTarget', 'settings');
 
@@ -2177,7 +2177,7 @@ test('A5: failed engage records .failover-engage-fail.json backoff, skips non-ma
 test('A6: release() with another provider active leaves settings.json and .active.json untouched; release after engage still cleans', async function () {
   const ctx = makeCtx();
   setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
   });
 
   // User adds and activates another provider ('openrouter') while failover is NOT engaged.
@@ -2207,7 +2207,7 @@ test('A6: release() with another provider active leaves settings.json and .activ
     { from: 'gmail', manual: true },
     {
       fetch: setupGateway(ctx, {
-        models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+        models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
       }).gwFetch,
       keysmithConfig: writeKeysmithCfg(ctx),
       spawn: sp.spawn,
@@ -2227,7 +2227,7 @@ test('A6: release() with another provider active leaves settings.json and .activ
 test('A7: failover on prints surface-accurate message; failover run reports missing .failover-env.json clearly', async function () {
   const ctx = makeCtx();
   const { ksPath, gwFetch } = setupGateway(ctx, {
-    models: ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
+    models: ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'],
   });
   const sp = okSpawnRecorder();
   const cliCtx = Object.assign({}, ctx, {

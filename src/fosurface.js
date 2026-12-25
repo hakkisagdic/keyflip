@@ -127,7 +127,7 @@ function chooseSurface(ctx, gatewayModelIds) {
     };
   }
   const served = Array.isArray(gatewayModelIds) ? gatewayModelIds : [];
-  const required = parseCsv(cfg(ctx, 'failover.modelIds', 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5'));
+  const required = parseCsv(cfg(ctx, 'failover.modelIds', 'claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5'));
   if (!required.length) {
     return {
       surface: 'cli-launcher',

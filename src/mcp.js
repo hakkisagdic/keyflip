@@ -5153,7 +5153,7 @@ const TOOLS = [
     name: 'keyflip_cost_rates',
     title: 'Billable rate card for a model',
     description:
-      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.1x, 5-minute write 1.25x, 1-hour write 2x), the long-context tier (a prompt over 200K bills 2x input / 1.5x output on the whole request) and the fast-mode multiplier (6x). Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
+      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.025x to 0.1x by model, 5-minute write 1.25x, 1-hour write 2x), the long-context tier of a model that has one (its threshold and multipliers, on the whole request) and the fast-mode multiplier. `multipliers` holds the defaults; the card of each model says what it pays. Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
     inputSchema: { type: 'object', properties: { model: { type: 'string' } }, additionalProperties: false },
     annotations: RO,
     run: async function (ctx, args) {

@@ -4540,7 +4540,8 @@ async function cmdCost(ctx, rest) {
       return a.indexOf('-') !== 0;
     })[0];
     const money = function (n) {
-      return '$' + (Math.round(n * 100) / 100).toFixed(2);
+      const cents = (Math.round(n * 100) / 100).toFixed(2);
+      return '$' + (Math.abs(Number(cents) - n) < 1e-9 ? cents : String(Number(n.toFixed(4))));
     };
     const describe = function (id) {
       const c = cost.rateCard(id, table);
@@ -4555,7 +4556,9 @@ async function cmdCost(ctx, rest) {
           '/MTok',
       );
       print(
-        '  cache  read 0.1x ' +
+        '  cache  read ' +
+          c.cache.read +
+          'x ' +
           money(c.inputPerMTok * c.cache.read) +
           ' · 5m write 1.25x ' +
           money(c.inputPerMTok * c.cache.write5m) +
@@ -4565,11 +4568,16 @@ async function cmdCost(ctx, rest) {
       print(
         '  long context  ' +
           (lc
-            ? '200K+ prompt -> in 2x ' +
+            ? lc.threshold / 1000 +
+              'K+ prompt -> in ' +
+              lc.inputMult +
+              'x ' +
               money(c.inputPerMTok * lc.inputMult) +
-              ' · out 1.5x ' +
+              ' · out ' +
+              lc.outputMult +
+              'x ' +
               money(c.outputPerMTok * lc.outputMult)
-            : 'not offered'),
+            : 'no premium'),
       );
       print('  fast mode     ' + (c.fast ? c.fast + 'x on every rate' : 'not offered'));
     };
@@ -11005,7 +11013,8 @@ async function cmdAgent(ctx, rest) {
   if (sub === 'ab') {
     let logPath = null;
     let armsRaw = 'A,B,C,D';
-    let endpoint = _cfg.get(ctx, 'agent.endpoint') || 'http://127.0.0.1:8787';
+    let endpoint = null;
+    let apiKey = null;
     let mismatchesPath = null;
     let k4Path = null;
     let timeoutMs = _cfg.get(ctx, 'agent.decisionTimeoutMs') || 2000;
@@ -11071,10 +11080,19 @@ async function cmdAgent(ctx, rest) {
       return fail('K4 fixture file not found: ' + k4Path);
     }
 
+    if (!endpoint) {
+      // the address and key the agent's own decisions use; an --endpoint gets no key of ours
+      const at = await (await import('./agentmodel.js')).decisionEndpoint(ctx);
+      if (!at.ok) return fail('agent.decisionProvider: ' + at.reason);
+      endpoint = at.endpoint;
+      apiKey = at.key;
+    }
+
     const report = await _kfreplay.runAb(ctx, {
       logPath: logPath,
       arms: arms,
       endpoint: endpoint,
+      apiKey: apiKey || undefined,
       timeoutMs: timeoutMs,
       mismatchesPath: mismatchesPath,
       k4Path: k4Path,
