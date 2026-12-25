@@ -688,7 +688,7 @@ test('align(): an extension that was signed out does not replace the saved sign-
   assert.deepStrictEqual(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }), {
     ok: false,
     reason: 'signed-out',
-    detail: 'nobody is signed in',
+    detail: 'it keeps no sign-in on the disk (nobody is signed in, or only the running browser knows it)',
   });
   assert.strictEqual(saved(w, 'alpha'), 'org-alpha:good');
 });
@@ -1448,13 +1448,30 @@ function firstUse(stores) {
   Object.entries(stores).forEach(([rel, ops]) => writeDb(path.join(w.profile, rel), ops));
   return w;
 }
+const MEMORY_ONLY = [
+  ID_ONLY,
+  ['tokenOrg', JSON.stringify({ hybrid: false, uuid: 'org-alpha' })],
+  ['tokenOrgUuid', '"org-alpha"'],
+  ['tokenScope', '"user:profile user:inference"'],
+  ['oauthOrgSwitch', 'true'],
+  ['tokenHandOffAt', '1790000000000'],
+];
 const byPerson = (w) => browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run });
 
 test('snapshotExtension(): an extension without login keys is not saved, also not the first time or by the person', function () {
   const whose1 = JSON.stringify({ accountUuid: uuid('1'), emailAddress: 'a@example.com' });
-  const words = { unclear: /^nobody can say whether .* is understood$/, 'signed-out': /^nobody is signed in$/ };
+  const words = {
+    unclear: /^nobody can say whether .* is understood$/,
+    'signed-out': /^it keeps no sign-in on the disk \(/,
+  };
   const cases = {
     'the id alone': ['signed-out', { [LOCAL]: [ID_ONLY] }],
+    // The names that extension 1.0.124 has on the disk while the tokens are in the browser's memory.
+    'what is known about the tokens, without them': ['signed-out', { [LOCAL]: MEMORY_ONLY }],
+    'the token for the disk, given back': [
+      'signed-out',
+      { [LOCAL]: MEMORY_ONLY.concat([['diskRefreshToken', JSON.stringify({ accountUuid: uuid('1') })]]) },
+    ],
     'an empty token': ['signed-out', { [LOCAL]: [ID_ONLY, ['refreshToken', '""']] }],
     'whose it was, under a name with oauth in it': ['signed-out', { [LOCAL]: [ID_ONLY, ['oauthAccount', whose1]] }],
     'what comes and goes': [
@@ -1491,6 +1508,9 @@ test('snapshotExtension(): login keys are seen as IndexedDB writes them, and ins
     'names and values with two bytes': [wideId('1'), [wide('refreshToken'), wide('"FAKE-RT"')]],
     'a value that is no JSON': [wideId('1'), [wide('accessToken'), 'FAKE-AT']],
     'as IndexedDB stores a text': [ID_ONLY, [idbKey([0, 1, 1, 1], 1, 'refreshToken'), idbText('FAKE-RT')]],
+    'the token for the disk': MEMORY_ONLY.concat([
+      ['diskRefreshToken', JSON.stringify({ refreshToken: 'FAKE-RT', accountUuid: uuid('1') })],
+    ]),
     'in a list': [ID_ONLY, ['logins', JSON.stringify([{ refreshToken: 'FAKE-RT' }])]],
     'in a text that is JSON again': [ID_ONLY, ['persisted', again]],
   };
@@ -1718,7 +1738,7 @@ test('CLI: a signed-out extension is not reported as saved, and no saved sign-in
   fs.rmSync(beside(w, 'alpha', ''), { recursive: true });
   put(w, LOCAL, row('1', ''));
   const text = await runCli(w, ['browser', 'capture', 'alpha']);
-  assert.match(text, /extension state not saved: nobody is signed in/);
+  assert.match(text, /extension state not saved: it keeps no sign-in on the disk/);
   assert.doesNotMatch(text, /sign-in saved as/);
   assert.strictEqual(browser.extensionSnapshotInfo(w.ctx.configDir, 'alpha', w.b), null);
   w.running = true;
@@ -1885,7 +1905,7 @@ test('CLI switch: names the copies that a sign-in of nobody known took the place
   w.running = true;
   assert.match(
     await runCli(w, ['alpha', '--only', 'browser']),
-    /the Claude extension is signed out\. Quit the browser/,
+    /the Claude extension has no sign-in on the disk\. If it asks for one, quit the browser/,
   );
   w.running = false;
   assert.match(

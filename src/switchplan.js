@@ -200,7 +200,9 @@ function build(facts, opts) {
         else if (b.extension === 'signed-out')
           push(
             plan.skips,
-            'the Claude extension in ' + b.browser + ' is signed out and stays so while the browser is open',
+            'the Claude extension in ' +
+              b.browser +
+              ' has no sign-in on the disk; the saved one stays unused while the browser is open',
           );
       });
     } else if (facts.browserCaptured) plan.writes.push('the browser claude.ai session → ' + facts.target);

@@ -20036,7 +20036,7 @@ function printExtensionLines(name, em, rows) {
           style.warn('⚠') +
           ' ' +
           r.browser +
-          ': the Claude extension is signed out. Quit the browser and run the switch again to bring its saved sign-in back.',
+          ': the Claude extension has no sign-in on the disk. If it asks for one, quit the browser and run the switch again to bring the saved one back.',
       );
     } else if (r.extension === 'other-account') {
       print(

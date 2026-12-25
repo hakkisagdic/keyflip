@@ -824,8 +824,11 @@ const ACCOUNT_FIELD = /account_?(?:uu)?id[^0-9a-z]{1,8}([0-9a-f]{8}(?:-[0-9a-f]{
 const SECRET_KEY = /token|credential|secret|oauth|session_?key/i;
 const PASSING_KEY = /state|verifier|nonce|challenge|expir|type/i;
 const WHOSE_KEY = /^(?!.*(?:token|credential|secret)).*(?:account|organi[sz]ation|user|email|uuid|scope|client)/is;
+// What is known about a token, not the token. Extension 1.0.124 keeps `accessToken` and `refreshToken` in the memory of the
+// browser and these on the disk; the one token it may write there is `diskRefreshToken`.
+const ABOUT_KEY = /^(?:tokenOrg(?:Uuid)?|tokenScope|tokenHandOffAt|oauthOrgSwitch)$/i;
 const isSecret = (name, inside) =>
-  (inside || SECRET_KEY.test(name)) && !PASSING_KEY.test(name) && !WHOSE_KEY.test(name);
+  (inside || SECRET_KEY.test(name)) && !PASSING_KEY.test(name) && !WHOSE_KEY.test(name) && !ABOUT_KEY.test(name);
 // IndexedDB writes its names with two bytes for a character. All that is asked of a name here is ASCII.
 const nameOf = (key) => key.replaceAll('\0', '');
 // IndexedDB's own list of its databases and tables: a table can be called `tokens` and be empty.
@@ -958,7 +961,7 @@ function extensionSays(configDir, name, b, extId) {
     if (live.unread) return cannotRead(live.unread);
     if (has.strange)
       return say('unclear', 'nobody can say whether it is signed in: not all of ' + has.strange + ' is understood');
-    return say('gone', 'nobody is signed in');
+    return say('gone', 'it keeps no sign-in on the disk (nobody is signed in, or only the running browser knows it)');
   }
   if (!record) return cannotRead('the record of ' + name);
   let copy = null;
@@ -1012,7 +1015,7 @@ function storeError(rel, e) {
 
 // Save the extension's state under `name`. Returns { ok, reason?, detail?, stores?, kept? }; reason is
 // no-extension-state | browser-running | other-account | signed-out | unclear | copy-failed.
-// signed-out: nobody is signed in to the extension. unclear: nobody can say whether somebody is, or (automatic saves only)
+// signed-out: the extension has no sign-in on the disk. unclear: nobody can say whether somebody is, or (automatic saves only)
 // nothing says that it is `name`.
 // opts.auto: 'jar' = the caller only knows the cookies' account (refused when the extension is known to
 // be on another one); 'refresh' = only when the extension is known to be on `name`. The person's own id in the stores
