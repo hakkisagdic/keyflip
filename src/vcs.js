@@ -141,12 +141,13 @@ function dirExists(ctx) {
   }
 }
 
-// env: variables on top of the ones of this process.
+// env: variables on top of the ones of this process. In English always: git's own words are read below, and a Mac set to
+// another language gets them translated (a held index.lock was then told as "a file was changed").
 function git(ctx, args, input, env) {
   try {
     return run('git', ['-C', ctx.configDir].concat(args), input, {
       timeoutMs: Number(process.env.KEYFLIP_VCS_GIT_TIMEOUT_MS) || 20000,
-      env: env && Object.assign({}, process.env, env),
+      env: Object.assign({}, process.env, { LC_ALL: 'C' }, env),
     });
   } catch (e) {
     return { code: 1, stdout: '', stderr: String(e && e.message) };

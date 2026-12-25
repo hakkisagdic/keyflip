@@ -521,6 +521,45 @@ test("undo and restore name git's lock file when it is what stops them", functio
   assert.strictEqual(vcs.undo(ctx).ok, true);
 });
 
+test("git is asked in English, whatever this machine's language is", function (t) {
+  if (!HAS_GIT || process.platform === 'win32') return t.skip('needs git and a shell script on PATH');
+  const ctx = makeCtx();
+  const real = cp.execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = path.join(ctx.configDir, '..', 'bin-lang');
+  const seen = path.join(bin, 'seen');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(
+    path.join(bin, 'git'),
+    '#!/bin/sh\necho "${LC_ALL:-none} $*" >> "' + seen + '"\nexec "' + real + '" "$@"\n',
+    {
+      mode: 0o755,
+    },
+  );
+  const before = { PATH: process.env.PATH, LC_ALL: process.env.LC_ALL };
+  process.env.PATH = bin + path.delimiter + before.PATH;
+  process.env.LC_ALL = 'tr_TR.UTF-8';
+  try {
+    fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+    vcs.ensureRepo(ctx);
+    vcs.log(ctx, 1);
+  } finally {
+    for (const k of Object.keys(before)) {
+      if (before[k] === undefined) delete process.env[k];
+      else process.env[k] = before[k];
+    }
+  }
+  const calls = fs
+    .readFileSync(seen, 'utf8')
+    .trim()
+    .split('\n')
+    .filter((l) => / -C /.test(l));
+  assert.ok(calls.length > 1);
+  assert.deepStrictEqual(
+    calls.filter((l) => !l.startsWith('C ')),
+    [],
+  );
+});
+
 test("a skill's own folder named like one of keyflip's stays in the history", function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const ctx = makeCtx();
