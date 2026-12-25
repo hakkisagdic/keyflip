@@ -282,6 +282,11 @@ function preview(ctx, name, opts) {
   });
 }
 
+// The extension's own data can say that somebody else signed in, whatever keyflip's mark says.
+function movedOn(ctx, name, b, br) {
+  return typeof br.extensionMoved === 'function' && br.extensionMoved(ctx.configDir, name, b);
+}
+
 // What align() would do with the Claude extension of this browser, read from keyflip's own files: 'moves' (its saved
 // sign-in comes back), 'no-snapshot' (it stays as it is, nothing is saved), 'other-account' (it is on another account
 // and stays there while the browser is open), or null (nothing to say).
@@ -291,7 +296,7 @@ function extensionOutlook(ctx, name, b, br, s) {
     const present = br.extensionStorePaths(b).length > 0;
     if (s.d.action === 'already') {
       const owner = br.extensionOwner(ctx.configDir, b).account;
-      if (!present || !owner || owner === name) return null;
+      if (!present || ((!owner || owner === name) && !movedOn(ctx, name, b, br))) return null;
       if (s.running) return 'other-account';
     }
     if (br.extensionSnapshotInfo(ctx.configDir, name, b)) {
@@ -350,8 +355,9 @@ function moveExtension(ctx, name, b, br, run, saved) {
 function extensionBehind(ctx, name, b, br, run) {
   if (typeof br.extensionOwner !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
   try {
-    const owner = br.extensionOwner(ctx.configDir, b);
-    if (!owner || !owner.account || owner.account === name || !br.extensionStorePaths(b).length) return null;
+    const owner = br.extensionOwner(ctx.configDir, b).account;
+    if ((!owner || owner === name) && !movedOn(ctx, name, b, br)) return null;
+    if (!br.extensionStorePaths(b).length) return null;
     if (br.isRunning(b, run)) return { browser: b.name, extension: 'other-account', detail: 'browser-running' };
   } catch {
     return null;

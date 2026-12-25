@@ -692,6 +692,113 @@ test("align(): a sign-in that may be another person's is never saved over the co
   }
 });
 
+const uuid = (n) => [8, 4, 4, 4, 12].map((len) => n.repeat(len)).join('-');
+const row = (n, token) => 'accountUuid\x26"' + uuid(n) + '" ' + token + ' ';
+// alpha, mate and gamma with an account id each; gamma and alpha saved, the extension and its mark on alpha.
+function known(o) {
+  const w = world({ jar: 'alpha' });
+  Object.entries({ alpha: '1', mate: '5', gamma: '3' }).forEach(([n, id]) =>
+    fs.writeFileSync(
+      path.join(w.ctx.configDir, n + '.json'),
+      JSON.stringify({ name: n, oauthAccount: { accountUuid: uuid(id), organizationUuid: 'org-' + n } }),
+    ),
+  );
+  put(w, LOCAL, row('3', 'g'));
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'gamma', w.b, { run: w.run }).ok);
+  put(w, LOCAL, o.copy);
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  return w;
+}
+const table = (w, name, text) => fs.writeFileSync(path.join(w.profile, LOCAL, name), text);
+
+test('align(): what the extension got since the last save decides, not how often an id is in it', async function () {
+  const old = row('5', 'old') + row('1', 'good');
+  const cases = {
+    'the old id was cleared away and came back': (w) => put(w, LOCAL, row('1', 'good') + row('5', 'other')),
+    'the same, in a sorted table, where the id does not stand beside its key': function (w) {
+      put(w, LOCAL, old);
+      table(w, '000005.ldb', 'accountUuid\x01abcdefg"' + uuid('9') + '"' + row('1', 'good'));
+    },
+    'a sorted table that is packed': function (w) {
+      put(w, LOCAL, old);
+      table(w, '000005.ldb', 'no text to be found');
+    },
+    'an id under another name of the key': (w) =>
+      put(w, LOCAL, old + row('1', 'x').replace('accountUuid', 'memberUuid') + 'memberUuid\x26"' + uuid('9') + '" t'),
+    'an id over the edge of two blocks of the log': function (w) {
+      const text = old + 'x'.repeat(32768 - 'FAKE-state-of-'.length - old.length - 30) + 'accountUuid\x26"';
+      const cut = 32768 - 'FAKE-state-of-'.length - text.length;
+      put(w, LOCAL, text + uuid('9').slice(0, cut) + '\x00\x01\x02\x03\x04\x05\x06' + uuid('9').slice(cut) + '" t');
+    },
+  };
+  for (const why of Object.keys(cases)) {
+    for (const jar of ['beta', null]) {
+      const w = known({ copy: old });
+      await align(w, 'beta'); // nothing saved for beta: the extension stays on alpha
+      w.jar = jar;
+      cases[why](w);
+      assert.strictEqual(browser.extensionStays(w.ctx.configDir, 'alpha', w.b, jar || ''), false, why);
+      const r = (await align(w, 'gamma')).extensions[0];
+      assert.strictEqual(saved(w, 'alpha'), old, why);
+      assert.deepStrictEqual([r.extension, r.unsaved, r.aside], ['restored', true, asideDir(w)], why);
+    }
+  }
+  // Nothing but alpha's own since: it stays, also with a table that was there when the copy was made.
+  const w = known({ copy: old });
+  table(w, '000005.ldb', 'packed');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  await align(w, 'beta');
+  put(w, LOCAL, old + row('1', 'renewed'));
+  table(w, '000005.ldb', 'packed');
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [{ browser: 'Chrome', extension: 'current' }]);
+  assert.match(whose(w, LOCAL), /renewed/);
+});
+
+test('extensionStays(): a saved copy that cannot be read proves nothing', function () {
+  const w = known({ copy: row('1', 'good') });
+  put(w, LOCAL, row('1', 'good') + row('1', 'renewed'));
+  assert.strictEqual(browser.extensionStays(w.ctx.configDir, 'alpha', w.b, ''), true);
+  const real = fs.readFileSync;
+  fs.readFileSync = function (p, ...rest) {
+    if (/\.ext.*000003\.log$/.test(String(p))) throw Object.assign(new Error('refused'), { code: 'EACCES' });
+    return real(p, ...rest);
+  };
+  try {
+    assert.strictEqual(browser.extensionStays(w.ctx.configDir, 'alpha', w.b, ''), false);
+  } finally {
+    fs.readFileSync = real;
+  }
+});
+
+test('align(): an extension signed in by hand as somebody else is not saved under the account of the cookies', async function () {
+  const good = row('1', 'good');
+  for (const target of ['gamma', 'alpha']) {
+    for (const who of ['5', '9']) {
+      const w = known({ copy: good }); // cookies and mark on alpha
+      put(w, LOCAL, good + row(who, 'by-hand'));
+      const dry = bs.preview(w.ctx, target, { browser: w.br, run: w.run, restoresTabs: () => true })[0];
+      assert.strictEqual(dry.extension, 'moves', 'the dry run says so');
+      const r = (await align(w, target)).extensions[0];
+      assert.strictEqual(saved(w, 'alpha'), good, target + who);
+      assert.deepStrictEqual([r.extension, r.unsaved, r.aside], ['restored', true, asideDir(w)], target + who);
+      assert.match(inSnapshot(asideDir(w), LOCAL), /by-hand/);
+      assert.strictEqual(whose(w, LOCAL), target === 'alpha' ? good : row('3', 'g'));
+    }
+  }
+  const open = known({ copy: good });
+  put(open, LOCAL, good + row('5', 'by-hand'));
+  open.running = true;
+  assert.deepStrictEqual((await align(open, 'alpha')).extensions, [
+    { browser: 'Chrome', extension: 'other-account', detail: 'browser-running' },
+  ]);
+  assert.match(whose(open, LOCAL), /by-hand/, 'nothing is written under an open browser');
+  // Signed in as alpha again after that: alpha's.
+  const w = known({ copy: good });
+  put(w, LOCAL, good + row('5', 'by-hand') + row('1', 'again'));
+  assert.deepStrictEqual((await align(w, 'gamma')).extensions, [{ browser: 'Chrome', extension: 'restored' }]);
+  assert.match(saved(w, 'alpha'), /again/);
+});
+
 test('align(): stores that cannot be read are not taken for a signed-out extension', async function () {
   const w = world({ jar: 'alpha' });
   signIn(w, 'alpha', 'good');
