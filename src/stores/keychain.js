@@ -104,6 +104,7 @@ class KeychainStore {
     if (r.code !== 0) throw keychainError('write of "' + service + '"', r);
   }
 
+  // -> true when no such item is left; false when the Keychain refused.
   _delete(service) {
     const r = this.run(
       SECURITY,
@@ -112,6 +113,7 @@ class KeychainStore {
       { timeoutMs: TIMEOUT_MS },
     );
     if (r.code !== 0 && r.code !== NOT_FOUND && r.timedOut) throw keychainError('delete of "' + service + '"', r);
+    return r.code === 0 || r.code === NOT_FOUND;
   }
 
   getLive() {
@@ -130,7 +132,7 @@ class KeychainStore {
     this._write(PROFILE_PREFIX + name, blob);
   }
   delProfile(name) {
-    this._delete(PROFILE_PREFIX + name);
+    return this._delete(PROFILE_PREFIX + name);
   }
 }
 

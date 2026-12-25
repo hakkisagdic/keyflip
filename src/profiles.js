@@ -178,6 +178,17 @@ function email(dir, name) {
 }
 
 /**
+ * Do two saved addresses name the same account?
+ * @param {any} a
+ * @param {any} b
+ * @returns {boolean | null} null when one of them is empty or no text: then nobody can tell.
+ */
+function sameEmail(a, b) {
+  const text = (v) => (typeof v === 'string' ? v.trim().toLowerCase() : '');
+  return text(a) && text(b) ? text(a) === text(b) : null;
+}
+
+/**
  * Whether a profile is enabled for automatic rotation/proxy routing.
  * Profiles without an explicit `enabled` field default to enabled (true).
  * @param {string} dir - Config directory path.
@@ -337,6 +348,7 @@ export {
   write,
   remove,
   email,
+  sameEmail,
   isEnabled,
   setEnabled,
   duplicateOf,

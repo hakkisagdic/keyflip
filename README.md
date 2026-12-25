@@ -282,7 +282,7 @@ keyflip fleet keys            # audit every machine's signing-key fingerprint (o
 keyflip fleet trust <machine> # re-pin a machine's signing key AFTER a legitimate re-key (see "Fleet — origin authentication" below)
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # union every account's + clone's chat index so each shows ALL conversations
                                                  #   --dry-run prints the plan only (works while the app is open)
-keyflip remove <name|number>  # delete a saved account (confirms; --force to skip)
+keyflip remove <name|number>  # delete a saved account: its logins and their backups (confirms; --force to skip)
 keyflip logout [--browser] [--desktop]   # sign OUT of the live session(s) — saved accounts are kept
 keyflip history | undo | restore <ref>   # git-versioned config: inspect / undo / roll back any change (secrets never committed)
 keyflip doctor --history      # is a secret still readable from an OLD commit? (scan every blob; reports kind, never content)
@@ -1121,6 +1121,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
 - **`conv context` is the RAG entry point.** It returns one portable, char-budgeted block (default
   12,000 chars) with stable headings, source ids, cwds and dates, and `--expand N` pulls in neighbouring
   chunks so a decision is not cut mid-thread. Nothing is uploaded; retrieval runs on your disk.
+- **Slack days can be searched next to the agent chats.** `keyflip config set conv.slackDir <folder>` names a
+  folder with `<channel>/YYYY-MM-DD.json` (Slack's own export) or `.jsonl` (one message per line, from an
+  archive script). Every channel and day becomes one conversation of the app `slack`. Name yourself in
+  `conv.slackMe`: only those messages count as yours (`--mine`), all others carry their author's name.
+  keyflip reads the folder and never talks to Slack; the setting is empty, and the source off, by default.
 - **The index keeps itself current.** `keyflip conv index --schedule [--interval N]` puts the index on a
   timer (a launchd agent on macOS, a crontab line on Linux) so `conv search` finds the chat you just had
   instead of a stale one — it runs on an **interval**, not at a nightly hour, because a daily index would
@@ -1800,7 +1805,7 @@ static bearer tokens. The server binds `127.0.0.1` only; you put an HTTPS tunnel
 
 ```bash
 keyflip mcp passwd                                   # login password, read without echo (min 12 chars)
-keyflip mcp --http --port 8797 --public-url https://<your-host>
+keyflip mcp --http --port 8797 --public-url https://<your-host> --trust-proxy   # --trust-proxy: behind Tailscale Funnel
 # tunnel/proxy: https://<your-host>/  ->  http://127.0.0.1:8797/
 # connector URL: https://<your-host>/mcp
 keyflip mcp token new --name laptop                  # static bearer token for a CLI client (shown once)
@@ -1808,8 +1813,8 @@ keyflip mcp token list
 keyflip mcp token revoke <id>
 ```
 
-By default (`--tools readonly`) only read-only tools are exposed, minus a denylist of read-only tools that
-touch credentials, read caller-named files or spend a key. A mutating tool is reachable only when you name
+By default (`--tools readonly`) only read-only tools that were reviewed for remote use are exposed, not the ones that
+touch credentials, read caller-named files or spend a key. Secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
 it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
 one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to

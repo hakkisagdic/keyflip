@@ -310,7 +310,7 @@ test('a signal in src is behind the guard, or goes to a process that is no Claud
   );
   // The pids of Claude's sessions are signalled in one place; the others only show or count them.
   const lists = sources().filter((f) => /\bclaudeInstances\(/.test(f.code) && f.name !== 'platform.js');
-  assert.deepStrictEqual(lists.map((f) => f.name).sort(), ['cli.js', 'mcp.js']);
+  assert.deepStrictEqual(lists.map((f) => f.name).sort(), ['cli.js', 'core.js']);
 });
 
 test('what the guard lets through runs under the lock', function () {

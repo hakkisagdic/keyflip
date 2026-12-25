@@ -205,3 +205,11 @@ test('long lines take linear time', function () {
     assert.ok(ms < 8000, part + ' took ' + ms + ' ms'); // well under a second on a free machine; quadratic is minutes
   }
 });
+
+test('many values in one long text take linear time', function () {
+  const t0 = process.hrtime.bigint();
+  const r = maskOutbound('the password: kiraz12 is out\n'.repeat(60000));
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.strictEqual(r.count, 60000);
+  assert.ok(ms < 15000, 'took ' + ms + ' ms'); // half a second on a free machine; it was more than a minute
+});

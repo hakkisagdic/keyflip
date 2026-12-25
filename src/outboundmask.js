@@ -302,10 +302,11 @@ function maskOutbound(text, piece) {
   }
   let before = String(p.before || '');
   for (let round = 0; round < 8; round++) {
+    const seen = blankMarkers(out); // once for all spans: per span it made a long text with many values take minutes
     const spans = outboundSpans(before + out)
       .filter((sp) => sp.end > before.length)
       .map((sp) => ({ start: Math.max(0, sp.start - before.length), end: sp.end - before.length }))
-      .filter((sp) => !isBlank(blankMarkers(out).slice(sp.start, sp.end)));
+      .filter((sp) => !isBlank(seen.slice(sp.start, sp.end)));
     if (spans.length) mask(spans);
     else if (before)
       before = ''; // and once more as the reader of the text sees it
@@ -314,4 +315,7 @@ function maskOutbound(text, piece) {
   return { text: out, count: count };
 }
 
-export { maskOutbound, outboundSpans, OUTBOUND_PATTERN };
+// src/remotemask.js reads out of these how a key begins.
+const KEY_RULES = [PREFIXED_RE, HASH_RE].concat(PLACES);
+
+export { maskOutbound, outboundSpans, OUTBOUND_PATTERN, KEY_RULES };

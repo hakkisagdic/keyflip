@@ -12,6 +12,15 @@ let sortedSecretsCache = null;
 const STRICT_SECRET_FIELD =
   /^(access_?token|refresh_?token|api_?key|auth_?token|session_?key|authorization|password|passphrase|secret|bearer|cookie|credential)$/i;
 
+// Anthropic keys (`sk-ant-...`), keysmith keys (`ks_...`), OpenAI-style keys, JWTs. src/remotemask.js reads out of these
+// how a key begins.
+const KEY_RULES = [
+  /\bsk-ant-[A-Za-z0-9_-]{3,}/g,
+  /\bks_[A-Za-z0-9_-]{3,}/g,
+  /\bsk-(?:proj|live|test)-[A-Za-z0-9_-]{12,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+];
+
 function addLiteralSecret(val) {
   if (typeof val !== 'string') return;
   const s = val.trim();
@@ -112,11 +121,8 @@ function redact(input) {
     'Bearer ' + REDACTED,
   );
 
-  // 4) Anthropic keys (`sk-ant-...`), keysmith keys (`ks_...`), OpenAI-style keys, JWTs.
-  s = s.replace(/\bsk-ant-[A-Za-z0-9_-]{3,}/g, REDACTED);
-  s = s.replace(/\bks_[A-Za-z0-9_-]{3,}/g, REDACTED);
-  s = s.replace(/\bsk-(?:proj|live|test)-[A-Za-z0-9_-]{12,}/g, REDACTED);
-  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, REDACTED);
+  // 4) Keys by their prefix.
+  for (const re of KEY_RULES) s = s.replace(re, REDACTED);
 
   // 5) sessionKey cookies, JSON fields, key=value pairs, and fixture tokens (`sessionKey-...`).
   s = s.replace(/("sessionKey"\s*:\s*")([^"]*)(")/gi, '$1' + REDACTED + '$3');
@@ -175,4 +181,4 @@ function safeCause(e) {
   return new Error(name + ': invalid JSON');
 }
 
-export { redact, redactDeep, registerSecret, clearSecrets, safeCause, REDACTED };
+export { redact, redactDeep, registerSecret, clearSecrets, safeCause, REDACTED, KEY_RULES };

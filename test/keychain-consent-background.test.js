@@ -163,7 +163,12 @@ test(
     const ctx = accountCtx();
     const k = copyRun(NOW + 7200e3);
     const dir = accountdir.prepare(ctx, 'a', { run: k.run }).dir;
-    assert.strictEqual(accountdir.forget(ctx, 'a', { run: k.run }), true);
+    const stays = accountdir.forget(ctx, 'a', { run: k.run });
+    assert.deepStrictEqual(
+      stays.map((s) => s.path),
+      [dir],
+      'the copy that stays is named',
+    );
     assert.strictEqual(k.deletes(), 0);
     assert.ok(!identity(dir));
     // the name now belongs to another account

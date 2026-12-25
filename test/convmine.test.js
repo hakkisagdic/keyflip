@@ -6,6 +6,7 @@ import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { ownerTexts, joinPieces } from '../src/convmine.js';
+import * as config from '../src/config.js';
 import * as convindex from '../src/convindex.js';
 import * as mcp from '../src/mcp.js';
 import { makeCtx, homeEnv } from './helpers.js';
@@ -80,6 +81,21 @@ test('ownerTexts(): a turn split over several chunks keeps each speaker, and the
   assert.ok(seam[0].text.length > turn.length && seam[0].text.endsWith(turn.slice(-200)));
 });
 
+test('ownerTexts(): the blank line the splitter puts before a piece does not make a speaker label', function () {
+  // `User: ` stands `k` characters behind the cut; only after a blank line of the conversation is it a label.
+  for (const gap of ['x', '\n', '\n\n']) {
+    for (const k of [0, 1, 2]) {
+      const before = ('Assistant: ' + 'theirs '.repeat(300)).slice(0, 1220 + k - gap.length);
+      const turn = before + gap + 'User: words ' + 'mine '.repeat(300);
+      const head = turn.slice(0, 220).trimEnd() + ' …';
+      const own = ownerTexts([{ text: turn.slice(0, 1400) }, { text: head + '\n\n' + turn.slice(1220, 2620) }], 180);
+      const name = JSON.stringify(gap) + ' at ' + k;
+      if (gap === '\n\n') assert.match(own[1], /^words mine /, name);
+      else assert.deepStrictEqual(own, ['', ''], name);
+    }
+  }
+});
+
 test('ownerTexts(): several turns in one chunk; tool output, reminders and machine turns are left out', function () {
   const text = [
     'User: first <system-reminder>secret plan</system-reminder>ask',
@@ -123,6 +139,40 @@ test('search mine: a semantic hit shows only the owner’s words and leaves suba
   const r = await convindex.search(ctx, 'anything', { mode: 'semantic', mine: true, post: post });
   assert.deepStrictEqual(ids(r), ['claude:local:answered', 'claude:local:typed']);
   r.hits.forEach((h) => assert.ok(!/pelicanvalve|zebrafish docs|gannetplan/.test(h.snippet), h.snippet));
+});
+
+test('search mine: a semantic search says partial when the nearest chunks held too few of the owner’s words', async function () {
+  const ctx = makeCtx();
+  ctx.env = {};
+  // Some 380 chunks of an agent are nearer to the query than the one that the owner typed.
+  const long = (k) => Array.from({ length: 12000 }, (_, i) => 'lantern' + (k * 12000 + i)).join(' ');
+  transcript(ctx, 'agent.jsonl', [
+    said('user', 'This session is being continued from a previous conversation.', 1),
+    ...[1, 2, 3].map((k) => said('assistant', long(k), k + 1)),
+  ]);
+  transcript(ctx, 'typed.jsonl', [said('user', 'ask the owner about the boat', 1), said('assistant', 'ok', 2)]);
+  const near = [Math.SQRT1_2, -Math.SQRT1_2, 0, 0];
+  const post = async (_url, body) => ({
+    model: body.model,
+    embeddings: body.input.map((t) => (t.includes('lantern') ? near : [0.8, 0.6, 0, 0])),
+  });
+  await convindex.build(ctx, { embed: true, post: post });
+  const search = (opts) =>
+    convindex.search(ctx, 'lantern', Object.assign({ mode: 'semantic', mine: true, post: post }, opts));
+
+  const cut = await search({ limit: 1, exact: true }); // reads the 250 nearest chunks
+  assert.deepStrictEqual([ids(cut), cut.partial], [[], true]);
+  const all = await search({ limit: 10, exact: true }); // 1000, which is all of them
+  assert.deepStrictEqual([ids(all), 'partial' in all], [['claude:local:typed'], false]);
+  const page = await search({ limit: 1, exact: true, mine: false });
+  assert.deepStrictEqual([page.hits.length, 'partial' in page], [1, false], 'a full page is no partial answer');
+
+  // The prefilter can hand on fewer chunks than that.
+  config.set(ctx, 'conv.bitsCandidates', 1);
+  for (const mode of ['semantic', 'hybrid']) {
+    const few = await search({ limit: 10, mode: mode });
+    assert.deepStrictEqual([few.scan, ids(few), few.partial], ['bits', [], true], mode);
+  }
 });
 
 test('CLI and MCP: conv search --mine / mine: true, and what it does not combine with', async function () {

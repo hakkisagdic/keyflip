@@ -12,6 +12,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { uriToPath } from './cursor.js';
+import { cutText } from './transcript.js';
+import { isMissing } from './readfault.js';
 
 const MAX_MESSAGE_CHARS = 200000;
 const MAX_MESSAGES = 20000;
@@ -125,7 +127,7 @@ function replayState(input) {
 function clampText(text) {
   const t = String(text || '').trim();
   if (!t) return '';
-  return t.length > MAX_MESSAGE_CHARS ? t.slice(0, MAX_MESSAGE_CHARS) : t;
+  return t.length > MAX_MESSAGE_CHARS ? cutText(t, MAX_MESSAGE_CHARS) : t;
 }
 
 function extractUserText(msg) {
@@ -214,13 +216,19 @@ function readWorkspaceCwd(wsDir) {
 
 // Discover VS Code chat session logs across workspaceStorage and emptyWindowChatSessions,
 // deduplicated newest-first by session id (migrated sessions leave stale emptyWindow copies).
+// `unread` on the list: the folders that are there and could not be read, [{ path, error }].
 function discover(ctx) {
   const raw = [];
+  const unread = [];
+  const notRead = function (dir, e) {
+    if (!isMissing(e)) unread.push({ path: dir, error: e });
+  };
   const scanDir = function (chatDir, wsCwd, fromWorkspace) {
     let ents;
     try {
       ents = fs.readdirSync(chatDir, { withFileTypes: true });
-    } catch {
+    } catch (e) {
+      notRead(chatDir, e);
       return;
     }
     ents.forEach(function (e) {
@@ -255,8 +263,8 @@ function discover(ctx) {
         const dir = path.join(wsRoot, d.name);
         scanDir(path.join(dir, 'chatSessions'), readWorkspaceCwd(dir), true);
       });
-    } catch {
-      /* absent */
+    } catch (e) {
+      notRead(wsRoot, e);
     }
     scanDir(path.join(uDir, 'globalStorage', 'emptyWindowChatSessions'), null, false);
   });
@@ -266,6 +274,7 @@ function discover(ctx) {
   });
 
   const out = [];
+  out.unread = unread;
   const seen = new Set();
   for (const item of raw) {
     if (seen.has(item.sessionId)) continue;

@@ -306,6 +306,11 @@ function launchCommand(ctx, name, opts) {
 // fresh credentials back into the stored profile so it never goes stale.
 function syncBack(ctx, name) {
   const p = path.join(sessionDir(ctx, name), '.credentials.json');
+  if (!profiles.exists(ctx.configDir, name)) {
+    // Removed meanwhile: nothing brings its login back, and the one the session wrote since then goes too.
+    fs.rmSync(p, { force: true });
+    return false;
+  }
   let blob;
   try {
     blob = fs.readFileSync(p, 'utf8');

@@ -408,6 +408,17 @@ function noteSaved(ctx, name, blob, opts) {
   writeCache(ctx, cache);
 }
 
+// Is `blob` certainly a login of the saved account `name`? Yes when it shares a token with `own`, the login in use for
+// that account, or when the profile endpoint named the account's address for its token.
+function isLoginOf(ctx, name, blob, own) {
+  const f = fingerprints(blob);
+  const o = fingerprints(own);
+  if ((f.access && f.access === o.access) || (f.refresh && f.refresh === o.refresh)) return true;
+  const hit = f.access ? readCache(ctx)[f.access] : null;
+  if (!hit || hit.source !== 'token-profile') return false;
+  return profiles.sameEmail(hit.email, profiles.email(ctx.configDir, name)) === true;
+}
+
 // Point ~/.claude.json at `name`'s identity WITHOUT touching the credential — for when the token
 // is right and the label is wrong. Same fields applyProfile writes.
 function repairPointer(ctx, name) {
@@ -545,6 +556,35 @@ function wrongOwnerOf(ctx, name) {
   return null;
 }
 
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+// Is a parallel session of `name` (`keyflip run <name>`) running now?
+function parallelSession(ctx, name, alive) {
+  const dir = path.join(ctx.configDir, 'sessions', name, 'sessions');
+  let files = [];
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  return files.some(function (f) {
+    if (!/^[0-9]+\.json$/.test(f)) return false;
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      return !!(j && j.pid && (alive || pidAlive)(j.pid));
+    } catch {
+      return false;
+    }
+  });
+}
+
 // Accounts whose stored refresh token something is USING right now, so rotating it would log that
 // thing out: the live login (by token AND by label — both, when they disagree), any saved profile
 // holding the live token, and accounts with a running parallel session (`keyflip run`, which
@@ -552,16 +592,7 @@ function wrongOwnerOf(ctx, name) {
 // -> { names: [...], why: { name: reason } }
 function inUseAccounts(ctx, opts) {
   opts = opts || {};
-  const alive =
-    opts.pidAlive ||
-    function (pid) {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (e) {
-        return !!(e && e.code === 'EPERM');
-      }
-    };
+  const alive = opts.pidAlive || pidAlive;
   const why = Object.create(null);
   let id = null;
   try {
@@ -594,23 +625,19 @@ function inUseAccounts(ctx, opts) {
   }
   dirs.forEach(function (n) {
     if (why[n] || !profiles.exists(ctx.configDir, n)) return;
-    let files = [];
-    try {
-      files = fs.readdirSync(path.join(base, n, 'sessions'));
-    } catch (e) {
-      return;
-    }
-    const running = files.some(function (f) {
-      if (!/^[0-9]+\.json$/.test(f)) return false;
-      try {
-        const j = JSON.parse(fs.readFileSync(path.join(base, n, 'sessions', f), 'utf8'));
-        return !!(j && j.pid && alive(j.pid));
-      } catch (e) {
-        return false;
-      }
-    });
-    if (running) why[n] = 'a parallel session (keyflip run) is using it';
+    if (parallelSession(ctx, n, alive)) why[n] = 'a parallel session (keyflip run) is using it';
   });
+  const jobs = jobAccounts(ctx, alive);
+  Object.keys(jobs).forEach(function (n) {
+    if (!why[n]) why[n] = jobs[n];
+  });
+  return { names: Object.keys(why), why: why };
+}
+
+// The accounts a keyflip job runs on now -> { name: reason }.
+function jobAccounts(ctx, alive) {
+  alive = alive || pidAlive;
+  const why = Object.create(null);
   // Runner jobs on an account (`keyflip run --account`): Claude may renew that login inside the job's
   // directory, so keyflip must not renew the saved copy under it.
   const jobsDir = path.join(ctx.configDir, 'runner', 'jobs');
@@ -644,12 +671,15 @@ function inUseAccounts(ctx, opts) {
   } catch (e) {
     /* no state file: nothing attached */
   }
-  return { names: Object.keys(why), why: why };
+  return why;
 }
 
 export {
   wrongOwnerOf,
+  isLoginOf,
   inUseAccounts,
+  jobAccounts,
+  parallelSession,
   repairIfMismatched,
   repairForced,
   loginCapturesOf,
