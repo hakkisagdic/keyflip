@@ -5395,6 +5395,8 @@ async function buildRun(ctx, opts, box) {
           next[id] = Object.assign(
             {},
             had,
+            // The same chat can be read from another place than before, like keyflip's copy of Warp's.
+            { path: src.path },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
             accounts.fields(conv),
@@ -5648,6 +5650,12 @@ async function buildRun(ctx, opts, box) {
   if (full) {
     foundForgotten.forEach((src, id) => _convforget.nameForgotten(ctx, id, src, forgetCore()));
     const claimedKeys = new Set(claimed.values());
+    // Chats whose words are now read, all of them, from a copy that is in the index under its own id.
+    const standsIn = new Set();
+    sources.forEach((src) => {
+      if (src.insteadOf && claimedKeys.has(conversations.sourceKey(src)))
+        src.insteadOf.forEach((o) => standsIn.add(o.id));
+    });
     Object.keys(meta.sources).forEach((id) => {
       if (!next[id]) {
         const s = meta.sources[id];
@@ -5666,7 +5674,7 @@ async function buildRun(ctx, opts, box) {
         // deletes chat files on purpose and reads the history from the index. Superseded rows
         // (id scheme bump, collision re-claim) and rows with no chunks on disk are still removed.
         const goneOnly = !!s && !!sk && !claimedKeys.has(sk) && !discoveredKeys.has(sk);
-        if (goneOnly && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
+        if (goneOnly && !standsIn.has(id) && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
           next[id] = s.sourceGoneAt ? s : Object.assign({}, s, { sourceGoneAt: nowIsoForGone() });
           return;
         }

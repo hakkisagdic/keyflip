@@ -98,7 +98,7 @@ function readLog(file) {
   try {
     const buf = Buffer.alloc(Number(st.size));
     let at = 0;
-    for (let n; at < buf.length && (n = fs.readSync(fd, buf, at, buf.length - at, at)) > 0; ) at += n;
+    for (let n; at < buf.length && (n = fs.readSync(fd, buf, at, buf.length - at, at)) > 0;) at += n;
     return buf.subarray(0, at);
   } finally {
     fs.closeSync(fd);
@@ -218,13 +218,14 @@ function writeWhole(file, text, mtime) {
   }
 }
 
-// Leaves a file alone that is the same already, and one that has the whole chat when this one is a part of it.
+// Leaves a file alone that is the same already, and, when this chat is a part only, one that has it whole or cannot be
+// read: nobody knows what that one says.
 function writeChat(store, chat) {
   const file = warp.chatFile(store.chats, chat.sessionId);
   const text = warp.chatText(chat);
   if (statOf(file)) {
     const before = warp.readChatHead(file);
-    if (before && chat.partial && !before.partial) return;
+    if (chat.partial && !(before && before.partial)) return;
     if (fs.readFileSync(file, 'utf8') === text) return;
   }
   writeWhole(file, text);
