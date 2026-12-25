@@ -19972,15 +19972,6 @@ function printExtensionLines(name, em, rows) {
         );
       if (r.unsaved && r.detail)
         print('    ' + style.warn('⚠') + ' it could not be saved under its account: ' + r.detail + '.');
-      if (r.earlier)
-        print(
-          '    ' +
-            style.dim(
-              'nothing showed whose sign-in this was when it was saved: if it is another account, look in ' +
-                r.earlier.join(' and ') +
-                '.',
-            ),
-        );
     } else if (r.extension === 'no-snapshot') {
       print('  ' + style.warn('⚠') + ' ' + r.browser + ': no saved extension sign-in — ' + again + '.');
       if (r.detail)
@@ -20187,7 +20178,7 @@ function printExtensionCapture(name, rows) {
           name +
           "' (keyflip cannot see whose it is: capture again if the extension is on another account).",
       );
-      if (e.kept) print('    ' + style.dim('the copy saved before could not be read and is kept in ' + e.kept + '.'));
+      if (e.kept) print('    ' + style.dim('the sign-in that was saved before is kept in ' + e.kept + '.'));
     } else if (e.reason !== 'browser-running')
       print('  ' + style.err('✗') + ' ' + e.browser + ': extension state not saved: ' + (e.detail || e.reason) + '.');
   });

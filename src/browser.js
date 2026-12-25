@@ -14,7 +14,9 @@ import { decryptCookie, sqliteRoArg } from './chat.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import { atomicWrite } from './fsutil.js';
+import * as leveldb from './leveldb.js';
 import * as profiles from './profiles.js';
+import * as savedlogin from './savedlogin.js';
 
 function supported(platform) {
   return platform === 'darwin' || platform === 'win32';
@@ -492,9 +494,10 @@ function loadSession(configDir, name, b) {
 // storage. Which of Chromium's stores holds the sign-in is the extension's choice and can change with a
 // version, so all of them move together, as whole folders. Nothing here prints or returns a file's content:
 // results carry store names (relative to the profile) and error codes only. The one thing looked for inside a
-// store is an account id (extensionIds).
+// store is an account id (extensionState).
 const CLAUDE_EXTENSION_ID = 'fcoeoabgfenejglbffodgkkbkcdhcgfn';
 const EXT_META = 'keyflip-ext.json';
+const CUT_STATE = 'the state a cut restore left';
 
 // Every folder that may hold the extension's state, relative to the profile. IndexedDB keeps large
 // values in a `.blob` folder beside its LevelDB, and one without the other is a broken database.
@@ -599,17 +602,8 @@ function clearCutSaves(dest) {
   });
 }
 
-// Beside a saved copy, what later saves took the place of although nothing showed that it was the same sign-in: the last
-// copy that was known to be the account's, and the last one that was not. A person can put them back by hand.
-const KNOWN = '.known';
-const EARLIER = '.earlier';
-function earlierCopies(configDir, name, browserId) {
-  const dest = extensionSnapshotPath(configDir, name, browserId);
-  return [KNOWN, EARLIER].map((s) => dest + s).filter(isDir);
-}
-
 // What a copy says about itself: { note } or { why }. Every copy gets its note before it gets its name, so one without a
-// note that can be read is damaged, and nobody can say what it holds or whose it is.
+// note that can be read is damaged, and nobody can say what it holds.
 function copyNote(dir) {
   try {
     const m = JSON.parse(fs.readFileSync(path.join(dir, EXT_META), 'utf8'));
@@ -626,31 +620,20 @@ function unreadCopy(dest) {
   return why ? path.join(dir, EXT_META) + ' (' + why + ')' : null;
 }
 
-// Where a copy goes that says nothing about itself: a place that is free, if there is one.
-function placeFor(dest) {
-  return [EARLIER, KNOWN].find((s) => !hasDir(dest + s)) || EARLIER;
+// The saved extension sign-in of `name`, for savedlogin.js, which alone writes and removes it.
+const extensionKind = (browserId) => 'extension-' + browserId;
+function extensionLogin(configDir, name, browserId) {
+  const at = extensionSnapshotPath(configDir, name, browserId);
+  return { account: name, kind: extensionKind(browserId), parts: { ext: at } };
 }
 
-// The end of a save, or of one that was cut there: the copy it replaced goes, or to the place that the new one names.
-function settleOld(dest) {
-  const old = dest + '.old';
-  if (!hasDir(dest) || !hasDir(old)) return;
-  const { note } = copyNote(dest);
-  const keep = note ? note.keep : placeFor(dest);
-  if (keep === KNOWN || keep === EARLIER) {
-    fs.rmSync(dest + keep, { recursive: true, force: true });
-    fs.renameSync(old, dest + keep);
-  } else rmTree(old);
-}
-
-// { at, stores, sure } of a saved extension snapshot, or null. Never touches the stores themselves. sure: false when
-// nothing showed that it is the account's; a copy from before this was written down counts as sure. Null also for a copy
-// whose note cannot be read: unreadExtensionCopy() tells the two apart.
+// { at, stores } of a saved extension snapshot, or null. Never touches the stores themselves. Null also for a copy whose
+// note cannot be read: unreadExtensionCopy() tells the two apart.
 function extensionSnapshotInfo(configDir, name, b) {
   const id = typeof b === 'string' ? b : b && b.id;
   if (!configDir || !name || !id) return null;
   const m = copyNote(snapshotDir(configDir, name, id)).note;
-  return m ? { at: m.at || null, stores: m.stores, sure: m.sure !== false } : null;
+  return m ? { at: m.at || null, stores: m.stores } : null;
 }
 function unreadExtensionCopy(configDir, name, b) {
   try {
@@ -668,6 +651,7 @@ function unreadExtensionCopy(configDir, name, b) {
 //   { account: X }   → X
 //   { account: null} → known to be uncertain; only an explicit capture settles it. So is a file that cannot be read.
 //   { account: null, restoring: { from, absent, stores } } → a restore is under way, or was cut: see undoCutRestore
+//   { account: null, done: true } → its account was removed; what a restore left had come to its end
 function extensionOwnerPath(configDir, browserId) {
   return path.join(configDir, 'browser-sessions', browserId + '.ext-owner.json');
 }
@@ -689,8 +673,9 @@ function extensionOwner(configDir, b) {
   const m = readOwnerMark(configDir, b);
   return { known: !!m, account: (m && typeof m.account === 'string' && m.account) || null };
 }
-function setExtensionOwner(configDir, b, account, restoring) {
+function setExtensionOwner(configDir, b, account, restoring, done) {
   const mark = { account: account || null };
+  if (done) mark.done = true;
   if (restoring) mark.restoring = restoring;
   atomicWrite(extensionOwnerPath(configDir, b.id), JSON.stringify(mark) + '\n', 0o600);
 }
@@ -720,10 +705,11 @@ function undoCutRestore(configDir, b, extId) {
   if (!root) return;
   const all = extensionStoreCandidates(extId).map((rel) => ({ rel: rel, live: path.join(root, rel) }));
   const mark = readOwnerMark(configDir, b);
-  const cut = mark && !mark.account ? mark.restoring || {} : null;
+  const done = !!mark && !!(mark.account || mark.done);
+  const cut = mark && !done ? mark.restoring || {} : null;
   // Without the mark nobody can say which of the two is the profile's own: both stay until a person says whose sign-in
   // the profile holds (`keyflip browser capture`).
-  if (!mark || !(mark.account || mark.restoring))
+  if (!mark || !(done || mark.restoring))
     if (all.some((s) => hasDir(s.live + '.keyflip-bak') && hasDir(s.live)))
       throw Object.assign(new Error('no mark'), { code: 'its mark is ' + (mark ? 'damaged' : 'missing') });
   const absent = cut && Array.isArray(cut.absent) ? cut.absent : [];
@@ -741,7 +727,7 @@ function undoCutRestore(configDir, b, extId) {
       if (hasDir(bak)) {
         // A named mark is written after the last rename: what is left is the account that was replaced, also where the
         // new one has no such store.
-        if (mark && mark.account) return rmTree(bak);
+        if (done) return rmTree(bak);
         fs.rmSync(s.live, { recursive: true, force: true });
         fs.renameSync(bak, s.live);
       } else if (absent.indexOf(s.rel) !== -1) fs.rmSync(s.live, { recursive: true, force: true });
@@ -777,196 +763,121 @@ function otherIds(configDir, name) {
   };
 }
 
-// How often each of `ids` occurs in the extension's stores under `root` (a profile, or a saved copy), and every other
-// account id that the extension keeps under a key of that name (an account keyflip has not saved has no other sign).
-// A plain byte search, as hasSessionCookie() does for cookie names. An id that is there says that the account was signed
-// in at some time (LevelDB keeps old values for a while); one that is not there says nothing by itself: the extension
-// may not write it. `only`: look in this one store. `unread`: a file could not be read, so what is missing here may be in it.
-const ACCOUNT_KEY = /account_?(?:uu)?id[^0-9a-z]{1,8}([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/gi;
-function extensionIds(root, ids, extId, only) {
-  const found = new Map();
-  let unread = false;
-  const add = (id) => found.set(id, (found.get(id) || 0) + 1);
-  const look = function (dir) {
-    fs.readdirSync(dir, { withFileTypes: true }).forEach(function (e) {
-      const p = path.join(dir, e.name);
-      try {
-        if (e.isDirectory()) return look(p);
-        if (!e.isFile() || e.name === 'LOCK') return; // always empty, and locked on Windows while the browser is open
-        const buf = fs.readFileSync(p);
-        ids.forEach(function (id) {
-          for (let at = buf.indexOf(id); at !== -1; at = buf.indexOf(id, at + 1)) add(id);
-        });
-        for (const m of buf.toString('latin1').matchAll(ACCOUNT_KEY)) if (ids.indexOf(m[1]) === -1) add(m[1]);
-      } catch {
-        unread = true;
-      }
-    });
-  };
+// What the extension's stores under `root` (a profile, or a saved copy) hold now: { stores: Map(rel -> Map(key -> value)),
+// places, unread }. The stores are databases, and old values stay in their files for a while: leveldb.js says what counts.
+// places: the keys that hold one of `ids`, or did (rel + key). unread: the file that could not be read or understood; what
+// is missing here may be in it.
+function extensionState(root, extId, ids) {
+  const out = { stores: new Map(), places: new Set(), unread: null };
   extensionStoreCandidates(extId).forEach(function (rel) {
-    if (only && rel !== only) return;
+    const dir = path.join(root, rel);
     try {
-      if (hasDir(path.join(root, rel))) look(path.join(root, rel));
-    } catch {
-      unread = true;
-    }
-  });
-  return { count: (id) => found.get(id) || 0, all: () => [...found.keys()], unread: unread };
-}
-
-// The name of a file that LevelDB sorted: it may be packed and holds old values in no order of time, so its text does
-// not say who signed in last. A log is plain, and the last value in it is the newest.
-const SORTED_TABLE = /\.(?:ldb|sst)$/i;
-const LOG_BLOCK = 32768;
-const LOG_HEADER = 7;
-
-// What came into the extension's stores under `root` after `copy` was made: the end of a log that grew, and every file
-// that is new or another one. -> { texts, sorted: [{ store, text }] the new or other sorted tables, unread }. A file of
-// the copy that cannot be read counts as one that is not there, and says so.
-function extensionNews(root, copy, extId) {
-  const out = { texts: [], sorted: [], unread: false };
-  const read = function (p) {
-    try {
-      return fs.readFileSync(p);
+      if (!hasDir(dir)) return;
+      const seen = (key, value) => ids.some((id) => holds(value, id)) && out.places.add(rel + '\n' + key);
+      out.stores.set(rel, rel.endsWith('.blob') ? filesIn(dir) : leveldb.read(dir, seen));
     } catch (e) {
-      if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) out.unread = true;
-      return Buffer.alloc(0);
-    }
-  };
-  const look = function (store, rel) {
-    fs.readdirSync(path.join(root, rel), { withFileTypes: true }).forEach(function (e) {
-      const at = path.join(rel, e.name);
-      try {
-        if (e.isDirectory()) return look(store, at);
-        if (!e.isFile() || e.name === 'LOCK') return;
-        const now = fs.readFileSync(path.join(root, at));
-        const then = read(path.join(copy, at));
-        if (now.equals(then)) return;
-        if (SORTED_TABLE.test(e.name)) return out.sorted.push({ store: store, text: now.toString('latin1') });
-        const from = now.subarray(0, then.length).equals(then) ? then.length : 0;
-        const parts = [];
-        // A value that runs over the edge of a block has the header of the next part in it.
-        for (let p = from; p < now.length;) {
-          const end = (Math.floor(p / LOG_BLOCK) + 1) * LOG_BLOCK;
-          parts.push(now.toString('latin1', p, Math.min(end, now.length)));
-          p = /\.log$/i.test(e.name) ? end + LOG_HEADER : end;
-        }
-        out.texts.push(parts.join(''));
-      } catch {
-        out.unread = true;
-      }
-    });
-  };
-  extensionStoreCandidates(extId).forEach(function (rel) {
-    try {
-      if (hasDir(path.join(root, rel))) look(rel, rel);
-    } catch {
-      out.unread = true;
+      out.unread = out.unread || path.join(rel, (e && e.file) || '') + ' (' + ((e && e.code) || 'error') + ')';
     }
   });
   return out;
 }
+function filesIn(dir, rel = '', out = new Map()) {
+  fs.readdirSync(path.join(dir, rel), { withFileTypes: true }).forEach(function (e) {
+    const at = path.join(rel, e.name);
+    if (e.isDirectory()) filesIn(dir, at, out);
+    else if (e.isFile()) out.set(at, fs.readFileSync(path.join(dir, at)));
+  });
+  return out;
+}
 
-// Whose sign-in do the logs name last? True: not that of `name`, but another account, one that keyflip has saved, or an id
-// where the extension keeps account ids, by the name of the key or by standing where an id of `name` stands. False says
-// only that nothing shows it.
-function signedInElsewhere(own, mine, theirs, texts) {
-  const places = new Set();
-  texts.forEach(function (text) {
-    own
-      .filter((id) => UUID.test(id))
-      .forEach(function (id) {
-        for (let at = text.indexOf(id); at !== -1; at = text.indexOf(id, at + 1))
-          if (at >= PLACE) places.add(text.slice(at - PLACE, at));
-      });
+// Chromium keeps a text as bytes or as pairs of bytes, at any place.
+const holds = (buf, id) => buf.includes(id, 0, 'latin1') || buf.includes(Buffer.from(id, 'utf16le'));
+const textsOf = (buf) =>
+  [buf.toString('latin1'), buf.toString('utf16le'), buf.subarray(1).toString('utf16le')].join('\n');
+const named = (state, ids) =>
+  ids.some((id) => [...state.stores.values()].some((m) => [...m.values()].some((v) => holds(v, id))));
+const sameState = (a, b) =>
+  a.stores.size === b.stores.size &&
+  [...a.stores].every(function ([rel, m]) {
+    const n = b.stores.get(rel);
+    return !!n && n.size === m.size && [...m].every(([k, v]) => n.has(k) && v.equals(n.get(k)));
   });
-  return texts.some(function (text) {
-    let last = Math.max(-1, ...theirs.map((id) => text.lastIndexOf(id)));
-    for (const m of text.matchAll(ACCOUNT_KEY)) if (own.indexOf(m[1]) === -1) last = Math.max(last, m.index);
-    for (const m of text.matchAll(ANY_UUID))
-      if (own.indexOf(m[0]) === -1 && places.has(text.slice(Math.max(0, m.index - PLACE), m.index)))
-        last = Math.max(last, m.index);
-    return last > Math.max(-1, ...mine.map((id) => text.lastIndexOf(id)));
-  });
+
+const UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi;
+const ACCOUNT_KEY = /account_?(?:uu)?id/i;
+const ACCOUNT_FIELD = /account_?(?:uu)?id[^0-9a-z]{1,8}([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/gi;
+// The keys of a sign-in, by their names.
+const SECRET_KEY = /token|session|credential|secret|oauth/i;
+
+// Does the profile hold the sign-in of somebody else than `name`? That is so where another saved account is named that
+// the saved copy does not name there, and where an id that is not of `name` stands in the place of an account id: by the
+// name of its key, or because an id of `name` stood there. An account that keyflip has not saved shows only that way.
+function namesSomebodyElse(live, copy, own, theirs) {
+  const own1 = (v) => own.some((id) => holds(v, id));
+  const strange = (text) => [...text.matchAll(UUID)].some((m) => own.indexOf(m[0]) === -1);
+  return [...live.stores].some(([rel, m]) =>
+    [...m].some(function ([key, value]) {
+      const then = (copy && copy.stores.get(rel) && copy.stores.get(rel).get(key)) || null;
+      if (then && then.equals(value)) return false;
+      const text = textsOf(value);
+      const isNew = (id) => own.indexOf(id) === -1 && !(then && holds(then, id));
+      if ([...text.matchAll(ACCOUNT_FIELD)].some((x) => isNew(x[1]))) return true;
+      if (own1(value)) return false;
+      if (theirs.some((id) => isNew(id) && holds(value, id))) return true;
+      const place = rel + '\n' + key;
+      return (ACCOUNT_KEY.test(key) || live.places.has(place) || !!(copy && copy.places.has(place))) && strange(text);
+    }),
+  );
 }
 
 // What the profile shows about the sign-in it holds now, next to the saved copy of `name`:
-//   'other'     somebody else signed in since
-//   'same'      it is named by an id that nobody shares, and all that came in since could be read and names nobody else
+//   'other'     somebody else is signed in
+//   'gone'      nobody is: the saved copy names the account and the profile does not, or its tokens are deleted
+//   'same'      it is named by an id that nobody shares, or nothing has changed since the copy was made
 //   'likely'    the same, but the id is only that of the organization, and somebody whom keyflip does not know can share it
-//   'unclear'   no such id, a file or an account's record that cannot be read, a store that is gone, or a table sorted
-//               where the ids are kept: it can hide a sign-in
-// Without a saved copy everything in the profile is asked, and an account that only an old value names is not taken for
-// the one of now. Every automatic save goes by this, and so does what happens to the copy that it replaces.
+//   'unclear'   no such id, or a store or an account's record that cannot be read
+// Every automatic save goes by this. -> { says, why, renews }; renews: the saved copy is the same sign-in too.
 function extensionSays(configDir, name, b, extId) {
-  const root = profileDirOf(b);
-  const copy = snapshotDir(configDir, name, b.id);
+  const at = snapshotDir(configDir, name, b.id);
   const own = accountIds(configDir, name);
   const { ids: others, unread } = otherIds(configDir, name);
   const mine = own.filter((id) => others.indexOf(id) === -1);
+  const live = extensionState(profileDirOf(b), extId, mine);
+  const copy = isDir(at) ? extensionState(at, extId, mine) : null;
   const theirs = others.filter((id) => own.indexOf(id) === -1);
-  const news = extensionNews(root, copy, extId);
-  if (signedInElsewhere(own, mine, theirs, news.texts)) return 'other';
-  // Tables are older than the log: they speak when the log names nobody.
-  if (news.sorted.length && !mine.some((id) => news.texts.some((text) => text.indexOf(id) !== -1))) {
-    const then = extensionIds(copy, own.concat(theirs), extId);
-    const now = extensionIds(root, own, extId);
-    const isNew = (id) => own.indexOf(id) === -1 && !then.count(id);
-    const names = (text) =>
-      theirs.some((id) => isNew(id) && text.indexOf(id) !== -1) ||
-      [...text.matchAll(ACCOUNT_KEY)].some((m) => isNew(m[1]));
-    if ((isDir(copy) || !own.some(now.count)) && !then.unread && news.sorted.some((t) => names(t.text))) return 'other';
-  }
-  // An id that others share, or none at all, does not say who it is.
-  if (unread || news.unread || !mine.some(extensionIds(root, mine, extId).count)) return 'unclear';
-  const gone = (rel) => isDir(path.join(copy, rel)) && !isDir(path.join(root, rel));
-  if (extensionStoreCandidates(extId).some(gone)) return 'unclear';
-  // In the stores without ids a new table says nothing.
-  const holdsIds = (rel) => own.some(extensionIds(root, own, extId, rel).count);
-  if (news.sorted.some((t) => holdsIds(t.store))) return 'unclear';
+  const say = (says, why) => ({ says: says, why: why, renews: false });
+  if (namesSomebodyElse(live, copy, own, theirs)) return say('other', 'another account is signed in');
+  const unreadFile = live.unread || (copy && copy.unread && path.join(at, copy.unread));
+  if (unreadFile) return say('unclear', 'this cannot be read: ' + unreadFile);
+  const [now, then] = [live.stores, copy ? copy.stores : new Map()];
+  if (copy && now.size && sameState(live, copy)) return Object.assign(say('same', ''), { renews: true });
+  if ([...then.keys()].some((rel) => !now.has(rel))) return say('unclear', 'one of its stores is not there any more');
+  const secrets = [...then].flatMap(([rel, m]) => [...m.keys()].filter((k) => SECRET_KEY.test(k)).map((k) => [rel, k]));
+  if (secrets.length && !secrets.some(([rel, k]) => now.get(rel).has(k))) return say('gone', 'nobody is signed in');
+  if (!named(live, own) && copy && named(copy, own)) return say('gone', 'nobody is signed in');
+  if (unread) return say('unclear', "the record of another account cannot be read, and it may be that one's");
+  if (!named(live, mine)) return say('unclear', 'nothing in it says that it is that of ' + name);
   const person = accountUuid(configDir, name);
-  return !person || extensionIds(root, [person], extId).count(person) ? 'same' : 'likely';
+  const sure = !person || named(live, [person]);
+  const renews = !!copy && named(copy, person ? [person] : mine) && sure;
+  return { says: sure ? 'same' : 'likely', why: '', renews: renews };
 }
 function extensionMoved(configDir, name, b, extId) {
-  return !!profileDirOf(b) && extensionSays(configDir, name, b, extId) === 'other';
+  return !!profileDirOf(b) && extensionSays(configDir, name, b, extId).says === 'other';
 }
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const ANY_UUID = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi;
-const PLACE = 6; // the end of the key and what stands between it and the id
 
 // A switch that found no saved sign-in for the account it went to left the extension on the one before. On the way back
 // to that one its live state is newer than the saved copy, and claude.ai renews the sign-in while it is used: the saved
 // copy may be refused by now, and must not replace the live one. True when the mark says that the extension is still on
-// `name`, the stores carry an id that only `name` has (an organization can be shared), and all that came in since the
-// saved copy could be read and names nobody else. `jarAccount`: the account of the cookies ('' = not known).
-function extensionStays(configDir, name, b, jarAccount, opts) {
-  const extId = opts && opts.extId;
-  const root = profileDirOf(b);
-  if (!root || extensionOwner(configDir, b).account !== name) return false;
-  const own = accountIds(configDir, name);
-  const others = otherIds(configDir, name).ids;
-  const live = extensionIds(root, own.concat(others), extId);
-  if (live.unread || !own.some((id) => others.indexOf(id) === -1 && live.count(id))) return false;
-  if (jarAccount && jarAccount !== name)
-    if (accountIds(configDir, jarAccount).some((id) => own.indexOf(id) === -1 && live.count(id))) return false;
-  return ['same', 'likely'].includes(extensionSays(configDir, name, b, extId));
+// `name`, and the stores say so too (extensionSays).
+function extensionStays(configDir, name, b, opts) {
+  if (!profileDirOf(b) || extensionOwner(configDir, b).account !== name) return false;
+  return ['same', 'likely'].includes(extensionSays(configDir, name, b, opts && opts.extId).says);
 }
 
-// The saved copy shows whose it is and the profile no longer does: the extension was removed and installed again, or is
-// on another account.
+// Signed out, or removed and installed again: the saved copy shows whose it is and the profile does not any more.
 function lostItsSignIn(configDir, name, b, extId) {
-  if (!profileDirOf(b)) return false;
-  const own = accountIds(configDir, name);
-  if (!own.some(extensionIds(snapshotDir(configDir, name, b.id), own, extId).count)) return false;
-  const live = extensionIds(profileDirOf(b), own, extId);
-  return !live.unread && !own.some(live.count);
-}
-
-// Do the profile and the copy hold the same files?
-function sameStores(root, copy, extId) {
-  return [extensionNews(root, copy, extId), extensionNews(copy, root, extId)].every(
-    (news) => !news.unread && !news.sorted.length && !news.texts.length,
-  );
+  return !!profileDirOf(b) && extensionSays(configDir, name, b, extId).says === 'gone';
 }
 
 function storeError(rel, e) {
@@ -974,61 +885,44 @@ function storeError(rel, e) {
 }
 
 // Save the extension's state under `name`. Returns { ok, reason?, detail?, stores?, kept? }; reason is
-// no-extension-state | browser-running | other-account | signed-out | copy-failed.
-// signed-out (automatic saves only): the saved copy names `name` and the profile does not any more; the copy stays.
+// no-extension-state | browser-running | other-account | signed-out | unclear | copy-failed.
+// signed-out: nobody is signed in to the extension. unclear (automatic saves only): nothing says that it is `name`.
 // opts.auto: 'jar' = the caller only knows the cookies' account (refused when the extension is known to
 // be on another one); 'refresh' = only when the extension is known to be on `name`. Without it the
 // user named the account (`keyflip browser capture`).
-// The copy that is there is deleted only when the user named the account or the profile's own data shows that it is the
-// same sign-in, gone on. Else it stays beside the new one, `kept` says where (KNOWN, EARLIER).
-// A copy whose note cannot be read is no reason to write over it: an automatic save does nothing then and says which
-// file it is (copy-failed), and a capture by the user keeps that copy too.
-// opts.aside: `name` is no account (ASIDE), opts.beside: leave the copy that is there and save into its EARLIER place.
+// What becomes of the copy that is there is the rule of savedlogin.js; `kept` says where it is, unless it is the same
+// sign-in, gone on.
 function snapshotExtension(configDir, name, b, opts) {
   opts = opts || {};
-  let stores = extensionStorePaths(b, opts.extId);
-  if (!stores.length && !cutRestore(configDir, b, opts.extId)) return { ok: false, reason: 'no-extension-state' };
+  if (!extensionStorePaths(b, opts.extId).length && !cutRestore(configDir, b, opts.extId))
+    return { ok: false, reason: 'no-extension-state' };
   if (isRunning(b, opts.run)) return { ok: false, reason: 'browser-running' };
   // An explicit capture takes the profile as it is now: the user says whose it is.
-  if (opts.auto || opts.aside) {
+  if (opts.auto) {
     try {
       undoCutRestore(configDir, b, opts.extId);
     } catch (e) {
-      return { ok: false, reason: 'copy-failed', detail: storeError('the state a cut restore left', e) };
+      return { ok: false, reason: 'copy-failed', detail: storeError(CUT_STATE, e) };
     }
   }
   const owner = extensionOwner(configDir, b);
-  stores = extensionStorePaths(b, opts.extId);
-  if (!stores.length) return { ok: false, reason: 'no-extension-state' };
+  if (!extensionStorePaths(b, opts.extId).length) return { ok: false, reason: 'no-extension-state' };
   if (opts.auto && owner.account !== name && (owner.known || opts.auto === 'refresh'))
     return { ok: false, reason: 'other-account' };
   // The cookies and the mark can both say `name` while the person has signed the extension in as somebody else.
-  const says = opts.auto || opts.aside ? extensionSays(configDir, name, b, opts.extId) : 'same';
+  const { says, why, renews } = extensionSays(configDir, name, b, opts.extId);
+  if (says === 'gone') return { ok: false, reason: 'signed-out', detail: why };
   if (opts.auto && says === 'other') return { ok: false, reason: 'other-account' };
-  if (opts.auto && lostItsSignIn(configDir, name, b, opts.extId)) return { ok: false, reason: 'signed-out' };
-  const dest = extensionSnapshotPath(configDir, name, b.id) + (opts.beside ? EARLIER : '');
+  if (opts.auto && says === 'unclear') return { ok: false, reason: 'unclear', detail: why };
+  const login = extensionLogin(configDir, name, b.id);
+  const dest = login.parts.ext;
   const root = profileDirOf(b);
   const tmp = dest + '.tmp-' + process.pid;
-  const old = dest + '.old';
-  let keep = null;
-  let sure = true;
   let at = 'the profile';
   try {
-    stores = extensionStoreCandidates(opts.extId).filter((rel) => hasDir(path.join(root, rel)));
-    at = 'the copy saved before';
-    const unread = unreadCopy(dest);
-    if (unread && (opts.auto || opts.aside))
-      return { ok: false, reason: 'copy-failed', detail: at + ' cannot be read, and it stays: ' + unread };
+    const stores = extensionStoreCandidates(opts.extId).filter((rel) => hasDir(path.join(root, rel)));
     clearCutSaves(dest);
     rmTree(tmp);
-    if (!hasDir(dest) && hasDir(old)) fs.renameSync(old, dest); // the only saved copy, see snapshotDir()
-    settleOld(dest);
-    const had = extensionSnapshotInfo(configDir, name, b);
-    // The copy that is there goes when it holds nothing else, or when what came since is the same sign-in.
-    const goesOn = says === 'same' || (!!had && sameStores(root, dest, opts.extId));
-    if (unread) keep = placeFor(dest);
-    else if (had && !goesOn && !opts.beside) keep = had.sure ? KNOWN : EARLIER;
-    if (opts.auto || opts.aside) sure = goesOn && (!had || had.sure);
     stores.forEach(function (rel) {
       at = rel;
       copyStore(path.join(root, rel), path.join(tmp, rel));
@@ -1036,31 +930,35 @@ function snapshotExtension(configDir, name, b, opts) {
     at = 'the snapshot folder';
     fs.chmodSync(tmp, 0o700);
     // Written last: a folder without it is an unfinished copy and is never restored.
-    fs.writeFileSync(
-      path.join(tmp, EXT_META),
-      JSON.stringify(
-        Object.assign(
-          { at: opts.at || new Date().toISOString(), stores: stores, sure: sure },
-          keep ? { keep: keep } : null,
-        ),
-      ) + '\n',
-      { mode: 0o600 },
+    const note = { at: opts.at || new Date().toISOString(), stores: stores };
+    fs.writeFileSync(path.join(tmp, EXT_META), JSON.stringify(note) + '\n', { mode: 0o600 });
+    const r = savedlogin.save(
+      { configDir: configDir },
+      login,
+      { ext: { folder: tmp } },
+      {
+        owner: opts.auto ? 'account' : 'person',
+        holds: true,
+        same: renews,
+      },
     );
-    if (hasDir(dest)) fs.renameSync(dest, old);
-    try {
-      fs.renameSync(tmp, dest);
-    } catch (e) {
-      if (isDir(old)) fs.renameSync(old, dest);
-      throw e;
-    }
-    at = 'the copy saved before';
-    settleOld(dest);
-    if (!opts.aside) setExtensionOwner(configDir, b, name);
-    return Object.assign({ ok: true, stores: stores }, keep ? { kept: dest + keep } : null);
+    rmTree(tmp);
+    if (!r.ok) return { ok: false, reason: 'copy-failed', detail: r.detail };
+    at = 'the mark';
+    setExtensionOwner(configDir, b, name);
+    return Object.assign({ ok: true, stores: stores }, r.kept && !renews ? { kept: r.kept } : null);
   } catch (e) {
     rmTree(tmp);
     return { ok: false, reason: 'copy-failed', detail: storeError(at, e) };
   }
+}
+
+// Keep the extension's state as that of nobody known, before another one takes its place. -> { ok, kept, detail? }
+function keepExtension(configDir, b, extId) {
+  const root = profileDirOf(b);
+  const parts = {};
+  extensionStorePaths(b, extId).forEach((rel) => (parts[rel] = { folder: path.join(root, rel) }));
+  return savedlogin.keep({ configDir: configDir }, null, extensionKind(b.id), parts);
 }
 
 // Put `name`'s saved extension state back into the profile. The snapshot is the WHOLE state: a store the
@@ -1089,7 +987,7 @@ function restoreExtension(configDir, name, b, opts) {
   try {
     undoCutRestore(configDir, b, opts.extId);
   } catch (e) {
-    return { ok: false, reason: 'failed', detail: storeError('the state a cut restore left', e) };
+    return { ok: false, reason: 'failed', detail: storeError(CUT_STATE, e) };
   }
   const before = extensionOwner(configDir, b);
   const moved = [];
@@ -1144,14 +1042,11 @@ function restoreExtension(configDir, name, b, opts) {
   return { ok: true, stores: stores };
 }
 
-// The name an extension sign-in is kept under when nobody knows whose it is. No account can have it.
-const ASIDE = _capturekeep.ASIDE;
-
 // Before the extension moves to `target`, with the browser closed: save what it holds under `jarAccount`, the saved
 // account the cookies are on ('' = none), if nothing says that it is on another one. The mark alone names nobody
 // here: after a switch that left the extension alone the person may have signed it in again. With the stores agreeing
 // (extensionStays) it does, and the newest state goes to that account. What cannot be saved
-// under a name is kept aside, one copy per browser, when `target` has a saved sign-in that would replace it.
+// under a name is kept aside when `target` has a saved sign-in that would replace it.
 // Returns { saved: name|null, aside: path|null, reason?, stays?, signedOut?, lost? }, or null when the profile has no
 // such extension. stays: it is on `target` already and newer than the saved copy (extensionStays); leave it. signedOut:
 // not saved, because it is not signed in as `jarAccount` any more. lost: the copy under `jarAccount` failed, and why.
@@ -1163,38 +1058,36 @@ function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
   try {
     undoCutRestore(configDir, b, opts.extId);
   } catch (e) {
-    return { saved: null, aside: null, reason: 'copy-failed', detail: storeError('the state a cut restore left', e) };
+    return { saved: null, aside: null, reason: 'copy-failed', detail: storeError(CUT_STATE, e) };
   }
   if (!extensionStorePaths(b, opts.extId).length) return null; // a cut restore into an empty profile was undone
   const save = (name, o) =>
     snapshotExtension(configDir, name, b, Object.assign({ run: opts.run, extId: opts.extId }, o));
   const kept = jarAccount ? save(jarAccount, { auto: 'jar' }) : null;
   if (kept && kept.ok) return { saved: jarAccount, aside: null };
-  if (extensionStays(configDir, target, b, jarAccount, opts)) return { saved: null, aside: null, stays: true };
+  if (extensionStays(configDir, target, b, opts)) return { saved: null, aside: null, stays: true };
   const left = extensionOwner(configDir, b).account;
   let stay = null;
-  if (left && left !== jarAccount && extensionStays(configDir, left, b, jarAccount, opts))
-    stay = save(left, { auto: 'refresh' });
+  if (left && left !== jarAccount && extensionStays(configDir, left, b, opts)) stay = save(left, { auto: 'refresh' });
   if (stay && stay.ok) return { saved: left, aside: null };
   const why = {};
   if (kept && kept.reason === 'signed-out') why.signedOut = true;
-  const failed = [stay, kept].find((x) => x && x.reason === 'copy-failed');
+  const failed = [stay, kept].find((x) => x && (x.reason === 'copy-failed' || x.reason === 'unclear'));
   if (failed) why.lost = failed.detail || failed.reason;
   if (!extensionSnapshotInfo(configDir, target, b)) return Object.assign({ saved: null, aside: null }, why);
-  // Stores without any account id are most likely an extension that was installed again: they take no place of a copy
-  // that may be the only one of somebody's sign-in.
-  const live = extensionIds(profileDirOf(b), [], opts.extId);
-  const beside = !!why.signedOut && !live.all().length && !!extensionSnapshotInfo(configDir, ASIDE, b);
-  const r = save(ASIDE, { aside: true, beside: beside });
-  const aside = r.ok ? extensionSnapshotPath(configDir, ASIDE, b.id) + (beside ? EARLIER : '') : null;
-  return Object.assign({ saved: null, aside: aside, reason: r.reason }, why);
+  const r = keepExtension(configDir, b, opts.extId);
+  return Object.assign(
+    { saved: null, aside: r.ok ? r.kept : null },
+    r.ok ? null : { reason: r.reason, detail: r.detail },
+    why,
+  );
 }
 
 // `name` is removed: its saved cookies and extension sign-ins go, for every browser, with what a cut save left of them.
 // An account name may hold `__` too, a browser id never does: the last `__` is where the name ends. A mark that names
 // the account becomes "not known" instead of going away: the extension may still be signed in to it, and without a mark
-// the next save would file that sign-in under the cookies' account. A sign-in kept aside (ASIDE) may be any account's,
-// so it stays.
+// the next save would file that sign-in under the cookies' account. What an older keyflip kept aside
+// (`.replaced`) may be any account's, so it stays, and so does what savedlogin.js keeps of nobody known.
 // -> what stays: [{ path, why }]
 function forgetAccount(configDir, name) {
   const dir = path.join(configDir, 'browser-sessions');
@@ -1205,18 +1098,27 @@ function forgetAccount(configDir, name) {
   } catch (e) {
     if (e.code !== 'ENOENT') stays.push({ path: dir, why: 'could not be read (' + e.code + ')' });
   }
+  const ctx = { configDir: configDir };
+  const kinds = new Set();
   names.forEach(function (n) {
     const p = path.join(dir, n);
     try {
-      const m = /^(.+)__[A-Za-z0-9-]+\.(?:sql|meta\.json|ext(?:\.known|\.earlier)?(?:\.old|\.tmp-\d+)?)$/.exec(n);
-      if (m && m[1] === name) return fs.rmSync(p, { recursive: true, force: true });
-      if (m && m[1] === ASIDE)
+      const m = /^(.+)__([A-Za-z0-9-]+)\.(sql|meta\.json|ext(?:\.old|\.tmp-\d+)?)$/.exec(n);
+      if (m && m[1] === name) {
+        const kind = m[3].startsWith('ext') ? extensionKind(m[2]) : 'browser-' + m[2];
+        const r = savedlogin.remove(ctx, { account: name, kind: kind, parts: { login: p } }, { person: true });
+        if (!r.ok) stays.push({ path: p, why: String(r.detail) });
+        else if (!kinds.has(kind)) stays.push(...(r.stays || []));
+        kinds.add(kind);
+        return;
+      }
+      if (m && m[1] === _capturekeep.ASIDE)
         return stays.push({ path: p, why: 'an extension sign-in a switch replaced; it does not say whose it is' });
       if (!n.endsWith('.ext-owner.json')) return;
       const b = { id: n.slice(0, -'.ext-owner.json'.length) };
       const mark = readOwnerMark(configDir, b) || {};
       const cut = mark.restoring;
-      if (mark.account === name) setExtensionOwner(configDir, b, null);
+      if (mark.account === name) setExtensionOwner(configDir, b, null, undefined, true);
       else if (cut && cut.from && cut.from.account === name)
         setExtensionOwner(configDir, b, null, Object.assign({}, cut, { from: { known: true, account: null } }));
     } catch (e) {
@@ -1227,22 +1129,17 @@ function forgetAccount(configDir, name) {
 }
 
 // The extension half of putting a browser on `name`, with the browser closed. Returns the word the
-// caller reports: restored | no-snapshot | failed, or null when this profile has no such extension. earlier: where the
-// copies are that this one took the place of, when nothing had shown whose it was.
+// caller reports: restored | no-snapshot | failed, or null when this profile has no such extension.
 function switchExtension(configDir, name, b, opts) {
   const r = restoreExtension(configDir, name, b, opts);
-  if (r.ok) {
-    const info = extensionSnapshotInfo(configDir, name, b);
-    const earlier = info && !info.sure ? earlierCopies(configDir, name, b.id) : [];
-    return Object.assign({ extension: 'restored' }, earlier.length ? { earlier: earlier } : null);
-  }
+  if (r.ok) return { extension: 'restored' };
   const failed = r.reason === 'no-snapshot' ? null : { extension: 'failed', detail: r.detail || r.reason };
   if (failed && r.reason !== 'unreadable') return failed;
   if (cutRestore(configDir, b, opts && opts.extId) && !isRunning(b, opts && opts.run)) {
     try {
       undoCutRestore(configDir, b, opts && opts.extId);
     } catch (e) {
-      return { extension: 'failed', detail: storeError('the state a cut restore left', e) };
+      return { extension: 'failed', detail: storeError(CUT_STATE, e) };
     }
   }
   if (!extensionStorePaths(b, opts && opts.extId).length) return null;

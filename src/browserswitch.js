@@ -308,8 +308,7 @@ function extensionOutlook(ctx, name, b, br, s) {
       if (s.running) return off;
     }
     if (br.extensionSnapshotInfo(ctx.configDir, name, b)) {
-      const jar = signedIn(s.ck) ? orgOwner(ctx.configDir, s.ck.org) : '';
-      return typeof br.extensionStays === 'function' && br.extensionStays(ctx.configDir, name, b, jar) ? null : 'moves';
+      return typeof br.extensionStays === 'function' && br.extensionStays(ctx.configDir, name, b) ? null : 'moves';
     }
     if (typeof br.unreadExtensionCopy === 'function' && br.unreadExtensionCopy(ctx.configDir, name, b))
       return 'unreadable';
@@ -344,7 +343,11 @@ function moveExtension(ctx, name, b, br, run, saved) {
   if (typeof br.switchExtension !== 'function') return null;
   if (saved && saved.stays) return { browser: b.name, extension: 'current' };
   if (saved && saved.reason && !saved.saved && !saved.aside)
-    return { browser: b.name, extension: 'failed', detail: 'the sign-in it holds could not be kept: ' + saved.reason };
+    return {
+      browser: b.name,
+      extension: 'failed',
+      detail: 'the sign-in it holds could not be kept: ' + (saved.detail || saved.reason),
+    };
   let r;
   try {
     r = br.switchExtension(ctx.configDir, name, b, { run: run });
@@ -378,7 +381,7 @@ function extensionBehind(ctx, name, b, br, run) {
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
 //     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
-//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'signed-out'|'not-saved'|'failed', detail?, unsaved?, signedOut?, aside?, earlier? }] } (extensions: only profiles that have the extension)
+//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'signed-out'|'not-saved'|'failed', detail?, unsaved?, signedOut?, aside? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -416,7 +419,7 @@ async function align(ctx, name, opts) {
       }
       const kept = saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
       if (!(kept && kept.ok)) {
-        const failed = kept && kept.reason === 'copy-failed';
+        const failed = kept && (kept.reason === 'copy-failed' || kept.reason === 'unclear');
         const ext =
           extensionBehind(ctx, name, b, br, run) ||
           (failed ? { browser: b.name, extension: 'not-saved', detail: kept.detail } : null);
