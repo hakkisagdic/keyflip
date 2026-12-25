@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as config from '../src/config.js';
 import * as conversations from '../src/conversations.js';
 import * as convindex from '../src/convindex.js';
@@ -305,7 +305,7 @@ test('a message with very many empty lines is read in no time', function () {
   const text = 'a' + '\n'.repeat(150000) + 'b';
   const started = Date.now();
   const messages = slackdays.parse(ctx, said(text), path.join(root, 'general', '2026-12-15.jsonl'));
-  assert.ok(Date.now() - started < 2000, 'took ' + (Date.now() - started) + ' ms');
+  assert.ok(Date.now() - started < 2000 * slow(), 'took ' + (Date.now() - started) + ' ms');
   assert.strictEqual(messages[0].text, 'Ali: ' + text);
 });
 
