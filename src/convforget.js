@@ -231,7 +231,8 @@ function sameChat(ctx, row, id) {
       : row.cloudId || (me && me.cloudId);
   const cloudId = cloudchats.isId(named) ? named : null;
   // An older keyflip took longer ids too. No pull asks for such a chat, but its copy is there.
-  const old = !cloudId && cloudaside.isCopyName(named + '.jsonl') ? path.join(dir, named + '.jsonl') : null;
+  const isOld = !cloudId && typeof named === 'string' && cloudaside.isCopyName(named + '.jsonl');
+  const old = isOld ? path.join(dir, named + '.jsonl') : null;
   const twins = here.filter((c) => c === me || ((cloudId || old) && c.cloudId === named));
   if (app === 'droid' && me && twins.length > 1) return { others: [], files: [] };
   const copy = cloudId ? { id: cloudId, path: path.join(dir, cloudId + '.jsonl') } : null;
@@ -268,44 +269,41 @@ export function forgottenChats(ctx, core) {
     }
     return state;
   };
-  return {
-    stamp: stamp,
-    leaveOut: function (app, under) {
-      const { keys, sources } = known();
-      if (!keys.size) return null;
-      const all = under.map((c) => ({
-        id: app + ':' + conversations.safeId(c.id),
-        file: c.file,
-        src: { app: app, path: c.path || c.file, subId: c.subId, cloudId: c.cloudId },
-      }));
-      const hit = all.find((c) => sources.is(c.src, c.id) !== false);
-      if (!hit) return null;
-      const of = forgetOf(ctx, keys, hit);
-      if (!of) return { notMoved: [] };
-      const more = all.filter((c) => !keys.has(idKey(c.id)));
-      // Of two Droid sessions here with this id, one may not be forgotten, and the copy may be that one's.
-      const files =
-        app === 'droid' && othersHere(ctx, sources, hit.id)
-          ? []
-          : all.map((c) => c.file).filter((f) => f && isThere(f));
-      if (!more.length && !files.length) return { notMoved: [] };
-      // Under the lock that `--undo` takes the entry away with: a copy put aside after that would be nobody's.
-      let undone = false;
-      let left = [];
-      const got = core.withMetaLock(ctx, { timeoutMs: DEFAULT_LOCK_WAIT_MS }, function () {
-        const cur = readForgotten(ctx, core.dirOf);
-        undone = !cur.has(of);
-        if (undone) return;
-        if (more.length) {
-          more.forEach((c) => cur.set(idKey(c.id), Object.assign({ of: of }, entryOf(ctx, c.src, nowIso(ctx)))));
-          writeForgotten(ctx, core.dirOf, cur);
-        }
-        left = putAside(ctx, of, files).left;
-      });
-      if (!got.acquired) left = files.map((f) => ({ file: f, reason: 'another keyflip is at work (meta.lock)' }));
-      return undone ? null : { notMoved: left };
-    },
+  const leaveOut = function (app, under) {
+    const { keys, sources } = known();
+    if (!keys.size) return null;
+    const all = under.map((c) => ({
+      id: app + ':' + conversations.safeId(c.id),
+      file: c.file,
+      src: { app: app, path: c.path || c.file, subId: c.subId, cloudId: c.cloudId },
+    }));
+    const hit = all.find((c) => sources.is(c.src, c.id) !== false);
+    if (!hit) return null;
+    const of = forgetOf(ctx, keys, hit);
+    if (!of) return { notMoved: [] };
+    const more = all.filter((c) => !keys.has(idKey(c.id)));
+    // Of two Droid sessions here with this id, one may not be forgotten, and the copy may be that one's.
+    const files =
+      app === 'droid' && othersHere(ctx, sources, hit.id) ? [] : all.map((c) => c.file).filter((f) => f && isThere(f));
+    if (!more.length && !files.length) return { notMoved: [] };
+    // Under the lock that `--undo` takes the entry away with: a copy put aside after that would be nobody's.
+    let undone = false;
+    let left = [];
+    const got = core.withMetaLock(ctx, { timeoutMs: DEFAULT_LOCK_WAIT_MS }, function () {
+      const cur = readForgotten(ctx, core.dirOf);
+      undone = !cur.has(of);
+      if (undone) return;
+      if (more.length) {
+        more.forEach((c) => cur.set(idKey(c.id), Object.assign({ of: of }, entryOf(ctx, c.src, nowIso(ctx)))));
+        writeForgotten(ctx, core.dirOf, cur);
+      }
+      left = putAside(ctx, of, files).left;
+    });
+    if (!got.acquired) left = files.map((f) => ({ file: f, reason: 'another keyflip is at work (meta.lock)' }));
+    // Another forget may name the chat too.
+    return undone ? leaveOut(app, under) : { notMoved: left };
   };
+  return { stamp: stamp, leaveOut: leaveOut };
 }
 
 // The key of the forget that `c` was found by: its id, or the place it is read from.
