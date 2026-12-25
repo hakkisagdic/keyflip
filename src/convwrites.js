@@ -141,6 +141,7 @@ function eventRow(ev) {
  * @param {{path?: string, sinceMs?: number|null, limit?: number, maskText?: (s: string) => string, maskPath?: (s: string) => string}} [opts]
  *   maskText, maskPath: what `query` and `path` look at instead of the text itself, and what the excerpt is cut out of (a
  *   remote client must not search what it is not shown). The result then says `partial` when MAX_MASKED ended the search.
+ *   Every text is masked first, whatever it holds: neither the work nor `partial` may tell that a masked value matched.
  */
 function search(ctx, query, opts) {
   opts = opts || {};
@@ -155,22 +156,25 @@ function search(ctx, query, opts) {
   const maskedCache = new Map();
   const hits = [];
   let scanned = 0;
-  let maskable = MAX_MASKED;
+  let maskable = opts._maxMasked || MAX_MASKED; // a test's own limit
+  let partial = false; // a text was left out
 
-  // Where `text` holds the query: { text, index, len }, or null. Masking is slow, so only a text that holds it is masked;
-  // then the query has to stand in what is left.
+  // Where `text`, as it is shown, holds the query: { text, index, len }, or null.
   function matchIn(text, hash) {
     let shown = text;
-    let m = re.exec(text);
-    if (m && opts.maskText) {
+    if (opts.maskText) {
       shown = maskedCache.get(hash);
       if (shown === undefined) {
+        if (maskable <= 0) {
+          partial = true;
+          return null;
+        }
         maskable -= text.length;
         shown = opts.maskText(text);
         if (hash && maskedCache.size < 256) maskedCache.set(hash, shown);
       }
-      m = re.exec(shown);
     }
+    const m = re.exec(shown);
     return m ? { text: shown, index: m.index, len: m[0].length } : null;
   }
 
@@ -184,10 +188,10 @@ function search(ctx, query, opts) {
   }
 
   for (const row of writeindex.listPaths(ctx)) {
-    if (maskable <= 0) break;
+    if (partial) break;
     if (pathFrag && !holdsPath(row.path, pathFrag, opts.maskPath)) continue;
     for (const ev of writeindex.readEvents(ctx, row.path)) {
-      if (maskable <= 0) break;
+      if (partial) break;
       if (sinceMs != null) {
         const t = toMs(ev.ts);
         if (t == null || t < sinceMs) continue;
@@ -227,7 +231,7 @@ function search(ctx, query, opts) {
     return ta < tb ? 1 : ta > tb ? -1 : 0;
   });
   const out = { total: hits.length, scanned: scanned, hits: hits.slice(0, limit) };
-  if (maskable <= 0) out.partial = true;
+  if (partial) out.partial = true;
   return out;
 }
 

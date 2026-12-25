@@ -9605,9 +9605,12 @@ function termsIn(text, tf) {
 // The index holds the unmasked words. For a remote client the best chunks are scored again on the text it is shown, so a
 // hit, its score and its place come only from words it can see; a chunk without any drops out. A mask takes words away, so
 // a chunk hardly gains by it: the reading ends when a full page scores at least as well as the next chunk did unmasked.
+// -> { scored, partial }; `partial`: MAX_UNSHOWN ended the reading before that. How common a word is (`df`) still counts
+// the unmasked text, so the order can tell that a guessed word is there (docs/REMOTE-MCP.md says so).
 function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
   const out = [];
   let left = page + MAX_UNSHOWN;
+  let partial = false;
   // How many of the chunks read so far keep their place before `score`: at most `cap` of a conversation, no text twice.
   const ahead = (score, id) => {
     const used = Object.create(null);
@@ -9624,11 +9627,15 @@ function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
   };
   const full = new Set(); // conversations that have their `cap`: every later chunk scores less
   for (const h of scored) {
-    if (!left || (out.length >= page && ahead(h.score) >= page)) break;
+    if (out.length >= page && ahead(h.score) >= page) break;
     if (full.has(h.id)) continue;
     if (ahead(h.score, h.id) >= cap) {
       full.add(h.id);
       continue;
+    }
+    if (!left) {
+      partial = true;
+      break;
     }
     const chunks = chunksOf(h.id);
     if (!chunks[h.chunk]) continue;
@@ -9638,7 +9645,7 @@ function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
     if (!seen.tf.length) continue;
     out.push({ id: h.id, chunk: h.chunk, score: scoreOf(seen.tf, seen.len), text: text, hash: chunks[h.chunk].h });
   }
-  return out.sort((a, b) => b.score - a.score);
+  return { scored: out.sort((a, b) => b.score - a.score), partial: partial };
 }
 
 // ---- typo tolerance ------------------------------------------------------------------------
@@ -9826,11 +9833,13 @@ function lexical(ctx, query, opts) {
   // Pass 2, only when the exact search is weak: a long term nobody wrote (a typo), or fewer
   // matching chunks than a page. Terms within a small edit distance of the query term, taken
   // from the index vocabulary, are scanned as extra terms that count for less than the real one.
+  // Not for a remote client: the counts and the vocabulary are those of the unmasked text, so what a near spelling brings
+  // would tell about a word that is masked.
   const df1 = Object.create(null);
   docs.forEach((d) => d.tf.forEach((pair) => (df1[pair[0]] = (df1[pair[0]] || 0) + 1)));
   const longTerms = Array.from(new Set(qterms)).filter((t) => t.length >= FUZZY_MIN_LEN && t.length <= FUZZY_MAX_LEN);
   const missing = longTerms.filter((t) => !df1[t]);
-  const targets = missing.length ? missing : docs.length < page ? longTerms : [];
+  const targets = opts.maskText ? [] : missing.length ? missing : docs.length < page ? longTerms : [];
   const weight = Object.create(null);
   let fuzzy = null;
   if (targets.length) {
@@ -9912,7 +9921,12 @@ function lexical(ctx, query, opts) {
     }
     return chunks;
   };
-  if (opts.maskText) scored = rescoreShown(scored, chunksOf, scoreOf, opts, page, cap);
+  let partial = false; // a remote client is told when not every match was read
+  if (opts.maskText) {
+    const read = rescoreShown(scored, chunksOf, scoreOf, opts, page, cap);
+    scored = read.scored;
+    partial = read.partial || mineUnread > 0;
+  }
   const ownCache = new Map();
   const hits = [];
   const seen = Object.create(null);
@@ -9973,6 +9987,7 @@ function lexical(ctx, query, opts) {
   const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed, masked: totalMasked };
   if (fuzzy) result.fuzzy = fuzzy;
   if (mineUnread) result.mineUnread = mineUnread;
+  if (partial) result.partial = true;
   return result;
 }
 
@@ -10879,6 +10894,7 @@ async function searchLayers(ctx, query, opts, mode) {
     raw: { scanned: raw.scanned || 0, hits: (raw.hits || []).length, reason: raw.reason || null },
   });
   if (!out.space && raw.space) out.space = raw.space;
+  if (raw.partial) out.partial = true;
   if (!main.ok) out.mainReason = main.reason;
   return out;
 }
@@ -10951,6 +10967,7 @@ async function searchMode(ctx, query, opts, mode) {
     if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     if (lex.mineUnread) out.mineUnread = lex.mineUnread;
+    if (lex.partial) out.partial = true;
     return out;
   }
   return { ok: false, reason: 'bad-mode', hits: [] };

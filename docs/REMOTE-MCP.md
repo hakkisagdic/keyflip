@@ -139,14 +139,29 @@ and what looks like a key. E-mail
 addresses are cut to `o…@example.com`; use the account's name to refer to it. A text is masked before it is cut
 (`max_chars`, `budget`, titles, previews, snippets, the pieces of a long turn) and before a format is made of it, and `grep`
 of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`, `query` and `path` of `keyflip_conv_writes`,
-`cwd` of the conversation tools, and a title given to `keyflip_conv_show` or `keyflip_threads` look at the masked text, so they do not answer guesses about
-a secret. With `grep` the newest 256 KB of the action log are read; `truncated` says when there is more. `keyflip_conv_writes`
-masks at most some 5,000,000 characters per search and says `partial` when it stopped there.
+`cwd` of the conversation tools, and a title given to `keyflip_conv_show` or `keyflip_threads` look at the masked text only.
+Where a text was stored cut, the beginning of a key is masked by its prefix (`ghp_`, `sk-`, `AKIA`, ...), however short it is.
 
-The word search of `keyflip_conv_search`, `keyflip_conv_context` and `keyflip_recall` gives a hit, its score and its place
-only for words that stand in the masked text, near spellings included. A semantic or hybrid search and `rerank` compare
-meanings, and their vectors are made of the text in the index: they show no secret, but the order and the score of their
-hits can depend on words that are masked in the answer.
+**What masking promises.** Masking keeps a remote reader from reading a private value. It does not keep someone who
+already knows or guesses a whole value from confirming it. A guess can be confirmed in these ways:
+
+- The word search of `keyflip_conv_search` and `keyflip_conv_context` (`lexical`, and its part of `hybrid`). It shows a hit
+  only for words that stand in the masked text, but it looks them up in an index of the unmasked text. A guess that is right
+  can change the order of the other hits, set `partial`, or make the answer slower. The index holds single words, split at
+  every character that is no letter or digit, so a value of several words (`red-apple-tree`) can be confirmed word by word. A
+  part of a word finds nothing, and near spellings are not searched for a remote client.
+- A search by meaning: `semantic` and `hybrid`, `rerank`, `images`, and `semantic` of `keyflip_recall`. It compares the
+  query with the unmasked text (`images`: with the picture), so the order of the hits can depend on what is masked.
+- The `account` filter of the conversation tools: it takes the whole name of an account, also when that is an e-mail address.
+
+No search gives a remote client a numeric `score`, because it would tell how near a guess is.
+
+**`partial: true`** in the answer of a search means that a reading limit was reached: there can be more, also when the
+answer is empty. Ask again with a filter (`since`, `cwd`, `app`, `path`) or a rarer word. The limits: the word search reads
+at most 200 matching pieces beyond the page (a hybrid or reranked search reads a wider page), and with `mine` at most 5,000
+conversations; `keyflip_conv_writes` looks at some 5,000,000 characters, in the order of the paths, whatever the query is;
+`grep` of `keyflip_audit_log` reads the newest 256 KB of the log and says `truncated` as well. `keyflip_conv_list`,
+`keyflip_cowork`, `keyflip_threads` and `keyflip_recall` have no such limit.
 
 An answer holds at most 500,000 characters, a batch in all about as much. A longer one is cut and says so in
 `answerTruncated`, or at the end of its text: ask for less with a lower limit, a filter or one item.

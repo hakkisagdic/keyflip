@@ -15,7 +15,8 @@ import * as _mcpexpose from '../src/mcpexpose.js';
 import * as _mcpstale from '../src/mcpstale.js';
 import { seam } from '../src/convmine.js';
 import { cutText } from '../src/transcript.js';
-import { cutShown, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
+import * as convwrites from '../src/convwrites.js';
+import { cutShown, keyHeads, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
 
 // The mask knows the first value by the `@` behind it, and the second one by a word far in front of it.
 const LOGIN = 'https://user:FAKEkirazagaci@host.example/';
@@ -99,6 +100,82 @@ test('maskTitle(): a title that was stored cut in the middle of a value', functi
   assert.strictEqual(maskTitle('Fix the login page'), 'Fix the login page');
   assert.ok(!maskTitle(words(80) + LOGIN.slice(0, 20)).includes('FAKEk'));
   assert.ok(!maskTitle(words(80) + 'write to owner.fake@mail').includes('owner'));
+});
+
+test('keyHeads(): how a key begins, read out of the rule that knows the whole key', function () {
+  assert.deepStrictEqual(keyHeads(/new_[A-Z]{20,}[A-Z_-]*/), ['new_']);
+  assert.deepStrictEqual(keyHeads(/(?:(?<!\w)|(?<=\\[nrt]))(?:a|b[0-9]{3})-[0-9a-f]{16}|old_[a-z]{2,6}-[^\s"]{8,}x/), [
+    '(?:(?<!\\w)|(?<=\\\\[nrt]))(?:a|b[0-9]{3})-',
+    'old_[a-z]{2,6}-',
+  ]);
+  assert.deepStrictEqual(keyHeads(/pin=(\S+)/), [], 'this one takes a value of any length');
+});
+
+// Every value here is FAKE… and no prefix holds an F, so one F in the answer is a letter of the value.
+const PREFIXES = (
+  'ghp_ gho_ ghs_ github_pat_ sk- sk-ant- sk-ant-api03- sk-proj- xoxb- xoxp- xapp- xoxe. AKIA ASIA glpat- gldt- eyJ AIza ' +
+  'ya29. npm_ dop_v1_ hf_ ks_ sgp_ v1.0- rk_live_ sk_live_ sk_test_ whsec_ SG. shpat_ gsk_ xai- ntn_ secret_ ATATT hvs. ' +
+  'dapi sbp_ xkeysib- re_ key- SK AC tskey- AGE-SECRET-KEY- GOCSPX- 1//0 dckr_pat_ pypi- $2b$12$ $6$ %3Dghp_ %3dsk- %3Dsk-'
+)
+  .split(' ')
+  .concat('Bearer ', 'Basic ', 'auth=');
+
+test('maskTitle(): the beginning of a key at the cut of a stored title, however short it is', function () {
+  for (const prefix of PREFIXES) {
+    for (let n = 1; n <= 11; n++) {
+      const start = prefix + 'FAKE1234567'.slice(0, n);
+      const shown = maskTitle(words(85) + start);
+      assert.ok(!shown.includes('F'), start + ' -> ' + shown.slice(80));
+      assert.ok(shown.startsWith(words(85).trimEnd()), start + ' -> ' + shown);
+      for (const sign of ['…', ' …', '\n«keyflip_truncated 9 bytes»\n']) {
+        const text = maskRemote('clone with ' + start + sign, true);
+        assert.ok(!text.includes('F'), start + ' -> ' + text);
+        // The mask of a password hash also takes the sign that touches it.
+        assert.ok(text.includes(sign.trim()) || text.endsWith('[REDACTED:secret]'), start + ' -> ' + text);
+      }
+    }
+  }
+  for (const end of ['fix the task-list', 'the disk-usage', 'read all my notes', 'open tasks_list'])
+    assert.strictEqual(maskTitle(words(85) + end), words(85) + end);
+});
+
+test('remote MCP tools: half a key at the end of a stored title, label or note is not shown', async function (t) {
+  const ctx = mkctx(t);
+  const KEY = 'ghp_' + 'FAKE'.repeat(10);
+  writeChat(ctx, 1, 'zebra');
+  await buildIndex(ctx);
+  // An index of an older version: the title was cut at 120 characters.
+  const file = path.join(ctx.configDir, 'conv-index', 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.values(meta.sources).forEach((s) => (s.title = (words(105) + KEY).slice(0, 120)));
+  fs.writeFileSync(file, JSON.stringify(meta));
+  const titles = async (remote) => JSON.stringify((await call(ctx, 'keyflip_conv_list', {}, remote)).conversations);
+  assert.ok((await titles()).includes('ghp_FAKE'), 'the old title is in place');
+  assert.ok(!(await titles(true)).includes('ghp_'));
+
+  // A thread: the cuts are at 200 and 4000 characters.
+  const long = { title: words(185) + KEY + ' end', notes: words(3985) + KEY + ' end' };
+  const member = { kind: 'session', id: sidOf(2), label: long.title };
+  const stored = () => fs.readFileSync(threads.fileFor(ctx, 'one'), 'utf8');
+  threads.create(ctx, { slug: 'one', ...long, member: member });
+  assert.ok(!stored().includes('ghp_') && stored().includes('[REDACTED'), 'create');
+  threads.update(ctx, 'one', { title: 'one', notes: 'one' });
+  threads.update(ctx, 'one', long);
+  assert.ok(!stored().includes('ghp_') && stored().includes('[REDACTED'), 'update');
+  threads.addMember(ctx, 'one', { kind: 'session', id: sidOf(3), label: words(180) + 'no key here, only some words' });
+  assert.ok(
+    stored().includes(words(180) + 'no key here, only so"'),
+    'a cut that hides nothing leaves the text as it is',
+  );
+
+  // The file of an older version holds the halves.
+  const old = JSON.parse(stored());
+  Object.assign(old, { title: long.title.slice(0, 200), notes: long.notes.slice(0, 4000) });
+  old.members[0].label = old.title;
+  fs.writeFileSync(threads.fileFor(ctx, 'one'), JSON.stringify(old));
+  const thread = async (remote) => JSON.stringify(await call(ctx, 'keyflip_threads', { slug: 'one' }, remote));
+  assert.ok((await thread()).split('ghp_FAKE').length > 3, 'title, note and label are in place');
+  assert.ok(!(await thread(true)).includes('ghp_'));
 });
 
 test('seam(): how a piece of a long turn goes on from the one before it', function () {
@@ -201,7 +278,7 @@ test('remote MCP tools: keyflip_conv_show masks a message before it makes a form
   }
 });
 
-test('remote MCP tools: the word search gives a hit, its score and its place only for words it shows', async function (t) {
+test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {
   const ctx = mkctx(t);
   writeChat(ctx, 1, 'release notes and a longer text, password: FAKEkiraz');
   writeChat(ctx, 2, 'release release plan');
@@ -221,20 +298,121 @@ test('remote MCP tools: the word search gives a hit, its score and its place onl
   }
   assert.strictEqual((await recall('fakekiraz')).length, 1);
   assert.strictEqual((await recall('fakekiraz', true)).length, 0);
-  // Beside a word that is shown, a right guess changes nothing either.
+  // Beside a word that is shown, a right guess changes nothing here either.
   for (const find of [search, recall]) {
     for (const limit of [1, 10]) {
-      const seen = async (query) => (await find(query, true, limit)).map((h) => [h.id || h.key, h.score]);
+      const seen = async (query) => (await find(query, true, limit)).map((h) => h.id || h.key);
       const right = await seen('release fakekiraz');
       assert.strictEqual(right.length, Math.min(limit, 2));
       assert.deepStrictEqual(right, await seen('release unknownword'));
     }
+    assert.ok((await find('release')).every((h) => h.score > 0));
+    assert.ok((await find('release', true)).every((h) => !('score' in h)));
   }
+  const pack = { query: 'release', mode: 'lexical' };
+  assert.ok((await call(ctx, 'keyflip_conv_context', pack)).sources.every((s) => s.score > 0));
+  const sources = (await call(ctx, 'keyflip_conv_context', pack, true)).sources;
+  assert.ok(sources.length === 2 && sources.every((s) => !('score' in s)));
   assert.ok((await search('release')).every((h) => h.chunkHash));
   assert.ok(
     (await search('release', true)).every((h) => h.chunkHash === null),
     'a hash of the unmasked text',
   );
+});
+
+test('remote MCP tools: the word search looks for no near spellings, which would tell a right guess from a wrong one', async function (t) {
+  const ctx = mkctx(t);
+  writeChat(ctx, 1, 'docker plan');
+  writeChat(ctx, 2, 'locker plan');
+  writeChat(ctx, 3, 'password: FAKEkiraz');
+  await buildIndex(ctx);
+  const found = async function (query, remote) {
+    const args = { query: query, mode: 'lexical', limit: 100 };
+    return (await call(ctx, 'keyflip_conv_search', args, remote)).hits.map((h) => Number(h.id.slice(-2))).sort();
+  };
+  assert.deepStrictEqual(await found('docker fakekiraz'), [1, 2, 3], 'stdio still looks for them');
+  assert.deepStrictEqual(await found('docker fakekiraz', true), [1]);
+  assert.deepStrictEqual(await found('docker fakekirap', true), [1]);
+  assert.deepStrictEqual(await found('dockre', true), []);
+});
+
+test('remote MCP tools: a word search that did not read every match says partial, also when it is empty', async function (t) {
+  const ctx = mkctx(t);
+  // the number in two hex digits, so that the ids stay UUIDs
+  for (let i = 0; i < 255; i++) writeChat(ctx, i.toString(16), 'note ' + i + ' password: FAKEkiraz');
+  await buildIndex(ctx);
+  const ask = (name, args, remote) => call(ctx, name, { query: 'fakekiraz', mode: 'lexical', ...args }, remote);
+
+  const cut = await ask('keyflip_conv_search', { limit: 1 }, true);
+  assert.deepStrictEqual([cut.count, cut.partial], [0, true]);
+  assert.match(cut.note, /not every match was read/);
+  const wide = await ask('keyflip_conv_search', { limit: 1, mode: 'hybrid' }, true); // reads for a page of 50
+  assert.deepStrictEqual([wide.count, wide.partial], [0, true]);
+  const pack = await ask('keyflip_conv_context', {}, true);
+  assert.deepStrictEqual([pack.sources.length, pack.partial], [0, true]);
+
+  const all = await ask('keyflip_conv_search', { limit: 100 }, true); // 300 may be read
+  assert.ok(all.count === 0 && !('partial' in all));
+  assert.ok(!('partial' in (await ask('keyflip_conv_search', { limit: 1, query: 'unknownword' }, true))));
+  const page = await ask('keyflip_conv_search', { limit: 1, query: 'note' }, true);
+  assert.ok(page.count === 1 && !('partial' in page), 'a full page is no partial answer');
+  const local = await ask('keyflip_conv_search', { limit: 1 });
+  assert.ok(local.count === 1 && !('partial' in local));
+});
+
+test('remote MCP tools: a search in the action log says partial when older entries were not read', async function (t) {
+  const ctx = mkctx(t);
+  const file = path.join(ctx.configDir, 'logs', 'keyflip.log');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const write = (n) =>
+    fs.writeFileSync(
+      file,
+      range(0, n, 1)
+        .map((i) => '2026-01-01T00:00:00.000Z entry ' + i + '\n')
+        .join(''),
+    );
+  const ask = (remote) => call(ctx, 'keyflip_audit_log', { grep: 'nowhere' }, remote);
+  write(12000); // more than the 256 KB that are read
+  const cut = await ask(true);
+  assert.deepStrictEqual([cut.entries.length, cut.partial, cut.truncated], [0, true, true]);
+  assert.ok(!('partial' in (await ask())));
+  write(10);
+  assert.ok(!('partial' in (await ask(true))));
+});
+
+test('convwrites.search(): for a remote client neither the work nor `partial` tells that a masked text matched', function (t) {
+  const ctx = mkctx(t);
+  const write = (i) => ({
+    type: 'tool_use',
+    id: 'w' + i,
+    name: 'Write',
+    input: { file_path: '/work/proj/n' + i + '.md', content: 'note ' + i + ', ask boss@fakemail.example\n' },
+  });
+  writeLines(ctx, sidOf(1), [
+    ['user', 'write the notes'],
+    ['assistant', range(0, 6, 1).map(write)],
+  ]);
+  writeindex.build(ctx, { writes: true });
+  const run = function (query, max) {
+    let masked = 0;
+    const maskText = function (s) {
+      masked += s.length;
+      return maskRemote(s, true);
+    };
+    const r = convwrites.search(ctx, query, { maskText: maskText, _maxMasked: max });
+    return { total: r.total, partial: !!r.partial, masked: masked };
+  };
+  assert.strictEqual(convwrites.search(ctx, 'boss@f').total, 6, 'the text itself holds it');
+  for (const max of [undefined, 100]) {
+    const right = run('boss@f', max);
+    assert.strictEqual(right.total, 0);
+    assert.strictEqual(right.partial, max === 100, 'max ' + max);
+    assert.ok(right.masked > 0);
+    for (const wrong of ['boss@x', 'nowhere']) assert.deepStrictEqual(run(wrong, max), right, wrong + ', max ' + max);
+  }
+  assert.strictEqual(run('note').total, 6);
+  // A budget that is used up by the last text left nothing out.
+  assert.strictEqual(run('nowhere', run('nowhere').masked).partial, false);
 });
 
 test('remote MCP tools: keyflip_conv_writes searches and shows the masked text', async function (t) {

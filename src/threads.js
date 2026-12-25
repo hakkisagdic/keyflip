@@ -28,6 +28,7 @@ import * as fsutil from './fsutil.js';
 import * as config from './config.js';
 import * as vcs from './vcs.js';
 import { safeCause } from './redact.js';
+import { cutShown } from './remotemask.js';
 
 const SCHEMA_VERSION = 1;
 const DIR_NAME = 'threads';
@@ -42,6 +43,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CHAT_ID_RE = /^[0-9a-f][0-9a-f-]{7,63}$/i;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
 const BAK_SUFFIX = '.keyflip-bak';
+// Titles, labels and notes are stored cut; cutShown() masks what a cut would hide from the mask of a remote answer.
 const MAX_TITLE = 200;
 const MAX_NOTES = 4000;
 const DEFAULT_MAX_MESSAGES = 4000; // per member
@@ -96,7 +98,7 @@ function normalizeMember(raw) {
   if (kind === 'session' && !SESSION_ID_RE.test(id)) return null;
   if (kind === 'chat' && !CHAT_ID_RE.test(id)) return null;
   const out = { kind: kind, id: id };
-  if (typeof raw.label === 'string' && raw.label.trim()) out.label = raw.label.trim().slice(0, MAX_TITLE);
+  if (typeof raw.label === 'string' && raw.label.trim()) out.label = cutShown(raw.label.trim(), MAX_TITLE);
   if (typeof raw.account === 'string' && raw.account.trim()) out.account = raw.account.trim().slice(0, 120);
   if (typeof raw.project === 'string' && raw.project.trim()) out.project = raw.project.trim().slice(0, 200);
   if (typeof raw.addedAt === 'string') out.addedAt = raw.addedAt;
@@ -128,8 +130,8 @@ function normalizeThread(raw, fallbackSlug) {
   const out = {
     schemaVersion: SCHEMA_VERSION,
     slug: slug,
-    title: typeof raw.title === 'string' ? raw.title.slice(0, MAX_TITLE) : '',
-    notes: typeof raw.notes === 'string' ? raw.notes.slice(0, MAX_NOTES) : '',
+    title: typeof raw.title === 'string' ? cutShown(raw.title, MAX_TITLE) : '',
+    notes: typeof raw.notes === 'string' ? cutShown(raw.notes, MAX_NOTES) : '',
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
     members: members,
@@ -276,8 +278,8 @@ function create(ctx, opts) {
   if (m) m.addedAt = now;
   return save(ctx, {
     slug: slug,
-    title: String(opts.title || opts.slug || slug).slice(0, MAX_TITLE),
-    notes: String(opts.notes || '').slice(0, MAX_NOTES),
+    title: cutShown(String(opts.title || opts.slug || slug), MAX_TITLE),
+    notes: cutShown(String(opts.notes || ''), MAX_NOTES),
     createdAt: now,
     updatedAt: now,
     members: m ? [m] : [],
@@ -362,8 +364,8 @@ function update(ctx, selection, patch) {
   const t = read(ctx, selection);
   if (!t) return null;
   patch = patch || {};
-  if (typeof patch.title === 'string' && patch.title.trim()) t.title = patch.title.trim().slice(0, MAX_TITLE);
-  if (typeof patch.notes === 'string') t.notes = patch.notes.slice(0, MAX_NOTES);
+  if (typeof patch.title === 'string' && patch.title.trim()) t.title = cutShown(patch.title.trim(), MAX_TITLE);
+  if (typeof patch.notes === 'string') t.notes = cutShown(patch.notes, MAX_NOTES);
   t.updatedAt = ctx.now();
   return save(ctx, t);
 }

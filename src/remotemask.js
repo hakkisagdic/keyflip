@@ -5,7 +5,7 @@ import * as _convmask from './convmask.js';
 import * as _outboundmask from './outboundmask.js';
 import * as _pii from './pii.js';
 import * as _secretscan from './secretscan.js';
-import { redact } from './redact.js';
+import { redact, KEY_RULES } from './redact.js';
 
 // Characters one answer may hold (its JSON is a little longer, and is sent twice: as text and as structuredContent).
 // keyflip_conv_show gives at most 400 000. Masking this many takes some 0.2 s, and nobody else is served meanwhile.
@@ -41,6 +41,17 @@ const HALF_URL = /(:\/\/[^\s/@"'`<>]{0,200}:)[^\s@"'`<>…]{1,400}(?=\s?(?:…|�
 const HALF_EMAIL = /(?<![\w.+-])([\w.+-])[\w.+-]{0,200}(@[\w.-]{0,200})(?=\s?(?:…|«keyflip_truncated))/g;
 // The first word behind that line can be the other half.
 const HALF_START = /(«keyflip_truncated \d+ bytes»\n)[^\s[«]\S*/g;
+// The beginning of a key before the sign of a cut is too short for the rule that knows the whole key, so there its prefix
+// is enough, whatever follows. The prefixes are read out of the rules. The `…` in `o…@example.com` is no cut.
+const CUT_SIGN = /\s?(?:…(?!@)|«keyflip_truncated)/g;
+const RUN_CHAR = /[^\s"'`<>()[\]{}…«»]/;
+const RULES = _outboundmask.KEY_RULES.concat(
+  KEY_RULES,
+  _secretscan.SECRET_PATTERNS.filter((p) => !p.proseSkip).map((p) => p.re),
+);
+const HALF_KEY = new RegExp('(?:' + RULES.flatMap(keyHeads).join('|') + ')' + RUN_CHAR.source + '+$');
+// How much text before the last word is looked at with it: a name and its `:` or `=`, or `Bearer `.
+const HEAD_CHARS = 120;
 // How far around a cut cutShown() looks. The rules for free text find the sign of a value within a few hundred characters.
 const CUT_MARGIN = 2000;
 // What a mask leaves in place of a value (`o…@example.com` for an address).
@@ -73,13 +84,56 @@ function maskRemote(s, prose, before) {
   return maskHalves(maskEmails(out));
 }
 
+// What a rule wants in front of the long part of a key, one for each alternative: `gh[pousr]_` for
+// `gh[pousr]_[A-Za-z0-9]{30,}`. The long part is the first set of characters repeated `{n,}` times, or a fixed number of
+// times from 10 on. A rule without one takes a value of any length, so also one that was cut.
+function keyHeads(re) {
+  const src = re.source;
+  const heads = [];
+  let from = 0; // where this alternative starts
+  let depth = 0;
+  let found = false;
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === '\\') i++;
+    else if (src[i] === '(') depth++;
+    else if (src[i] === ')') depth--;
+    else if (src[i] === '|' && depth === 0) {
+      from = i + 1;
+      found = false;
+    } else if (src[i] === '[') {
+      const at = i++;
+      while (src[i] !== ']') i += src[i] === '\\' ? 2 : 1;
+      if (found || !/^\{(?:\d+,|\d\d)\}/.test(src.slice(i + 1, i + 8))) continue;
+      found = true;
+      const head = src.slice(from, at) + ')'.repeat(depth);
+      // `sk-` ends many words (`task-list`): behind a small letter it counts only when that ends a `%3d`.
+      heads.push((head.startsWith('sk-(') ? '(?:(?<![a-z])|(?<=%[0-9a-f]{2}))' : '') + head);
+    }
+  }
+  return heads;
+}
+
+function maskHalfKeys(s) {
+  let out = '';
+  let at = 0;
+  for (const m of s.matchAll(CUT_SIGN)) {
+    let word = m.index;
+    while (word > at && RUN_CHAR.test(s[word - 1])) word--;
+    if (word === m.index) continue;
+    const from = Math.max(at, word - HEAD_CHARS);
+    const key = HALF_KEY.exec(s.slice(from, m.index));
+    if (!key) continue;
+    out += s.slice(at, from + key.index) + _secretscan.SECRET_MARKER;
+    at = m.index;
+  }
+  return out + s.slice(at);
+}
+
 // Values that were cut in half before they came here.
 function maskHalves(s) {
   if (s.indexOf('…') === -1 && s.indexOf('«keyflip_truncated') === -1) return s;
-  return s
-    .replace(HALF_URL, '$1' + _secretscan.SECRET_MARKER)
-    .replace(HALF_EMAIL, '$1…$2')
-    .replace(HALF_START, '$1' + _secretscan.SECRET_MARKER);
+  const out = s.replace(HALF_URL, '$1' + _secretscan.SECRET_MARKER).replace(HALF_EMAIL, '$1…$2');
+  return maskHalfKeys(out).replace(HALF_START, '$1' + _secretscan.SECRET_MARKER);
 }
 
 // The masked text `out` of a field that may be stored cut (CUT_FIELD): its last word can be half a value too.
@@ -251,4 +305,4 @@ function redactResponse(r, total) {
   return out;
 }
 
-export { maskRemote, maskTitle, maskStart, cutShown, partOf, redactResponse, MAX_ANSWER, CUT };
+export { maskRemote, maskTitle, maskStart, cutShown, keyHeads, partOf, redactResponse, MAX_ANSWER, CUT };

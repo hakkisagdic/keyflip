@@ -370,6 +370,11 @@ const maskProse = function (s) {
 const maskMessage = function (s) {
   return _remotemask.maskRemote(s);
 };
+// What a word search for a remote client adds when it ended before every match was read, also when it found nothing.
+const CONV_PARTIAL = {
+  partial: true,
+  note: 'not every match was read, so more can be there: narrow it with app, cwd or since, or use a rarer word',
+};
 // A conversation for a remote client, for an answer of at most `cap` characters. Each message is masked as it was written: a
 // format escapes the quotes that show where a value ends. Messages that stand behind the cut anyway are left out.
 function convForRemote(conv, cap) {
@@ -2195,7 +2200,7 @@ const TOOLS = [
     name: 'keyflip_conv_search',
     title: 'Search every conversation (BM25, embeddings, hybrid)',
     description:
-      'Search the CONTENT of every local conversation keyflip has indexed. Modes: lexical (BM25, always available), semantic (needs embeddings), hybrid (reciprocal-rank fusion; falls back to lexical with a warning when no vectors exist). Filters narrow by app/cwd/since. Snippets are masked for credential shapes by default. Results are chunk-level, one per conversation by default, so raise limit to page. Chunks hold the conversation: tool calls are indexed by name only and tool results not at all, except Cursor (its store keeps the payload in the message) where the text is capped at 800 chars and prefixed `Tool output:` — quote it as machine output, never as something a person said. With raw=true the raw layer is searched too: tool inputs and outputs, thinking text and message text past the caps, scrubbed of secrets and personal data, each hit labelled with `layer` raw, its kind in `role` and the tool in `tool`. Identical chunk text (a forked or resumed session repeating earlier turns) is shown ONCE: the surviving hit names the other conversation ids in `alsoIn` and `collapsed` counts the copies that were folded. Never uploads anything; embeddings run locally (Ollama) or at the URL the user configured. Read-only: it does NOT build an index — if none exists, ask the user and call keyflip_conv_index with confirm=true. Matching folds Turkish letters (ı İ ş ğ ü ö ç read as i s g u o c) and tolerates typos: when a long query term is missing or matches little, near spellings found in the index vocabulary are searched too and listed in `fuzzy`. Hints return the id to read with keyflip_conv_show and the query to feed keyflip_conv_context.',
+      'Search the CONTENT of every local conversation keyflip has indexed. Modes: lexical (BM25, always available), semantic (needs embeddings), hybrid (reciprocal-rank fusion; falls back to lexical with a warning when no vectors exist). Filters narrow by app/cwd/since. Snippets are masked for credential shapes by default. Results are chunk-level, one per conversation by default, so raise limit to page. Chunks hold the conversation: tool calls are indexed by name only and tool results not at all, except Cursor (its store keeps the payload in the message) where the text is capped at 800 chars and prefixed `Tool output:` — quote it as machine output, never as something a person said. With raw=true the raw layer is searched too: tool inputs and outputs, thinking text and message text past the caps, scrubbed of secrets and personal data, each hit labelled with `layer` raw, its kind in `role` and the tool in `tool`. Identical chunk text (a forked or resumed session repeating earlier turns) is shown ONCE: the surviving hit names the other conversation ids in `alsoIn` and `collapsed` counts the copies that were folded. Never uploads anything; embeddings run locally (Ollama) or at the URL the user configured. Read-only: it does NOT build an index — if none exists, ask the user and call keyflip_conv_index with confirm=true. Matching folds Turkish letters (ı İ ş ğ ü ö ç read as i s g u o c) and tolerates typos: when a long query term is missing or matches little, near spellings found in the index vocabulary are searched too and listed in `fuzzy`. A remote client finds exact words only and gets no `score`; `partial: true` tells it that not every match was read, so an empty answer then does not mean that there is nothing. Hints return the id to read with keyflip_conv_show and the query to feed keyflip_conv_context.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2285,7 +2290,7 @@ const TOOLS = [
               path: h.path,
               ext: h.ext,
               pixels: h.pixels,
-              score: Math.round(h.score * 1000) / 1000,
+              ...(remote ? {} : { score: Math.round(h.score * 1000) / 1000 }), // it is made of what the picture shows
               conversations: h.conversations,
               more: h.more,
             };
@@ -2342,8 +2347,8 @@ const TOOLS = [
         scan: r.scan || null,
         vectors: r.vectors || 0,
         ms: r.ms || null,
-        // Words of the index, not of a masked text: to a remote client they would spell out a value it nearly guessed.
-        ...(r.fuzzy && !remote ? { fuzzy: r.fuzzy } : {}),
+        ...(r.partial ? CONV_PARTIAL : {}),
+        ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(args.mine === true ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
         hits: r.hits.map(function (h) {
@@ -2359,7 +2364,7 @@ const TOOLS = [
             chunk: h.chunk,
             role: h.role || null,
             ts: h.ts || null,
-            score: Math.round((h.score || 0) * 1000) / 1000,
+            ...(remote ? {} : { score: Math.round((h.score || 0) * 1000) / 1000 }), // it counts the unmasked text
             chunkHash: remote ? null : h.chunkHash || null, // of the unmasked text
             alsoIn: (h.alsoIn || []).slice(0, 5),
             snippet: snip.text,
@@ -2449,8 +2454,10 @@ const TOOLS = [
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
         space: r.space || null,
+        ...(r.partial ? CONV_PARTIAL : {}),
         sources: (r.hits || []).map(function (h) {
-          const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
+          const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null };
+          if (!deps || !deps.remote) s.score = h.score; // it counts the unmasked text
           if (h.imageFiles) s.images = convImageRefs(ctx, h.imageFiles);
           if (h.layer) s.layer = h.layer;
           return s;
@@ -5122,12 +5129,15 @@ const TOOLS = [
     annotations: RO,
     run: async function (ctx, args, deps) {
       args = args || {};
-      return auditview.view(ctx, {
+      const remote = !!(deps && deps.remote);
+      const r = auditview.view(ctx, {
         limit: args.limit,
         grep: args.grep,
         since: args.since,
-        maskText: deps && deps.remote ? maskMessage : undefined,
+        maskText: remote ? maskMessage : undefined,
       });
+      // The field by which every search for a remote client says that it did not read everything.
+      return remote && args.grep && r.truncated ? Object.assign({ partial: true }, r) : r;
     },
   },
   {
@@ -7111,6 +7121,10 @@ const TOOLS = [
         const text = memorymod.read(ctx, h.key) || '';
         return recall.snippet(maskProse(text), recall.tokenize(String(args.query)));
       };
+      // None for a remote client: a vector is made of the unmasked keepsake, so its score would tell how near a guess is.
+      const scoreOf = function (h) {
+        return deps && deps.remote ? {} : { score: Math.round(h.score * 1000) / 1000 };
+      };
       const limit = (args && args.limit) || 10;
       // For a remote client the keepsakes are searched and ranked as it is shown them.
       const lexical = function () {
@@ -7159,7 +7173,7 @@ const TOOLS = [
                 key: h.key,
                 session: h.session,
                 cwd: h.cwd,
-                score: Math.round(h.score * 1000) / 1000,
+                ...scoreOf(h),
                 snippet: snippetOf(h),
               };
             }),
@@ -7174,7 +7188,7 @@ const TOOLS = [
               key: h.key,
               session: h.session,
               cwd: h.cwd,
-              score: Math.round(h.score * 1000) / 1000,
+              ...scoreOf(h),
               snippet: h.snippet,
             };
           }),
@@ -7188,7 +7202,7 @@ const TOOLS = [
             key: h.key,
             session: h.session,
             cwd: h.cwd,
-            score: Math.round(h.score * 1000) / 1000,
+            ...scoreOf(h),
             snippet: h.snippet,
           };
         }),

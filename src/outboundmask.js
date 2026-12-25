@@ -315,4 +315,7 @@ function maskOutbound(text, piece) {
   return { text: out, count: count };
 }
 
-export { maskOutbound, outboundSpans, OUTBOUND_PATTERN };
+// src/remotemask.js reads out of these how a key begins.
+const KEY_RULES = [PREFIXED_RE, HASH_RE].concat(PLACES);
+
+export { maskOutbound, outboundSpans, OUTBOUND_PATTERN, KEY_RULES };
