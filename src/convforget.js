@@ -97,6 +97,13 @@ export function secondId(id, place) {
   return id + '-' + crypto.createHash('sha1').update(String(place)).digest('hex').slice(0, 8);
 }
 
+// One conversation can be known under several ids. The entry of the one that was forgotten stands for all; those of the
+// others name it in `of`, and go with it when the forget is undone.
+function rootOf(keys, key) {
+  const entry = keys.get(key);
+  return (entry && entry.of) || key;
+}
+
 // Every place one source answers for: `keyflip sessions archive` and its reverse move a session between two of them.
 function placesOf(ctx, src) {
   const key = conversations.sourceKey(src);
@@ -179,6 +186,85 @@ export function forgottenSources(ctx, keys) {
       if (!keys.has(idKey(id))) return false;
       const entry = keys.get(idKey(id));
       return entry && entry.source ? false : null;
+    },
+  };
+}
+
+// Where else the conversation of an index row can be read: `others`, the same one under another id ({ id, path, subId }),
+// and `files`, what keyflip copied of it. Warp knows a chat by one id on this machine and by another in its cloud. One
+// Droid session id can be in two folders here, and then the copy may be the other one's.
+function sameChat(ctx, row, id) {
+  const app = String(id).split(':')[0];
+  if (!row || !row.path || !ctx || !ctx.configDir || !cloudchats.APPS.includes(app)) return { others: [], files: [] };
+  const dir = cloudchats.dirOf(ctx, app);
+  const isMe = (c) => path.resolve(c.path) === path.resolve(row.path) && (c.subId || '') === (row.subId || '');
+  const here = cloudchats.chatsHere(ctx, app);
+  const me = here.find(isMe);
+  const cloudId =
+    path.dirname(path.resolve(row.path)) === path.resolve(dir)
+      ? path.basename(row.path, '.jsonl')
+      : row.cloudId || (me && me.cloudId) || null;
+  const twins = here.filter((c) => c === me || (cloudId && c.cloudId === cloudId));
+  if (app === 'droid' && me && twins.length > 1) return { others: [], files: [] };
+  const copy = cloudId ? { id: cloudId, path: path.join(dir, cloudId + '.jsonl') } : null;
+  const files = twins.map((c) => c.file).concat(copy ? copy.path : null);
+  return {
+    others: (app === 'warp' ? twins.concat(copy || []) : [])
+      .filter((c) => !isMe(c))
+      .map((c) => ({ id: app + ':' + conversations.safeId(c.id), path: c.path, subId: c.subId })),
+    files: files.filter((f, i) => f && files.indexOf(f) === i && fs.existsSync(f)),
+  };
+}
+
+// For the code that copies chats. The file is read again when it changed: a forget can come while a pull is under way.
+//   stamp()            tells one state of the forgotten chats from another
+//   leaveOut(app, c)   `c` is one conversation, under each id it has: [{ id, file, path?, subId?, cloudId? }], `file`
+//                      where its copy is or would be. Was it forgotten under one of them? Then it is under all from now
+//                      on, and what was copied of it goes to the Trash.
+export function forgottenChats(ctx, core) {
+  let state = null;
+  const stamp = function () {
+    try {
+      const st = fs.statSync(forgottenPath(ctx, core.dirOf), { bigint: true });
+      return st.ino + '-' + st.mtimeNs + '-' + st.size;
+    } catch (e) {
+      if (e && e.code === 'ENOENT') return null;
+      throw e;
+    }
+  };
+  const known = function () {
+    const at = stamp();
+    if (!state || state.at !== at) {
+      const keys = readForgotten(ctx, core.dirOf);
+      state = { at: at, keys: keys, sources: forgottenSources(ctx, keys) };
+    }
+    return state;
+  };
+  return {
+    stamp: stamp,
+    leaveOut: function (app, under) {
+      const { keys, sources } = known();
+      if (!keys.size) return false;
+      const all = under.map((c) => ({
+        id: app + ':' + conversations.safeId(c.id),
+        file: c.file,
+        src: { app: app, path: c.path || c.file, subId: c.subId, cloudId: c.cloudId },
+      }));
+      const hit = all.find((c) => sources.is(c.src, c.id) !== false);
+      if (!hit) return false;
+      const more = all.filter((c) => !keys.has(idKey(c.id)));
+      if (more.length)
+        core.withMetaLock(ctx, { timeoutMs: DEFAULT_LOCK_WAIT_MS }, function () {
+          const cur = readForgotten(ctx, core.dirOf);
+          const of = rootOf(cur, idKey(hit.id));
+          if (!cur.has(of)) return; // undone meanwhile, or known by its place alone
+          more.forEach((c) => cur.set(idKey(c.id), Object.assign({ of: of }, entryOf(ctx, c.src, nowIso(ctx)))));
+          writeForgotten(ctx, core.dirOf, cur);
+        });
+      all.forEach((c) => {
+        if (fs.existsSync(c.file)) _backuprotate.toTrash(ctx, c.file);
+      });
+      return true;
     },
   };
 }
@@ -323,6 +409,7 @@ function mutateForgotten(ctx, core, key, change, waitOpts, deadlineMs) {
   let hadBefore = false;
   let nextSize = 0;
   let existed = false;
+  const added = [];
   const got = waitForLock(
     function () {
       const res = core.withMetaLock(ctx, { timeoutMs: 0 }, function () {
@@ -337,20 +424,32 @@ function mutateForgotten(ctx, core, key, change, waitOpts, deadlineMs) {
             key,
             typeof change.value === 'string' && prevValue && prevValue.source
               ? Object.assign({}, prevValue, { at: change.value })
-              : change.value,
+              : prevValue && prevValue.of
+                ? Object.assign({ of: prevValue.of }, change.value)
+                : change.value,
           );
+          const of = rootOf(cur, key);
+          (change.also || []).forEach(function (other) {
+            const k = idKey(other.id);
+            if (cur.has(k)) return;
+            cur.set(k, Object.assign({ of: of }, entryOf(ctx, other, nowIso(ctx))));
+            added.push(k);
+          });
           existed = true;
           writeForgotten(ctx, core.dirOf, cur);
         } else if (change.op === 'delete') {
           existed = cur.has(key);
           if (existed) {
-            cur.delete(key);
+            const of = rootOf(cur, key);
+            Array.from(cur.keys()).forEach((k) => rootOf(cur, k) === of && k !== of && cur.delete(k));
+            cur.delete(of);
             if (cur.size) writeForgotten(ctx, core.dirOf, cur);
             else fs.rmSync(forgottenPath(ctx, core.dirOf), { force: true });
           }
         } else if (change.op === 'restore') {
           if (change.hadBefore) cur.set(key, change.prevValue);
           else cur.delete(key);
+          (change.added || []).forEach((k) => cur.delete(k));
           if (cur.size) writeForgotten(ctx, core.dirOf, cur);
           else fs.rmSync(forgottenPath(ctx, core.dirOf), { force: true });
         }
@@ -362,7 +461,7 @@ function mutateForgotten(ctx, core, key, change, waitOpts, deadlineMs) {
     deadlineMs,
   );
   if (!got.ok) return { acquired: false };
-  return { acquired: true, hadBefore, prevValue, existed, size: nextSize };
+  return { acquired: true, hadBefore, prevValue, added, existed, size: nextSize };
 }
 
 function ownFiles(core, ctx, rctx, id) {
@@ -1058,7 +1157,7 @@ function rollbackReassign(rollback) {
 }
 
 // ---- Trash staging bundle inside conv-index/ (D4) ------------------------------------------
-function stagePathOf(mainDir, rawDir, imgDir, file) {
+function stagePathOf(mainDir, rawDir, imgDir, cloudDir, file) {
   const abs = path.resolve(file);
   if (abs.startsWith(path.resolve(rawDir) + path.sep)) {
     return path.join('raw', path.relative(rawDir, abs));
@@ -1069,10 +1168,13 @@ function stagePathOf(mainDir, rawDir, imgDir, file) {
   if (abs.startsWith(path.resolve(imgDir) + path.sep)) {
     return path.join('images', path.basename(abs));
   }
+  if (abs.startsWith(path.resolve(cloudDir) + path.sep)) {
+    return path.join('cloud', path.relative(cloudDir, abs));
+  }
   return path.join('other', path.basename(abs));
 }
 
-function restoreStageDir(stageDir, mainDir, rawDir, imgDir) {
+function restoreStageDir(stageDir, mainDir, rawDir, imgDir, cloudDir) {
   if (!fs.existsSync(stageDir)) return;
   function restoreSub(sub, targetRoot) {
     const base = path.join(stageDir, sub);
@@ -1094,6 +1196,7 @@ function restoreStageDir(stageDir, mainDir, rawDir, imgDir) {
   restoreSub('main', mainDir);
   restoreSub('raw', rawDir);
   restoreSub('images', imgDir);
+  restoreSub('cloud', cloudDir);
   fs.rmSync(stageDir, { recursive: true, force: true });
 }
 
@@ -1279,6 +1382,7 @@ export function forget(ctx, ref, opts, core) {
     orphanRawRows: orphanRawRows,
     recordedWrites: writes.events,
     recordedWritePaths: writes.paths,
+    copies: sameChat(ctx, mainRow || rawRow, id).files,
     layers: [mainRow ? 'main' : null, rawRow ? 'raw' : null].filter(Boolean),
     confirmed: !!opts.confirm,
     removed: false,
@@ -1431,6 +1535,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
   const mainDir = core.dirOf(ctx);
   const rawDir = core.dirOf(rctx);
   const imgDir = _images.storeDir(ctx.configDir);
+  const cloudDir = path.join(ctx.configDir, 'cloud-chats');
 
   // Clean any dead-PID temp leftovers from an interrupted prior run, and restore any half-built stage dir for id.
   const tmpDirs = [
@@ -1448,7 +1553,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
   for (const sp of _imagevec.listSpaces(ctx)) tmpDirs.push(sp.dir);
   cleanDeadTmpFiles(tmpDirs);
   for (const d of findStageDirs(mainDir)) {
-    if (stageBelongsTo(d, id, key)) restoreStageDir(d, mainDir, rawDir, imgDir);
+    if (stageBelongsTo(d, id, key)) restoreStageDir(d, mainDir, rawDir, imgDir, cloudDir);
   }
 
   const mainMeta = core.readMeta(ctx);
@@ -1471,12 +1576,14 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
   const writes = core.writes.countWrites(ctx, writer);
   plan.recordedWrites = writes.events;
   plan.recordedWritePaths = writes.paths;
+  const same = sameChat(ctx, mainRow || rawRow, id);
+  plan.copies = same.files;
 
   const mark = mutateForgotten(
     ctx,
     core,
     key,
-    { op: 'set', value: entryOf(ctx, mainRow || rawRow, nowIso(ctx)) },
+    { op: 'set', value: entryOf(ctx, mainRow || rawRow, nowIso(ctx)), also: same.others },
     opts,
     deadlineMs,
   );
@@ -1490,7 +1597,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
   const revertBeforeTrash = function () {
     if (stageDir) {
       try {
-        restoreStageDir(stageDir, mainDir, rawDir, imgDir);
+        restoreStageDir(stageDir, mainDir, rawDir, imgDir, cloudDir);
       } catch {
         /* best effort */
       }
@@ -1502,7 +1609,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
         ctx,
         core,
         key,
-        { op: 'restore', hadBefore: mark.hadBefore, prevValue: mark.prevValue },
+        { op: 'restore', hadBefore: mark.hadBefore, prevValue: mark.prevValue, added: mark.added },
         opts,
         clockOf(opts)() + lockWaitMsOf(opts),
       );
@@ -1535,7 +1642,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
       left.push({ file: uf, what: 'index file', reason: 'unreadable chunk file; kept image(s)' });
     }
 
-    const filesToMove = ownFiles(core, ctx, rctx, id).concat(imgPlan.exclusiveFiles);
+    const filesToMove = ownFiles(core, ctx, rctx, id).concat(imgPlan.exclusiveFiles, same.files);
     if (filesToMove.length || mainRow || rawRow || writes.events) {
       stageDir = pickStageDir(mainDir, nowIso(ctx));
       fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
@@ -1546,7 +1653,7 @@ function confirm(ctx, id, plan, core, rctx, opts, deadlineMs) {
       );
       for (const file of filesToMove) {
         if (!fs.existsSync(file)) continue;
-        const rel = stagePathOf(mainDir, rawDir, imgDir, file);
+        const rel = stagePathOf(mainDir, rawDir, imgDir, cloudDir, file);
         const dest = path.join(stageDir, rel);
         fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
         fs.renameSync(file, dest);

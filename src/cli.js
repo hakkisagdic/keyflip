@@ -11401,7 +11401,7 @@ const CONV_USAGE = [
   '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; counts of what was left out go to stderr',
   "       keyflip conv pull [--app warp|droid] [--since 21d] [--limit 500] [--warp-key-file <path>] [--droid-key-file <path>] [--warp-team <uid>]   copy chats that ran in Warp's or Factory's cloud to this machine, so the other conv commands read them; needs your API key (WARP_API_KEY, FACTORY_API_KEY or a 0600 key file)",
   "                                     on a Mac, --app warp also copies the chats in Warp's own local file and nothing else of it (no key needed; macOS may ask, click Allow): the other conv commands read only that copy, and `conv status` says when it is behind",
-  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers and from `conv writes` (without --confirm it only shows what it would remove; --undo stops skipping it)',
+  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers, from `conv writes` and from the copies `conv pull` made; no pull copies it again (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
@@ -12789,10 +12789,12 @@ async function cmdConvPull(ctx, args, f) {
   const report = {};
   let bad = 0;
   let keys = 0;
+  const forgotten = _convindex.forgottenChats(ctx);
   const local =
     f.apps.indexOf('warp') === -1
       ? []
       : await _warpcopy.pull(ctx, {
+          forgotten: forgotten,
           onOpen: () =>
             process.stderr.write("Reading Warp's file; if macOS asks about data from other apps, click Allow.\n"),
         });
@@ -12826,6 +12828,7 @@ async function cmdConvPull(ctx, args, f) {
       report[app] = await _cloudchats.pull(ctx, app, net, {
         sinceMs: f.sinceMs || _convindex.parseSince('21d'),
         limit: max.value,
+        forgotten: forgotten,
         onProgress: onProgress,
       });
       // The copies are not up to date, and a caller should know.
@@ -12858,6 +12861,7 @@ async function cmdConvPull(ctx, args, f) {
         ' copied, ' +
         r.unchanged +
         ' unchanged' +
+        (r.forgotten ? ', ' + r.forgotten + ' forgotten' : '') +
         (r.partial
           ? ', ' + r.partial + ' with the prompt only' + (r.unread ? ' (' + r.unread + ' could not be read)' : '')
           : '') +
@@ -14335,10 +14339,12 @@ async function cmdConv(ctx, rest) {
       if (res.orphanRawRows > 0) {
         print(res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).');
       }
+      if (res.copies.length) print("Would move keyflip's own copy to the Trash: " + res.copies.join(', '));
       print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
+    if (res.copies.length) print('   its copy went to the Trash: ' + res.copies.join(', '));
     sayLeft();
     return;
   }

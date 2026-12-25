@@ -134,6 +134,7 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
   assert.deepStrictEqual(r, {
     invalid: 1,
     listed: 3,
+    forgotten: 0,
     unchanged: 0,
     saved: 2,
     partial: 1,

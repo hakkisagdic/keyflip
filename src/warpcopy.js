@@ -275,10 +275,11 @@ function rowOf(store, list, files, unchanged) {
 }
 
 // The row of a copy that is still up to date and complete, else null.
-function upToDate(store, liveAt) {
+function upToDate(store, liveAt, stamp) {
   if (copiedUpTo(store) !== liveAt) return null;
   const list = warp.readList(store.list);
-  if (!list) return null;
+  // A chat that is no longer forgotten has to be read again.
+  if (!list || (list.forgottenAt || null) !== stamp) return null;
   const files = warp.chatFiles(store.chats);
   const have = new Set(files.filter((f) => f.head).map((f) => f.head.sessionId));
   return list.chats.every((id) => have.has(id)) ? rowOf(store, list, files, true) : null;
@@ -286,7 +287,8 @@ function upToDate(store, liveAt) {
 
 async function pullStore(store, opts) {
   const liveAt = writtenAt(store.live);
-  const same = upToDate(store, liveAt);
+  const stamp = opts.forgotten ? opts.forgotten.stamp() : null;
+  const same = upToDate(store, liveAt, stamp);
   if (same) return same;
   if (opts.onOpen) opts.onOpen();
   let found = null;
@@ -299,11 +301,17 @@ async function pullStore(store, opts) {
     privateDir(dir);
     sweep(dir);
   });
-  const damaged = Array.from(found.sessions.values(), (chat) => writeChat(store, chat)).filter(Boolean);
+  const chats = Array.from(found.sessions.values()).filter((chat) => {
+    const one = { id: chat.sessionId, path: store.list, subId: chat.sessionId, cloudId: chat.serverId };
+    one.file = warp.chatFile(store.chats, chat.sessionId);
+    return !(opts.forgotten && opts.forgotten.leaveOut('warp', [one]));
+  });
+  const damaged = chats.map((chat) => writeChat(store, chat)).filter(Boolean);
   // Last, so that a pull that stopped half way counts as not done and the next one goes over everything again.
   const list = {
     warpCopy: 1,
-    chats: Array.from(found.sessions.keys()),
+    chats: chats.map((chat) => chat.sessionId),
+    forgottenAt: stamp,
     leftOut: found.lost,
     logUnread: found.logUnread,
   };
@@ -316,7 +324,7 @@ async function pullStore(store, opts) {
 // leftOut, unchanged, warning?, damaged? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied
 // in part; `older` are only in the copies; `leftOut` could not be read; `damaged` are the copies that cannot be read and
 // stay as they are. After an error every chat copied before is still whole. `opts.onOpen()` is called before macOS may
-// ask.
+// ask; `opts.forgotten` (forgottenChats in src/convforget.js) knows the chats to leave out.
 async function pull(ctx, opts) {
   const stores = warp.containerStores(ctx).filter((s) => statOf(s.live));
   if (!stores.length) return [];
