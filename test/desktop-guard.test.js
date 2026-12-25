@@ -1519,6 +1519,20 @@ test('reset --logout says that the backup made at the sign-out is deleted too', 
   }
 });
 
+test('reset says so when keyflip data could not be deleted', async function (t) {
+  await claude(t, 'open');
+  const ctx = accounts(t);
+  const rm = fs.rmSync;
+  t.mock.method(fs, 'rmSync', function (p, o) {
+    if (p === ctx.configDir) throw Object.assign(new Error('in use'), { code: 'EBUSY' });
+    return rm.call(fs, p, o);
+  });
+  const r = await person(ctx, ['reset', '--force']);
+  assert.match(r.text, /could not be deleted and may hold logins/);
+  assert.doesNotMatch(r.text, /deleted all keyflip data|Factory reset complete/);
+  assert.strictEqual(r.code, 1);
+});
+
 test('chat that may not close Claude gives one error, and one JSON', async function (t) {
   for (const argv of [['chat'], ['chat', '--json']]) {
     await claude(t, 'open');

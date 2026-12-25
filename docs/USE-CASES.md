@@ -151,7 +151,7 @@ keyflip next --strategy next-available  # first account that isn't exhausted
 - **Inside a live Claude Code chat:** prefer `--force` — the session continues on the
   new account without closing anything.
 - **`--browser`** restores that account's saved browser session (captured during
-  onboard/login), quitting + reopening the browser so the extension reconnects.
+  onboard/login), quitting + reopening the browser; the extension follows claude.ai by itself.
 - Every switch also re-syncs chats across accounts (deferred if the desktop app is open).
 - **After `--restart` keyflip verifies the app** — it waits a few seconds and re-reads the
   desktop app's cookie jar. If Claude came back on its sign-in screen (claude.ai rotated or

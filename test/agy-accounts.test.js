@@ -527,6 +527,12 @@ test('FAB-3513: an agy switch that fails after it put a login aside says where t
   };
   await assert.rejects(agy.switchTo(ctx, 'a', force), named(/no answer; the previous login was put back/));
   assert.strictEqual(kc.st.cur, c);
+  // The keychain takes it back and then says nothing: that is not the same as a login that could not be put back.
+  n = 0;
+  kc.adapter.read = async () => (++n === 1 ? read() : { found: false, error: 'no answer' });
+  const mute = /the previous login was written back, but the keychain did not answer whether it is in place/;
+  await assert.rejects(agy.switchTo(ctx, 'a', force), named(mute));
+  assert.strictEqual(kc.st.cur, c);
 });
 
 test('FAB-3513: one refusal after a switch is asked about again before the login is held back', async () => {

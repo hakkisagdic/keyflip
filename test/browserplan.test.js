@@ -138,6 +138,51 @@ test('execute(): restores, reopens and verifies the browser is on the target', a
   assert.ok(!JSON.stringify(r).includes(SECRET), 'no cookie value in the result');
 });
 
+test('execute(): profiles of one browser are written behind one quit and one reopen, with the runner it was given', async function () {
+  for (const failing of [null, 'chrome', 'chrome-Profile-1']) {
+    const dir = configDir();
+    const ctx = { configDir: dir, home: dir, platform: 'darwin' };
+    const list = ['chrome', 'chrome-Profile-1'].map(function (id) {
+      return { id: id, name: id, proc: 'Google Chrome', cookies: path.join(dir, 'profiles', id, 'Cookies') };
+    });
+    // Only the second one has the Claude extension.
+    const ext = path.join(dir, 'profiles', 'chrome-Profile-1', 'Local Extension Settings');
+    fs.mkdirSync(path.join(ext, 'fcoeoabgfenejglbffodgkkbkcdhcgfn'), { recursive: true });
+    const log = [];
+    let running = true;
+    const run = () => ({ code: 1, stdout: '' });
+    const br = {
+      installed: () => list,
+      loadSession: () => 'SQL',
+      isRunning: () => running,
+      quit: function () {
+        log.push('quit');
+        running = false;
+      },
+      reopen: function () {
+        log.push('reopen');
+        running = true;
+      },
+      readClaudeCookies: () => null,
+      snapshotClaudeCookies: () => null,
+      restoreClaudeCookies: function (b, sql, o) {
+        log.push(b.id);
+        assert.strictEqual(o.run, run);
+        return { ok: b.id !== failing };
+      },
+    };
+    const p = bp.plan(ctx, 'alpha', { browser: br, run: run, ...restores(1) });
+    const r = await bp.execute(ctx, 'alpha', p, { browser: br, run: run, sleep: noSleep });
+    assert.deepStrictEqual(log, ['quit', 'chrome', 'chrome-Profile-1', 'reopen'], String(failing));
+    const written = ['chrome', 'chrome-Profile-1'].filter((id) => id !== failing);
+    assert.deepStrictEqual(r.synced, written);
+    assert.deepStrictEqual(
+      r.withExtension,
+      written.filter((id) => id !== 'chrome'),
+    );
+  }
+});
+
 test('execute(): wrong org or missing cookie after reopen is not verified', async function () {
   const dir = configDir();
   const ctx = { configDir: dir, home: dir, platform: 'darwin' };

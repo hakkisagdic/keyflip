@@ -210,11 +210,11 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/agyusage.js',
     fn: 'readOnce',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'gated',
-    guardPattern: /liveSlug\(ctx,\s*opts\)/,
-    reason: 'Delegates to antigravity.liveSlug -> liveIdentity, which skips Keychain on darwin unless opted in.',
+    guardPattern: /liveAccount\(ctx,\s*opts\)/,
+    reason: 'Delegates to antigravity.liveAccount -> liveIdentity, which skips Keychain on darwin unless opted in.',
   },
   // src/antigravity.js
   {
@@ -229,6 +229,15 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/antigravity.js',
     fn: 'liveSlug',
+    callee: 'liveAccount',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /liveAccount\(ctx,\s*opts\)/,
+    reason: 'Delegates to liveAccount -> liveIdentity, which skips on darwin without explicit opt-in.',
+  },
+  {
+    file: 'src/antigravity.js',
+    fn: 'liveAccount',
     callee: 'liveIdentity',
     count: 1,
     disposition: 'gated',
@@ -291,7 +300,7 @@ const WRAPPER_ALLOWLIST = [
     count: 2,
     disposition: 'explicit',
     reason:
-      'Explicit `keyflip browser sync` verification after restoring cookies, and before it the account whose extension sign-in is kept.',
+      'Explicit `keyflip browser sync` verification after restoring cookies, and before it the account whose login is kept.',
   },
   // src/browserswitch.js
   {
@@ -910,7 +919,7 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/surfacesteps.js',
     fn: 'executeSwitch',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'explicit',
     reason: 'Reached only through tickSwitch, which asks hasKeychainConsent first (onTick and afterSwitch).',
@@ -918,11 +927,11 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/surfacesteps.js',
     fn: 'onTick',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'gated',
-    guardPattern: /antigravity\.liveSlug\(ctx,\s*\{\s*keychain:\s*opts\.keychain\s*\}\)/,
-    reason: 'Delegates to liveSlug -> liveIdentity, which skips Keychain on darwin unless opted in.',
+    guardPattern: /antigravity\.liveAccount\(ctx,\s*\{\s*keychain:\s*opts\.keychain\s*\}\)/,
+    reason: 'Delegates to liveAccount -> liveIdentity, which skips Keychain on darwin unless opted in.',
   },
   {
     file: 'src/surfacesteps.js',
@@ -1332,6 +1341,7 @@ const WRAPPER_RULES = [
   { callee: 'extractClaudeSession', re: /\bextractClaudeSession\s*\(/ },
   { callee: 'liveIdentity', re: /(?<!(?:opts|deps|o)\.)\bliveIdentity\s*\(/ },
   { callee: 'liveSlug', re: /\bliveSlug\s*\(/ },
+  { callee: 'liveAccount', re: /\bliveAccount\s*\(/ },
   { callee: 'readKeychainToken', re: /\breadKeychainToken\s*\(/ },
   { callee: 'antigravity.status', re: /_?antigravity\.status\s*\(|\bagy\.status\s*\(/ },
   { callee: 'antigravity.capture', re: /_?antigravity\.capture\s*\(|\bagy\.capture\s*\(/ },

@@ -15,9 +15,9 @@ import { isSavedLogin, violations } from './savedloginguard.js';
 const SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
 // How a module names the place of a saved login.
 const KNOWS_THE_PLACE =
-  /'surfaces'|'browser-sessions'|configDir, 'app'|'capture-backups'|'kept-logins'|\b(?:captureDir|accountDir|profilePath|sessionStorePath|tokenPathOf|extensionSnapshotPath|cookiesProfilePath|setProfile|delProfile)\(/;
+  /'surfaces'|'browser-sessions'|configDir, 'app'|'capture-backups'|'kept-logins'|\b(?:captureDir|accountDir|profilePath|sessionStorePath|tokenPathOf|cookiesProfilePath|setProfile|delProfile)\(/;
 const WRITES =
-  /\bfs\.(?:writeFileSync|appendFileSync|renameSync|rmSync|rmdirSync|unlinkSync|copyFileSync|cpSync|truncateSync|createWriteStream|openSync)\(|\b(?:atomicWrite|atomicWriteChunks|stageWrite|writeJsonStable|rmTree|copyStore)\(|\.(?:set|del)Profile\(/g;
+  /\bfs\.(?:writeFileSync|appendFileSync|renameSync|rmSync|rmdirSync|unlinkSync|copyFileSync|cpSync|truncateSync|createWriteStream|openSync)\(|\b(?:atomicWrite|atomicWriteChunks|stageWrite|writeJsonStable|rmTree)\(|\.(?:set|del)Profile\(/g;
 const STARTS = /^(?:export )?(?:async )?function\*? (\w+)|^(?:const|let) (\w+) = (?:async )?(?:function|\()/;
 
 function count() {

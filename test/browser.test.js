@@ -204,6 +204,41 @@ test('saveSession then loadSession round-trips a snapshot through the store', fu
   fs.rmSync(cfg, { recursive: true, force: true });
 });
 
+// ---- the Claude extension's folders in a profile (FAB-648) ----
+
+const EXT = 'fcoeoabgfenejglbffodgkkbkcdhcgfn';
+const LOCAL = 'Local Extension Settings/' + EXT;
+const SYNC = 'Sync Extension Settings/' + EXT;
+const IDB = 'IndexedDB/chrome-extension_' + EXT + '_0.indexeddb.leveldb';
+const BLOB = 'IndexedDB/chrome-extension_' + EXT + '_0.indexeddb.blob';
+
+// A made-up profile. put(folder, whose)
+function extensionWorld() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-ext-'));
+  const w = { cfg: path.join(root, 'cfg'), profile: path.join(root, 'Default') };
+  fs.mkdirSync(w.profile, { recursive: true });
+  w.b = { id: 'chrome', name: 'Chrome', proc: 'Google Chrome', cookies: path.join(w.profile, 'Cookies') };
+  w.put = function (rel, whose) {
+    const file = path.join(w.profile, rel, 'nested', '000003.log');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, whose);
+  };
+  return w;
+}
+
+test('hasClaudeExtension(): any of its folders in the profile, on the macOS and the Windows layout', function () {
+  for (const rel of [LOCAL, SYNC, IDB, BLOB]) {
+    const w = extensionWorld();
+    const win = { id: 'chrome', platform: 'win32', cookies: path.join(w.profile, 'Network', 'Cookies') };
+    assert.deepStrictEqual([w.b, win].map(browser.hasClaudeExtension), [false, false]);
+    w.put(rel, 'own');
+    assert.deepStrictEqual([w.b, win].map(browser.hasClaudeExtension), [true, true], rel);
+  }
+  const other = extensionWorld();
+  other.put('Local Extension Settings/' + 'a'.repeat(32), 'another extension');
+  assert.strictEqual(browser.hasClaudeExtension(other.b), false);
+});
+
 // #37: one Chromium profile holds ONE claude.ai account, so a second account needs a second
 // profile. catalog() expands a browser into one entry per profile in Local State; the default
 // profile keeps the bare id so every existing capture (`<account>__chrome.sql`) still resolves.

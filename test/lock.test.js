@@ -300,6 +300,23 @@ test('a lock that could not be let go is tried again: its owner runs, so nobody 
   }
 });
 
+test('a guard of ours that stayed behind does not hold the lock for the rest of the run', async function (t) {
+  const dir = tmpdir();
+  const file = path.join(dir, '.lock');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const l = lock.tryAcquire(dir);
+  // The guard is made, and from then on no file can be opened: neither the lock nor the guard can be read.
+  const read = t.mock.method(fs, 'readFileSync', function () {
+    throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+  });
+  l.release();
+  read.mock.restore();
+  assert.strictEqual(fs.readdirSync(dir).length, 2, 'the lock and its guard are still there');
+  t.mock.timers.tick(5000);
+  assert.deepStrictEqual(fs.readdirSync(dir), []);
+  assert.ok(!fs.existsSync(file));
+});
+
 test(
   'a lock whose process number belongs to another program now is taken at once',
   { skip: !canTell },

@@ -175,14 +175,16 @@ async function recordLaneMove(ctx, ev, opts) {
   }
 }
 
+const PENDING_MAX_MS = 24 * 3600 * 1000;
+
 async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
   const later = function (why) {
     writePending(ctx, {
-      from: fromSlug,
+      from: fromSlug || (opts && opts.meantFor) || null,
       to: toSlug,
       pool: pool,
       reason: (opts && opts.reason) || 'threshold',
-      requestedAt: new Date(nowMsOf(opts)).toISOString(),
+      requestedAt: (opts && opts.putOffAt) || new Date(nowMsOf(opts)).toISOString(),
     });
     return {
       surface: 'antigravity',
@@ -200,9 +202,10 @@ async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
   if (!held) return later('another keyflip is at work');
   try {
     // What was read before the lock may be old: another keyflip can have moved agy or removed the account.
-    const live = await antigravity.liveSlug(ctx, { keychain: opts && opts.keychain });
+    const live = await antigravity.liveAccount(ctx, { keychain: opts && opts.keychain });
+    if (live.unanswered) return later('the keychain gave no answer');
     const there = antigravity.listCaptures(ctx).some((c) => c.slug === toSlug);
-    if (!there || (live && live !== fromSlug)) {
+    if (!there || (live.slug && live.slug !== fromSlug)) {
       clearPending(ctx);
       return { surface: 'antigravity', event: 'noop', reason: 'changed-meanwhile', from: fromSlug, to: toSlug };
     }
@@ -368,7 +371,15 @@ async function onTick(ctx, opts) {
     return { antigravity: { surface: 'antigravity', event: 'noop', reason: 'no-captures' }, event: 'noop' };
   }
 
-  const active = await antigravity.liveSlug(ctx, { keychain: opts.keychain });
+  const live = await antigravity.liveAccount(ctx, { keychain: opts.keychain });
+  // Who is signed in is not known: a pending switch stays as it is, and no reading is stored for a wrong account.
+  if (live.unanswered) {
+    return {
+      antigravity: { surface: 'antigravity', event: 'unknown', reason: 'keychain-no-answer' },
+      event: 'unknown',
+    };
+  }
+  const active = live.slug;
   const pool = agyusage.normalizePoolName(config.get(ctx, 'autoswitch.antigravity.pool'));
   const threshold = config.get(ctx, 'autoswitch.antigravity.threshold');
   const nowMs = nowMsOf(opts);
@@ -381,7 +392,9 @@ async function onTick(ctx, opts) {
   let pending = readPending(ctx);
   // It was meant for the account that was spent then: somebody has chosen another one since.
   const chosen = !!(pending && pending.from && active && active !== pending.from);
-  if (pending && (chosen || antigravity.loginFailed(ctx, pending.to, nowMs))) {
+  // After a day the quota that it was made for says nothing any more: it is read again first.
+  const old = !!pending && !(nowMs - Date.parse(pending.requestedAt || '') < PENDING_MAX_MS);
+  if (pending && (chosen || old || antigravity.loginFailed(ctx, pending.to, nowMs))) {
     clearPending(ctx);
     pending = null;
   }
@@ -398,7 +411,9 @@ async function onTick(ctx, opts) {
         })
           ? pending.from
           : null);
-      const step = await tickSwitch(ctx, fromSlug, pending.to, pending.pool || pool, opts);
+      // Whom it was meant for stays on record when that account's saved copy is gone, and since when it waits.
+      const meant = Object.assign({}, opts, { meantFor: pending.from, putOffAt: pending.requestedAt });
+      const step = await tickSwitch(ctx, fromSlug, pending.to, pending.pool || pool, meant);
       return { antigravity: step, event: step.event };
     }
     clearPending(ctx);

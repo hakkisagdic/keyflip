@@ -10,7 +10,6 @@ import { makeCtx, tmpdir } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as core from '../src/core.js';
 import * as profiles from '../src/profiles.js';
-import * as browser from '../src/browser.js';
 import * as savedlogin from '../src/savedlogin.js';
 import * as secretpaths from '../src/secretpaths.js';
 import * as session from '../src/session.js';
@@ -48,9 +47,9 @@ function files(dir) {
   if (fs.existsSync(dir)) walk(dir, '');
   return out.sort();
 }
-// All that keyflip can hold of one account's browser and desktop logins. `.ext.old` and `.ext.tmp-<pid>` are what a cut
-// save of the extension's state leaves; `.tmp-<pid>-<n>`, `.old` and `.unfinished-<pid>-<x>` what a cut save of the
-// desktop login does.
+// All that keyflip can hold of one account's browser and desktop logins. `.ext` is a copy of the Claude extension's data
+// by an older keyflip, `.ext.old` and `.ext.tmp-<pid>` what a cut save of it left; `.tmp-<pid>-<n>`, `.old` and
+// `.unfinished-<pid>-<x>` what a cut save of the desktop login does.
 const owned = (n) => [
   'browser-sessions/' + n + '__chrome.sql',
   'browser-sessions/' + n + '__chrome.meta.json',
@@ -122,22 +121,6 @@ test('removing an account takes its saved browser, desktop and backup logins, an
 
 test('a kept login is never versioned or backed up', function () {
   assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
-});
-
-test('the mark of a removed account becomes "not known", so the next save does not file its extension sign-in elsewhere', function () {
-  const ctx = makeCtx();
-  save(ctx, 'work');
-  save(ctx, 'home');
-  const cut = { from: { known: true, account: 'work' }, absent: [], stores: ['s'] };
-  put(ctx, 'browser-sessions/chrome.ext-owner.json', JSON.stringify({ account: 'work' }));
-  put(ctx, 'browser-sessions/brave.ext-owner.json', JSON.stringify({ account: 'home' }));
-  put(ctx, 'browser-sessions/edge.ext-owner.json', JSON.stringify({ account: null, restoring: cut }));
-  core.removeProfile(ctx, 'work');
-  const owner = (id) => browser.extensionOwner(ctx.configDir, { id: id });
-  assert.deepStrictEqual(owner('chrome'), { known: true, account: null });
-  assert.deepStrictEqual(owner('brave'), { known: true, account: 'home' });
-  const edge = JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'browser-sessions/edge.ext-owner.json'), 'utf8'));
-  assert.deepStrictEqual(edge, { account: null, restoring: { ...cut, from: { known: true, account: null } } });
 });
 
 test('of the kept copies of its desktop login, a removed account loses the renewed ones, and the others are named', function () {

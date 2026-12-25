@@ -159,6 +159,25 @@ test('readUsage uses 60s timeout, parses credits, and writes normalized lastUsag
   assert.doesNotMatch(metaRaw, /RAW-RESPONSE-SECRET-CHECK|secret-val/);
 });
 
+test('a reading is stored for nobody when the keychain does not say who is signed in', async function () {
+  const ctx = makeCtx();
+  const tok = JSON.stringify({ email: 'user@example.com', access_token: 'tok-FAKE' });
+  await antigravity.capture(ctx, 'acct-a', { keychain: { read: async () => ({ found: true, token: tok }) } });
+  const runner = async (cmd, args) =>
+    args.includes('/usage')
+      ? { code: 0, stdout: JSON.stringify(sampleUsagePayload()), stderr: '' }
+      : { code: 1, stdout: '', stderr: '' };
+  const lastUsage = () =>
+    JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'acct-a', 'meta.json'), 'utf8'))
+      .lastUsage;
+  const read = (answer) =>
+    agyusage.readUsage(ctx, { runner: runner, now: () => NOW_MS, keychain: { read: async () => answer } });
+  assert.strictEqual((await read({ found: false, error: 'no answer' })).status, 'ok');
+  assert.strictEqual(lastUsage(), undefined);
+  await read({ found: true, token: tok });
+  assert.strictEqual(lastUsage().readAt, '2026-01-01T00:00:00.000Z');
+});
+
 test('readUsage degrades to unknown on non-zero exit or thrown runner, and keeps usage ok when credits fails', async function () {
   const ctx = makeCtx();
   const bad = await agyusage.readUsage(ctx, {

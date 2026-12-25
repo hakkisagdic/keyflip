@@ -153,7 +153,7 @@ keyflip next --strategy next-available  # tükenmemiş ilk hesap
 - **Canlı bir Claude Code sohbetinde:** `--force` tercih et — oturum hiçbir şey
   kapatmadan yeni hesapta devam eder.
 - **`--browser`** o hesabın kayıtlı tarayıcı oturumunu geri yükler (onboard/login
-  sırasında yakalanan), tarayıcıyı kapatıp açar ki uzantı yeniden bağlansın.
+  sırasında yakalanan), tarayıcıyı kapatıp açar; uzantı claude.ai'yi kendiliğinden izler.
 - Her geçiş sohbetleri de hesaplar arası eşitler (masaüstü açıksa ertelenir).
 - **`--restart` sonrası keyflip doğrular:** birkaç saniye bekler ve masaüstü uygulamasının
   çerez veritabanını yeniden okur. Claude giriş ekranıyla açıldıysa (claude.ai kayıtlı oturumu
