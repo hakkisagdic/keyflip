@@ -16,6 +16,7 @@ const SECRET_DIRS = [
   'pre-sync-backups', // pre-overwrite snapshots that contain raw OAuth access/refresh tokens
   'backups', // copies made before a switch or sign-out: desktop config + cookies, Codex auth.json, settings
   'capture-backups', // dated copies of saved logins (capturekeep.js): CLI credentials, app + browser cookies
+  'kept-logins', // saved logins that another one took the place of (savedlogin.js)
   // Third-party tool captures (surfaces/<tool>/<account>/auth.json, extension leveldb, …).
   // Their basenames look innocent (auth.json, CURRENT, 000003.log), so the DIR has to be the
   // secret boundary — otherwise a capture is git-tracked and backed up like plain metadata.
