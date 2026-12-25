@@ -471,15 +471,28 @@ function macWithFiles(items, answer) {
 }
 const ITEMS = ['keyflip:work', 'keyflip:longlived__work'];
 
-test('on macOS with the file store the logins that are only in the Keychain go too, or are named', function () {
-  const removed = function (items, answer) {
+test('on macOS with the file store a login that is only in the Keychain goes when it is proven, else it is named', function () {
+  const removed = function (items, answer, prepare) {
     const ctx = macWithFiles(items, answer);
-    ctx.store.delProfile('work'); // saved before Claude had a credentials file
+    ctx.store.delProfile('work'); // saved before Claude had a credentials file, or never with a login of its own
+    if (prepare) prepare(ctx);
     return core.removeProfile(ctx, 'work').stays.map((s) => s.path);
   };
   const items = { 'keyflip:work': blob('work'), 'keyflip:longlived__work': blob('year'), 'keyflip:home': blob('home') };
-  assert.deepStrictEqual(removed(items), []);
-  assert.deepStrictEqual(Object.keys(items), ['keyflip:home']);
+  // No file of the account is no proof: the name may have been another account's when the item was saved.
+  assert.deepStrictEqual(removed(items), ITEMS);
+  assert.deepStrictEqual(removed(items), ITEMS, 'nor on a second removal');
+  assert.strictEqual(Object.keys(items).length, 3);
+  const proven = (ctx) =>
+    put(
+      ctx,
+      identity.CACHE_FILE,
+      JSON.stringify({
+        [identity.fingerprints(blob('work')).access]: { source: 'token-profile', email: 'work@example.com', at: 1 },
+      }),
+    );
+  assert.deepStrictEqual(removed(items, null, proven), ['keyflip:longlived__work']);
+  assert.deepStrictEqual(Object.keys(items), ['keyflip:longlived__work', 'keyflip:home']);
   assert.deepStrictEqual(removed({}), [], 'no such item');
   assert.deepStrictEqual(removed({}, { code: 36, stderr: 'refused' }), ITEMS);
   assert.deepStrictEqual(removed({}, { code: 1, timedOut: true }), ITEMS);

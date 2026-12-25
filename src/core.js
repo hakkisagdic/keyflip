@@ -17,7 +17,6 @@ import * as _browser from './browser.js';
 import * as _sync from './sync.js';
 import * as _importbackup from './importbackup.js';
 import { claudeInstances } from './platform.js';
-import { isMissing } from './readfault.js';
 import * as _dupcred from './dupcred.js';
 
 /**
@@ -591,33 +590,23 @@ function removeProfile(ctx, name) {
 }
 
 // macOS with the file store: what the Keychain still holds under `slots`, from before Claude had a credentials file.
-// When the file store has nothing of the account, these are its logins. Otherwise they are older ones, and the name may
-// have been another account's then: such a login goes only when it is certainly this account's.
+// The name may have been another account's then, also when the file store has nothing of this one: a login goes only
+// when it is certainly this account's, everything else is named.
 // -> what stays: [{ path, why }]
 function forgetKeychainLogins(ctx, name, slots) {
   const kc = _stores.keychainBeside(ctx);
   if (!kc) return [];
-  const only = slots.every(function (slot) {
-    try {
-      fs.lstatSync(path.join(ctx.configDir, 'creds', slot + '.cred'));
-      return false;
-    } catch (e) {
-      return isMissing(e);
-    }
-  });
   const stays = [];
   slots.forEach(function (slot) {
     try {
-      if (!only) {
-        const held = kc.getProfile(slot);
-        if (held === null) return;
-        if (!_identity.isLoginOf(ctx, name, held, ctx.store.getProfile(slot))) {
-          stays.push({
-            path: 'keyflip:' + slot,
-            why: "an older login in the Keychain that may be another account's; look for it in Keychain Access",
-          });
-          return;
-        }
+      const held = kc.getProfile(slot);
+      if (held === null) return;
+      if (!_identity.isLoginOf(ctx, name, held, ctx.store.getProfile(slot))) {
+        stays.push({
+          path: 'keyflip:' + slot,
+          why: "an older login in the Keychain that may be another account's; look for it in Keychain Access",
+        });
+        return;
       }
       if (!kc.delProfile(slot)) stays.push(unconfirmedItem(slot));
     } catch (e) {
