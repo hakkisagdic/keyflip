@@ -25,6 +25,8 @@ const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
 const SESSION_MARKERS = ['sessionKey'];
 const UNCONFIRMED = 'unconfirmed.txt';
+// The slot of the browser logins a switch replaced without knowing whose they are. No account can have this name.
+const ASIDE = '.replaced';
 
 function safeSegment(s) {
   return String(s == null ? '' : s).replace(/[^A-Za-z0-9._-]/g, '_') || '_';
@@ -234,7 +236,7 @@ function browserFile(ctx, account, browserId) {
 }
 
 // `account` is removed: its desktop capture (with what a cut save left of it) and its dated backups go. A backup marked
-// as not confirmed may be the only copy of another account's login, so it stays.
+// as not confirmed may be the only copy of another account's login, so it stays. So do the browser logins kept aside.
 // -> what stays: [{ path, why }]
 function forgetAccount(ctx, account) {
   const stays = [];
@@ -281,6 +283,13 @@ function forgetAccount(ctx, account) {
         /* not there, or something stays in it */
       }
     });
+  const aside = surfaceDir(ctx, ASIDE, 'browser');
+  try {
+    const n = list(ctx, ASIDE, 'browser').length;
+    if (n) stays.push({ path: aside, why: n + ' browser login(s) a switch replaced; they do not say whose they are' });
+  } catch (e) {
+    failed(aside, 'read', e.cause || e);
+  }
   return stays;
 }
 
@@ -448,6 +457,7 @@ function restore(ctx, account, surface, opts) {
 export {
   KEEP,
   SURFACES,
+  ASIDE,
   rootDir,
   surfaceDir,
   stampOf,

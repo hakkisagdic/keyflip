@@ -803,7 +803,7 @@ function restoreExtension(configDir, name, b, opts) {
 }
 
 // The name an extension sign-in is kept under when nobody knows whose it is. No account can have it.
-const ASIDE = '.replaced';
+const ASIDE = _capturekeep.ASIDE;
 
 // Before the extension moves to `target`, with the browser closed: save what it holds under `jarAccount`, the saved
 // account the cookies are on ('' = none), if nothing says that it is on another one. The mark alone names nobody
@@ -832,7 +832,8 @@ function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
 // `name` is removed: its saved cookies and extension sign-ins go, for every browser, with what a cut save left of them.
 // An account name may hold `__` too, a browser id never does: the last `__` is where the name ends. A mark that names
 // the account becomes "not known" instead of going away: the extension may still be signed in to it, and without a mark
-// the next save would file that sign-in under the cookies' account.
+// the next save would file that sign-in under the cookies' account. A sign-in kept aside (ASIDE) may be any account's,
+// so it stays.
 // -> what stays: [{ path, why }]
 function forgetAccount(configDir, name) {
   const dir = path.join(configDir, 'browser-sessions');
@@ -848,6 +849,8 @@ function forgetAccount(configDir, name) {
     try {
       const m = /^(.+)__[A-Za-z0-9-]+\.(?:sql|meta\.json|ext(?:\.old|\.tmp-\d+)?)$/.exec(n);
       if (m && m[1] === name) return fs.rmSync(p, { recursive: true, force: true });
+      if (m && m[1] === ASIDE)
+        return stays.push({ path: p, why: 'an extension sign-in a switch replaced; it does not say whose it is' });
       if (!n.endsWith('.ext-owner.json')) return;
       const b = { id: n.slice(0, -'.ext-owner.json'.length) };
       const mark = readOwnerMark(configDir, b) || {};

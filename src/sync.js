@@ -11,6 +11,7 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import * as transfer from './transfer.js';
+import { sameEmail } from './profiles.js';
 import { atomicWrite } from './fsutil.js';
 
 const MAGIC = 'keyflip-sync';
@@ -253,7 +254,8 @@ function apply(ctx, pulled, opts) {
 }
 
 // `name` is removed: its login goes out of the copies apply() made; the other accounts in them stay.
-// `email`: the address it was saved for. An entry of that name with another address is another account's.
+// `email`: the address it was saved for. An entry of that name with another address is another account's; where one of
+// the two addresses is empty nobody can tell, so the entry stays and is named.
 // -> what stays: [{ path, why }]
 function forgetAccount(ctx, name, email) {
   const dir = path.join(ctx.configDir, 'pre-sync-backups');
@@ -264,8 +266,8 @@ function forgetAccount(ctx, name, email) {
   } catch (e) {
     if (e.code !== 'ENOENT') stays.push({ path: dir, why: 'could not be read (' + e.code + ')' });
   }
-  const mine = (a) =>
-    !!a && a.name === name && (!a.email || !email || a.email.toLowerCase() === String(email).toLowerCase());
+  const isOf = (same) => (a) => !!a && a.name === name && sameEmail(a.email, email) === same;
+  const mine = isOf(true);
   names.forEach(function (n) {
     const p = path.join(dir, n);
     try {
@@ -274,6 +276,8 @@ function forgetAccount(ctx, name, email) {
       if (!rest.length) fs.rmSync(p, { force: true });
       else if (rest.length < copy.accounts.length)
         atomicWrite(p, JSON.stringify(Object.assign({}, copy, { accounts: rest }), null, 2), 0o600);
+      if (rest.some(isOf(null)))
+        stays.push({ path: p, why: 'holds a login saved under this name, and no address says whose it is' });
     } catch {
       stays.push({ path: p, why: 'could not be read, it may hold this login' });
     }

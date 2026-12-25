@@ -17,6 +17,7 @@ import * as _browser from './browser.js';
 import * as _sync from './sync.js';
 import * as _importbackup from './importbackup.js';
 import { claudeInstances } from './platform.js';
+import { isMissing } from './readfault.js';
 import * as _dupcred from './dupcred.js';
 
 /**
@@ -548,6 +549,7 @@ function removalBlocker(ctx, name) {
 /**
  * Remove a profile: its metadata and every login keyflip saved for it (CLI, desktop app, browsers) with their
  * backups. A non-secret tombstone is recorded so historical attribution and re-add label/tier recovery work.
+ * The profile record goes last: a removal that was cut is finished by the next one.
  * @param {import('./context.js').KeyflipContext} ctx - Application context.
  * @param {string} name - Profile name to remove.
  * @returns {{ stays: Array<{ path: string, why: string }> }} what is still on this machine and holds, or may hold, its login.
@@ -557,26 +559,79 @@ function removeProfile(ctx, name) {
   if (meta) {
     profiles.recordTombstone(ctx.configDir, meta, typeof ctx.now === 'function' ? ctx.now() : undefined);
   }
-  const gone = ctx.store.delProfile(name);
   const longLived = _longtoken.storeName(name); // its one-year token, if it had one
+  // The job directories first: while the record is there, accountdir.syncBack saves the login it finds in one.
+  const inDirs = _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run });
+  const copies = [].concat(
+    _capturekeep.forgetAccount(ctx, name),
+    _browser.forgetAccount(ctx.configDir, name),
+    _sync.forgetAccount(ctx, name, meta && meta.email),
+    _importbackup.forgetAccount(ctx, name, meta && meta.email),
+  );
+  // Before the store's own files go: they tell whose the Keychain items are.
+  const inKeychain = forgetKeychainLogins(ctx, name, [name, longLived]);
   let longGone;
   try {
     longGone = ctx.store.delProfile(longLived);
   } catch (e) {
-    longGone = false; // the profile itself is already gone
+    longGone = false; // named below
   }
+  const gone = ctx.store.delProfile(name);
   profiles.remove(ctx.configDir, name);
   return {
     stays: [].concat(
       gone === false ? storeCopies(ctx, name) : [],
       longGone === false ? storeCopies(ctx, longLived) : [],
-      _capturekeep.forgetAccount(ctx, name),
-      _browser.forgetAccount(ctx.configDir, name),
-      _sync.forgetAccount(ctx, name, meta && meta.email),
-      _importbackup.forgetAccount(ctx, name, meta && meta.email),
-      _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run }),
+      inKeychain,
+      copies,
+      inDirs,
       desktopCopies(ctx),
     ),
+  };
+}
+
+// macOS with the file store: what the Keychain still holds under `slots`, from before Claude had a credentials file.
+// When the file store has nothing of the account, these are its logins. Otherwise they are older ones, and the name may
+// have been another account's then: such a login goes only when it is certainly this account's.
+// -> what stays: [{ path, why }]
+function forgetKeychainLogins(ctx, name, slots) {
+  const kc = _stores.keychainBeside(ctx);
+  if (!kc) return [];
+  const only = slots.every(function (slot) {
+    try {
+      fs.lstatSync(path.join(ctx.configDir, 'creds', slot + '.cred'));
+      return false;
+    } catch (e) {
+      return isMissing(e);
+    }
+  });
+  const stays = [];
+  slots.forEach(function (slot) {
+    try {
+      if (!only) {
+        const held = kc.getProfile(slot);
+        if (held === null) return;
+        if (!_identity.isLoginOf(ctx, name, held, ctx.store.getProfile(slot))) {
+          stays.push({
+            path: 'keyflip:' + slot,
+            why: "an older login in the Keychain that may be another account's; look for it in Keychain Access",
+          });
+          return;
+        }
+      }
+      if (!kc.delProfile(slot)) stays.push(unconfirmedItem(slot));
+    } catch (e) {
+      if (!(e && /** @type {any} */ (e).code === 'EKEYCHAIN')) throw e;
+      stays.push(unconfirmedItem(slot));
+    }
+  });
+  return stays;
+}
+
+function unconfirmedItem(slot) {
+  return {
+    path: 'keyflip:' + slot,
+    why: 'the Keychain did not confirm that this item is gone; look for it in Keychain Access',
   };
 }
 
@@ -586,11 +641,7 @@ function storeCopies(ctx, slot) {
   const inFile = ctx.store.type === 'file';
   const out = [];
   if (inFile || fs.existsSync(file)) out.push({ path: file, why: 'could not be removed' });
-  if (!inFile)
-    out.push({
-      path: 'keyflip:' + slot,
-      why: 'the Keychain did not confirm that this item is gone; look for it in Keychain Access',
-    });
+  if (!inFile) out.push(unconfirmedItem(slot));
   return out;
 }
 

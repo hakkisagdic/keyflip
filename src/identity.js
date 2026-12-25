@@ -408,6 +408,17 @@ function noteSaved(ctx, name, blob, opts) {
   writeCache(ctx, cache);
 }
 
+// Is `blob` certainly a login of the saved account `name`? Yes when it shares a token with `own`, the login in use for
+// that account, or when the profile endpoint named the account's address for its token.
+function isLoginOf(ctx, name, blob, own) {
+  const f = fingerprints(blob);
+  const o = fingerprints(own);
+  if ((f.access && f.access === o.access) || (f.refresh && f.refresh === o.refresh)) return true;
+  const hit = f.access ? readCache(ctx)[f.access] : null;
+  if (!hit || hit.source !== 'token-profile') return false;
+  return profiles.sameEmail(hit.email, profiles.email(ctx.configDir, name)) === true;
+}
+
 // Point ~/.claude.json at `name`'s identity WITHOUT touching the credential — for when the token
 // is right and the label is wrong. Same fields applyProfile writes.
 function repairPointer(ctx, name) {
@@ -665,6 +676,7 @@ function jobAccounts(ctx, alive) {
 
 export {
   wrongOwnerOf,
+  isLoginOf,
   inUseAccounts,
   jobAccounts,
   parallelSession,

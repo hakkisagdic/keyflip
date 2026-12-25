@@ -204,6 +204,13 @@ function reconcileStaleKeychain(ctx) {
   }
 }
 
+// macOS with the file backend: the Keychain, which this backend never asks. It may still hold the logins saved before
+// Claude had a credentials file. Null everywhere else.
+function keychainBeside(ctx) {
+  if (ctx.platform !== 'darwin' || !ctx.store || ctx.store.type !== 'file') return null;
+  return new KeychainStore({ account: ctx.account, runner: ctx.keychainRunner });
+}
+
 // In-memory store for tests (no filesystem, no Keychain).
 class MemoryStore {
   constructor() {
@@ -233,4 +240,13 @@ class MemoryStore {
   }
 }
 
-export { createStore, MemoryStore, KeychainStore, FileStore, HybridStore, reconcileStaleKeychain, RETRY_MS };
+export {
+  createStore,
+  MemoryStore,
+  KeychainStore,
+  FileStore,
+  HybridStore,
+  reconcileStaleKeychain,
+  keychainBeside,
+  RETRY_MS,
+};

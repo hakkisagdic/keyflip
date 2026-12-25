@@ -487,6 +487,13 @@ function gatewayRouting(settingsPath) {
 function syncBack(ctx, name, opts) {
   const dir = dirOf(ctx, name);
   if (!fs.existsSync(dir)) return { account: name, result: 'no-dir' };
+  if (!profiles.exists(ctx.configDir, name)) {
+    // Removed meanwhile (the rule of session.syncBack): nothing brings its login back, and the one a job wrote since
+    // then goes too.
+    const stays = forgetDir(ctx, dir, opts, true);
+    stays.forEach((s) => _log.log('jobs: ' + name + ' is removed, but ' + s.path + ' stays: ' + s.why));
+    return { account: name, result: stays.length ? 'removed-stays' : 'removed' };
+  }
   // A one-year-token account holds no renewable login in its directory: nothing to save back.
   if (loginKind(ctx, name) === 'long-lived') return { account: name, result: 'long-lived' };
   const same = sameAccount(ctx, name, identityOf(dir));
@@ -511,10 +518,13 @@ function syncBack(ctx, name, opts) {
   }
 }
 
-function dirNames(ctx) {
+// opts.removed: also the directories of removed accounts that hold a login again.
+function dirNames(ctx, opts) {
   try {
     return fs.readdirSync(accountsRoot(ctx)).filter(function (n) {
-      return profiles.isValidName(n) && profiles.exists(ctx.configDir, n);
+      if (!profiles.isValidName(n)) return false;
+      if (profiles.exists(ctx.configDir, n)) return true;
+      return !!(opts && opts.removed) && fs.existsSync(path.join(dirOf(ctx, n), '.credentials.json'));
     });
   } catch {
     return [];
@@ -524,7 +534,7 @@ function dirNames(ctx) {
 // Directory -> saved login, for every account directory. Run BEFORE any renewal of the saved logins,
 // so a renewal never spends a refresh token a job has already rotated.
 function syncBackAll(ctx, opts) {
-  return dirNames(ctx).map(function (n) {
+  return dirNames(ctx, { removed: true }).map(function (n) {
     return syncBack(ctx, n, opts);
   });
 }
@@ -546,8 +556,9 @@ function syncForwardAll(ctx, opts) {
 function syncAll(ctx, opts) {
   const back = syncBackAll(ctx, opts);
   const fwd = syncForwardAll(ctx, opts);
-  return back.map(function (b, i) {
-    return { account: b.account, back: b.result, forward: fwd[i] ? fwd[i].result : null };
+  return back.map(function (b) {
+    const f = fwd.find((x) => x.account === b.account); // a removed account has none
+    return { account: b.account, back: b.result, forward: f ? f.result : null };
   });
 }
 

@@ -15,6 +15,7 @@ import * as accountdir from '../src/accountdir.js';
 import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
 import * as migrate from '../src/migrate.js';
+import * as identity from '../src/identity.js';
 import { HybridStore, KeychainStore, FileStore } from '../src/stores/index.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
@@ -91,7 +92,13 @@ test('removing an account takes its saved browser, desktop and backup logins, an
     ];
     foreign.forEach((f) => put(ctx, f));
     const r = core.removeProfile(ctx, name);
-    assert.deepStrictEqual(r.stays, [], name);
+    // It may be this account's login, so it is named.
+    assert.deepStrictEqual(
+      r.stays.map((s) => path.relative(ctx.configDir, s.path).split(path.sep).join('/')),
+      ['capture-backups/.replaced/browser', 'browser-sessions/.replaced__chrome.ext'],
+      name,
+    );
+    assert.match(r.stays[0].why, /^1 browser login\(s\).*do not say whose/);
     const want = foreign.concat(
       ...all.filter((n) => n !== name).map((n) => owned(n).concat(n + '.json')),
       '.tombstones.json',
@@ -366,6 +373,221 @@ test('a login in a `keyflip migrate import` copy that may be of another account 
   assert.match(stays[0].why, /for another address/);
   assert.match(stays[1].why, /does not say whose/);
   stays.forEach((s) => assert.strictEqual(fs.readFileSync(s.path, 'utf8'), blob('work')));
+});
+
+// The addresses of the login in a copy and of the account that is removed: one is empty, or both are.
+const UNSURE = [
+  ['work@example.com', ''],
+  ['', 'work@example.com'],
+  ['', ''],
+];
+const record = (ctx, email) => profiles.write(ctx.configDir, { name: 'work', email: email, oauthAccount: {} });
+const under = (dir, stays) => stays.map((s) => path.relative(dir, s.path).split(path.sep).join('/')).sort();
+
+test('a login in a `keyflip migrate import` copy stays and is named when one of the two addresses is empty', function () {
+  for (const [then, now] of UNSURE) {
+    const ctx = makeCtx();
+    ctx.store.setProfile('work', blob('work'));
+    put(ctx, 'creds/work.cred', blob('work'));
+    record(ctx, then);
+    const b = migrate.createImportBackup(ctx, {});
+    b.start({ accounts: [{ name: 'work' }] });
+    ctx.store.setProfile('work', blob('imported'));
+    record(ctx, now);
+    const stays = core.removeProfile(ctx, 'work').stays;
+    const both = ['.config/keyflip/creds/work.cred', 'store/work.cred'];
+    assert.deepStrictEqual(under(b.dir, stays), both, then + '|' + now);
+    stays.forEach(function (s) {
+      assert.match(s.why, now ? /does not say whose login/ : /has no saved address/);
+      assert.strictEqual(fs.readFileSync(s.path, 'utf8'), blob('work'));
+    });
+  }
+});
+
+test('an entry in a `keyflip sync pull` copy stays and is named when one of the two addresses is empty', function () {
+  for (const [then, now] of UNSURE) {
+    const ctx = makeCtx();
+    ctx.store.setProfile('work', blob('imported'));
+    record(ctx, now);
+    const copy = JSON.stringify({ accounts: [{ name: 'work', email: then, cliCredentials: blob('work') }] });
+    put(ctx, 'pre-sync-backups/pre-sync-1.json', copy);
+    const stays = core.removeProfile(ctx, 'work').stays;
+    assert.deepStrictEqual(under(ctx.configDir, stays), ['pre-sync-backups/pre-sync-1.json'], then + '|' + now);
+    assert.match(stays[0].why, /no address says whose it is/);
+    assert.strictEqual(fs.readFileSync(stays[0].path, 'utf8'), copy);
+  }
+});
+
+test('the login is found in a `keyflip migrate import` copy made before the config folder was moved', function () {
+  // The old config folder under the home folder, and outside it.
+  for (const outside of [false, true]) {
+    const home = tmpdir();
+    const old = path.join(outside ? tmpdir() : home, 'old-kf');
+    const ctx = makeCtx({ home: home, configDir: old });
+    const accounts = ['work', 'my__work'];
+    accounts.forEach(function (n) {
+      save(ctx, n);
+      put(ctx, 'creds/' + n + '.cred', blob(n));
+    });
+    const stamps = [1, 2].map(function () {
+      const b = migrate.createImportBackup(ctx, {});
+      b.start({ accounts: accounts.map((n) => ({ name: n })) });
+      return path.basename(b.dir);
+    });
+    ctx.configDir = path.join(home, 'new-kf');
+    fs.renameSync(old, ctx.configDir);
+    const [known, lost] = stamps.map((s) => path.join(ctx.configDir, 'migrate-backups', s));
+    const holds = (dir, n) => files(dir).filter((f) => fs.readFileSync(path.join(dir, f), 'utf8') === blob(n));
+    // The second copy lost the record that says whose the login is.
+    const rec = files(lost).filter((f) => /[/_]work\.json$/.test(f) && !f.endsWith('my__work.json'));
+    assert.strictEqual(rec.length, 1);
+    fs.rmSync(path.join(lost, rec[0]));
+    const kept = holds(lost, 'work');
+    assert.strictEqual(kept.length, 2);
+
+    const stays = core.removeProfile(ctx, 'work').stays;
+    assert.deepStrictEqual(holds(known, 'work'), []);
+    assert.deepStrictEqual(under(lost, stays), kept);
+    assert.deepStrictEqual(holds(lost, 'work'), kept);
+    [known, lost].forEach((dir) => assert.strictEqual(holds(dir, 'my__work').length, 2));
+  }
+});
+
+// A Mac whose logins are in files now, with what the Keychain holds from before. `answer`: what it says to every call.
+function macWithFiles(items, answer) {
+  const ctx = makeCtx({ platform: 'darwin' });
+  ctx.store = new FileStore({ credsFilePath: ctx.credsFilePath, profileCredDir: path.join(ctx.configDir, 'creds') });
+  ctx.keychainRunner = function (_cmd, args) {
+    const item = args[args.indexOf('-s') + 1];
+    const said = { code: 0, stdout: '', stderr: '', timedOut: false };
+    if (answer) return Object.assign(said, answer);
+    if (!(item in items)) return Object.assign(said, { code: 44 });
+    if (args[0] === 'delete-generic-password') delete items[item];
+    else said.stdout = items[item] + '\n';
+    return said;
+  };
+  save(ctx, 'work');
+  return ctx;
+}
+const ITEMS = ['keyflip:work', 'keyflip:longlived__work'];
+
+test('on macOS with the file store the logins that are only in the Keychain go too, or are named', function () {
+  const removed = function (items, answer) {
+    const ctx = macWithFiles(items, answer);
+    ctx.store.delProfile('work'); // saved before Claude had a credentials file
+    return core.removeProfile(ctx, 'work').stays.map((s) => s.path);
+  };
+  const items = { 'keyflip:work': blob('work'), 'keyflip:longlived__work': blob('year'), 'keyflip:home': blob('home') };
+  assert.deepStrictEqual(removed(items), []);
+  assert.deepStrictEqual(Object.keys(items), ['keyflip:home']);
+  assert.deepStrictEqual(removed({}), [], 'no such item');
+  assert.deepStrictEqual(removed({}, { code: 36, stderr: 'refused' }), ITEMS);
+  assert.deepStrictEqual(removed({}, { code: 1, timedOut: true }), ITEMS);
+});
+
+test('on macOS an older Keychain login beside the one in the file goes only when it is certainly the same account', function () {
+  const removed = function (held, answer, prepare) {
+    const items = { 'keyflip:work': held };
+    const ctx = macWithFiles(items, answer);
+    if (prepare) prepare(ctx);
+    const stays = core.removeProfile(ctx, 'work').stays;
+    assert.ok(!fs.existsSync(path.join(ctx.configDir, 'creds', 'work.cred')));
+    return { left: Object.values(items), stays: stays };
+  };
+  const older = blob('older');
+  const endpointSaid = (email) => (ctx) =>
+    put(
+      ctx,
+      identity.CACHE_FILE,
+      JSON.stringify({ [identity.fingerprints(older).access]: { source: 'token-profile', email: email, at: 1 } }),
+    );
+  const unsure = removed(older);
+  assert.deepStrictEqual(unsure.left, [older], 'nobody can tell whose it is');
+  assert.deepStrictEqual(
+    unsure.stays.map((s) => s.path),
+    ['keyflip:work'],
+  );
+  assert.match(unsure.stays[0].why, /may be another account's/);
+  assert.deepStrictEqual(removed(older, null, endpointSaid('someone@example.org')).left, [older]);
+  assert.deepStrictEqual(removed(older, null, endpointSaid('Work@example.com')), { left: [], stays: [] });
+  const renewed = JSON.stringify({ claudeAiOauth: { accessToken: 'FAKE-AT-before', refreshToken: 'FAKE-RT-work' } });
+  assert.deepStrictEqual(removed(renewed), { left: [], stays: [] }, 'the same refresh token');
+  assert.deepStrictEqual(
+    removed(older, { code: 36, stderr: 'refused' }).stays.map((s) => s.path),
+    ITEMS,
+  );
+});
+
+test('the profile record goes last, and a second removal finishes one that was cut', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  owned('work').forEach((f) => put(ctx, f));
+  const dirs = [accountdir.prepare(ctx, 'work').dir, session.prepareSession(ctx, 'work', { share: false })];
+  put(
+    ctx,
+    'pre-sync-backups/pre-sync-1.json',
+    JSON.stringify({ accounts: [{ name: 'work', email: 'work@example.com', cliCredentials: blob('work') }] }),
+  );
+  migrate.createImportBackup(ctx, {}).start({ accounts: [{ name: 'work' }] });
+  const delProfile = ctx.store.delProfile;
+  ctx.store.delProfile = function () {
+    throw new Error('cut here');
+  };
+  assert.throws(() => core.removeProfile(ctx, 'work'), /cut here/);
+  assert.strictEqual(core.resolveProfile(ctx, 'work'), 'work', 'the account can still be named');
+  ctx.store.delProfile = delProfile;
+
+  // The second one, with some logins there again: whatever is deleted, the record is still there.
+  owned('work').forEach((f) => put(ctx, f));
+  dirs.forEach((d) => fs.writeFileSync(path.join(d, '.credentials.json'), blob('work')));
+  const real = { rmSync: fs.rmSync, unlinkSync: fs.unlinkSync };
+  const deleted = [];
+  const late = [];
+  Object.keys(real).forEach(function (fn) {
+    fs[fn] = function (p, ...rest) {
+      deleted.push(String(p));
+      if (!profiles.exists(ctx.configDir, 'work')) late.push(String(p));
+      return real[fn].call(fs, p, ...rest);
+    };
+  });
+  try {
+    assert.deepStrictEqual(core.removeProfile(ctx, 'work').stays, []);
+  } finally {
+    Object.assign(fs, real);
+  }
+  assert.ok(deleted.length > owned('work').length / 2, 'the deletions were seen');
+  assert.deepStrictEqual(late, []);
+  assert.ok(!profiles.exists(ctx.configDir, 'work'));
+  assert.strictEqual(ctx.store.getProfile('work'), null);
+  const left = files(ctx.configDir).filter((f) => /FAKE-|secret of/.test(fs.readFileSync(path.join(ctx.configDir, f))));
+  assert.deepStrictEqual(left, []);
+});
+
+test('a login that a running job writes after a forced removal goes on the next pass', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  save(ctx, 'home');
+  const dir = accountdir.prepare(ctx, 'work').dir;
+  const home = accountdir.prepare(ctx, 'home').dir;
+  const who = fs.readFileSync(path.join(dir, '.claude.json'), 'utf8');
+  core.removeProfile(ctx, 'work');
+  assert.deepStrictEqual(
+    accountdir.syncBackAll(ctx).map((r) => r.account),
+    ['home'],
+    'nothing to do for a directory without a login',
+  );
+  // The job goes on: it renews its login and writes its identity again.
+  fs.writeFileSync(path.join(dir, '.credentials.json'), blob('renewed'));
+  fs.writeFileSync(path.join(dir, '.claude.json'), who);
+  const byName = (a, b) => (a.account < b.account ? -1 : 1);
+  assert.deepStrictEqual(accountdir.syncAll(ctx).sort(byName), [
+    { account: 'home', back: 'same', forward: 'current' },
+    { account: 'work', back: 'removed', forward: null },
+  ]);
+  assert.ok(!fs.existsSync(path.join(dir, '.credentials.json')));
+  assert.ok(!fs.readFileSync(path.join(dir, '.claude.json'), 'utf8').includes('work@example.com'));
+  assert.strictEqual(ctx.store.getProfile('work'), null);
+  assert.strictEqual(fs.readFileSync(path.join(home, '.credentials.json'), 'utf8'), blob('home'));
 });
 
 test('a saved login that the credential store could not remove is named', function () {
