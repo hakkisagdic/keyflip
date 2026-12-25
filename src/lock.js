@@ -162,6 +162,7 @@ function replaceWith(p, content) {
 // holds the guard right now; it will finish the job).
 // With `next` the file is not removed but replaced by a file holding `next`, in one step and under the same guard
 // ('removed' then says that `raw` is gone). acquire() and release() never pass it; lockfile.js does.
+const leftGuards = new Map(); // guards of this process that could not be removed after use: path -> content
 function removeIfSame(p, raw, staleMs, st, depth, next) {
   const guard = guardFor(p, raw);
   const mine = holderContent();
@@ -178,12 +179,17 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
         try {
           if (readRaw(guard) === mine) fs.rmSync(guard, { force: true });
         } catch {
-          /* left for the next remover to reclaim */
+          leftGuards.set(guard, mine); // its owner (we) runs, so only we can take it away: the next try does
         }
       }
     }
     const g = readRaw(guard);
     if (g === null) continue; // that remover just finished
+    if (leftGuards.get(guard) === g) {
+      fs.rmSync(guard, { force: true });
+      leftGuards.delete(guard);
+      continue;
+    }
     const v = judge(guard, g, GUARD_STALE_MS);
     if (v.gone) continue;
     if (!v.stale || depth >= GUARD_DEPTH) return 'busy';
@@ -197,10 +203,11 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
 const AGAIN_MS = 5000;
 function letGo(file, raw, staleMs) {
   try {
-    removeIfSame(file, raw, staleMs, { linkable: true }, 0);
+    if (removeIfSame(file, raw, staleMs, { linkable: true }, 0) !== 'busy') return;
   } catch {
-    setTimeout(() => letGo(file, raw, staleMs), AGAIN_MS).unref();
+    /* tried again below */
   }
+  setTimeout(() => letGo(file, raw, staleMs), AGAIN_MS).unref();
 }
 
 // Is this the lock of a holder that asked for more time (holderContent) and still has some left?

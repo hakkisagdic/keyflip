@@ -250,12 +250,17 @@ function tokenPathOf(ctx, slug) {
 // account was signed in and not captured yet). active.json is only the fallback when the keychain holds no
 // readable identity: it says what keyflip last wrote, not who is signed in now.
 async function liveSlug(ctx, opts) {
+  return (await liveAccount(ctx, opts)).slug;
+}
+
+// The same with `unanswered`: the keychain gave no answer, so the slug says nothing about who is signed in now.
+async function liveAccount(ctx, opts) {
   const id = await liveIdentity(opts);
-  if (!id.found || !id.email) return activeSlug(ctx);
+  if (!id.found || !id.email) return { slug: activeSlug(ctx), unanswered: !!id.error };
   const hit = listCaptures(ctx).filter(function (c) {
     return c.email === id.email;
   })[0];
-  return hit ? hit.slug : null;
+  return { slug: hit ? hit.slug : null, unanswered: false };
 }
 
 // A saved login that gave no agy reading right after a switch is held back for 24 hours, or until its token.json
@@ -505,12 +510,16 @@ async function switchTo(ctx, slug, opts, told) {
       if (!before || !before.found) return 'there was no login before';
       const there = async () => {
         const r = await kc.read();
+        if (r && !r.found && r.error) return null; // no answer
         return !!r && r.found && r.token === before.token;
       };
       try {
         if (await there()) return 'the previous login is still in place';
         await kc.write(before.token);
-        if (await there()) return 'the previous login was put back';
+        const back = await there();
+        if (back) return 'the previous login was put back';
+        if (back === null)
+          return 'the previous login was written back, but the keychain did not answer whether it is in place';
       } catch {
         /* told below */
       }
@@ -672,6 +681,7 @@ export {
   activeSlug,
   liveIdentity,
   liveSlug,
+  liveAccount,
   renewCopy,
   decodeBlob,
   writeLastUsage,

@@ -178,7 +178,7 @@ async function recordLaneMove(ctx, ev, opts) {
 async function executeSwitch(ctx, fromSlug, toSlug, pool, opts) {
   const later = function (why) {
     writePending(ctx, {
-      from: fromSlug,
+      from: fromSlug || (opts && opts.meantFor) || null,
       to: toSlug,
       pool: pool,
       reason: (opts && opts.reason) || 'threshold',
@@ -368,7 +368,15 @@ async function onTick(ctx, opts) {
     return { antigravity: { surface: 'antigravity', event: 'noop', reason: 'no-captures' }, event: 'noop' };
   }
 
-  const active = await antigravity.liveSlug(ctx, { keychain: opts.keychain });
+  const live = await antigravity.liveAccount(ctx, { keychain: opts.keychain });
+  // Who is signed in is not known: a pending switch stays as it is, and no reading is stored for a wrong account.
+  if (live.unanswered) {
+    return {
+      antigravity: { surface: 'antigravity', event: 'unknown', reason: 'keychain-no-answer' },
+      event: 'unknown',
+    };
+  }
+  const active = live.slug;
   const pool = agyusage.normalizePoolName(config.get(ctx, 'autoswitch.antigravity.pool'));
   const threshold = config.get(ctx, 'autoswitch.antigravity.threshold');
   const nowMs = nowMsOf(opts);
@@ -398,7 +406,9 @@ async function onTick(ctx, opts) {
         })
           ? pending.from
           : null);
-      const step = await tickSwitch(ctx, fromSlug, pending.to, pending.pool || pool, opts);
+      // Whom it was meant for stays on record when that account's saved copy is gone.
+      const meant = Object.assign({}, opts, { meantFor: pending.from });
+      const step = await tickSwitch(ctx, fromSlug, pending.to, pending.pool || pool, meant);
       return { antigravity: step, event: step.event };
     }
     clearPending(ctx);

@@ -229,6 +229,15 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/antigravity.js',
     fn: 'liveSlug',
+    callee: 'liveAccount',
+    count: 1,
+    disposition: 'gated',
+    guardPattern: /liveAccount\(ctx,\s*opts\)/,
+    reason: 'Delegates to liveAccount -> liveIdentity, which skips on darwin without explicit opt-in.',
+  },
+  {
+    file: 'src/antigravity.js',
+    fn: 'liveAccount',
     callee: 'liveIdentity',
     count: 1,
     disposition: 'gated',
@@ -918,11 +927,11 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/surfacesteps.js',
     fn: 'onTick',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'gated',
-    guardPattern: /antigravity\.liveSlug\(ctx,\s*\{\s*keychain:\s*opts\.keychain\s*\}\)/,
-    reason: 'Delegates to liveSlug -> liveIdentity, which skips Keychain on darwin unless opted in.',
+    guardPattern: /antigravity\.liveAccount\(ctx,\s*\{\s*keychain:\s*opts\.keychain\s*\}\)/,
+    reason: 'Delegates to liveAccount -> liveIdentity, which skips Keychain on darwin unless opted in.',
   },
   {
     file: 'src/surfacesteps.js',
@@ -1332,6 +1341,7 @@ const WRAPPER_RULES = [
   { callee: 'extractClaudeSession', re: /\bextractClaudeSession\s*\(/ },
   { callee: 'liveIdentity', re: /(?<!(?:opts|deps|o)\.)\bliveIdentity\s*\(/ },
   { callee: 'liveSlug', re: /\bliveSlug\s*\(/ },
+  { callee: 'liveAccount', re: /\bliveAccount\s*\(/ },
   { callee: 'readKeychainToken', re: /\breadKeychainToken\s*\(/ },
   { callee: 'antigravity.status', re: /_?antigravity\.status\s*\(|\bagy\.status\s*\(/ },
   { callee: 'antigravity.capture', re: /_?antigravity\.capture\s*\(|\bagy\.capture\s*\(/ },
