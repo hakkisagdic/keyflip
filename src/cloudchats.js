@@ -634,7 +634,8 @@ async function pullLocked(ctx, app, net, opts) {
     if (had && had.head.partial && !chat.partial) messages = together(typed(had.messages), messages, says);
     else if (had)
       messages = together(
-        had.messages.filter((m) => !m.status || m.status !== chat.ref),
+        // The status of before goes when there is a newer one, or the conversation itself.
+        had.messages.filter((m) => m.status !== chat.ref || (chat.partial && !messages.some((n) => n.status))),
         messages,
         grown,
       );
