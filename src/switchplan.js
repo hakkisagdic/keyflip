@@ -187,6 +187,11 @@ function build(facts, opts) {
               facts.target +
               '`',
           );
+        else if (b.extension === 'unreadable')
+          push(
+            plan.skips,
+            'the Claude extension in ' + b.browser + ': its saved sign-in cannot be read — both stay as they are',
+          );
         else if (b.extension === 'other-account')
           push(
             plan.skips,

@@ -296,7 +296,8 @@ function extensionOff(ctx, name, b, br) {
 
 // What align() would do with the Claude extension of this browser, read from keyflip's own files: 'moves' (its saved
 // sign-in comes back), 'no-snapshot' (it stays as it is, nothing is saved), 'other-account' or 'signed-out' (it is on
-// another account, or on none, and stays so while the browser is open), or null (nothing to say).
+// another account, or on none, and stays so while the browser is open), 'unreadable' (there is a saved copy and nobody
+// can say what is in it: it stays, and so does the extension), or null (nothing to say).
 function extensionOutlook(ctx, name, b, br, s) {
   if (typeof br.extensionSnapshotInfo !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
   try {
@@ -310,6 +311,8 @@ function extensionOutlook(ctx, name, b, br, s) {
       const jar = signedIn(s.ck) ? orgOwner(ctx.configDir, s.ck.org) : '';
       return typeof br.extensionStays === 'function' && br.extensionStays(ctx.configDir, name, b, jar) ? null : 'moves';
     }
+    if (typeof br.unreadExtensionCopy === 'function' && br.unreadExtensionCopy(ctx.configDir, name, b))
+      return 'unreadable';
     return present ? 'no-snapshot' : null;
   } catch {
     return null;
@@ -353,7 +356,7 @@ function moveExtension(ctx, name, b, br, run, saved) {
   const out = Object.assign({ browser: b.name }, r, lost ? { unsaved: true, aside: saved.aside } : null);
   if (lost && saved.signedOut) out.signedOut = true;
   // It stays, unsaved, and the person is about to be told to sign in over it.
-  if (r.extension === 'no-snapshot' && saved && saved.lost) out.detail = saved.lost;
+  if ((lost || r.extension === 'no-snapshot') && saved && saved.lost) out.detail = saved.lost;
   return out;
 }
 
@@ -375,7 +378,7 @@ function extensionBehind(ctx, name, b, br, run) {
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
 //     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
-//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'signed-out'|'failed', detail?, unsaved?, signedOut?, aside?, earlier? }] } (extensions: only profiles that have the extension)
+//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'signed-out'|'not-saved'|'failed', detail?, unsaved?, signedOut?, aside?, earlier? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
@@ -413,7 +416,10 @@ async function align(ctx, name, opts) {
       }
       const kept = saveExtension(ctx, name, b, br, run); // refused by itself while the browser is open
       if (!(kept && kept.ok)) {
-        const ext = extensionBehind(ctx, name, b, br, run);
+        const failed = kept && kept.reason === 'copy-failed';
+        const ext =
+          extensionBehind(ctx, name, b, br, run) ||
+          (failed ? { browser: b.name, extension: 'not-saved', detail: kept.detail } : null);
         if (ext) out.extensions.push(ext);
       }
       out.already.push(b.name);

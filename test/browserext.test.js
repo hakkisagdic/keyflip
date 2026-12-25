@@ -969,6 +969,238 @@ test('snapshotExtension(): a save cut before the older copy has its place finish
   assert.ok(!fs.existsSync(beside(w, 'alpha', '.old')));
 });
 
+// Every file that a save goes by, in each state in which it says nothing: it is gone, it is damaged, nobody may read it.
+// `denied` is a file, or a folder with all that is in it; listOnly: a folder that cannot be listed.
+function denying(denied, fn, listOnly) {
+  const names = listOnly ? ['readdirSync'] : ['readFileSync', 'lstatSync', 'readdirSync', 'copyFileSync'];
+  const real = names.map((n) => fs[n]);
+  names.forEach(function (n, i) {
+    fs[n] = function (p, ...rest) {
+      if (denied && (listOnly ? p === denied : (String(p) + path.sep).startsWith(denied + path.sep)))
+        throw Object.assign(new Error('no'), { code: 'EACCES' });
+      return real[i](p, ...rest);
+    };
+  });
+  const back = () => names.forEach((n, i) => (fs[n] = real[i]));
+  let r;
+  try {
+    r = fn();
+  } catch (e) {
+    back();
+    throw e;
+  }
+  return Promise.resolve(r).finally(back);
+}
+const STATES = {
+  gone: (f) => fs.rmSync(f, { recursive: true }),
+  empty: (f) => fs.writeFileSync(f, ''),
+  half: (f) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').slice(0, 9)),
+  denied: (f) => f,
+};
+const FILES = {
+  "the account's record": (w) => path.join(w.ctx.configDir, 'alpha.json'),
+  "another account's record": (w) => path.join(w.ctx.configDir, 'mate.json'),
+  'the mark': (w) => ownerFile(w),
+  "the copy's note": (w) => path.join(beside(w, 'alpha', ''), 'keyflip-ext.json'),
+  "the copy's log": (w) => path.join(beside(w, 'alpha', ''), LOCAL, '000003.log'),
+  "the copy's store": (w) => path.join(beside(w, 'alpha', ''), LOCAL),
+  "the profile's table": (w) => path.join(w.profile, LOCAL, '000005.ldb'),
+  "the profile's log": (w) => path.join(w.profile, LOCAL, '000003.log'),
+  "the profile's store": (w) => path.join(w.profile, LOCAL),
+  'the list of accounts': (w) => w.ctx.configDir,
+};
+// Where the good sign-in of alpha still is, by a name that says it is alpha's.
+function goodCopies(w) {
+  const dir = path.join(w.ctx.configDir, 'browser-sessions');
+  return fs
+    .readdirSync(dir, { recursive: true })
+    .map(String)
+    .filter((f) => /^alpha__/.test(f) && fs.statSync(path.join(dir, f)).isFile())
+    .filter((f) => fs.readFileSync(path.join(dir, f), 'latin1').includes('the-good-one'));
+}
+
+test('no file that is gone, damaged or not to be read costs alpha its good copy', async function () {
+  const good = row('1', 'the-good-one');
+  const live = {
+    unclear: (w) => sorted(w, '000005.ldb', 'org-alpha packed'),
+    "another's": (w) => sorted(w, '000005.ldb', good + row('5', 'by-hand')),
+    renewed: (w) => sorted(w, '000005.ldb', 'packed', good + row('1', 'renewed')),
+    // named only by an organization that it shares with another account
+    shared: function (w) {
+      const mate = path.join(w.ctx.configDir, 'mate.json');
+      fs.writeFileSync(mate, fs.readFileSync(mate, 'utf8').replace('org-mate', 'org-alpha'));
+      put(w, LOCAL, 'org-alpha somebody');
+    },
+    // the ids are in a store that can be read, the sign-in is in one that cannot
+    'two stores': function (w) {
+      sorted(w, '000005.ldb', 'packed', good);
+      put(w, IDB, row('1', 'id'));
+    },
+  };
+  const doing = {
+    save: (w) => autoSave(w, 'alpha'),
+    leave: (w) => align(w, 'gamma'),
+    stay: (w) => align(w, 'alpha'),
+  };
+  let tried = 0;
+  for (const cut of [false, true])
+    for (const [l, fill] of Object.entries(live))
+      for (const [d, act] of Object.entries(doing))
+        for (const [f, at] of Object.entries(FILES))
+          for (const [s, make] of Object.entries(STATES)) {
+            const w = known({ copy: good });
+            const what = [f, s, l, d, cut ? 'after a cut save' : ''].join(', ');
+            fill(w);
+            const copy = beside(w, 'alpha', '');
+            if (cut) {
+              // A later save, sure of nothing, had its name already and the good copy had not found its place yet.
+              fs.cpSync(copy, copy + '.old', { recursive: true });
+              fs.writeFileSync(path.join(copy, LOCAL, '000003.log'), 'org-alpha later');
+              const note = path.join(copy, 'keyflip-ext.json');
+              const said = Object.assign(JSON.parse(fs.readFileSync(note, 'utf8')), { sure: false, keep: '.known' });
+              fs.writeFileSync(note, JSON.stringify(said));
+            }
+            const file = at(w);
+            if (!fs.existsSync(file)) continue;
+            const folder = fs.statSync(file).isDirectory();
+            if (folder && s !== 'denied' && (s !== 'gone' || file === w.ctx.configDir)) continue;
+            const denied = s === 'denied' ? file : null;
+            if (!denied) make(file);
+            if (!goodCopies(w).length) continue; // the state itself took the good one away
+            await denying(denied, () => act(w), file === w.ctx.configDir);
+            tried++;
+            assert.ok(goodCopies(w).length, what);
+          }
+  assert.ok(tried > 500, String(tried));
+});
+
+test('what cannot be read in the copy names nobody, and a table in a store without ids hides nobody', async function () {
+  const both = row('5', 'old') + row('1', 'good');
+  const w = known({ copy: both });
+  sorted(w, '000005.ldb', both);
+  const r = await denying(FILES["the copy's store"](w), () => autoSave(w, 'alpha'));
+  assert.strictEqual(r.kept, beside(w, 'alpha', '.known'), "mate's id may be as old as the copy");
+  // Only the organization is named: that is enough to leave the extension where it is, while every record can be read.
+  const o = known({ copy: 'org-alpha first' });
+  put(o, LOCAL, 'org-alpha first, then more');
+  const stays = () => browser.extensionStays(o.ctx.configDir, 'alpha', o.b, 'gamma');
+  assert.strictEqual(stays(), true);
+  STATES.half(FILES["another account's record"](o));
+  assert.strictEqual(stays(), false);
+  // A store of the profile that may not be looked at is not one that the extension does not have.
+  const u = known({ copy: row('1', 'good') });
+  put(u, IDB, row('1', 'id'));
+  const shut = await denying(FILES["the profile's store"](u), () => autoSave(u, 'alpha'));
+  assert.deepStrictEqual([shut.reason, shut.detail], ['copy-failed', 'the profile (EACCES)']);
+  const v = known({ copy: row('1', 'good') });
+  put(v, SYNC, 'settings');
+  assert.ok(browser.snapshotExtension(v.ctx.configDir, 'alpha', v.b, { run: v.run }).ok);
+  fs.writeFileSync(path.join(v.profile, SYNC, '000007.ldb'), 'packed settings');
+  assert.deepStrictEqual(autoSave(v, 'alpha'), { ok: true, stores: [LOCAL, SYNC] });
+});
+
+test('a copy whose note cannot be read is not written over, and that is said', async function () {
+  const good = row('1', 'the-good-one');
+  for (const [s, make] of Object.entries(STATES)) {
+    const w = known({ copy: good });
+    const note = FILES["the copy's note"](w);
+    const denied = s === 'denied' ? note : null;
+    if (!denied) make(note);
+    const said = (text) => assert.ok(String(text).includes(note), s + ': ' + text);
+    sorted(w, '000005.ldb', 'org-alpha packed');
+    const preview = () =>
+      bs.preview(w.ctx, 'alpha', { browser: w.br, run: w.run, restoresTabs: () => true })[0].extension;
+    await denying(denied, async function () {
+      const r = autoSave(w, 'alpha');
+      assert.strictEqual(r.reason, 'copy-failed', s);
+      said(r.detail);
+      const stay = (await align(w, 'alpha')).extensions[0];
+      assert.strictEqual(stay.extension, 'not-saved');
+      said(stay.detail);
+      // On to gamma: what the extension holds is kept aside, as that of nobody known.
+      const leave = (await align(w, 'gamma')).extensions[0];
+      assert.deepStrictEqual([leave.extension, leave.unsaved, leave.aside], ['restored', true, asideDir(w)]);
+      said(leave.detail);
+      // And back: there is a copy, but nobody can say what is in it. The extension stays, and is not alpha's now.
+      assert.strictEqual(preview(), 'unreadable');
+      const back = (await align(w, 'alpha')).extensions[0];
+      assert.strictEqual(back.extension, 'failed');
+      said(back.detail);
+      fs.rmSync(ownerFile(w));
+      await align(w, 'alpha');
+      assert.deepStrictEqual(browser.extensionOwner(w.ctx.configDir, w.b), { known: true, account: null });
+      assert.strictEqual(whose(w, LOCAL), row('3', 'g'));
+      assert.strictEqual(inSnapshotRaw(beside(w, 'alpha', '')), good);
+    });
+    // The person says whose sign-in it is: it is saved, and the copy nobody can read stays too.
+    put(w, LOCAL, row('1', 'new'));
+    const mine = await denying(denied, () => browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }));
+    assert.strictEqual(mine.kept, beside(w, 'alpha', '.earlier'));
+    assert.strictEqual(inSnapshotRaw(mine.kept), good);
+    assert.strictEqual(saved(w, 'alpha'), row('1', 'new'));
+  }
+});
+const inSnapshotRaw = (dir) =>
+  fs.readFileSync(path.join(dir, LOCAL, '000003.log'), 'utf8').replace('FAKE-state-of-', '');
+
+test('CLI: a saved copy that cannot be read is named where it matters, with the way out', async function () {
+  const w = known({ copy: row('1', 'good') });
+  const note = FILES["the copy's note"](w);
+  STATES.half(note);
+  put(w, LOCAL, row('1', 'new'));
+  const names = (text) => assert.ok(text.includes(note), text);
+  const st = await runCli(w, ['browser', 'status', '--no-check']);
+  assert.match(st, /alpha \/ Chrome: cannot be read: /);
+  names(st);
+  w.target = 'alpha';
+  const stay = await runCli(w, ['alpha', '--only', 'browser']);
+  assert.match(stay, /newest state could not be saved: .*`keyflip browser capture alpha`/);
+  names(stay);
+  w.target = 'gamma';
+  const leave = await runCli(w, ['gamma', '--only', 'browser']);
+  assert.match(leave, /could not be saved under its account: /);
+  names(leave);
+  w.target = 'alpha';
+  const back = await runCli(w, ['alpha', '--only', 'browser']);
+  assert.match(back, /could not be restored: its saved copy cannot be read/);
+  names(back);
+  const mine = await runCli(w, ['browser', 'capture', 'alpha']);
+  assert.match(mine, /sign-in saved as 'alpha'.*\n.*could not be read and is kept in .*alpha__chrome\.ext\.earlier/);
+});
+
+test('forgetAccount(): the copies beside a saved one go with it, those of nobody known stay', function () {
+  const w = known({ copy: row('1', 'good') });
+  const dir = path.join(w.ctx.configDir, 'browser-sessions');
+  const all = ['', '.old', '.known', '.earlier', '.earlier.old', '.known.tmp-77'].map((x) => 'chrome.ext' + x);
+  all.forEach((n) =>
+    ['alpha__', '.replaced__'].forEach((who) => fs.mkdirSync(path.join(dir, who + n), { recursive: true })),
+  );
+  const stays = browser.forgetAccount(w.ctx.configDir, 'alpha');
+  assert.deepStrictEqual(
+    fs.readdirSync(dir).filter((n) => /^alpha__/.test(n)),
+    [],
+  );
+  assert.strictEqual(stays.length, all.length);
+});
+
+test('a restore that was cut, and its mark is gone or damaged: both states stay until the person says', async function () {
+  for (const [s, make] of Object.entries(STATES)) {
+    const w = known({ copy: row('1', 'good') });
+    fs.renameSync(path.join(w.profile, LOCAL), path.join(w.profile, LOCAL + '.keyflip-bak'));
+    put(w, LOCAL, row('3', 'g'));
+    const restoring = { from: { known: true, account: 'alpha' }, absent: [], stores: [LOCAL] };
+    fs.writeFileSync(ownerFile(w), JSON.stringify({ account: null, restoring: restoring }));
+    if (s !== 'denied') make(ownerFile(w));
+    await denying(s === 'denied' ? ownerFile(w) : null, async function () {
+      assert.strictEqual(autoSave(w, 'alpha').reason, 'copy-failed', s);
+      const r = (await align(w, 'gamma')).extensions[0];
+      assert.strictEqual(r.extension, 'failed', s);
+    });
+    assert.strictEqual(whose(w, LOCAL), row('3', 'g'), s);
+    assert.strictEqual(whose(w, LOCAL + '.keyflip-bak'), row('1', 'good'), s);
+  }
+});
+
 test('align(): the only copy of an unknown sign-in is not lost to the next one, nor to an empty extension', async function () {
   const good = row('1', 'good');
   const w = known({ copy: good });

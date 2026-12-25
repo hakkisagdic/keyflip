@@ -19970,6 +19970,8 @@ function printExtensionLines(name, em, rows) {
                 (r.aside ? ' A copy is in ' + r.aside + '.' : ''),
             ),
         );
+      if (r.unsaved && r.detail)
+        print('    ' + style.warn('⚠') + ' it could not be saved under its account: ' + r.detail + '.');
       if (r.earlier)
         print(
           '    ' +
@@ -19989,6 +19991,18 @@ function printExtensionLines(name, em, rows) {
             r.detail +
             '. Signing in again replaces it: quit the browser and run `keyflip browser capture <its account>` first.',
         );
+    } else if (r.extension === 'not-saved') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ": the Claude extension's sign-in stays as it is, and its newest state could not be saved: " +
+          r.detail +
+          '. To save it: quit the browser, then `keyflip browser capture ' +
+          name +
+          '`.',
+      );
     } else if (r.extension === 'signed-out') {
       print(
         '  ' +
@@ -20133,7 +20147,7 @@ function browserCapture(ctx, name, opts) {
           ? browser.snapshotExtension(ctx.configDir, name, b, { run: opts.run })
           : null;
       if (e && e.reason !== 'no-extension-state')
-        out.extensions.push({ browser: b.name, saved: e.ok, reason: e.reason, detail: e.detail });
+        out.extensions.push({ browser: b.name, saved: e.ok, reason: e.reason, detail: e.detail, kept: e.kept });
     } else out.skipped.push({ browser: b.name, reason: 'snapshot-failed' });
   });
   return out;
@@ -20148,9 +20162,11 @@ function extensionSnapshotRows(ctx, browsers) {
     const infos = names.map(function (n) {
       return _browser.extensionSnapshotInfo(ctx.configDir, n, b);
     });
-    if (!_browser.extensionStorePaths(b).length && !infos.some(Boolean)) return;
+    const unread = names.map((n, i) => (infos[i] ? null : _browser.unreadExtensionCopy(ctx.configDir, n, b)));
+    if (!_browser.extensionStorePaths(b).length && !infos.some(Boolean) && !unread.some(Boolean)) return;
     names.forEach(function (n, i) {
-      out.push({ account: n, browser: b.name, saved: !!infos[i], at: infos[i] ? infos[i].at : null });
+      const row = { account: n, browser: b.name, saved: !!infos[i], at: infos[i] ? infos[i].at : null };
+      out.push(unread[i] ? Object.assign(row, { unreadable: unread[i] }) : row);
     });
   });
   return out;
@@ -20161,7 +20177,7 @@ function printExtensionCapture(name, rows) {
     return e.reason === 'browser-running';
   });
   rows.forEach(function (e) {
-    if (e.saved)
+    if (e.saved) {
       print(
         '  ' +
           style.ok('✅') +
@@ -20171,7 +20187,8 @@ function printExtensionCapture(name, rows) {
           name +
           "' (keyflip cannot see whose it is: capture again if the extension is on another account).",
       );
-    else if (e.reason !== 'browser-running')
+      if (e.kept) print('    ' + style.dim('the copy saved before could not be read and is kept in ' + e.kept + '.'));
+    } else if (e.reason !== 'browser-running')
       print('  ' + style.err('✗') + ' ' + e.browser + ': extension state not saved: ' + (e.detail || e.reason) + '.');
   });
   // One line however many profiles are open: they share one browser, which is quit once.
@@ -20348,7 +20365,16 @@ async function cmdBrowser(ctx, rest) {
       print('Saved sign-ins of the Claude extension:');
       extSaved.forEach(function (e) {
         print(
-          '  ' + e.account + ' / ' + e.browser + ': ' + (e.saved ? 'yes, ' + String(e.at || '').slice(0, 10) : 'no'),
+          '  ' +
+            e.account +
+            ' / ' +
+            e.browser +
+            ': ' +
+            (e.saved
+              ? 'yes, ' + String(e.at || '').slice(0, 10)
+              : e.unreadable
+                ? 'cannot be read: ' + e.unreadable
+                : 'no'),
         );
       });
     }
@@ -24261,12 +24287,7 @@ async function dispatch(ctx, cmd, rest) {
               );
             if (
               !(await confirm(
-                'Delete account ' +
-                  style.bold(n) +
-                  (em ? ' (' + em + ')' : '') +
-                  '? ' +
-                  core.REMOVAL +
-                  ' [y/N] ',
+                'Delete account ' + style.bold(n) + (em ? ' (' + em + ')' : '') + '? ' + core.REMOVAL + ' [y/N] ',
               ))
             ) {
               print('Cancelled.');
