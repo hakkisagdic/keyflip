@@ -163,7 +163,7 @@ test('every quit of Claude and every write of its login in src is behind the gua
       followQuit: count('desktoprestart.js', 'quit()'),
       restartWrites: count('desktoprestart.js', 'applyActions()'),
       handover: count('handover.js', 'quit()') + count('handover.js', 'apply()'),
-      menu: count('menu.js', 'quitClaude()') + count('menu.js', 'applyFromProfile()'),
+      menu: count('menu.js', 'quitClaude()') + count('menu.js', 'kinds.account'),
       cli: ['quitClaude()', 'applyFromProfile()', 'signOutApp()'].map((w) => count('cli.js', w)).join(),
     },
     { flowQuits: 3, flowWrites: 2, followQuit: 1, restartWrites: 2, handover: 2, menu: 2, cli: '1,1,1' },
