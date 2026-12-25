@@ -862,6 +862,19 @@ test('FAB-5063 K1/K2: busy app already on target drops pending without notice; b
   assert.strictEqual(a2.log.filter((l) => l.startsWith('notify:')).length, 0);
   assert.ok(!a2.log.includes('quit'));
   assert.strictEqual(dr.readPending(ctx2), null);
+
+  // After a switch that did not finish the token says b and the cookies do not: the request stays.
+  const ctx3 = makeCtx();
+  const a3 = app({ busy: 'session working' });
+  fs.mkdirSync(path.join(ctx3.configDir, 'app'), { recursive: true });
+  fs.writeFileSync(path.join(ctx3.configDir, 'app', '.unfinished-switch'), String(Date.now()));
+  dr.request(ctx3, { kind: 'account', target: 'b' });
+  const r3 = await dr.processPending(
+    ctx3,
+    Object.assign({}, a3.deps, { currentCli: () => 'b', desktopAccount: () => 'b' }),
+  );
+  assert.strictEqual(r3.state, 'deferred');
+  assert.ok(dr.readPending(ctx3));
 });
 
 test('FAB-5063 K3: busy app already on target with mixed actions drops only the matching account and notifies once for the rest', async function () {

@@ -57,6 +57,7 @@ async function collect(ctx, name, opts) {
     activeCliProfile: null,
     appActiveProfile: null,
     appUnconfirmed: null, // why the app's account above is only a guess, or null
+    appHalfSwitched: false, // the last switch of the app failed and left the files of two accounts
     appCaptured: false,
     cliCaptured: false,
     appRunning: false,
@@ -82,6 +83,9 @@ async function collect(ctx, name, opts) {
   const app = appLogin(ctx);
   f.appActiveProfile = app.profile;
   f.appUnconfirmed = appauth.unconfirmedNote(ctx, app) || null;
+  f.appHalfSwitched = safe(function () {
+    return appauth.switchUnfinished(ctx);
+  }, false);
   // Running turns with their cached tokens (numbers only): what a switch right now would make them pay again.
   if (!(opts.surfaces && opts.surfaces.cli === false) && f.activeCliProfile !== name)
     f.turns = safe(function () {

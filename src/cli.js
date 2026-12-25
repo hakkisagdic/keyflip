@@ -1905,7 +1905,8 @@ async function cmdSwitch(ctx, rest, held) {
     const appNow = appRead.profile;
     const appSaved = appauth.hasProfile(ctx, name);
     const unconfirmed = appRead.note;
-    if (!instanceUserDataDir && (appNow === null || appNow === name || !appSaved)) {
+    const half = appNow === name && appauth.switchUnfinished(ctx);
+    if (!instanceUserDataDir && (appNow === null || (appNow === name && !half) || !appSaved)) {
       const both = appIsOn(name);
       staysHere();
       print("'" + em + "' is already active" + (both ? ' (CLI + desktop app).' : ' (CLI).'));
@@ -1932,7 +1933,9 @@ async function cmdSwitch(ctx, rest, held) {
     print(
       instanceUserDataDir
         ? '  ↳ the CLI is already on this account — switching the login of ' + instanceTarget + '.'
-        : '  ↳ the CLI is already on this account, but the desktop app is on ' +
+        : half
+          ? '  ↳ the CLI is already on this account, but the last switch of the desktop app did not finish — switching the app login again.'
+          : '  ↳ the CLI is already on this account, but the desktop app is on ' +
             (appNow || "another account keyflip hasn't saved") +
             (unconfirmed ? ' (' + unconfirmed + ')' : '') +
             ' — switching the app login.',
@@ -17040,7 +17043,7 @@ function cmdBackup(ctx, rest) {
         '  The key this machine signs its fleet commands with is private and in no backup. The next `keyflip fleet push`' +
           ' makes a new one; the other machines take it after `keyflip fleet trust ' +
           _fleet.identity(ctx).machineId +
-          '`.',
+          ' --passphrase-file <f>`.',
       );
     jsonOut({ restored: r.name });
     return;

@@ -413,7 +413,15 @@ function isUnfinished(ctx, jar, runner) {
     return true;
   }
   if (at === null) return false;
-  const since = Number(String(at).trim() || NaN); // empty after a power cut: when it was is not known any more
+  let since = Number(at);
+  if (!(since > 0)) {
+    // Emptied by a power cut: the file itself was written then.
+    try {
+      since = fs.statSync(unfinishedPath(ctx)).mtimeMs;
+    } catch {
+      return true;
+    }
+  }
   let made = _sessionage.jarTimes(jar, { run: runner });
   if (made === undefined) made = signInWithoutSqlite(jar); // no sqlite3 on this machine (Windows has none)
   return !(made && made.signedInAt > since);
