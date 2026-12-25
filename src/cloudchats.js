@@ -38,8 +38,9 @@ const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
 // A longer message is cut when it is shown (MAX_MESSAGE_CHARS in src/conversations.js).
 const SEEN_CHARS = 200000;
-// An id names a file, and it comes from a server.
-const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+// An id names a file, and it comes from a server. Not longer than what a conversation id keeps of it (safeId in
+// src/conversations.js), so two chats never become one.
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/;
 
 // Warp's run sources behind which a person typed the prompt. The rest are programs: the API, a schedule, a webhook,
 // an orchestrating agent, `oz agent run` in a script.
@@ -375,6 +376,10 @@ function says(other, m) {
 const same = (a, b) =>
   a.role === b.role && plain(a) === plain(b) && (a.tools || []).join('\n') === (b.tools || []).join('\n');
 
+// The same message as `old`, or that one written further: a copy can be made while an answer is still coming.
+const grown = (now, old) =>
+  same(now, old) || (now.role === old.role && !!old.ts && now.ts === old.ts && plain(now).startsWith(plain(old)));
+
 // Does `more` hold every message of `less`, in the same order? Only then may it take its place: neither a date nor a
 // count tells an old copy from a chat that went on here.
 function covers(more, less, match) {
@@ -428,7 +433,7 @@ function replaces(whole, early) {
     if (!more) return false;
     return less.head.partial
       ? covers(more.messages, typed(less.messages), says)
-      : covers(more.messages, less.messages, same);
+      : covers(more.messages, less.messages, grown);
   } catch {
     return false;
   }
@@ -454,6 +459,8 @@ function saveFailed(ctx, app, failed) {
 
 // Copies the chats of one app updated since `opts.sinceMs`. `net` is { key, fetch, team?, sleep?, clock? }. Returns
 //   invalid             items of the list that name no chat
+//   forgotten           chats that `conv forget` was told of: they are not asked for, and what is here is put aside
+//   notMoved            [{ file, reason }] of those that could not be put aside; no answer shows them
 //   listed, unchanged   chats seen, and those not asked for again because they did not change since the last pull
 //   saved               whole conversations written
 //   partial             chats written with the prompt only: the vendor did not give the conversation
@@ -465,6 +472,7 @@ function saveFailed(ctx, app, failed) {
 //   unread              of the partial ones, those where the vendor answered with an error and not with "not there"
 // Chats that an earlier pull did not get whole are asked for after the others, the one that waited longest first, so
 // none of them keeps another from its turn. One pull of an app at a time: it reads a copy and writes it anew.
+// `opts.forgotten` (forgottenChats in src/convforget.js) knows the forgotten ones.
 // `opts.onProgress(done, total)` is called after each chat. Throws CloudError when the list itself cannot be read.
 async function pull(ctx, app, net, opts) {
   const lock = await _lock.acquire(ctx.configDir, { resource: 'cloud-chats-' + app });
@@ -482,6 +490,8 @@ async function pullLocked(ctx, app, net, opts) {
   const out = {
     invalid: 0,
     listed: 0,
+    forgotten: 0,
+    notMoved: [],
     unchanged: 0,
     saved: 0,
     partial: 0,
@@ -502,23 +512,56 @@ async function pullLocked(ctx, app, net, opts) {
   const turn = Math.max(0, ...Object.values(triedBefore).map((t) => (t && t.turn) || 0)) + 1;
   const fresh = [];
   const again = [];
-  const take = function (chat) {
-    if (!isId(chat.id) || !isId(chat.ref)) {
-      out.invalid++;
-      return;
+  const chats = [];
+  let broken = null;
+  try {
+    for await (const chat of source.list(asked, opts)) {
+      if (!isId(chat.id) || !isId(chat.ref)) {
+        out.invalid++;
+        continue;
+      }
+      chatOfRun.set(chat.ref, chat.id);
+      if (seen.has(chat.id)) continue;
+      seen.add(chat.id);
+      chats.push(chat);
     }
-    chatOfRun.set(chat.ref, chat.id);
-    if (seen.has(chat.id)) return;
-    seen.add(chat.id);
+  } catch (e) {
+    if (!(e instanceof CloudError) || !seen.size) throw e;
+    broken = 'the list ends early: ' + e.message;
+  }
+  // A run gets its conversation id only once the conversation exists; a copy made before that has the run's id.
+  const runsOf = new Map();
+  chatOfRun.forEach((id, ref) => {
+    if (id !== ref) runsOf.set(id, (runsOf.get(id) || []).concat(ref));
+  });
+  const earlyCopies = (chat) => (runsOf.get(chat.id) || []).map((ref) => fileOf({ id: ref }));
+  const forgotten = function (chat) {
+    const ids = [chat.id].concat(runsOf.get(chat.id) || []);
+    const gone =
+      opts.forgotten &&
+      opts.forgotten.leaveOut(
+        app,
+        ids.map((id) => ({ id: id, file: fileOf({ id: id }) })),
+      );
+    if (!gone) return false;
+    out.forgotten++;
+    out.notMoved.push(...gone.notMoved);
+    return true;
+  };
+  chats.forEach((chat) => {
     out.listed++;
+    if (forgotten(chat)) return;
     let had = null;
     try {
       had = readHead(fileOf(chat));
+      if (had && !had.partial && chat.updatedAt && had.updatedAt === chat.updatedAt) {
+        readCopy(fileOf(chat));
+        out.unchanged++;
+        return;
+      }
     } catch {
-      // It is asked for like the others, and what becomes of it is decided where it would be written.
-    }
-    if (had && !had.partial && chat.updatedAt && had.updatedAt === chat.updatedAt) {
-      out.unchanged++;
+      out.failed++;
+      out.damaged.push(fileOf(chat));
       return;
     }
     // Changed since then, it may well be there now.
@@ -526,22 +569,11 @@ async function pullLocked(ctx, app, net, opts) {
     const tried =
       (had && had.partial && had.updatedAt === chat.updatedAt) || (before && before.updatedAt === chat.updatedAt);
     (tried ? again : fresh).push(chat);
-  };
-  let broken = null;
-  try {
-    for await (const chat of source.list(asked, opts)) take(chat);
-  } catch (e) {
-    if (!(e instanceof CloudError) || !seen.size) throw e;
-    broken = 'the list ends early: ' + e.message;
-  }
+  });
   again.sort((a, b) => turnOf(a) - turnOf(b));
   const wanted = fresh.concat(again).slice(0, opts.limit);
   out.more = fresh.length + again.length > wanted.length;
   const tried = {};
-  // A run gets its conversation id only once the conversation exists; a copy made before that has the run's id.
-  const earlyCopies = (chat) =>
-    [...chatOfRun].filter(([ref, id]) => id === chat.id && ref !== id).map(([ref]) => fileOf({ id: ref }));
-
   let at = 0;
   let done = 0;
   let failures = 0; // in a row
@@ -592,18 +624,30 @@ async function pullLocked(ctx, app, net, opts) {
         return;
       }
       if (chat.prompt) messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
+      // `status` names the run, whose next status takes the place of this one.
       if (chat.prompt && chat.outcome)
-        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
+        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt, status: chat.ref });
     }
     // What the copy of before says is in no other place: the prompt of an earlier run of the same conversation, or a
     // part that this answer leaves out.
     const had = copies[0];
-    if (had && had.head.partial) messages = together(typed(had.messages), messages, says);
-    else if (had) messages = together(had.messages, messages, same);
+    if (had && had.head.partial && !chat.partial) messages = together(typed(had.messages), messages, says);
+    else if (had)
+      messages = together(
+        had.messages.filter((m) => !m.status || m.status !== chat.ref),
+        messages,
+        grown,
+      );
+    if (had) {
+      chat.title = chat.title || had.head.title;
+      if (had.head.createdAt && !(chat.createdAt < had.head.createdAt)) chat.createdAt = had.head.createdAt;
+    }
     if (!messages.length) {
       out[error ? 'failed' : 'empty']++;
       return;
     }
+    // It may have been forgotten since this pull began.
+    if (forgotten(chat)) return;
     save(fileOf(chat), chat, messages);
     out[chat.partial ? 'partial' : 'saved']++;
     if (chat.partial && error && error.status !== 404) out.unread++;
@@ -631,6 +675,20 @@ async function pullLocked(ctx, app, net, opts) {
   if (broken) Object.keys(triedBefore).forEach((id) => seen.has(id) || (tried[id] = triedBefore[id]));
   saveFailed(ctx, app, tried);
   return out;
+}
+
+// The chats of an app in its own store here: [{ id, cloudId, path, subId, file }], `file` keyflip's own copy of it if it
+// was read from one.
+function chatsHere(ctx, app) {
+  if (app === 'droid')
+    return droid.discover(ctx).map((s) => ({ id: s.sessionId, cloudId: s.sessionId, path: s.path, file: null }));
+  return warp.discover(ctx).map((s) => ({
+    id: s.sessionId,
+    cloudId: s.serverId,
+    path: s.path,
+    subId: s.sessionId,
+    file: s.chatFile,
+  }));
 }
 
 // The chats that have a copy and that this machine has in the app's own store: [{ copy, id, path, subId, standsFor }].
@@ -710,19 +768,22 @@ function discover(ctx, app) {
   return out;
 }
 
-// `input` is a string or a line reader (a function that calls back once per line).
+// `input` is a string or a line reader (a function that calls back once per line). `damaged` says that a line of it is
+// none of ours.
 function parse(input) {
-  const out = { head: {}, messages: [] };
+  const out = { head: {}, messages: [], damaged: false };
   const onLine = function (line) {
     if (!line || !line.trim()) return;
     let rec;
     try {
       rec = JSON.parse(line);
     } catch {
+      out.damaged = true;
       return;
     }
     if (rec && rec.cloudChat === 1) out.head = rec;
     else if (rec && rec.role) out.messages.push(rec);
+    else out.damaged = true;
   };
   if (typeof input === 'function') input(onLine);
   else
@@ -732,4 +793,4 @@ function parse(input) {
   return out;
 }
 
-export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf };
+export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf, isId, chatsHere, together, grown };

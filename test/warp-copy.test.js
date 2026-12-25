@@ -238,6 +238,58 @@ test('a chat that comes out in part only does not replace the whole one of befor
   assert.deepStrictEqual(ids(ctx), FIVE, 'and it is there once');
 });
 
+const PROMPT = (id, n, text) =>
+  `INSERT INTO ai_queries(exchange_id, conversation_id, start_ts, input, output_status) VALUES('p-${n}','${id}',` +
+  `'2026-12-24 12:5${n}:00','${JSON.stringify([{ Query: { text: text } }])}','x');`;
+
+test('a chat that Warp rewound keeps the answers that only the copy has', SKIP, async () => {
+  const { ctx, db } = setup();
+  await warpcopy.pull(ctx);
+  const before = words(ctx, 'c-full');
+  assert.ok(before.length > 2);
+  // Its tasks are gone, so nothing but the prompts comes out, and no row of it is damaged.
+  warpWrites(db, "DELETE FROM agent_tasks WHERE conversation_id='c-full';" + PROMPT('c-full', 1, before[0]));
+  const [row] = await warpcopy.pull(ctx);
+  assert.strictEqual(row.error, undefined);
+  assert.deepStrictEqual(words(ctx, 'c-full'), before);
+  const chat = () => warp.loadChat({ chatFile: warp.chatFile(warp.containerStores(ctx)[0].chats, 'c-full') });
+  assert.deepStrictEqual([chat().whole, chat().partial], [true, false]);
+
+  // It goes on from there: the new prompt comes after what was there, once.
+  warpWrites(db, PROMPT('c-full', 2, 'baştan alalım'));
+  await warpcopy.pull(ctx);
+  touch(db);
+  await warpcopy.pull(ctx);
+  assert.deepStrictEqual(words(ctx, 'c-full'), before.concat('baştan alalım'));
+  assert.strictEqual(
+    chat().size,
+    chat().messages.reduce((n, m) => n + Buffer.byteLength(m.text), 0),
+  );
+});
+
+test('a copy that may not be opened stops no other chat and is named', SKIP, async (t) => {
+  const { ctx, db } = setup();
+  await warpcopy.pull(ctx);
+  const file = warp.chatFile(warp.containerStores(ctx)[0].chats, 'c-full');
+  const before = fs.readFileSync(file, 'utf8');
+  warpWrites(db, chatSql('c-new', 'yeni konu') + PROMPT('c-old', 1, 'üçüncü'));
+  // Root opens every file, so the refusal is put in where the file is opened.
+  const mocks = ['openSync', 'readFileSync'].map((name) => {
+    const real = fs[name];
+    return t.mock.method(fs, name, function (p, ...rest) {
+      if (String(p) === file) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+      return real.call(fs, p, ...rest);
+    });
+  });
+  const [row] = await warpcopy.pull(ctx);
+  mocks.forEach((m) => m.mock.restore());
+  assert.deepStrictEqual([row.error, row.chats, row.damaged], [undefined, 6, [file]]);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), before);
+  assert.deepStrictEqual(words(ctx, 'c-new'), ['yeni konu']);
+  assert.ok(words(ctx, 'c-old').includes('üçüncü'));
+  assert.strictEqual((await warpcopy.pull(ctx))[0].damaged, undefined);
+});
+
 test('a chat that comes out in part only does not replace a file that cannot be read either', SKIP, async () => {
   const { ctx, db } = setup();
   await warpcopy.pull(ctx);

@@ -11442,7 +11442,7 @@ const CONV_USAGE = [
   '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; counts of what was left out go to stderr',
   "       keyflip conv pull [--app warp|droid] [--since 21d] [--limit 500] [--warp-key-file <path>] [--droid-key-file <path>] [--warp-team <uid>]   copy chats that ran in Warp's or Factory's cloud to this machine, so the other conv commands read them; needs your API key (WARP_API_KEY, FACTORY_API_KEY or a 0600 key file)",
   "                                     on a Mac, --app warp also copies the chats in Warp's own local file and nothing else of it (no key needed; macOS may ask, click Allow): the other conv commands read only that copy, and `conv status` says when it is behind",
-  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers and from `conv writes` (without --confirm it only shows what it would remove; --undo stops skipping it)',
+  '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers, from `conv writes` and from the copies `conv pull` made; no pull copies it again, and --undo puts the copies back (without --confirm it only shows what it would remove; --undo stops skipping it)',
   '       keyflip conv image <hash> [--open] [--out <file>] [--json]   one stored image by its full sha256 or the 16-character #… of its label',
   "       keyflip conv images [<id|prefix|title>] [--limit N] [--json]   the image store, or one conversation's images with their stored files",
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
@@ -12795,6 +12795,22 @@ function convLocalCopyText(c) {
   );
 }
 
+// The copies that `conv pull` found and could not read.
+function convDamagedText(files) {
+  if (!files || !files.length) return '';
+  return (
+    files.map((file) => '\n  ' + style.warn('left as it is, this copy cannot be read: ' + file)).join('') +
+    '\n  move such a file away and run it again to copy the chat anew'
+  );
+}
+
+// The copies of forgotten chats that `conv pull` left in their place.
+function convNotMovedText(left) {
+  return (left || [])
+    .map((l) => '\n  ' + style.warn('a copy of a forgotten chat is still there: ' + l.file + ' (' + l.reason + ')'))
+    .join('');
+}
+
 function convLocalPullText(r) {
   const name = 'warp on this Mac' + (r.store === 'stable' ? '' : ' (' + r.store + ')') + ': ';
   if (r.error) return name + style.warn(r.error) + '\n  the chats copied before stay readable';
@@ -12805,7 +12821,9 @@ function convLocalPullText(r) {
     (r.partial ? ', ' + r.partial + ' of them in part only' : '') +
     (r.older ? ', ' + r.older + ' more stay readable from earlier copies' : '') +
     (r.leftOut ? '\n  ' + style.warn('left out because they could not be read: ' + r.leftOut) : '') +
-    (r.warning ? '\n  ' + style.warn(r.warning) : '')
+    (r.warning ? '\n  ' + style.warn(r.warning) : '') +
+    convDamagedText(r.damaged) +
+    convNotMovedText(r.notMoved)
   );
 }
 
@@ -12820,14 +12838,16 @@ async function cmdConvPull(ctx, args, f) {
   const report = {};
   let bad = 0;
   let keys = 0;
+  const forgotten = _convindex.forgottenChats(ctx);
   const local =
     f.apps.indexOf('warp') === -1
       ? []
       : await _warpcopy.pull(ctx, {
+          forgotten: forgotten,
           onOpen: () =>
             process.stderr.write("Reading Warp's file; if macOS asks about data from other apps, click Allow.\n"),
         });
-  bad += local.filter((r) => r.error).length;
+  bad += local.filter((r) => r.error || r.damaged || r.notMoved).length;
   for (const app of _cloudchats.APPS) {
     if (f.apps.length && f.apps.indexOf(app) === -1) continue;
     const env = _cloudchats.KEY_ENV[app];
@@ -12854,13 +12874,14 @@ async function cmdConvPull(ctx, args, f) {
       process.stderr.write(app + ': ' + done + ' of ' + total + '\n');
     };
     try {
-      report[app] = await _cloudchats.pull(ctx, app, net, {
+      const r = (report[app] = await _cloudchats.pull(ctx, app, net, {
         sinceMs: f.sinceMs || _convindex.parseSince('21d'),
         limit: max.value,
+        forgotten: forgotten,
         onProgress: onProgress,
-      });
+      }));
       // The copies are not up to date, and a caller should know.
-      if (report[app].stopped || report[app].kept || report[app].failed || report[app].unread) bad++;
+      if (r.stopped || r.kept || r.failed || r.unread || r.notMoved.length) bad++;
     } catch (e) {
       if (lock.isBusy(e)) {
         bad++;
@@ -12889,6 +12910,7 @@ async function cmdConvPull(ctx, args, f) {
         ' copied, ' +
         r.unchanged +
         ' unchanged' +
+        (r.forgotten ? ', ' + r.forgotten + ' forgotten' : '') +
         (r.partial
           ? ', ' + r.partial + ' with the prompt only' + (r.unread ? ' (' + r.unread + ' could not be read)' : '')
           : '') +
@@ -12900,8 +12922,8 @@ async function cmdConvPull(ctx, args, f) {
         (r.stopped
           ? '\n  ' + style.warn('stopped: ' + r.stopped) + ', ' + r.left + ' not asked for; run it again'
           : '') +
-        r.damaged.map((file) => '\n  ' + style.warn('left as it is, this copy cannot be read: ' + file)).join('') +
-        (r.damaged.length ? '\n  move such a file away and run it again to copy the chat anew' : ''),
+        convDamagedText(r.damaged) +
+        convNotMovedText(r.notMoved),
     );
   });
 }
@@ -14331,9 +14353,14 @@ async function cmdConv(ctx, rest) {
           ? style.ok('✅') +
               ' no longer forgotten: ' +
               res.id +
-              ' — the next build indexes it again (files in the Trash are not put back automatically)'
+              ' — `keyflip conv index` reads it again from its file, if that is still there (files in the Trash are not put back)'
           : 'Still forgotten: ' + res.id + ' (run again with --confirm)',
       );
+      if (res.copies.length) print('   its copy is back: ' + res.copies.join(', '));
+      for (const l of res.leftOnDisk || []) {
+        print(style.warn('   a copy stays aside: ' + l.file + ' (' + l.reason + ')'));
+        process.exitCode = 1;
+      }
       return;
     }
     // The conversation is out of the index, but something of it is still on disk: say which file, exit 1.
@@ -14367,10 +14394,12 @@ async function cmdConv(ctx, rest) {
       if (res.orphanRawRows > 0) {
         print(res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).');
       }
+      if (res.copies.length) print("Would put keyflip's own copy aside: " + res.copies.join(', '));
       print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
+    if (res.copies.length) print('   its copy is put aside, --undo brings it back: ' + res.copies.join(', '));
     sayLeft();
     return;
   }

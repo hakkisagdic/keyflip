@@ -134,6 +134,8 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
   assert.deepStrictEqual(r, {
     invalid: 1,
     listed: 3,
+    forgotten: 0,
+    notMoved: [],
     unchanged: 0,
     saved: 2,
     partial: 1,
@@ -760,6 +762,25 @@ test('conv pull: a message without words is held once, however often the chat ch
   await chatPull(ctx, 3, talk(a, { role: 'user', content: text('U2') }));
   await chatPull(ctx, 4, talk(a, { role: 'user', content: text('U2') }, { role: 'user', content: text('U3') }));
   assert.deepStrictEqual(wordsOf(copyOf(ctx, 'c-1')), ['istem 1', 'U', 'grep', 'A', 'U2', 'U3']);
+});
+
+test('conv pull: an answer that was still being written is held once, when it is whole', async () => {
+  const at = (minute) => '2026-12-20T09:0' + minute + ':00Z';
+  const talk = (...rows) => ({
+    steps: [
+      { id: 's', messages: rows.map(([role, t, min]) => ({ role: role, content: text(t), timestamp: at(min) })) },
+    ],
+  });
+  const u = ['user', 'soru', 1];
+  const ctx = makeCtx();
+  await chatPull(ctx, 1, talk(u, ['assistant', 'Tamam', 2]));
+  await chatPull(ctx, 2, talk(u, ['assistant', 'Tamam değil, hata var', 2]));
+  assert.deepStrictEqual(wordsOf(copyOf(ctx, 'c-1')), ['soru', 'Tamam değil, hata var']);
+  // Written at another time it is another answer.
+  const other = makeCtx();
+  await chatPull(other, 1, talk(u, ['assistant', 'Tamam', 2]));
+  await chatPull(other, 2, talk(u, ['assistant', 'Tamam değil, hata var', 3]));
+  assert.deepStrictEqual(wordsOf(copyOf(other, 'c-1')), ['soru', 'Tamam', 'Tamam değil, hata var']);
 });
 
 test('conv pull: two at a time do not write over each other', async () => {
