@@ -286,9 +286,10 @@ function movedOn(ctx, name, b, br) {
   return typeof br.extensionMoved === 'function' && br.extensionMoved(ctx.configDir, name, b);
 }
 
-// The cookies are on `name`. Is the extension not? 'other-account', 'signed-out' (its own data has no sign-in of `name`
-// any more, and the saved copy has), or null.
+// The cookies are on `name`. Is the extension not? 'other-account', 'signed-out' (its own data has no sign-in), or null.
+// The person can have signed it in as `name` by hand: then its data says so, whatever the mark says.
 function extensionOff(ctx, name, b, br) {
+  if (typeof br.extensionStays === 'function' && br.extensionStays(ctx.configDir, name, b)) return null;
   const owner = br.extensionOwner(ctx.configDir, b).account;
   if ((owner && owner !== name) || movedOn(ctx, name, b, br)) return 'other-account';
   return typeof br.lostItsSignIn === 'function' && br.lostItsSignIn(ctx.configDir, name, b) ? 'signed-out' : null;
@@ -299,19 +300,19 @@ function extensionOff(ctx, name, b, br) {
 // another account, or on none, and stays so while the browser is open), 'unreadable' (there is a saved copy and nobody
 // can say what is in it: it stays, and so does the extension), or null (nothing to say).
 function extensionOutlook(ctx, name, b, br, s) {
-  if (typeof br.extensionSnapshotInfo !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
+  if (typeof br.extensionCopy !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
   try {
     const present = br.extensionStorePaths(b).length > 0;
+    const copy = br.extensionCopy(ctx.configDir, name, b);
     if (s.d.action === 'already') {
       const off = present ? extensionOff(ctx, name, b, br) : null;
       if (!off) return null;
-      if (s.running) return off;
+      if (s.running && (copy.dir || off !== 'signed-out')) return off; // without a copy nothing would come back
     }
-    if (br.extensionSnapshotInfo(ctx.configDir, name, b)) {
+    if (copy.note) {
       return typeof br.extensionStays === 'function' && br.extensionStays(ctx.configDir, name, b) ? null : 'moves';
     }
-    if (typeof br.unreadExtensionCopy === 'function' && br.unreadExtensionCopy(ctx.configDir, name, b))
-      return 'unreadable';
+    if (copy.unread) return 'unreadable';
     return present ? 'no-snapshot' : null;
   } catch {
     return null;
@@ -341,7 +342,8 @@ function saveLeavingExtension(ctx, jarAccount, name, b, br, run) {
 // is on `name` already and newer than the saved copy, so it stays.
 function moveExtension(ctx, name, b, br, run, saved) {
   if (typeof br.switchExtension !== 'function') return null;
-  if (saved && saved.stays) return { browser: b.name, extension: 'current' };
+  if (saved && saved.stays)
+    return Object.assign({ browser: b.name, extension: 'current' }, saved.lost ? { detail: saved.lost } : null);
   if (saved && saved.reason && !saved.saved && !saved.aside)
     return {
       browser: b.name,
@@ -371,7 +373,12 @@ function extensionBehind(ctx, name, b, br, run) {
   try {
     const off = br.extensionStorePaths(b).length ? extensionOff(ctx, name, b, br) : null;
     if (!off) return null;
-    if (br.isRunning(b, run)) return { browser: b.name, extension: off, detail: 'browser-running' };
+    if (br.isRunning(b, run)) {
+      // "Its saved sign-in comes back when the browser is closed" is said only where there is one.
+      if (off === 'signed-out' && !br.extensionCopy(ctx.configDir, name, b).dir)
+        return { browser: b.name, extension: 'no-snapshot' };
+      return { browser: b.name, extension: off, detail: 'browser-running' };
+    }
   } catch {
     return null;
   }

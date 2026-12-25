@@ -71,14 +71,16 @@ const opsOf = (text) =>
     .map((x) => /^(\w+Uuid)\x26(.*)$/s.exec(x) || ['', 'state', x])
     .map((m) => [m[1], m[2]])
     .flatMap(([k, v]) =>
-      k === 'accountUuid'
+      k === 'accountUuid' && v.slice(39).trim()
         ? [
             [k, v],
             ['refreshToken', JSON.stringify(v.slice(39).trim())],
           ]
         : [[k, v]],
     )
-    .concat(/^(?:alpha|beta)\b/.test(text) ? [['org', ORG[/^\w+/.exec(text)[0]]]] : []);
+    .concat(/^(?:alpha|beta)\b/.test(text) ? [['org', ORG[/^\w+/.exec(text)[0]]]] : [])
+    .concat(!text || /^(?:nobody|settings)|Uuid\x26/.test(text) ? [] : [['refreshToken', '"FAKE-RT"']]);
+// So a sign-in always has a login key. `nobody`, and row() without a token, have none.
 const texts = new Map(); // log file -> the text that it was made of
 const tables = new Map();
 function put(w, rel, who, older) {
@@ -1268,8 +1270,8 @@ test('align(): the only copy of an unknown sign-in is not lost to the next one, 
 test('align(): a sign-out that only deletes, and an id under another key, are read from the store as they are', async function () {
   const good = row('1', 'good') + 'memberUuid\x26"' + uuid('1') + '" ';
   const live = {
-    'a sign-out deletes the ids': [
-      'signed-out',
+    'the ids are not there (yet), the tokens are': [
+      'unclear',
       [
         ['accountUuid', null],
         ['memberUuid', null],
@@ -1377,6 +1379,7 @@ test('align(): a single failed read never costs a sign-in its only copy', async 
     'somebody keyflip does not know': row('9', 'stranger'),
     'alpha, renewed': good + row('1', 'renewed'),
     'nobody can say who': 'no id',
+    'alpha, signed out, its id stayed behind': row('1', ''),
   };
   const reads = ['readFileSync', 'readdirSync', 'lstatSync', 'statSync', 'existsSync'];
   const real = {};
@@ -1426,6 +1429,303 @@ test('align(): a single failed read never costs a sign-in its only copy', async 
           fs.rmSync(w.ctx.home, { recursive: true, force: true });
         }
   assert.ok(tried > 300, String(tried));
+});
+
+// ---- signed in is only what has login keys ---------------------------------------------------------
+
+const ID_ONLY = ['accountUuid', JSON.stringify(uuid('1'))];
+const wide = (s) => Buffer.from(s, 'utf16le');
+// A name as IndexedDB writes it: four numbers that say where it belongs, the kind, the length, two bytes a character.
+const idbKey = (place, kind, s) => Buffer.concat([Buffer.from([...place, kind, s.length]), wide(s).swap16()]);
+const idbText = (s) => Buffer.concat([Buffer.from([1, 0xff, 0x0f, 0x22, s.length]), Buffer.from(s)]);
+const idbRecord = Buffer.from('\x01\xff\x0fo"\x0crefreshToken"\x07FAKE-RT{\x01', 'latin1');
+// The extension with these stores ({ rel: ops }) and nothing else, and no saved copy or mark of alpha.
+function firstUse(stores) {
+  const w = known({ copy: row('1', 'x') });
+  fs.rmSync(beside(w, 'alpha', ''), { recursive: true });
+  fs.rmSync(ownerFile(w));
+  fs.rmSync(path.join(w.profile, LOCAL), { recursive: true });
+  Object.entries(stores).forEach(([rel, ops]) => writeDb(path.join(w.profile, rel), ops));
+  return w;
+}
+const byPerson = (w) => browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run });
+
+test('snapshotExtension(): an extension without login keys is not saved, also not the first time or by the person', function () {
+  const whose1 = JSON.stringify({ accountUuid: uuid('1'), emailAddress: 'a@example.com' });
+  const words = { unclear: /^nobody can say whether .* is understood$/, 'signed-out': /^nobody is signed in$/ };
+  const cases = {
+    'the id alone': ['signed-out', { [LOCAL]: [ID_ONLY] }],
+    'an empty token': ['signed-out', { [LOCAL]: [ID_ONLY, ['refreshToken', '""']] }],
+    'whose it was, under a name with oauth in it': ['signed-out', { [LOCAL]: [ID_ONLY, ['oauthAccount', whose1]] }],
+    'what comes and goes': [
+      'signed-out',
+      { [LOCAL]: [ID_ONLY, ['tokenExpiry', '"soon"'], ['oauthState', '"FAKE"'], ['sessionTabs', '{"tabs":["1"]}']] },
+    ],
+    'an empty text in IndexedDB': [
+      'signed-out',
+      { [IDB]: [ID_ONLY, [idbKey([0, 1, 1, 1], 1, 'refreshToken'), idbText('')]] },
+    ],
+    'a table of IndexedDB that is called tokens': [
+      'signed-out',
+      { [LOCAL]: [ID_ONLY], [IDB]: [[idbKey([0, 1, 0, 0], 200, 'tokens'), '!']] },
+    ],
+    'a value that is not understood': ['unclear', { [LOCAL]: [ID_ONLY], [IDB]: [[wide('auth'), idbRecord]] }],
+    'bytes that are no text': ['unclear', { [LOCAL]: [ID_ONLY, ['auth', Buffer.from([0xff, 0xfe, 0xfd])]] }],
+    'the same under the name of a login key': ['unclear', { [IDB]: [ID_ONLY, [wide('refreshToken'), idbRecord]] }],
+    'text that speaks of a login key': ['unclear', { [LOCAL]: [ID_ONLY, ['saved', 'refreshToken=FAKE-RT']] }],
+  };
+  for (const [why, [reason, stores]] of Object.entries(cases))
+    for (const save of [(w) => autoSave(w, 'alpha'), byPerson]) {
+      const w = firstUse(stores);
+      const r = save(w);
+      assert.deepStrictEqual([r.ok, r.reason], [false, reason], why);
+      assert.match(r.detail, words[reason], why);
+      assert.ok(!fs.existsSync(beside(w, 'alpha', '')), why);
+    }
+});
+
+test('snapshotExtension(): login keys are seen as IndexedDB writes them, and inside lists and texts', function () {
+  const wideId = (n) => [wide('accountUuid'), wide(JSON.stringify(uuid(n)))];
+  const again = JSON.stringify(JSON.stringify({ accessToken: 'FAKE-AT' }));
+  const cases = {
+    'names and values with two bytes': [wideId('1'), [wide('refreshToken'), wide('"FAKE-RT"')]],
+    'a value that is no JSON': [wideId('1'), [wide('accessToken'), 'FAKE-AT']],
+    'as IndexedDB stores a text': [ID_ONLY, [idbKey([0, 1, 1, 1], 1, 'refreshToken'), idbText('FAKE-RT')]],
+    'in a list': [ID_ONLY, ['logins', JSON.stringify([{ refreshToken: 'FAKE-RT' }])]],
+    'in a text that is JSON again': [ID_ONLY, ['persisted', again]],
+  };
+  for (const [why, ops] of Object.entries(cases))
+    assert.deepStrictEqual(autoSave(firstUse({ [IDB]: ops }), 'alpha'), { ok: true, stores: [IDB] }, why);
+  // Whose it is counts there too.
+  const other = firstUse({ [IDB]: [wideId('9'), [wide('refreshToken'), 'FAKE']] });
+  assert.strictEqual(autoSave(other, 'alpha').reason, 'other-account');
+});
+
+// The read number `at` under the home folder fails, that one only. -> { r, hit }
+function oneUnread(w, at, fn) {
+  const names = ['readFileSync', 'readdirSync', 'lstatSync', 'statSync'];
+  const real = names.map((n) => fs[n]);
+  const out = { r: null, hit: '' };
+  let n = 0;
+  names.forEach(function (m, i) {
+    fs[m] = function (p, ...rest) {
+      if ([w.ctx.home, w.ctx.configDir].some((d) => String(p).startsWith(d)) && ++n === at) {
+        out.hit = m + ' ' + p;
+        throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      }
+      return real[i].call(fs, p, ...rest);
+    };
+  });
+  try {
+    out.r = fn();
+  } finally {
+    names.forEach((m, i) => (fs[m] = real[i]));
+  }
+  return out;
+}
+
+test('snapshotExtension(): no single failed read lets a store without a login take the place of the good copy', function () {
+  const good = row('1', 'good');
+  const live = {
+    'signed out': (w) => put(w, LOCAL, row('1', '')),
+    'not understood': (w) => writeDb(path.join(w.profile, LOCAL), [ID_ONLY, ['auth', idbRecord]]),
+    renewed: (w) => put(w, LOCAL, row('1', 'renewed')),
+  };
+  for (const [who, fill] of Object.entries(live))
+    for (const save of [(w) => autoSave(w, 'alpha'), byPerson])
+      for (let at = 1, hit = 'first'; hit; at++) {
+        const w = known({ copy: good });
+        fill(w);
+        const one = oneUnread(w, at, () => save(w));
+        hit = one.hit;
+        const what = [who, at, hit, JSON.stringify(one.r)].join(', ');
+        if (!one.r.ok) assert.ok(one.r.detail, 'said why: ' + what);
+        if (who === 'renewed') {
+          const all = keptDirs(w, 'alpha').map((d) => inSnapshot(d, LOCAL));
+          assert.ok(all.concat(saved(w, 'alpha')).includes(good), what);
+        } else {
+          assert.strictEqual(one.r.ok, false, what);
+          assert.strictEqual(saved(w, 'alpha'), good, what);
+          assert.deepStrictEqual(keptDirs(w, 'alpha'), [], what);
+        }
+        fs.rmSync(w.ctx.home, { recursive: true, force: true });
+      }
+});
+
+test('align(): login keys without an id yet are no sign-out: nothing is saved and nothing takes their place', async function () {
+  const good = row('1', 'good');
+  const w = known({ copy: good });
+  const dir = path.join(w.profile, LOCAL);
+  writeDb(dir, [['refreshToken', '"FAKE-new"']]);
+  const was = fs.readFileSync(path.join(dir, '000003.log'));
+  const detail = 'nothing in it says that it is that of alpha';
+  assert.deepStrictEqual(autoSave(w, 'alpha'), { ok: false, reason: 'unclear', detail: detail });
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [
+    { browser: 'Chrome', extension: 'not-saved', detail: detail },
+  ]);
+  assert.ok(fs.readFileSync(path.join(dir, '000003.log')).equals(was));
+  assert.strictEqual(saved(w, 'alpha'), good);
+});
+
+test("snapshotExtension(): another account's record that cannot be read once does not make a shared id alpha's own", function () {
+  for (let at = 1; at <= 2; at++) {
+    const w = known({ copy: 'org-alpha first' });
+    const mate = path.join(w.ctx.configDir, 'mate.json');
+    fs.writeFileSync(mate, fs.readFileSync(mate, 'utf8').replace('org-mate', 'org-alpha'));
+    put(w, LOCAL, 'org-alpha other');
+    const real = fs.readFileSync;
+    let n = 0;
+    fs.readFileSync = function (p, ...rest) {
+      if (p === mate && ++n === at) throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+      return real.call(fs, p, ...rest);
+    };
+    try {
+      assert.strictEqual(autoSave(w, 'alpha').reason, 'unclear', String(at));
+    } finally {
+      fs.readFileSync = real;
+    }
+    assert.strictEqual(saved(w, 'alpha'), 'org-alpha first');
+  }
+});
+
+test('align(): signed in by hand as alpha while the mark says somebody else: alpha gets the new sign-in', async function () {
+  const text = row('3', 'g') + row('1', 'by-hand');
+  const make = function (jar, mark) {
+    const w = known({ copy: row('1', 'good') });
+    fs.writeFileSync(ownerFile(w), JSON.stringify({ account: mark }));
+    w.jar = jar;
+    put(w, LOCAL, text);
+    return w;
+  };
+  const alphas = function (w) {
+    assert.strictEqual(saved(w, 'alpha'), text);
+    assert.deepStrictEqual(keptDirs(w, null), [], 'nobody unknown');
+  };
+  for (const mark of ['gamma', 'beta', null]) {
+    const w = make('beta', mark);
+    assert.deepStrictEqual((await align(w, 'alpha')).extensions, [{ browser: 'Chrome', extension: 'current' }]);
+    assert.strictEqual(whose(w, LOCAL), text, 'the older copy does not take its place');
+    assert.deepStrictEqual(browser.extensionOwner(w.ctx.configDir, w.b), { known: true, account: 'alpha' });
+    alphas(w);
+  }
+  const on = make('beta', 'beta');
+  assert.deepStrictEqual((await align(on, 'gamma')).extensions, [{ browser: 'Chrome', extension: 'restored' }]);
+  assert.strictEqual(whose(on, LOCAL), row('3', 'g'));
+  alphas(on);
+  // The cookies are on alpha too: there is nothing to move, with the browser open or closed.
+  const w = make('alpha', 'gamma');
+  const dry = () => bs.preview(w.ctx, 'alpha', { browser: w.br, run: w.run, restoresTabs: () => true })[0].extension;
+  w.running = true;
+  assert.strictEqual(dry(), undefined);
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, []);
+  w.running = false;
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, []);
+  alphas(w);
+});
+
+test('a login made after a cut restore is kept aside before the older state gets its place back', function () {
+  const good = row('1', 'good');
+  const cut = function () {
+    const w = known({ copy: good });
+    const restoring = { from: { known: true, account: 'alpha' }, absent: [SYNC, IDB, BLOB], stores: [LOCAL] };
+    fs.writeFileSync(ownerFile(w), JSON.stringify({ account: null, restoring: restoring }));
+    fs.renameSync(path.join(w.profile, LOCAL), path.join(w.profile, LOCAL + '.keyflip-bak'));
+    put(w, LOCAL, row('9', 'since'));
+    put(w, SYNC, row('8', 'since')); // there was no such store when the restore began
+    return w;
+  };
+  const w = cut();
+  assert.strictEqual(autoSave(w, 'alpha').ok, true);
+  assert.deepStrictEqual([whose(w, LOCAL), whose(w, SYNC)], [good, null]);
+  assert.strictEqual(inSnapshot(asideDir(w), LOCAL), row('9', 'since'));
+  assert.strictEqual(inSnapshot(asideDir(w), SYNC), row('8', 'since'));
+  // No room for that copy, or a mark that cannot be read just now: everything stays as it is.
+  const stays = function (x, r, said) {
+    assert.strictEqual(r.reason, 'copy-failed');
+    assert.match(r.detail, said);
+    assert.deepStrictEqual([whose(x, LOCAL), whose(x, SYNC)], [row('9', 'since'), row('8', 'since')]);
+    assert.strictEqual(whose(x, LOCAL + '.keyflip-bak'), good);
+  };
+  const full = cut();
+  const real = fs.writeFileSync;
+  fs.writeFileSync = function (p, ...rest) {
+    if (String(p).includes(savedlogin.ROOT)) throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+    return real.call(fs, p, ...rest);
+  };
+  let r;
+  try {
+    r = autoSave(full, 'alpha');
+  } finally {
+    fs.writeFileSync = real;
+  }
+  stays(full, r, /could not be copied to .*ENOSPC/);
+  const shut = cut();
+  const read = fs.readFileSync;
+  // The first look at the mark is the one that decides here.
+  fs.readFileSync = function (p, ...rest) {
+    if (p !== ownerFile(shut)) return read.call(fs, p, ...rest);
+    fs.readFileSync = read;
+    throw Object.assign(new Error('EMFILE'), { code: 'EMFILE' });
+  };
+  try {
+    r = autoSave(shut, 'alpha');
+  } finally {
+    fs.readFileSync = read;
+  }
+  stays(shut, r, /its mark cannot be read: EMFILE/);
+});
+
+test('align(): an extension folder with nothing in it is no sign-in that could not be kept', async function () {
+  for (const jar of ['alpha', null])
+    for (const files of [[], ['LOCK', 'LOG']]) {
+      const w = known({ copy: row('1', 'good') });
+      w.jar = jar;
+      const dir = path.join(w.profile, LOCAL);
+      fs.rmSync(dir, { recursive: true });
+      fs.mkdirSync(dir);
+      files.forEach((n) => fs.writeFileSync(path.join(dir, n), ''));
+      assert.deepStrictEqual((await align(w, 'gamma')).extensions, [{ browser: 'Chrome', extension: 'restored' }]);
+      assert.strictEqual(whose(w, LOCAL), row('3', 'g'));
+      assert.strictEqual(saved(w, 'alpha'), row('1', 'good'));
+    }
+});
+
+test('snapshotExtension(): a store that is too large, or holds only unknown files, is not known', function () {
+  const w = known({ copy: row('1', 'good') });
+  const blob = path.join(w.profile, BLOB, '1');
+  fs.mkdirSync(path.dirname(blob), { recursive: true });
+  fs.writeFileSync(blob, '');
+  fs.truncateSync(blob, (64 << 20) + 1); // takes no room on the disk
+  put(w, LOCAL, row('1', 'renewed'));
+  const large = autoSave(w, 'alpha');
+  assert.strictEqual(large.reason, 'unclear');
+  assert.match(large.detail, /^this cannot be read: .*\.blob.* \(too large\)$/);
+  assert.strictEqual(saved(w, 'alpha'), row('1', 'good'));
+  const v = known({ copy: row('1', 'good') });
+  const dir = path.join(v.profile, LOCAL);
+  fs.rmSync(dir, { recursive: true });
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'data.bin'), 'FAKE');
+  for (const r of [autoSave(v, 'alpha'), byPerson(v)]) {
+    assert.strictEqual(r.reason, 'unclear');
+    assert.match(r.detail, /data\.bin \(not known\)$/);
+  }
+  assert.strictEqual(saved(v, 'alpha'), row('1', 'good'));
+});
+
+test('CLI: a signed-out extension is not reported as saved, and no saved sign-in is promised where there is none', async function () {
+  const w = known({ copy: row('1', 'good') });
+  fs.rmSync(beside(w, 'alpha', ''), { recursive: true });
+  put(w, LOCAL, row('1', ''));
+  const text = await runCli(w, ['browser', 'capture', 'alpha']);
+  assert.match(text, /extension state not saved: nobody is signed in/);
+  assert.doesNotMatch(text, /sign-in saved as/);
+  assert.strictEqual(browser.extensionSnapshotInfo(w.ctx.configDir, 'alpha', w.b), null);
+  w.running = true;
+  w.target = 'alpha';
+  const dry = bs.preview(w.ctx, 'alpha', { browser: w.br, run: w.run, restoresTabs: () => true })[0];
+  assert.strictEqual(dry.extension, 'no-snapshot');
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [{ browser: 'Chrome', extension: 'no-snapshot' }]);
 });
 
 test('snapshotExtension(): a copy that a person made and that does not name alpha is never cleared away', function () {

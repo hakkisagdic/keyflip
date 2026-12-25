@@ -554,8 +554,10 @@ merge. keyflip manages ChatGPT's _login_ (`keyflip chatgpt`), not its chat histo
   `keyflip browser capture <account>` saves it too (quit the browser first), and a switch or
   `browser sync` puts the target account's back; `keyflip browser status` lists which accounts
   have a saved one. Sign in to the extension as that account before you capture. A switch saves it by
-  itself too, when the extension's own data shows that it is that account's; else it says why not. What a
-  save or a switch takes the place of is kept under `kept-logins/` when it may be the only copy.
+  itself too, when the extension's own data shows that it is that account's; else it says why not. An
+  extension that is signed out, or of which nobody can say whether it is, is never saved, also not when you
+  ask for it. What a save or a switch takes the place of is kept under `kept-logins/` when it may be the
+  only copy.
 - A **403 means the Cloudflare clearance went stale** — not that you are logged out.
   `keyflip chat --flush` closes and reopens the app once, then retries.
 - Search matches chat **titles**; message bodies are in your local transcripts — use

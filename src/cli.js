@@ -20006,7 +20006,7 @@ function printExtensionLines(name, em, rows) {
                 (r.aside ? ' A copy is in ' + r.aside + '.' : ''),
             ),
         );
-      if (r.unsaved && r.detail)
+      if ((r.unsaved || r.extension === 'current') && r.detail)
         print('    ' + style.warn('⚠') + ' it could not be saved under its account: ' + r.detail + '.');
     } else if (r.extension === 'no-snapshot') {
       print('  ' + style.warn('⚠') + ' ' + r.browser + ': no saved extension sign-in — ' + again + '.');
@@ -20186,14 +20186,12 @@ function extensionSnapshotRows(ctx, browsers) {
   const out = [];
   const names = profiles.list(ctx.configDir);
   browsers.forEach(function (b) {
-    const infos = names.map(function (n) {
-      return _browser.extensionSnapshotInfo(ctx.configDir, n, b);
-    });
-    const unread = names.map((n, i) => (infos[i] ? null : _browser.unreadExtensionCopy(ctx.configDir, n, b)));
-    if (!_browser.extensionStorePaths(b).length && !infos.some(Boolean) && !unread.some(Boolean)) return;
+    const copies = names.map((n) => _browser.extensionCopy(ctx.configDir, n, b));
+    if (!_browser.extensionStorePaths(b).length && !copies.some((c) => c.dir)) return;
     names.forEach(function (n, i) {
-      const row = { account: n, browser: b.name, saved: !!infos[i], at: infos[i] ? infos[i].at : null };
-      out.push(unread[i] ? Object.assign(row, { unreadable: unread[i] }) : row);
+      const { note, unread } = copies[i];
+      const row = { account: n, browser: b.name, saved: !!note, at: (note && note.at) || null };
+      out.push(unread ? Object.assign(row, { unreadable: unread }) : row);
     });
   });
   return out;
@@ -20212,7 +20210,7 @@ function printExtensionCapture(name, rows) {
           e.browser +
           ": the Claude extension's sign-in saved as '" +
           name +
-          "' (keyflip cannot see whose it is: capture again if the extension is on another account).",
+          "' (it goes by your word: capture again if the extension is on another account).",
       );
       if (e.kept) print('    ' + style.dim('the sign-in that was saved before is kept in ' + e.kept + '.'));
     } else if (e.reason !== 'browser-running')

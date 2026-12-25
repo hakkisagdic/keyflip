@@ -96,8 +96,51 @@ test('leveldb.read(): the newest of all entries of a key counts, from the files 
   assert.strictEqual(textIn(dir).a, 'two');
   // An empty folder, or one with the program's own lists only, holds nothing.
   const empty = tmpdir('ldb');
-  fs.writeFileSync(file(empty, 'LOCK'), '');
   assert.strictEqual(leveldb.read(empty).size, 0);
+  for (const name of ['LOCK', 'LOG', 'LOG.old']) fs.writeFileSync(file(empty, name), '');
+  assert.strictEqual(leveldb.read(empty).size, 0);
+  // One with nothing but files that LevelDB does not make is not empty: nobody can say what it holds.
+  fs.writeFileSync(file(empty, 'data.bin'), 'FAKE');
+  assert.throws(
+    () => leveldb.read(empty),
+    (e) => e.file === 'data.bin' && e.code === 'not known',
+  );
+});
+
+test('leveldb.read(): a small file that asks for much memory is refused, by block, by file and by database', function () {
+  const refuses = (dir, limits, name) =>
+    assert.throws(
+      () => leveldb.read(dir, undefined, limits),
+      (e) => e.file === name && e.code === 'too large',
+      name,
+    );
+  // Entries that share the beginning of a long key: 100 kB in the memory, 3 kB on the disk.
+  const ops = Array.from({ length: 100 }, (_, i) => ['x'.repeat(1000) + i, 'v']);
+  const dir = tmpdir('ldb');
+  writeDb(
+    dir,
+    [['a', 'b']],
+    [
+      { name: '000005.ldb', ops: ops },
+      { name: '000006.ldb', ops: ops },
+    ],
+  );
+  assert.ok(fs.statSync(file(dir, '000005.ldb')).size < 5000);
+  assert.strictEqual(leveldb.read(dir).size, 101);
+  assert.strictEqual(leveldb.read(dir, undefined, { block: 2e5, file: 2e5, store: 1e6 }).size, 101);
+  refuses(dir, { block: 5e4, file: 1e9, store: 1e9 }, '000005.ldb');
+  refuses(dir, { block: 1e9, file: 5e4, store: 1e9 }, '000005.ldb');
+  refuses(dir, { block: 1e9, file: 1e9, store: 1.5e5 }, '000006.ldb');
+  // A packed block says how large it is before anything is made for it.
+  const packed = tmpdir('ldb');
+  Object.entries(REAL).forEach(([n, b]) => fs.writeFileSync(file(packed, n), Buffer.from(b, 'base64')));
+  refuses(packed, { block: 2000, file: 1e6, store: 1e6 }, '000009.ldb');
+  // Without a word about it there is a limit too.
+  const huge = tmpdir('ldb');
+  const long = 'x'.repeat(1 << 20);
+  writeDb(huge, [], [{ name: '000005.ldb', ops: Array.from({ length: 40 }, (_, i) => [long + i, 'v']) }]);
+  assert.ok(fs.statSync(file(huge, '000005.ldb')).size < 2 << 20);
+  refuses(huge, undefined, '000005.ldb');
 });
 
 test('leveldb.read(): a last record that was cut is dropped, anything else that is not whole is an error', function () {

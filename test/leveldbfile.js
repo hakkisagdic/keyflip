@@ -56,11 +56,15 @@ function tableOf(n, ops) {
   const parts = [];
   let at = 0;
   const block = function (entries) {
-    const body = Buffer.concat(
-      entries
-        .map(([k, v]) => Buffer.concat([varint(0), varint(k.length), varint(v.length), k, v]))
-        .concat([u32(0), u32(1)]),
-    );
+    // A key is written without the beginning that it has in common with the one before it.
+    let before = Buffer.alloc(0);
+    const rows = entries.map(function ([k, v]) {
+      let same = 0;
+      while (same < k.length && same < before.length && k[same] === before[same]) same++;
+      before = k;
+      return Buffer.concat([varint(same), varint(k.length - same), varint(v.length), k.subarray(same), v]);
+    });
+    const body = Buffer.concat(rows.concat([u32(0), u32(1)]));
     const typed = Buffer.concat([body, Buffer.from([0])]);
     parts.push(typed, u32(masked(crc32c(typed))));
     const handle = Buffer.concat([varint(at), varint(body.length)]);

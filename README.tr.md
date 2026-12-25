@@ -522,10 +522,10 @@ birleştirilecek hesap-başına sohbet dizini yoktur. keyflip ChatGPT'nin *giri�
 - **Claude in Chrome eklentisi** kendi girişini profilde, çerezlerin dışında tutar.
   `keyflip browser capture <hesap>` onu da kaydeder (önce tarayıcıyı kapat); geçiş ve `browser sync`
   hedef hesabınkini geri koyar, `keyflip browser status` hangi hesapların kayıtlı girişi olduğunu
-  gösterir. keyflip girişin kime ait olduğunu okumaz: kaydetmeden önce eklentide o hesapla giriş yap.
-  Geçişte de kendiliğinden kaydeder. Profildeki veri bunun önceki giriş olduğunu göstermiyorsa eski kopya
-  yenisinin yanında kalır (`browser-sessions/<hesap>__<tarayıcı>.ext.known` ve `.ext.earlier`); o hesaba
-  dönerken yerleri yazılır.
+  gösterir. Kaydetmeden önce eklentide o hesapla giriş yap. Eklentinin kendi verisi girişin o hesaba ait
+  olduğunu gösteriyorsa geçiş onu kendiliğinden de kaydeder; göstermiyorsa nedenini söyler. İçinde oturum
+  açılmamış, ya da oturum açık mı anlaşılamayan bir eklenti hiç kaydedilmez, elle istesen de. Bir kaydın veya
+  geçişin yerini aldığı giriş, tek kopya olabilecekse `kept-logins/` altında saklanır.
 - **403, Cloudflare doğrulamasının bayatladığı** demektir — çıkış yapıldığı değil.
   `keyflip chat --flush` uygulamayı bir kez kapatıp açar ve tekrar dener.
 - Arama yalnızca sohbet **başlıklarında** yapılır; mesaj içerikleri yerel kayıtlarında —

@@ -14,6 +14,33 @@ const MAGIC = Buffer.from('57fb808b247547db', 'hex');
 
 const bad = (why) => Object.assign(new Error(why), { code: why });
 
+// How much memory one block, one file and one database may take, in bytes. A small file can ask for far more than its own
+// size: a block that is packed, or a long key that many short entries share. Chromium's databases stay far below; what one
+// above it holds is not known ('too large').
+const LIMITS = { block: 32 << 20, file: 64 << 20, store: 256 << 20 };
+const ENTRY = 64; // what an entry takes beside its bytes, about
+
+function meter(limits = LIMITS) {
+  const used = { block: 0, file: 0, store: 0 };
+  const spend = (n, levels) =>
+    levels.forEach(function (level) {
+      used[level] += n;
+      if (used[level] > limits[level]) throw bad('too large');
+    });
+  return {
+    // A new file, or a new block (in a log: a record), of `n` bytes; and one more entry in it, with a key of `n` bytes.
+    file: function (n) {
+      used.file = 0;
+      spend(n, ['file', 'store']);
+    },
+    block: function (n) {
+      used.block = 0;
+      spend(n, ['block', 'file', 'store']);
+    },
+    entry: (n) => spend(n + ENTRY, ['block', 'file', 'store']),
+  };
+}
+
 // ---- small parts -----------------------------------------------------------------------------------
 
 function reader(buf) {
@@ -55,9 +82,11 @@ function crc32c(buf) {
 const masked = (crc) => (((crc >>> 15) | (crc << 17)) + 0xa282ead8) >>> 0;
 
 // https://github.com/google/snappy/blob/main/format_description.txt
-function unsnappy(buf) {
+function unsnappy(buf, m) {
   const r = reader(buf);
-  const out = Buffer.alloc(Math.min(r.varint(), 1 << 28));
+  const size = r.varint();
+  m.block(size);
+  const out = Buffer.alloc(size);
   let at = 0;
   while (r.left()) {
     const tag = r.byte();
@@ -85,7 +114,7 @@ function unsnappy(buf) {
 // ---- the files -------------------------------------------------------------------------------------
 
 // The records of a log. A last one that is not whole was being written when the program ended: LevelDB drops it too.
-function logRecords(buf) {
+function logRecords(buf, m) {
   const out = [];
   let parts = [];
   for (let at = 0; at < buf.length;) {
@@ -106,6 +135,7 @@ function logRecords(buf) {
     if (type < 1 || type > 4 || 7 + len > left) throw bad('damaged');
     if (at + 7 + len > buf.length) break;
     if (masked(crc32c(buf.subarray(at + 6, at + 7 + len))) !== buf.readUInt32LE(at)) throw bad('damaged');
+    m.block(ENTRY);
     if (type === 1 || type === 2) parts = [];
     parts.push(buf.subarray(at + 7, at + 7 + len));
     if (type === 1 || type === 4) out.push(Buffer.concat(parts));
@@ -115,27 +145,30 @@ function logRecords(buf) {
 }
 
 // add(key, number, value or null)
-function readLog(buf, add) {
-  logRecords(buf).forEach(function (rec) {
+function readLog(buf, add, m) {
+  logRecords(buf, m).forEach(function (rec) {
     if (rec.length < 12) throw bad('damaged');
+    m.block(0);
     const first = Number(rec.readBigUInt64LE(0));
     const r = reader(rec.subarray(12));
     for (let i = 0; i < rec.readUInt32LE(8); i++) {
       const put = r.byte();
       if (put > 1) throw bad('damaged');
       const key = r.text();
+      m.entry(key.length);
       add(key, first + i, put ? r.text() : null);
     }
   });
 }
 
-function tableBlock(file, at, size) {
+function tableBlock(file, at, size, m) {
   if (at + size + 5 > file.length) throw bad('damaged');
   const packed = file[at + size];
   const body = file.subarray(at, at + size);
   if (masked(crc32c(file.subarray(at, at + size + 1))) !== file.readUInt32LE(at + size + 1)) throw bad('damaged');
   if (packed > 1) throw bad('packed in a way that is not known');
-  const block = packed ? unsnappy(body) : body;
+  if (!packed) m.block(0); // its bytes are the file's
+  const block = packed ? unsnappy(body, m) : body;
   if (block.length < 4) throw bad('damaged');
   const end = block.length - 4 - 4 * block.readUInt32LE(block.length - 4);
   if (end < 0) throw bad('damaged');
@@ -145,20 +178,21 @@ function tableBlock(file, at, size) {
   while (r.left()) {
     const [shared, more, len] = [r.varint(), r.varint(), r.varint()];
     if (shared > key.length) throw bad('damaged');
+    m.entry(shared + more);
     key = Buffer.concat([key.subarray(0, shared), r.bytes(more)]);
     out.push([key, r.bytes(len)]);
   }
   return out;
 }
 
-function readTable(buf, add) {
+function readTable(buf, add, m) {
   if (buf.length < 48 || !buf.subarray(-8).equals(MAGIC)) throw bad('damaged');
   const foot = reader(buf.subarray(-48));
   foot.varint();
   foot.varint();
-  tableBlock(buf, foot.varint(), foot.varint()).forEach(function ([, handle]) {
+  tableBlock(buf, foot.varint(), foot.varint(), m).forEach(function ([, handle]) {
     const h = reader(handle);
-    tableBlock(buf, h.varint(), h.varint()).forEach(function ([k, value]) {
+    tableBlock(buf, h.varint(), h.varint(), m).forEach(function ([k, value]) {
       if (k.length < 8) throw bad('damaged');
       const n = Number(k.readBigUInt64LE(k.length - 8) >> 8n);
       add(k.subarray(0, -8), n, k[k.length - 8] ? value : null);
@@ -167,13 +201,15 @@ function readTable(buf, add) {
 }
 
 // Which files count: { tables: Set of numbers, log: the first log that is not in a table yet }.
-function readManifest(buf) {
+function readManifest(buf, m) {
   const tables = new Set();
   let log = 0;
   let before = 0;
-  logRecords(buf).forEach(function (rec) {
+  logRecords(buf, m).forEach(function (rec) {
     const r = reader(rec);
+    m.block(0);
     while (r.left()) {
+      m.entry(0);
       const tag = r.varint();
       if (tag === 1) r.text();
       else if (tag === 2) log = r.varint();
@@ -202,9 +238,11 @@ function readManifest(buf) {
  * what it holds. The error's `file` is that file's name.
  * @param {string} dir
  * @param {(key: string, value: Buffer) => void} [seen]  called for every value that is still in the files, old ones too
+ * @param {{ block: number, file: number, store: number }} [limits]
  * @returns {Map<string, Buffer>} the keys as latin1 text
  */
-function read(dir, seen) {
+function read(dir, seen, limits) {
+  const m = meter(limits);
   const newest = new Map();
   const add = function (key, n, value) {
     const k = key.toString('latin1');
@@ -214,31 +252,38 @@ function read(dir, seen) {
   };
   const inFile = function (name, fn) {
     try {
-      return fn(fs.readFileSync(path.join(dir, name)));
+      const at = path.join(dir, name);
+      m.file(fs.statSync(at).size); // asked before it is in the memory
+      return fn(fs.readFileSync(at));
     } catch (e) {
       throw Object.assign(bad(e.code || 'damaged'), { file: name });
     }
   };
   const names = fs.readdirSync(dir);
-  // The program makes these first: a folder without them holds nothing yet.
-  if (!names.some((n) => /\.(?:log|ldb|sst)$|^(?:CURRENT|MANIFEST-\d+)$/.test(n))) return new Map();
+  // The program makes these first: a folder without them holds nothing yet. Unless there is something in it that LevelDB
+  // does not make: what that holds nobody can say.
+  if (!names.some((n) => /\.(?:log|ldb|sst)$|^(?:CURRENT|MANIFEST-\d+)$/.test(n))) {
+    const strange = names.find((n) => !/^(?:LOCK|LOG(?:\.old)?)$/.test(n));
+    if (strange) throw Object.assign(bad('not known'), { file: strange });
+    return new Map();
+  }
   const manifest = inFile('CURRENT', (b) => String(b).trim());
   if (!/^MANIFEST-\d+$/.test(manifest)) throw Object.assign(bad('damaged'), { file: 'CURRENT' });
-  const { tables, counts } = inFile(manifest, readManifest);
+  const { tables, counts } = inFile(manifest, (b) => readManifest(b, m));
   const numbered = (re) => names.filter((n) => re.test(n)).map((n) => ({ name: n, n: parseInt(n, 10) }));
   const there = numbered(/^\d+\.(?:ldb|sst)$/);
   tables.forEach(function (n) {
     const t = there.find((x) => x.n === n);
     if (!t) throw Object.assign(bad('missing'), { file: String(n).padStart(6, '0') + '.ldb' });
-    inFile(t.name, (b) => readTable(b, add));
+    inFile(t.name, (b) => readTable(b, add, m));
   });
   numbered(/^\d+\.log$/)
     .filter((x) => counts(x.n))
     .sort((a, b) => a.n - b.n)
-    .forEach((x) => inFile(x.name, (b) => readLog(b, add)));
+    .forEach((x) => inFile(x.name, (b) => readLog(b, add, m)));
   const out = new Map();
   newest.forEach((e, k) => e.value && out.set(k, e.value));
   return out;
 }
 
-export { read, crc32c, masked };
+export { read, meter, crc32c, masked };
