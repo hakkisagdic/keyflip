@@ -213,6 +213,71 @@ test('a private file with a name that is not ASCII leaves the history too', func
   assert.doesNotMatch(git('cat-file', '--batch-all-objects', '--batch'), /NEW/);
 });
 
+test('undo and restore leave the signing key and the files of the service alone, also when versioned before', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  for (const how of ['undo', 'restore']) {
+    const ctx = makeCtx();
+    const at = (n) => path.join(ctx.configDir, n);
+    const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' });
+    const entry = (label) => {
+      git('add', '-A');
+      git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', label);
+    };
+    fs.mkdirSync(at('agent/desktop'), { recursive: true });
+    fs.writeFileSync(at('.gitignore'), 'creds/\n'); // as an older keyflip had it
+    fs.writeFileSync(at('v.json'), 'ONE');
+    fs.writeFileSync(at('agent/desktop/1.json'), 'OPEN');
+    git('init', '-q');
+    entry('one');
+    fs.writeFileSync(at('v.json'), 'TWO');
+    fs.writeFileSync(at('agent/desktop/1.json'), 'DONE');
+    fs.writeFileSync(at('fleet-key.json'), 'FAKE KEY', { mode: 0o600 });
+    entry('the first push');
+    const r = how === 'undo' ? vcs.undo(ctx) : vcs.restore(ctx, 'HEAD~1');
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE', how);
+    assert.strictEqual(fs.readFileSync(at('fleet-key.json'), 'utf8'), 'FAKE KEY', how);
+    assert.strictEqual(fs.readFileSync(at('agent/desktop/1.json'), 'utf8'), 'DONE', how);
+    fs.writeFileSync(at('v.json'), 'THREE');
+    vcs.autoCommit(ctx, 'three');
+    assert.deepStrictEqual(vcs.tracked(ctx).sort(), ['.gitignore', 'v.json'], how);
+  }
+});
+
+test('undo and restore keep the mode of a file', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  if (process.platform === 'win32') return t.skip('no modes there');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  const mode = (n) => (fs.statSync(at(n)).mode & 0o777).toString(8);
+  fs.writeFileSync(at('v.json'), 'ONE', { mode: 0o600 });
+  fs.writeFileSync(at('gone.json'), 'HERE', { mode: 0o600 });
+  vcs.ensureRepo(ctx);
+  const first = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(at('v.json'), 'TWO');
+  fs.rmSync(at('gone.json'));
+  vcs.autoCommit(ctx, 'two');
+  assert.strictEqual(vcs.undo(ctx).ok, true);
+  assert.deepStrictEqual([mode('v.json'), mode('gone.json'), mode('.git')], ['600', '600', '700']);
+  fs.writeFileSync(at('v.json'), 'THREE');
+  vcs.autoCommit(ctx, 'three');
+  assert.strictEqual(vcs.restore(ctx, first).ok, true);
+  assert.deepStrictEqual([fs.readFileSync(at('v.json'), 'utf8'), mode('v.json')], ['ONE', '600']);
+});
+
+test('restore records a change that has no entry yet before it goes back', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const f = path.join(ctx.configDir, 'v.json');
+  fs.writeFileSync(f, 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(f, 'NOT YET RECORDED');
+  assert.strictEqual(vcs.restore(ctx, 'HEAD').ok, true);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
+  assert.strictEqual(vcs.undo(ctx).ok, true);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'NOT YET RECORDED');
+});
+
 test('undo takes back the change it looked at, not one that another command records meanwhile', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   if (process.platform === 'win32') return t.skip('the stand-in is a shell script');

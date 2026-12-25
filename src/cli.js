@@ -649,9 +649,9 @@ async function lockedOnce(ctx, fn, resource, yes) {
       showHidden(scope);
       scope.over = true;
     }
-    l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
-    // funnel point — the command label is stashed on ctx by main().
+    // funnel point — the command label is stashed on ctx by main(). Before the lock goes: an `undo` that waits for it
+    // would find no entry of this change yet and take back the one before.
     if (ok && !refused) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
@@ -659,6 +659,7 @@ async function lockedOnce(ctx, fn, resource, yes) {
         /* never break a mutation on versioning */
       }
     }
+    l.release();
   }
 }
 
@@ -18134,7 +18135,6 @@ async function cmdRun(ctx, rest) {
     dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory });
     prepOk = true;
   } finally {
-    prepLock.release();
     if (prepOk) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
@@ -18142,6 +18142,7 @@ async function cmdRun(ctx, rest) {
         /* never break a mutation on versioning */
       }
     }
+    prepLock.release();
   }
   const se = session.sessionEnv(ctx, dir);
   se.scrubbed.forEach(function (k) {
@@ -18172,7 +18173,6 @@ async function cmdRun(ctx, rest) {
       if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
       syncOk = true;
     } finally {
-      syncLock.release();
       if (syncOk) {
         try {
           _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
@@ -18180,6 +18180,7 @@ async function cmdRun(ctx, rest) {
           /* never break a mutation on versioning */
         }
       }
+      syncLock.release();
     }
   }
   if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
