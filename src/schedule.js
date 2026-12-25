@@ -512,8 +512,9 @@ function inventory(ctx, opts) {
       loaded: st.loaded,
       lastRun: st.lastRun,
       // How its last finished run ended (0 = fine, a negative number = a signal), or null when nobody says. A job
-      // that dies at start still writes its error to the log, so `lastRun` alone calls it healthy.
-      lastExit: seen ? seen.lastExit : null,
+      // that dies at start still writes its error to the log, so `lastRun` alone calls it healthy. The always-on
+      // daemon is healthy while it runs: launchd keeps the exit of the process before it until the next logout.
+      lastExit: seen && !(seen.pid && modeOf(job) === 'continuous') ? seen.lastExit : null,
       // The interval the job was agreed to, in minutes — null for anything with no cadence.
       everyMinutes: job.interval ? (rec && rec.interval ? rec.interval : job.interval) : null,
       cadenceMs: cadenceMsOf(job, rec),

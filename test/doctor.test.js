@@ -661,7 +661,7 @@ test('background services: a job that has said nothing past twice its cadence is
 
 test('background services: a job whose last run failed is called out, though it wrote to its log just now', async function () {
   const ctx = serviceCtx();
-  const held = serviceRunner([schedule.CONV_LABEL, schedule.REFRESH_LABEL]);
+  const held = serviceRunner([schedule.CONV_LABEL, schedule.REFRESH_LABEL, schedule.JOBS.daemon.label]);
   let rows = '';
   const runner = function (cmd, args) {
     if (cmd === 'launchctl' && args.length === 1) return { code: 0, stdout: 'PID\tStatus\tLabel\n' + rows };
@@ -688,6 +688,13 @@ test('background services: a job whose last run failed is called out, though it 
     c.services.map((r) => r.lastExit),
     [null, null, null, 0],
   );
+  // launchd restarted the always-on daemon after a crash: it runs, so the exit before that is no alarm
+  schedule.install(ctx, { job: 'daemon', home: ctx.home, run: runner });
+  rows = '431\t1\t' + schedule.JOBS.daemon.label + '\n';
+  c = await check();
+  assert.strictEqual(c.ok, true, c.detail);
+  rows = '-\t1\t' + schedule.JOBS.daemon.label + '\n';
+  assert.match((await check()).detail, /daemon: its last run failed \(exit 1\)/);
 });
 
 test('background services: a job younger than two cadences is not blamed for silence', async function () {

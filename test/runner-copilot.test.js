@@ -63,6 +63,24 @@ test('the sign-in is looked for in the order the Copilot CLI uses', (t) => {
   assert.strictEqual(source(out, deps({ COPILOT_PROVIDER_BASE_URL: 'http://127.0.0.1:1' })), 'unknown');
 });
 
+test('a sign-in that is not in the Keychain, or not needed, is no reason to refuse a job', (t) => {
+  const source = (ctx, d) => (toolusage.copilotSignIn(ctx, d) || {}).source;
+  // without a usable keychain the CLI keeps its token in config.json
+  const plain = JSON.stringify({ copilotTokens: { 'https://github.com:octo': 'gho_FAKE' } });
+  assert.strictEqual(source(mkCtx(t, plain), deps({}, null, 44)), 'copilot login');
+  assert.strictEqual(source(mkCtx(t, plain), deps({})), 'copilot login');
+  const older = JSON.stringify({ logged_in_users: [{ host: 'https://github.com', login: 'octo' }] });
+  assert.strictEqual(source(mkCtx(t, older), deps({})), 'copilot login');
+  // a provider of one's own, and the offline mode
+  const byok = mkCtx(t, '{}');
+  fs.writeFileSync(path.join(byok.home, '.copilot', 'providers.json'), '{"providers":[{"name":"local"}]}');
+  assert.strictEqual(source(byok, deps({}, null, 44)), 'unknown');
+  assert.strictEqual(source(mkCtx(t), deps({ COPILOT_OFFLINE: 'true' })), 'unknown');
+  // gh waits for an answer in a window: that says nothing
+  const slow = Object.assign(deps({}), { run: () => ({ code: 1, stdout: '', timedOut: true }) });
+  assert.strictEqual(source(mkCtx(t), slow), 'unknown');
+});
+
 test('keyflip run takes a copilot job with a sign-in and refuses one without, before anything is queued', async (t) => {
   const submit = (ctx, cmd, d) =>
     runner.submit(

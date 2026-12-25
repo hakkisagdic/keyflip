@@ -79,7 +79,12 @@ test('the 5.5 and 5.6 models have prices of their own, never the fallback card',
     assert.ok(close(b.rates.output, page[id][1]), id + ' output ' + b.rates.output);
     assert.ok(close(b.rates.cacheRead, page[id][2]), id + ' cache read ' + b.rates.cacheRead);
   });
-  assert.strictEqual(cost.priceFor('us.anthropic.claude-opus-5-6').id, 'claude-opus-5-6');
+  ['us.anthropic.claude-opus-5-6', 'global.anthropic.claude-opus-5-6-v1:0', 'claude-opus-5-6[1m]'].forEach(
+    function (id) {
+      assert.strictEqual(cost.priceFor(id).id, 'claude-opus-5-6', id);
+    },
+  );
+  assert.strictEqual(cost.priceFor('deepseek-v3').id, 'deepseek-v3', 'only a Bedrock id ends in a version');
 });
 
 test('a 900K prompt on a 4.6 or later model bills the standard price', function () {
@@ -109,6 +114,15 @@ test('a price cache written before the bundle knew a model does not bring a prem
   const b = cost.costBreakdown({ model: 'claude-opus-5-6', inputTokens: 3e5, prices: old });
   assert.strictEqual(b.longContext.applied, false);
   assert.ok(close(b.totalUSD, 1.2), 'got ' + b.totalUSD);
+  // the list has dated ids too: they pay what the model of that name pays
+  const dated = {
+    'claude-opus-4-6-20260205': { inputPerMTok: 5, outputPerMTok: 25, longContext: true, fast: true },
+    'claude-opus-5-5-20260901': { inputPerMTok: 4, outputPerMTok: 20, longContext: false, fast: true },
+  };
+  const at = (model, o) => cost.costBreakdown(Object.assign({ model: model, prices: dated }, o));
+  assert.ok(close(at('claude-opus-4-6-20260205', { inputTokens: 3e5 }).totalUSD, 1.5));
+  assert.strictEqual(at('claude-opus-5-5-20260901', { fast: true }).rates.input, 8);
+  assert.ok(close(at('claude-opus-5-5-20260901', {}).rates.cacheRead, 0.2));
 });
 
 test('a live price overlay may raise a rate but never lower it below the bundled floor', function () {

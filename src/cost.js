@@ -100,6 +100,8 @@ const FAST_MULT = 6;
 function normalizeModel(model) {
   let s = String(model == null ? '' : model)
     .toLowerCase()
+    .replace(/\[1m\]$/, '') // Claude Code's 1M-context form of an id
+    .replace(/(anthropic\..+)-v\d+(:\d+)?$/, '$1') // Bedrock "-v1:0"
     .replace(/[^a-z0-9._@-]/g, '');
   if (!s) return '';
   s = s.slice(0, 100);
@@ -117,16 +119,19 @@ function normalizeModel(model) {
 // upstream list is usually intro pricing or a stale upstream row, and an estimate
 // that understates spend is worse than one that overstates it. A live row may RAISE
 // a rate -- a real price increase -- and may add models the bundle never had. What
-// the bundle says of a model's tiers stands: a cache written before the bundle knew
-// the model holds only a guess about them.
+// the bundle says of a model's tiers stands, also for a dated id of it: a cache written
+// before the bundle knew the model holds only a guess about them.
 function lookup(id, table) {
-  const bundled = Object.prototype.hasOwnProperty.call(PRICING, id) ? PRICING[id] : null;
-  if (!table || !Object.prototype.hasOwnProperty.call(table, id)) return bundled;
+  const own = function (k) {
+    return Object.prototype.hasOwnProperty.call(PRICING, k) ? PRICING[k] : null;
+  };
+  if (!table || !Object.prototype.hasOwnProperty.call(table, id)) return own(id);
   const live = table[id];
-  if (!bundled) return live;
-  return Object.assign({}, bundled, {
-    inputPerMTok: Math.max(bundled.inputPerMTok, live.inputPerMTok),
-    outputPerMTok: Math.max(bundled.outputPerMTok, live.outputPerMTok),
+  const known = own(id) || own(id.replace(/-\d{8}$/, ''));
+  if (!known) return live;
+  return Object.assign({}, known, {
+    inputPerMTok: Math.max(known.inputPerMTok, live.inputPerMTok),
+    outputPerMTok: Math.max(known.outputPerMTok, live.outputPerMTok),
   });
 }
 
