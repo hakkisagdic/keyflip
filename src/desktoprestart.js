@@ -723,8 +723,9 @@ const KINDS = {
       } catch (e) {
         kept = { reason: (e && e.code) || 'error' };
       }
-      // Without a session cookie there is no login to lose. A rollback has saved it already.
-      if (!(kept && kept.ok) && !opts.rollback && _appauth.mayHoldLogin(ctx))
+      // Without a session cookie there is no login to lose, and neither is there in the files of two accounts that a
+      // failed switch left: this switch puts them right. A rollback has saved it already.
+      if (!(kept && (kept.ok || kept.unfinished)) && !opts.rollback && _appauth.mayHoldLogin(ctx))
         return {
           ok: false,
           outgoingUnsaved: true,
@@ -735,6 +736,15 @@ const KINDS = {
             ((kept && kept.reason) || 'error') +
             '), so the app was not switched',
         };
+    }
+    // The person may have signed in to the target by hand after a switch that failed; the cookie is only on disk now that
+    // the app is closed. That login is newer than the saved one.
+    if (out.known && out.profile === target && !opts.rollback) {
+      try {
+        _appauth.snapshotToProfile(ctx, target, { preserve: true });
+      } catch {
+        /* the saved login is put back as before */
+      }
     }
     return _appauth.applyFromProfile(ctx, target);
   },
@@ -1184,7 +1194,8 @@ function desktopAccountOnce(ctx, deps) {
 // Re-reads PENDING_FILE before mutating it so a concurrent request() written while the
 // account read ran is never erased. -> { rec: object|null, dropped: boolean, replaced?: boolean }
 function dropAlreadyOnTarget(ctx, rec, onDesktop) {
-  if (!onDesktop || !rec || !Array.isArray(rec.actions)) return { rec: rec, dropped: false };
+  if (!onDesktop || !rec || !Array.isArray(rec.actions) || _appauth.switchUnfinished(ctx))
+    return { rec: rec, dropped: false };
   const matches = function (a) {
     return !!(a && a.kind === 'account' && a.target === onDesktop);
   };
@@ -2233,7 +2244,8 @@ function appSurface(ctx, target, deps) {
       return null;
     }
   })();
-  return { hasLogin: hasLogin, current: current, on: current === target };
+  // The token of one account beside the cookies of another is not "on" it: the switch has to be done again.
+  return { hasLogin: hasLogin, current: current, on: current === target && !_appauth.switchUnfinished(ctx) };
 }
 
 // Move the desktop app (alone) to `target` through the agent and wait for the outcome, bounded by

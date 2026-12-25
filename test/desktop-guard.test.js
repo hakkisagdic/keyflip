@@ -871,6 +871,9 @@ test('"already on this account" is no choice when an MCP agent asks, and the ans
     else assert.strictEqual(r.desktopApp, undefined);
     assert.strictEqual(desktophold.readManual(ctx), null, 'an agent that asks every hour would hold the app for ever');
   }
+  // The token is there, the cookies are of another account: an app like that is on neither.
+  fs.writeFileSync(path.join(ctx.configDir, 'app', '.unfinished-switch'), String(Date.now()));
+  assert.strictEqual(dr.appSurface(ctx, 'acct-b', { desktopAccount: () => 'acct-b' }).on, false);
 });
 
 // ---- what ends a session: first the lock, then the guard, then the pids ----

@@ -2439,7 +2439,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip\'s copy of the Warp terminal\'s chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      "What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip's copy of the Warp terminal's chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -2983,7 +2983,13 @@ const TOOLS = [
       needConfirm(args);
       const l = await lock.acquire(ctx.configDir);
       try {
-        return backup.restore(ctx, args.which);
+        const r = backup.restore(ctx, args.which);
+        const has = (n) => fs.existsSync(_path.join(ctx.configDir, n));
+        if (has('fleet.json') && !has('fleet-key.json'))
+          r.note =
+            'the key this machine signs its fleet commands with is private and in no backup: the next fleet push makes a ' +
+            'new one, and the other machines take it after `keyflip fleet trust <this machine> --passphrase-file <f>`';
+        return r;
       } finally {
         l.release();
       }
@@ -7165,7 +7171,10 @@ const TOOLS = [
       } finally {
         l.release();
       }
-      if (!r.ok) throw new Error('restore failed: ' + (r.reason || 'unknown'));
+      if (!r.ok)
+        throw new Error(
+          'restore failed: ' + (r.reason || 'unknown') + (r.detail ? ' (' + String(r.detail).trim() + ')' : ''),
+        );
       return { restored: args.ref };
     },
   },

@@ -649,9 +649,9 @@ async function lockedOnce(ctx, fn, resource, yes) {
       showHidden(scope);
       scope.over = true;
     }
-    l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
-    // funnel point — the command label is stashed on ctx by main().
+    // funnel point — the command label is stashed on ctx by main(). Before the lock goes: an `undo` that waits for it
+    // would find no entry of this change yet and take back the one before.
     if (ok && !refused) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
@@ -659,6 +659,7 @@ async function lockedOnce(ctx, fn, resource, yes) {
         /* never break a mutation on versioning */
       }
     }
+    l.release();
   }
 }
 
@@ -1561,7 +1562,7 @@ async function cmdSwitch(ctx, rest, held) {
   const appRead = liveAppLogin(ctx, appKey);
   const prevApp = appRead.profile;
   const appIsOn = function (n) {
-    return appRead.confirmed && appRead.profile === n;
+    return appRead.confirmed && appRead.profile === n && !appauth.switchUnfinished(ctx);
   };
   // "Already there" is a choice too when a person at a terminal says it: a switch of the app to another account that is
   // under way gives way to it. A script that asks every hour would hold the app here for ever.
@@ -1904,7 +1905,8 @@ async function cmdSwitch(ctx, rest, held) {
     const appNow = appRead.profile;
     const appSaved = appauth.hasProfile(ctx, name);
     const unconfirmed = appRead.note;
-    if (!instanceUserDataDir && (appNow === null || appNow === name || !appSaved)) {
+    const half = appNow === name && appauth.switchUnfinished(ctx);
+    if (!instanceUserDataDir && (appNow === null || (appNow === name && !half) || !appSaved)) {
       const both = appIsOn(name);
       staysHere();
       print("'" + em + "' is already active" + (both ? ' (CLI + desktop app).' : ' (CLI).'));
@@ -1931,7 +1933,9 @@ async function cmdSwitch(ctx, rest, held) {
     print(
       instanceUserDataDir
         ? '  ↳ the CLI is already on this account — switching the login of ' + instanceTarget + '.'
-        : '  ↳ the CLI is already on this account, but the desktop app is on ' +
+        : half
+          ? '  ↳ the CLI is already on this account, but the last switch of the desktop app did not finish — switching the app login again.'
+          : '  ↳ the CLI is already on this account, but the desktop app is on ' +
             (appNow || "another account keyflip hasn't saved") +
             (unconfirmed ? ' (' + unconfirmed + ')' : '') +
             ' — switching the app login.',
@@ -17051,6 +17055,14 @@ function cmdBackup(ctx, rest) {
     if (!rest[1]) return fail('usage: keyflip backup restore <number|name>');
     const r = backup.restore(ctx, rest[1]);
     print(style.ok('✅') + ' restored ' + r.name + ' (' + r.files + ' files). A pre-restore safety backup was taken.');
+    const has = (n) => fs.existsSync(path.join(ctx.configDir, n));
+    if (has('fleet.json') && !has('fleet-key.json'))
+      print(
+        '  The key this machine signs its fleet commands with is private and in no backup. The next `keyflip fleet push`' +
+          ' makes a new one; the other machines take it after `keyflip fleet trust ' +
+          _fleet.identity(ctx).machineId +
+          ' --passphrase-file <f>`.',
+      );
     jsonOut({ restored: r.name });
     return;
   }
@@ -18152,7 +18164,6 @@ async function cmdRun(ctx, rest) {
     dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory });
     prepOk = true;
   } finally {
-    prepLock.release();
     if (prepOk) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
@@ -18160,6 +18171,7 @@ async function cmdRun(ctx, rest) {
         /* never break a mutation on versioning */
       }
     }
+    prepLock.release();
   }
   const se = session.sessionEnv(ctx, dir);
   se.scrubbed.forEach(function (k) {
@@ -18190,7 +18202,6 @@ async function cmdRun(ctx, rest) {
       if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
       syncOk = true;
     } finally {
-      syncLock.release();
       if (syncOk) {
         try {
           _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
@@ -18198,6 +18209,7 @@ async function cmdRun(ctx, rest) {
           /* never break a mutation on versioning */
         }
       }
+      syncLock.release();
     }
   }
   if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
@@ -18710,6 +18722,7 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   }
   if (r && r.ok && r.cookies === 'ok')
     print("  ↳ kept '" + cur + "'s app login + session cookie fresh for later reads.");
+  if (r && r.unfinished) print("  ↳ the app's login was not saved to '" + cur + "': " + r.reason + '.');
   return r && r.ok ? r : null;
 }
 
