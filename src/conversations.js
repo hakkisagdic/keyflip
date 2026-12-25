@@ -1939,6 +1939,7 @@ function warpSources(ctx) {
       cloudId: s.serverId,
       mtimeMs: s.mtimeMs,
       size: s.size,
+      chatFile: s.chatFile,
     });
     if (!src) return;
     if (s.parentId) src.parentId = 'warp:' + safeId(s.parentId);

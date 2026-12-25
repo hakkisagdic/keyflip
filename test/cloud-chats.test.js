@@ -419,6 +419,58 @@ test('conv pull: a copy made early stays while the later one does not say all of
   assert.deepStrictEqual(said(ctx), ['A', 'B']);
 });
 
+test('conv pull: an answer that says less than the copy takes nothing out of it', async () => {
+  const say = (role, t) => ({ role: role, content: text(t) });
+  const talk = (...messages) => ({ steps: [{ id: 's', messages: messages }] });
+  const four = [say('user', 'A bir'), say('assistant', 'a1'), say('user', 'B iki'), say('assistant', 'b1')];
+  const toolOnly = { role: 'assistant', content: [{ type: 'action', name: 'grep' }] };
+  // [what the first pull gets, what the second one gets, the words of the copy after it]
+  const cases = [
+    [null, talk(say('user', 'B iki'), say('assistant', 'b1')), ['istem r-1', 'B iki', 'b1']],
+    [talk(...four), talk(say('user', 'C üç')), ['A bir', 'a1', 'B iki', 'b1', 'C üç']],
+    [talk(...four), talk(toolOnly), ['A bir', 'a1', 'B iki', 'b1']],
+    [talk(...four), talk(four[2], four[3], say('user', 'C üç')), ['A bir', 'a1', 'B iki', 'b1', 'C üç']],
+    [talk(...four), talk(four[0], four[1], say('user', 'yeni'), four[3]), ['A bir', 'a1', 'B iki', 'yeni', 'b1']],
+    [talk(...four), talk(...four, say('user', 'C üç')), ['A bir', 'a1', 'B iki', 'b1', 'C üç']],
+    // Letters inside another word are not the same words.
+    [talk(say('user', 'ok')), talk(say('user', 'Tokyo notu')), ['ok', 'Tokyo notu']],
+  ];
+  for (const [first, second, words] of cases) {
+    const ctx = makeCtx();
+    const pull = (n, answer) =>
+      cloudchats.pull(
+        ctx,
+        'warp',
+        stub({
+          [RUNS]: {
+            runs: [
+              run({
+                run_id: 'r-' + n,
+                conversation_id: 'c-1',
+                prompt: 'istem r-' + n,
+                updated_at: '2026-12-2' + n + 'T00:00:00Z',
+              }),
+            ],
+            page_info: {},
+          },
+          [RUNS + '/r-' + n + '/conversation']: answer,
+        }).net,
+        { limit: 5 },
+      );
+    await pull(1, first);
+    assert.strictEqual((await pull(2, second)).saved, 1);
+    const [src] = conversations.discover(ctx, { apps: ['warp'] });
+    assert.deepStrictEqual(
+      conversations
+        .load(ctx, src, {})
+        .messages.map((m) => m.text)
+        .filter(Boolean),
+      words,
+    );
+    assert.strictEqual((await pull(2, second)).unchanged, 1);
+  }
+});
+
 test('conv pull: those that got nothing take turns, and an empty chat waits too', async () => {
   const ids = ['d-0', 'd-1', 'd-2', 'd-3'];
   const refused = () => new Response('', { status: 403 });

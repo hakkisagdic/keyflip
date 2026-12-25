@@ -156,7 +156,8 @@ function viewOf(src) {
 }
 
 // Open a database file for page-wise reading. `opts.walFile` is folded in as a page overlay (the
-// committed frames only; see src/walmerge.js) — a live Cursor keeps its newest writes there.
+// committed frames only; see src/walmerge.js) — a live Cursor keeps its newest writes there. A caller that
+// has read the log itself passes its bytes as `opts.wal` instead.
 // Returns `{ view, cx, close, walPages }`; the caller MUST close() when done with the handle.
 function openFile(file, opts) {
   opts = opts || {};
@@ -171,18 +172,23 @@ function openFile(file, opts) {
     let walPagesDeclared = 0;
     let walBytes = 0;
     let walTooBig = false;
-    if (opts.walFile) {
+    const lay = function (bytes) {
+      const rec = _walmerge.recover(bytes, cx.pageSize);
+      if (!Object.keys(rec.pages).length) return;
+      walPages = rec.pages;
+      walPagesDeclared = rec.size;
+    };
+    if (opts.wal) {
+      walBytes = opts.wal.length;
+      lay(opts.wal);
+    } else if (opts.walFile) {
       try {
         const walStat = fs.statSync(opts.walFile);
         walBytes = walStat.size;
         if (walBytes > (opts.maxWalBytes || 256 * 1024 * 1024)) {
           walTooBig = true;
         } else if (walBytes > 0) {
-          const rec = _walmerge.recover(fs.readFileSync(opts.walFile), cx.pageSize);
-          if (Object.keys(rec.pages).length) {
-            walPages = rec.pages;
-            walPagesDeclared = rec.size;
-          }
+          lay(fs.readFileSync(opts.walFile));
         }
       } catch {
         /* no readable -wal: the main file alone is the truth */
@@ -190,7 +196,8 @@ function openFile(file, opts) {
     }
     // SECURITY: a planted WAL can declare an enormous database. The page count is clamped to what
     // the bytes could really hold; pages past it read as absent rather than allocating anything.
-    const logicalPages = Math.max(pagesInFile, Math.min(walPagesDeclared, pagesInFile + 4096));
+    const roomInWal = Math.max(4096, walPages ? Object.keys(walPages).length : 0);
+    const logicalPages = Math.max(pagesInFile, Math.min(walPagesDeclared, pagesInFile + roomInWal));
     const view = makeFileView(fd, cx, walPages, logicalPages);
     return {
       fd: fd,

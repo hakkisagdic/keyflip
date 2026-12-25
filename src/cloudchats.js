@@ -33,6 +33,8 @@ const MAX_PULL_MS = 30 * 60000;
 const MAX_FAILURES = 5;
 const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
+// A longer message is cut when it is shown (MAX_MESSAGE_CHARS in src/conversations.js).
+const SEEN_CHARS = 200000;
 // An id names a file, and it comes from a server.
 const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
@@ -307,17 +309,49 @@ function messagesOf(file) {
 // Does `more` hold every word of `less`, in the same order? Only then may it take its place: neither a date nor a
 // count tells an old copy from a chat that went on here.
 function covers(more, less) {
-  const plain = (m) =>
-    String(m.text || '')
-      .replace(/\s+/g, ' ')
-      .trim();
   let at = 0;
   return less.every((m) => {
-    const words = plain(m);
-    if (!words) return true;
-    while (at < more.length && !(more[at].role === m.role && plain(more[at]).includes(words))) at++;
+    if (!plain(m)) return true;
+    while (at < more.length && !says(more[at], m)) at++;
     return at++ < more.length;
   });
+}
+
+const plain = (m) =>
+  String(m.text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+// Are the words of `m` in message `other` of the same side, as whole words and where a reader still sees them?
+function says(other, m) {
+  if (other.role !== m.role) return false;
+  const text = plain(other);
+  const words = plain(m);
+  const letter = /[\p{L}\p{N}]/u;
+  const joined = (a, b) => letter.test(a) && letter.test(b);
+  for (let i = text.indexOf(words); i !== -1; i = text.indexOf(words, i + 1)) {
+    const end = i + words.length;
+    if (end !== text.length && end > SEEN_CHARS) return false;
+    if (!joined(text.charAt(i - 1), words.charAt(0)) && !joined(words.slice(-1), text.charAt(end))) return true;
+  }
+  return false;
+}
+
+// Both of two copies of one conversation: the newer as it is when it says all that the older one does, else what only
+// the older one says stays before what follows it. A vendor can answer with less than it gave before.
+function together(older, newer) {
+  if (covers(newer, older)) return newer;
+  const out = [];
+  let at = 0;
+  older.forEach((m) => {
+    const hit = plain(m) ? newer.findIndex((n, i) => i >= at && says(n, m)) : -1;
+    if (hit === -1) out.push(m);
+    else {
+      out.push(...newer.slice(at, hit + 1));
+      at = hit + 1;
+    }
+  });
+  return out.concat(newer.slice(at));
 }
 
 const typed = (messages) => messages.filter((m) => m.role === 'user');
@@ -453,15 +487,19 @@ async function pull(ctx, app, net, opts) {
       if (chat.prompt) messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
       if (chat.prompt && chat.outcome)
         messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
-      // The prompt of an earlier run of the same conversation is in no other copy.
-      const said = new Set(messages.map((m) => m.text));
-      messages = typed(messagesOf(fileOf(chat)) || [])
-        .filter((m) => !said.has(m.text))
-        .concat(messages);
-      if (!messages.length) {
-        out[error ? 'failed' : 'empty']++;
-        return;
-      }
+    }
+    // What the copy of before says is in no other place: the prompt of an earlier run of the same conversation, or a
+    // part that this answer leaves out.
+    const had = readHead(fileOf(chat));
+    const before = had ? messagesOf(fileOf(chat)) : [];
+    if (!before) {
+      out.failed++;
+      return;
+    }
+    messages = together(had && had.partial ? typed(before) : before, messages);
+    if (!messages.length) {
+      out[error ? 'failed' : 'empty']++;
+      return;
     }
     save(fileOf(chat), chat, messages);
     out[chat.partial ? 'partial' : 'saved']++;
@@ -510,8 +548,13 @@ function localChats(ctx, app, copies) {
       id: 'warp:' + s.sessionId,
       path: s.path,
       subId: s.sessionId,
-      standsFor: (file) =>
-        !s.whole && covers(messagesOf(file) || [], warp.loadChat({ path: s.path, subId: s.sessionId }).messages),
+      standsFor: (file) => {
+        const chat = warp.loadChat({ path: s.path, subId: s.sessionId, chatFile: s.chatFile });
+        // keyflip's copies from before this was written down do not say it.
+        const whole =
+          chat.whole === undefined ? !chat.partial && chat.messages.some((m) => m.role !== 'user') : chat.whole;
+        return !whole && covers(messagesOf(file) || [], chat.messages);
+      },
     }));
 }
 
