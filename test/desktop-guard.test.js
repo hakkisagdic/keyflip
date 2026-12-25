@@ -821,8 +821,11 @@ test('of two commands that wait for the lock the one given last wins', async fun
 
 test('no command closes Claude for a saved login without a session cookie', async function (t) {
   await claude(t, 'open');
-  for (const only of [[], ['--only', 'cli,app'], ['--only', 'app']]) {
+  const clone = ['--only', 'app', '--instance', 'claude/x'];
+  for (const only of [[], ['--only', 'cli,app'], ['--only', 'app'], clone]) {
     const ctx = accounts(t);
+    ctx.instancesBase = path.join(ctx.home, 'instances');
+    fs.mkdirSync(path.join(ctx.instancesBase, 'claude', 'x'), { recursive: true });
     fs.writeFileSync(appauth.profileCookiesPath(ctx, 'acct-a'), 'no login here');
     const r = await cli(ctx, ['acct-a', '--no-verify', '--restart', '--no-browser'].concat(only));
     assert.match(r.text, /has no session cookie/, only.join(' '));
@@ -848,8 +851,8 @@ test('the command tells where the copy of a login is that was saved to no accoun
       JSON.stringify({ 'oauth:tokenCacheV2': token, ['dxt:allowlistLastUpdated:' + org]: '2026-07-03T00:00:00.000Z' }),
     );
     const r = await cli(ctx, ['acct-a', '--no-verify', '--only', only]);
-    assert.match(r.text, /saved to no account. A copy of it is in .*\.replaced/, only);
-    const dir = path.join(ctx.configDir, 'capture-backups', '.replaced', 'app');
+    assert.match(r.text, /saved to no account. A copy of it is in .*\.unknown/, only);
+    const dir = path.join(ctx.configDir, 'kept-logins', '.unknown', 'app');
     const kept = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0], 'app.json'), 'utf8');
     assert.deepStrictEqual([JSON.parse(kept)['oauth:tokenCacheV2'], both(ctx)[1]], [token, 'acct-a'], only);
   }

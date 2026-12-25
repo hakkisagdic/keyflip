@@ -1818,6 +1818,9 @@ async function cmdSwitch(ctx, rest, held) {
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
     if (!instanceUserDataDir) return await switchAppViaAgent();
+    // Closing Claude for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.savedLoginProblem(ctx, name);
+    if (unusable) return fail('the desktop app was not switched, nothing was changed: ' + unusable + '.');
     const appRunning = appctl.isDesktopAppUp(ctx.platform);
     let gq = null;
     if (appRunning) {
@@ -18804,6 +18807,8 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (!det || det.reason || !det.org) return null;
   const cur = appauth.ownerOfLogin(ctx, det);
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
+  // Older than the saved one, which the person may have put back since (`keyflip restore-capture`): nothing to keep.
+  if (appauth.liveSignInIsOlder(ctx, cur) === true) return { ok: true, older: true };
   let r = null;
   try {
     r = appauth.snapshotToProfile(ctx, cur, { preserve: true });
@@ -18813,7 +18818,9 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (r && r.ok && r.cookies === 'ok')
     print("  ↳ kept '" + cur + "'s app login + session cookie fresh for later reads.");
   if (r && r.unfinished) print("  ↳ the app's login was not saved to '" + cur + "': " + r.reason + '.');
-  return r && r.ok ? r : null;
+  if (r && !r.ok && !r.refused && !r.unfinished)
+    print('  ' + style.warn('⚠') + " the app's login was not saved to '" + cur + "': " + r.reason + '.');
+  return r && r.ok && r.cookies === 'ok' ? r : null; // the cookie is the login
 }
 
 // Capture the desktop app's CURRENT login into a profile — fully independent of
@@ -24251,12 +24258,7 @@ async function dispatch(ctx, cmd, rest) {
               );
             if (
               !(await confirm(
-                'Delete account ' +
-                  style.bold(n) +
-                  (em ? ' (' + em + ')' : '') +
-                  '? ' +
-                  core.REMOVAL +
-                  ' [y/N] ',
+                'Delete account ' + style.bold(n) + (em ? ' (' + em + ')' : '') + '? ' + core.REMOVAL + ' [y/N] ',
               ))
             ) {
               print('Cancelled.');

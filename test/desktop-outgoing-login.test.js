@@ -18,6 +18,7 @@ import * as ledger from '../src/ledger.js';
 import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
 import * as profiles from '../src/profiles.js';
+import * as savedlogin from '../src/savedlogin.js';
 
 // Consent and a key from the developer's shell must not decide these tests.
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
@@ -268,7 +269,7 @@ test('keyflip_switch for all surfaces says so when the app account could not be 
 
 // Run fn while nothing can write `file`.
 function whileClosed(file, fn) {
-  const own = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  const own = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, copyFileSync: fs.copyFileSync };
   const closed = (name, at) =>
     function () {
       if (arguments[at] === file) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
@@ -276,6 +277,7 @@ function whileClosed(file, fn) {
     };
   fs.writeFileSync = closed('writeFileSync', 0);
   fs.renameSync = closed('renameSync', 1);
+  fs.copyFileSync = closed('copyFileSync', 1);
   try {
     return fn();
   } finally {
@@ -298,6 +300,8 @@ function onTarget(t, live, saved) {
   fs.writeFileSync(appauth.profileCookiesPath(s.ctx, 'b'), jar(saved));
   return Object.assign(s, { jar: jar, cookies: () => fs.readFileSync(path.join(s.ctx.appDataDir, 'Cookies'), 'utf8') });
 }
+// Of the copies of b's saved login that newer ones took the place of: was it the same sign-in, renewed?
+const renewals = (s) => savedlogin.list(s.ctx, 'b', 'app').map((k) => k.note.renewed);
 const HOUR = 3600000;
 const THEN = Date.UTC(2026, 11, 1);
 
@@ -306,6 +310,7 @@ test('a switch to the account the app is on keeps the newer sign-in, and an olde
   assert.strictEqual(dr.KINDS.account(s.ctx, 'b').ok, true);
   assert.deepStrictEqual(s.saved('b'), { token: s.liveToken, cookies: s.jar(THEN + HOUR) });
   assert.strictEqual(s.cookies(), s.jar(THEN + HOUR));
+  assert.deepStrictEqual(renewals(s), [false], 'the one before may be the only copy of its session');
 
   // `keyflip restore-capture b --surface app` put another one back: that is the one to go into the app.
   const back = onTarget(t, THEN, THEN + HOUR);
@@ -321,16 +326,71 @@ test('a switch to the account the app is on keeps what the app renewed of the sa
   assert.strictEqual(dr.KINDS.account(s.ctx, 'b').ok, true);
   assert.deepStrictEqual(s.saved('b'), { token: s.liveToken, cookies: renewed });
   assert.deepStrictEqual([s.cookies(), s.appToken()], [renewed, s.liveToken]);
+  assert.deepStrictEqual(renewals(s), [true]);
 });
 
-test('a newer sign-in to the target that cannot be saved stops the switch', function (t) {
-  const s = onTarget(t, THEN + HOUR, THEN);
-  const r = whileClosed(appauth.profilePath(s.ctx, 'b'), () => dr.KINDS.account(s.ctx, 'b'));
-  assert.strictEqual(r.ok, false);
-  assert.strictEqual(r.outgoingUnsaved, true);
-  assert.match(r.reason, /could not be saved to 'b' \(.*so the app was not switched/);
-  assert.strictEqual(s.cookies(), s.jar(THEN + HOUR), 'the app keeps the only copy');
+['app.json', 'cookies'].forEach(function (half) {
+  test('a newer sign-in to the target whose ' + half + ' cannot be saved stops the switch', function (t) {
+    const s = onTarget(t, THEN + HOUR, THEN);
+    const file = (half === 'cookies' ? appauth.profileCookiesPath : appauth.profilePath)(s.ctx, 'b');
+    const r = whileClosed(file, () => dr.KINDS.account(s.ctx, 'b'));
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.outgoingUnsaved, true);
+    assert.match(r.reason, /could not be saved to 'b' \(.*so the app was not switched/);
+    assert.strictEqual(s.cookies(), s.jar(THEN + HOUR), 'the app keeps the only copy');
+    assert.strictEqual(s.appToken(), s.liveToken);
+    assert.deepStrictEqual(s.saved('b'), { token: SAVED_TOKEN.b, cookies: s.jar(THEN) }, 'no half of the new one');
+  });
+});
+
+test('a first save without the session cookie does not count as kept', async function (t) {
+  claudeIs(t, 'stopped');
+  const s = setup(t, { key: true, running: false });
+  fs.rmSync(appauth.profilePath(s.ctx, 'b'));
+  fs.rmSync(appauth.profileCookiesPath(s.ctx, 'b'));
+  const copy = fs.copyFileSync;
+  t.after(() => (fs.copyFileSync = copy));
+  // The app's cookies cannot be read for the copy.
+  fs.copyFileSync = function (from) {
+    if (from === path.join(s.ctx.appDataDir, 'Cookies')) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+    return copy.apply(fs, arguments);
+  };
+  assert.strictEqual(cli.preserveOutgoingAppLogin(s.ctx), null);
+  fs.rmSync(appauth.profilePath(s.ctx, 'b'));
+  const r = dr.KINDS.account(s.ctx, 'c');
+  assert.deepStrictEqual([r.ok, r.outgoingUnsaved], [false, true]);
+  assert.match(r.reason, /could not be saved to 'b' \(its session cookie could not be read\)/);
+  assert.strictEqual((await cli.switchDesktopLogin(s.ctx, 'c')).ok, false);
   assert.strictEqual(s.appToken(), s.liveToken);
+});
+
+test('the command leaves a saved login that is newer than the one of the app, to the same account or to another', async function (t) {
+  claudeIs(t, 'stopped');
+  for (const target of ['b', 'c']) {
+    const s = onTarget(t, THEN, THEN + HOUR);
+    const kept = cli.preserveOutgoingAppLogin(s.ctx);
+    assert.ok(kept);
+    assert.strictEqual((await cli.switchDesktopLogin(s.ctx, target, { kept: true })).ok, true);
+    assert.deepStrictEqual(s.saved('b'), { token: SAVED_TOKEN.b, cookies: s.jar(THEN + HOUR) }, target);
+
+    const other = onTarget(t, THEN, THEN + HOUR);
+    assert.strictEqual(dr.KINDS.account(other.ctx, target).ok, true);
+    assert.deepStrictEqual(other.saved('b'), { token: SAVED_TOKEN.b, cookies: other.jar(THEN + HOUR) }, target);
+  }
+});
+
+test('the command copies a login aside that it could not save to its account', async function (t) {
+  claudeIs(t, 'stopped');
+  const s = setup(t, { key: true, running: false });
+  const file = appauth.profileCookiesPath(s.ctx, 'b');
+  assert.strictEqual(
+    whileClosed(file, () => cli.preserveOutgoingAppLogin(s.ctx)),
+    null,
+  );
+  assert.deepStrictEqual(s.saved('b'), untouched('b'));
+  const r = await cli.switchDesktopLogin(s.ctx, 'c');
+  assert.deepStrictEqual([r.ok, !!r.aside], [true, true]);
+  assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }]);
 });
 
 [true, false].forEach(function (agent) {
@@ -400,10 +460,10 @@ test('a flow to the account the app is on goes on while a failed switch is unfin
 
 // The copies of logins that no saved account is known to own: [{ token, cookies }].
 function asides(ctx) {
-  const dir = path.join(ctx.configDir, 'capture-backups', '.replaced', 'app');
+  const dir = path.join(ctx.configDir, 'kept-logins', '.unknown', 'app');
   return (fs.existsSync(dir) ? fs.readdirSync(dir) : []).map(function (stamp) {
     const read = (n) => fs.readFileSync(path.join(dir, stamp, n), 'utf8');
-    assert.match(read('unconfirmed.txt'), /not known which account/);
+    assert.strictEqual(JSON.parse(read('kept.json')).account, null);
     return { token: JSON.parse(read('app.json'))['oauth:tokenCacheV2'], cookies: read('cookies') };
   });
 }
@@ -434,7 +494,7 @@ test('the menu saves the login the app holds before it puts another in its place
   assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
 
   const locked = setup(t, { running: false });
-  assert.match(await pick(locked), /saved to no account. A copy of it is in .*\.replaced/);
+  assert.match(await pick(locked), /saved to no account. A copy of it is in .*\.unknown/);
   assert.deepStrictEqual(asides(locked.ctx), [{ token: locked.liveToken, cookies: LIVE_COOKIES }]);
   ['a', 'b'].forEach((n) => assert.deepStrictEqual(locked.saved(n), untouched(n)));
   assert.strictEqual(locked.appToken(), SAVED_TOKEN.c, 'the person picked it');
@@ -473,27 +533,45 @@ test('a login that keyflip never saved is copied aside and told of, in the menu 
     const s = setup(t, { key: true, running: way === 'keyflip c --only app' });
     forget(s, 'b');
     const said = await ways[way](s);
-    assert.match(said, /saved to no account. A copy of it is in .*\.replaced.*keyflip add <new name> --app/, way);
+    assert.match(said, /saved to no account. A copy of it is in .*\.unknown.*keyflip add <new name> --app/, way);
     assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }], way);
     assert.strictEqual(s.appToken(), SAVED_TOKEN.c, way);
   }
 });
 
-test('a login that cannot be copied aside is not replaced, and no copy stays of one the app still has', async function (t) {
+test('a login that cannot be copied aside is not replaced', async function (t) {
   claudeIs(t, 'stopped');
   const s = setup(t, { key: true, running: false });
   forget(s, 'b');
   // A file where the folder of the copies belongs: the write fails as it does on a full disk.
-  fs.writeFileSync(path.join(s.ctx.configDir, 'capture-backups'), '');
-  assert.match(await pick(s), /NOT switched: .*could not be copied aside \(E\w+\)/);
+  fs.writeFileSync(path.join(s.ctx.configDir, 'kept-logins'), '');
+  assert.match(await pick(s), /NOT switched: .*could not be copied aside \(.*E\w+\)/);
   assert.strictEqual((await cli.switchDesktopLogin(s.ctx, 'c')).ok, false);
   assert.strictEqual(s.appToken(), s.liveToken);
+});
 
-  fs.rmSync(path.join(s.ctx.configDir, 'capture-backups'));
+test('the copy of a login of no account outlives a switch that fails, and is told of when the app lost that login', async function (t) {
+  claudeIs(t, 'stopped');
+  const s = setup(t, { key: true, running: false });
+  forget(s, 'b');
+  const copy = [{ token: s.liveToken, cookies: LIVE_COOKIES }];
   const apply = () => dr.KINDS.account(s.ctx, 'c', { allowKeychainPrompt: true });
-  assert.strictEqual(whileClosed(path.join(s.ctx.appDataDir, 'config.json'), apply).ok, false);
-  assert.strictEqual(s.appToken(), s.liveToken);
-  assert.deepStrictEqual(asides(s.ctx), []);
+  const undone = whileClosed(path.join(s.ctx.appDataDir, 'config.json'), apply);
+  assert.deepStrictEqual([undone.ok, undone.aside, s.appToken()], [false, undefined, s.liveToken]);
+
+  // The cookies of c are in, and those of the app cannot be put back.
+  let told = null;
+  const half = withHalfSwitch(s.ctx, () =>
+    dr.KINDS.account(s.ctx, 'c', { allowKeychainPrompt: true, onAside: (d) => (told = d) }),
+  );
+  assert.strictEqual(half.ok, false);
+  assert.match(half.reason, /could not be put back either/);
+  assert.ok(half.aside && told === half.aside);
+  assert.deepStrictEqual(asides(s.ctx), copy, 'one copy of the same login');
+
+  assert.strictEqual(apply().ok, true);
+  assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
+  assert.deepStrictEqual(asides(s.ctx), copy, 'the switch that went through leaves it');
 });
 
 test('the menu does not close Claude for a saved login without a session cookie', async function (t) {

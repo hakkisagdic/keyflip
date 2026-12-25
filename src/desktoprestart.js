@@ -706,15 +706,18 @@ function applyOptsOf(deps) {
 
 // Save the login the app holds to `name` before a switch replaces it. -> null, or the answer of a switch that must stop:
 // the login would be lost. Without a session cookie there is none to lose, and neither is there in the files of two
-// accounts that a failed switch left: the switch puts them right.
+// accounts that a failed switch left: the switch puts them right. A sign-in older than the saved one stays out: the
+// person may have put that one back since (`keyflip restore-capture`).
 function keepLogin(ctx, name) {
+  if (_appauth.liveSignInIsOlder(ctx, name) === true) return null;
   let kept = null;
   try {
     kept = _appauth.snapshotToProfile(ctx, name, { preserve: true });
   } catch (e) {
     kept = { reason: (e && e.code) || 'error' };
   }
-  if ((kept && (kept.ok || kept.unfinished)) || !_appauth.mayHoldLogin(ctx)) return null;
+  // Saved without its cookie (a first capture) it is not kept: the cookie is the login.
+  if ((kept && ((kept.ok && kept.cookies === 'ok') || kept.unfinished)) || !_appauth.mayHoldLogin(ctx)) return null;
   return {
     ok: false,
     outgoingUnsaved: true,
@@ -722,14 +725,15 @@ function keepLogin(ctx, name) {
       "the desktop app's current login could not be saved to '" +
       name +
       "' (" +
-      ((kept && kept.reason) || 'error') +
+      ((kept && kept.reason) || (kept && kept.ok ? 'its session cookie could not be read' : 'error')) +
       '), so the app was not switched',
   };
 }
 
 // Run put() (it writes the login of `target`) where no saved account is known to own the login the app holds: that one is
-// copied aside first, and put() does not run when it cannot be. -> put()'s answer, with { aside: folder } when a login
-// was replaced that way.
+// copied aside first, and put() does not run when it cannot be. The copy stays, also when the switch fails.
+// -> put()'s answer, with { aside: folder } when the app does not hold that login any more: it was replaced, or put()
+// stopped halfway.
 function withAside(ctx, target, put) {
   if (_appauth.savedLoginProblem(ctx, target)) return put(); // it writes nothing then, and says why
   const left = _appauth.setAside(ctx);
@@ -744,12 +748,11 @@ function withAside(ctx, target, put) {
     };
   const r = put();
   if (!left.dir) return r;
-  if (r.ok) {
-    _log.log('desktop: the login that ' + target + ' replaced in the app is saved under no account; copy: ' + left.dir);
-    return Object.assign(r, { aside: left.dir });
-  }
-  fs.rmSync(left.dir, { recursive: true, force: true }); // the app still has it
-  return r;
+  const what = r.ok
+    ? 'that ' + target + ' replaced in the app'
+    : 'the app had before a switch to ' + target + ' failed';
+  _log.log('desktop: the login ' + what + ' is saved under no account; copy: ' + left.dir);
+  return r.ok || r.half ? Object.assign(r, { aside: left.dir }) : r;
 }
 
 // What a person is told about it.
@@ -781,9 +784,8 @@ const KINDS = {
       if (lost && !opts.rollback) return lost; // a rollback has saved it already
     }
     // The person may have signed in to the target by hand after a switch that failed; the cookie is only on disk now that
-    // the app is closed. Or the app renewed the one it has. An older sign-in stays out: the person may have put the saved
-    // one back since (`keyflip restore-capture`).
-    if (out.known && out.profile === target && !opts.rollback && _appauth.liveSignInIsOlder(ctx, target) !== true) {
+    // the app is closed. Or the app renewed the one it has.
+    if (out.known && out.profile === target && !opts.rollback) {
       const lost = keepLogin(ctx, target);
       if (lost) return lost;
     }

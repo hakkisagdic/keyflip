@@ -19,13 +19,14 @@
 import fs from 'fs';
 import path from 'path';
 import * as backuprotate from './backuprotate.js';
+import * as savedlogin from './savedlogin.js';
 import { isMissing, unreadable } from './readfault.js';
 
 const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
 const SESSION_MARKERS = ['sessionKey'];
 const UNCONFIRMED = 'unconfirmed.txt';
-// The slot of the desktop and browser logins a switch replaced without knowing whose they are. No account can have this
+// The slot of the browser logins a switch replaced without knowing whose they are. No account can have this
 // name.
 const ASIDE = '.replaced';
 
@@ -284,20 +285,25 @@ function forgetAccount(ctx, account) {
         /* not there, or something stays in it */
       }
     });
-  ['app', 'browser'].forEach(function (s) {
-    const aside = surfaceDir(ctx, ASIDE, s);
+  // The kept copies of its desktop login (savedlogin.js): the ones that a newer copy of the same login followed go.
+  const kept = savedlogin.remove(
+    ctx,
+    { account: account, kind: 'app', parts: appFiles(ctx, account) },
+    { person: true },
+  );
+  if (kept.stays) stays.push(...kept.stays);
+  else stays.push({ path: savedlogin.keptDir(ctx, account, 'app'), why: kept.detail || 'could not be removed' });
+  const unnamed = function (dir, what, count) {
     try {
-      const n = list(ctx, ASIDE, s).length;
-      const what = s === 'app' ? 'desktop' : s;
+      const n = count();
       if (n)
-        stays.push({
-          path: aside,
-          why: n + ' ' + what + ' login(s) a switch replaced; they do not say whose they are',
-        });
+        stays.push({ path: dir, why: n + ' ' + what + ' login(s) a switch replaced; they do not say whose they are' });
     } catch (e) {
-      failed(aside, 'read', e.cause || e);
+      failed(dir, 'read', e.cause || e);
     }
-  });
+  };
+  unnamed(savedlogin.keptDir(ctx, null, 'app'), 'desktop', () => savedlogin.list(ctx, null, 'app').length);
+  unnamed(surfaceDir(ctx, ASIDE, 'browser'), 'browser', () => list(ctx, ASIDE, 'browser').length);
   return stays;
 }
 
@@ -322,15 +328,6 @@ function backupBrowserLogin(ctx, slot, browserId, sql) {
   files[UNCONFIRMED] = 'It is not known which account this login belongs to.\n';
   files[browserId + '.sql'] = sql;
   return backup(ctx, slot, 'browser', files, { whole: true });
-}
-
-// The desktop app's login when no saved account is known to own it, before another one takes its place.
-function backupAppLogin(ctx, tokens, cookies) {
-  const files = {};
-  files[UNCONFIRMED] = 'It is not known which account this login belongs to.\n';
-  files['app.json'] = tokens;
-  files.cookies = cookies;
-  return backup(ctx, ASIDE, 'app', files, { whole: true });
 }
 
 // opts.unconfirmed: it is not known whose login this is; such a set is restored only when --from names it.
@@ -483,7 +480,6 @@ export {
   cliVerdict,
   backup,
   backupApp,
-  backupAppLogin,
   backupBrowser,
   backupBrowserLogin,
   backupCli,

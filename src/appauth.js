@@ -21,6 +21,7 @@ import { run } from './exec.js';
 import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
+import * as _savedlogin from './savedlogin.js';
 import * as _ledger from './ledger.js';
 import * as _appsignin from './appsignin.js';
 import * as _sessionage from './sessionage.js';
@@ -586,7 +587,8 @@ function liveAppSession(ctx, opts) {
 // the actual auth) into profile <name>. Returns { ok, cookies } where cookies is
 // 'ok' | 'incomplete' | 'missing' — 'incomplete' means the DB was copied but has
 // no sessionKey yet (Chromium hadn't flushed a fresh login to disk; capturing
-// again with the app closed fixes it).
+// again with the app closed fixes it). Both halves are saved or neither is (savedlogin.js): `ok` never stands beside a
+// session cookie that was there and could not be written.
 // When opts.instanceUserDataDir is given, the cookie snapshot goes into that
 // isolated clone instead of the base app dir; the token cache still lands in
 // config.json because Electron's safeStorage key is machine-wide.
@@ -613,17 +615,20 @@ function snapshotToProfile(ctx, name, opts) {
   // actually copied, before anything of the saved capture is touched.
   let cookies = 'missing';
   let staged = null;
+  let jar = null; // its content
   try {
     const ck = cookiesPath(ctx);
     if (ck && fs.existsSync(ck)) {
       staged = dest + '.new-' + process.pid;
       copyCookieDb(ck, staged, opts.run);
+      jar = fs.readFileSync(staged);
       cookies = jarHasSession(staged, opts.run) ? 'ok' : 'incomplete';
     }
   } catch (e) {
     /* cookies snapshot is best-effort */
     dropFile(staged);
     staged = null;
+    jar = null;
     cookies = 'missing';
   }
   // opts.accept(file): is the copy still the sign-in the caller looked at? Nothing is written when it is not.
@@ -673,29 +678,35 @@ function snapshotToProfile(ctx, name, opts) {
         ' --app',
     };
   }
-  // Keep the previous capture in a dated backup before replacing it (skipped when nothing changed).
-  if (!opts.instanceUserDataDir && !sameCapture(profilePath(ctx, name), snapText, dest, staged)) {
+  // The same session, renewed since it was saved?
+  const madeAt = staged && previous ? signedInAt(staged, opts.run || ctx.run) : null;
+  const same = madeAt !== null && madeAt === signedInAt(dest, opts.run || ctx.run);
+  dropFile(staged);
+  // A dated backup too (skipped when nothing changed): `keyflip restore-capture` reads those.
+  if (!opts.instanceUserDataDir && !sameCapture(profilePath(ctx, name), snapText, dest, jar)) {
     try {
       _capturekeep.backupApp(ctx, name);
     } catch (e) {
-      /* a failed backup must not block a good capture */
+      /* the save below keeps a copy of its own, and stops when it cannot */
     }
   }
+  const login = { account: name, kind: 'app', parts: { 'app.json': profilePath(ctx, name), cookies: dest } };
   // The two halves belong together: a Ctrl+C waits until both are written.
-  signalsLater(function () {
-    atomicWrite(profilePath(ctx, name), snapText, 0o600);
-    if (!staged) return;
-    try {
-      fs.renameSync(staged, dest);
-    } catch (e) {
-      try {
-        fs.copyFileSync(staged, dest);
-      } catch (e2) {
-        cookies = 'missing';
-      }
-      dropFile(staged);
-    }
-  });
+  const put = signalsLater(() =>
+    _savedlogin.save(
+      ctx,
+      login,
+      { 'app.json': snapText, cookies: jar },
+      {
+        // A switch and the background passes have read whose login it is; else a person named the account.
+        owner: opts.preserve || opts.accept ? 'account' : 'person',
+        // Without its cookie only a first capture gets here: it replaces nothing, and says whose login the app has.
+        holds: cookies === 'ok' || !previous,
+        same: same,
+      },
+    ),
+  );
+  if (!put.ok) return { ok: false, reason: put.detail };
   // Re-saving the outgoing login during a switch is not a capture (opts.preserve).
   if (!opts.preserve)
     _ledger.append(ctx, {
@@ -744,7 +755,7 @@ function dropFile(p) {
 
 // Is the new capture byte-identical to the saved one? Then a backup would only push a real older
 // capture out of the last-5 window.
-function sameCapture(snapPath, snapText, cookieDest, staged) {
+function sameCapture(snapPath, snapText, cookieDest, jar) {
   try {
     if (fs.readFileSync(snapPath, 'utf8') !== snapText) return false;
   } catch (e) {
@@ -752,9 +763,7 @@ function sameCapture(snapPath, snapText, cookieDest, staged) {
   }
   try {
     const a = fs.existsSync(cookieDest) ? fs.readFileSync(cookieDest) : null;
-    const b = staged && fs.existsSync(staged) ? fs.readFileSync(staged) : null;
-    if (a === null || b === null) return a === b;
-    return a.equals(b);
+    return a === null || jar === null ? a === jar : a.equals(jar);
   } catch (e) {
     return false;
   }
@@ -913,16 +922,18 @@ function savedLoginProblem(ctx, name) {
 // Is the app's sign-in older than the saved one of <name>? One session renewed since it was saved has the same time, and
 // what the app holds of it is the later copy: that is not older. null: the times cannot be read.
 function liveSignInIsOlder(ctx, name) {
-  const at = function (jar) {
-    const t = _sessionage.jarTimes(jar, { run: ctx.run }) || signInWithoutSqlite(jar);
-    return t ? t.signedInAt : null;
-  };
-  const [live, saved] = [at(cookiesPath(ctx)), at(profileCookiesPath(ctx, name))];
+  const live = signedInAt(cookiesPath(ctx), ctx.run);
+  const saved = signedInAt(profileCookiesPath(ctx, name), ctx.run);
   return live === null || saved === null ? null : live < saved;
 }
+// When the person signed in to the session of this cookie file (ms), or null.
+function signedInAt(jar, run) {
+  const t = _sessionage.jarTimes(jar, { run: run }) || signInWithoutSqlite(jar);
+  return t && t.signedInAt ? t.signedInAt : null;
+}
 
-// Copy the login the app holds to where no account has it (capturekeep.backupAppLogin): it is about to be replaced and
-// nobody knows, or keyflip never saved, whose it is. App must be closed.
+// Copy the login the app holds to the kept ones (savedlogin.js): it is about to be replaced and nobody knows, or keyflip
+// never saved, whose it is. The copy stays, whatever becomes of the switch. App must be closed.
 // -> { dir } | { none: true } (no login there, or the files of two accounts that a failed switch left)
 //  | { failed: why } (it could not be kept: do not replace it)
 function setAside(ctx) {
@@ -936,8 +947,9 @@ function setAside(ctx) {
     KEYS.forEach(function (k) {
       if (typeof cfg[k] === 'string' && cfg[k]) tokens[k] = cfg[k];
     });
-    const dir = _capturekeep.backupAppLogin(ctx, JSON.stringify(tokens, null, 2), fs.readFileSync(staged));
-    return dir ? { dir: dir } : { failed: 'its copy could not be written' };
+    const parts = { 'app.json': JSON.stringify(tokens, null, 2), cookies: fs.readFileSync(staged) };
+    const kept = _savedlogin.keep(ctx, null, 'app', parts);
+    return kept.ok ? { dir: kept.kept } : { failed: kept.detail };
   } catch (e) {
     return { failed: (e && e.code) || 'error' };
   } finally {
@@ -1022,7 +1034,8 @@ function applyFromProfile(ctx, name, opts) {
       staged.forEach((s) => dropFile(s.tmp)); // first, for they take the room; the saved login still holds the same
       const lost = tried.filter((f) => !putBack(f.at, f.before)).map((f) => f.at);
       if (mark && !lost.length) putBack(mark, markBefore);
-      return notPut(e, lost.length ? notPutBack(lost, cp, copy) : UNTOUCHED);
+      // half: the app does not hold the login it had any more.
+      return Object.assign(notPut(e, lost.length ? notPutBack(lost, cp, copy) : UNTOUCHED), { half: !!lost.length });
     }
     dropFile(journal); // a stale journal of the cookies before
     dropFile(mark);

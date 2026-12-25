@@ -313,7 +313,7 @@ test('a login that cannot be written to its account is not replaced', function (
   for (const opts of [{}, { allowKeychainPrompt: true }]) {
     const r = dr.KINDS.account(s.ctx, 'c', opts);
     assert.deepStrictEqual([r.ok, r.outgoingUnsaved], [false, true]);
-    assert.match(r.reason, /could not be saved to 'b' \(E\w+\)/);
+    assert.match(r.reason, /could not be saved to 'b' \(.*E\w+\)/);
     assert.strictEqual(s.appOn(), 'live');
   }
   assert.strictEqual(dr.KINDS.account(s.ctx, 'c', { rollback: true }).ok, true, 'putting a login back goes on');
