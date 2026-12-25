@@ -776,6 +776,8 @@ function pruneConfigBackups(ctx, keep) {
   }
 }
 
+const UNTOUCHED = 'the app keeps the login it had';
+
 // Restore profile <name>'s desktop login into config.json. App must be closed.
 // When opts.instanceUserDataDir is given, the cookie snapshot goes into that
 // isolated clone instead of the base app dir; the token cache still lands in
@@ -828,34 +830,45 @@ function applyFromProfile(ctx, name, opts) {
   });
   if (!changed) return { ok: false, reason: 'saved desktop login was empty' };
 
-  let mode = 0o600;
+  // The session cookies are the app's actual login: without them the app re-authenticates from the old cookie and
+  // rewrites the old tokens. The two files belong together, so either both are written (a Ctrl+C waits for that) or the
+  // app keeps the login it had: the token of one account beside the cookie of another would be saved as the first one's.
+  const ck = opts.instanceUserDataDir ? path.join(opts.instanceUserDataDir, 'Cookies') : cookiesPath(ctx);
+  const journal = opts.instanceUserDataDir
+    ? path.join(opts.instanceUserDataDir, 'Cookies-journal')
+    : cookiesJournalPath(ctx);
+  const notPut = function (e, left) {
+    const why = "the saved desktop login for '" + name + "' could not be put in place (" + ((e && e.code) || 'error');
+    return { ok: false, reason: why + '); ' + left };
+  };
+  let before;
+  let jar;
   try {
-    mode = fs.statSync(cp).mode & 0o777;
+    before = fs.readFileSync(cp);
+    jar = fs.readFileSync(savedCkPre);
   } catch (e) {
-    /* keep default */
+    return notPut(e, UNTOUCHED);
   }
-  atomicWrite(cp, JSON.stringify(cfg, null, 2), mode);
-
-  // Restore the account's session cookies — the app's actual login. Without this
-  // the app just re-authenticates from the old cookie and rewrites the old tokens.
-  try {
-    const savedCk = profileCookiesPath(ctx, name);
-    const ck = opts.instanceUserDataDir ? path.join(opts.instanceUserDataDir, 'Cookies') : cookiesPath(ctx);
-    if (ck && fs.existsSync(savedCk)) {
-      fs.copyFileSync(savedCk, ck);
-      try {
-        const journal = opts.instanceUserDataDir
-          ? path.join(opts.instanceUserDataDir, 'Cookies-journal')
-          : cookiesJournalPath(ctx);
-        if (journal) fs.rmSync(journal, { force: true });
-      } catch (e) {
-        /* stale journal */
-      }
+  return signalsLater(function () {
+    try {
+      atomicWrite(cp, JSON.stringify(cfg, null, 2)); // keeps the file's mode
+    } catch (e) {
+      return notPut(e, e && e.tmpPath ? e.message : UNTOUCHED);
     }
-  } catch (e) {
-    /* best-effort */
-  }
-  return { ok: true };
+    try {
+      atomicWrite(ck, jar);
+    } catch (e) {
+      if (e && e.tmpPath) dropFile(e.tmpPath); // the saved login still holds the same
+      try {
+        atomicWrite(cp, before);
+      } catch (e2) {
+        return notPut(e, 'config.json could not be put back either, so sign in in Claude once');
+      }
+      return notPut(e, UNTOUCHED);
+    }
+    dropFile(journal); // a stale journal of the cookies before
+    return { ok: true };
+  });
 }
 
 // Sign the desktop app out: remove its login tokens from config.json (app closed).

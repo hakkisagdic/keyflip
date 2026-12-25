@@ -38,7 +38,17 @@ function atomicWrite(filePath, data, mode) {
   } catch (e) {
     /* ignore */
   }
-  fs.writeFileSync(tmp, data, { mode: mode });
+  try {
+    fs.writeFileSync(tmp, data, { mode: mode });
+  } catch (e) {
+    // A part of the content (a full disk): of no use, and it can hold a login.
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch (e2) {
+      /* ignore */
+    }
+    throw e;
+  }
   try {
     fs.renameSync(tmp, filePath);
   } catch (e) {

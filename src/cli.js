@@ -547,7 +547,7 @@ function sayLockWait(what) {
 
 // The command that holds a lock now. held: its locks; said: the lines it printed, hidden: not shown yet (showHidden);
 // yes: the answer it already has { key, agreed, inputs }; agreed: what a yes to its question covers (turnsAgreed);
-// inputs: what it read (readInput); over: it ended.
+// inputs: what it read (readInput, keyForRun); over: it ended.
 const lockScope = new AsyncLocalStorage();
 function heldScope() {
   const s = lockScope.getStore();
@@ -591,6 +591,16 @@ function readInput(src) {
   const text = fs.readFileSync(src === '-' ? 0 : src, 'utf8');
   if (scope) scope.inputs.set(src, text);
   return text;
+}
+
+// Where this command keeps the Keychain key of the desktop app (safeStorageMemo), in memory only: the run after a
+// question opens no second Keychain window.
+const APP_KEY = Symbol('app key');
+function keyForRun() {
+  const scope = heldScope();
+  if (!scope) return {};
+  if (!scope.inputs.has(APP_KEY)) scope.inputs.set(APP_KEY, {});
+  return scope.inputs.get(APP_KEY);
 }
 
 // The lines a second run said again before the question: shown after all when it takes another way.
@@ -1544,7 +1554,7 @@ async function cmdSwitch(ctx, rest, held) {
 
   // Which account the app is on, read once for the whole switch (a dry run asks for no Keychain access). Unless it
   // is confirmed it is a guess: good enough to go and switch, never to say that the app is already there.
-  const appKey = held ? held.appKey : {}; // the Keychain key of this switch, so that one answered dialog is enough
+  const appKey = held ? held.appKey : keyForRun(); // the Keychain key of this switch: one answered dialog is enough
   const appRead = liveAppLogin(ctx, appKey);
   const prevApp = appRead.profile;
   const appIsOn = function (n) {
@@ -1638,6 +1648,12 @@ async function cmdSwitch(ctx, rest, held) {
   let signedIn = null;
   async function checkSignIn(appl) {
     if (!appReopened || !appl || !appl.ok || instanceUserDataDir) return;
+    if (!(await waitForOpen(ctx))) {
+      // Its cookies lie there untouched, which says nothing about the sign-in.
+      appReopened = 0;
+      print('  ' + style.warn('⚠') + ' Claude did not open again. Open it yourself.');
+      return;
+    }
     print('  ↳ ' + style.dim('checking that Claude accepts the saved sign-in (about half a minute)...'));
     signedIn = await verifyAppRelogin(ctx, { since: appReopened });
     _appsignin.noteVerdict(ctx, name, signedIn);
@@ -1832,7 +1848,7 @@ async function cmdSwitch(ctx, rest, held) {
         return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
       }
     }
-    preserveOutgoingAppLogin(ctx);
+    preserveOutgoingAppLogin(ctx, appKey);
     const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     const lagCons = consolidateAndReport(ctx);
     if (appRunning) {
@@ -2367,7 +2383,7 @@ async function cmdSwitch(ctx, rest, held) {
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-    preserveOutgoingAppLogin(ctx);
+    preserveOutgoingAppLogin(ctx, appKey);
     const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     if (cutAgents.length || ended.length) record(ended, appl && appl.ok ? name : appRead.profile);
     const cons = consolidateAndReport(ctx);
@@ -2397,7 +2413,7 @@ async function cmdSwitch(ctx, rest, held) {
   await refreshIfNeeded();
   const did = core.performSwitch(ctx, name);
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-  preserveOutgoingAppLogin(ctx);
+  preserveOutgoingAppLogin(ctx, appKey);
   const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
   const cons = consolidateAndReport(ctx);
   printMoved(did, appl, manage ? '' : '. Restart Claude Code to apply.');
@@ -14933,7 +14949,8 @@ const cmdFleet = makeCmdFleet({
   resolveMachine,
   // For a command that asks another question after it changed something: the person may leave there, and then lockedOnce
   // never gets to write the history.
-  saveHistory: (ctx) => _vcs.autoCommit(ctx, ctx._vcsLabel || 'update'),
+  // Always an entry: a note that was shown changes no file here, and undo must not take back what came before it.
+  saveHistory: (ctx) => _vcs.autoCommit(ctx, ctx._vcsLabel || 'update', { always: true }),
   unlocked,
   withLock,
 });
@@ -18643,11 +18660,11 @@ function appActiveProfile(ctx) {
 // only on a CONFIRMED token decrypt: the allowlist-org fallback is a guess, and a
 // wrong guess would overwrite a good capture with another account's blob (same rule
 // `keyflip add` follows when it refuses to auto-name an unidentified app login).
-function preserveOutgoingAppLogin(ctx) {
+function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (!ctx.appDataDir || appctl.isDesktopAppRunning(ctx.platform)) return null;
   let det = null;
   try {
-    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
+    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true, safeStorageMemo: keyMemo }));
   } catch (e) {
     return null;
   }
@@ -22932,6 +22949,16 @@ async function waitForQuit(ctx, timeoutMs) {
   }
 }
 
+// Did the app come up after it was opened?
+async function waitForOpen(ctx) {
+  const deadline = ctx.openWaitMs !== undefined ? ctx.openWaitMs : 15000;
+  for (let waited = 0; !appctl.isDesktopAppUp(ctx.platform); waited += 500) {
+    if (waited >= deadline) return false;
+    await sleep(500);
+  }
+  return true;
+}
+
 // Delete ALL of keyflip's saved data: every profile secret from the credential
 // store, then the whole config dir. Shared by `clean` and `uninstall --purge`.
 function wipeKeyflipData(ctx) {
@@ -24343,21 +24370,14 @@ async function dispatch(ctx, cmd, rest) {
       case 'auditlog':
         return cmdAuditLog(ctx, rest);
       case 'undo':
-        return withLock(
-          ctx,
-          function () {
-            return cmdUndo(ctx);
-          },
-          'undo',
-        );
+        // The general lock: undo rewrites the files that every other command changes under it.
+        return withLock(ctx, function () {
+          return cmdUndo(ctx);
+        });
       case 'restore':
-        return withLock(
-          ctx,
-          function () {
-            return cmdRestore(ctx, rest);
-          },
-          'restore',
-        );
+        return withLock(ctx, function () {
+          return cmdRestore(ctx, rest);
+        });
       case 'handover':
         return cmdHandover(ctx, rest);
       case 'consolidate':

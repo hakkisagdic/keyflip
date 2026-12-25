@@ -169,13 +169,16 @@ function purgeIgnoredFromIndex(ctx) {
 }
 
 // Stage everything (minus .gitignore'd secrets) and commit IF something changed. Best-effort.
-function commit(ctx, message) {
+// opts.always: also when nothing changed, for work that leaves no trace in the versioned files (see undo).
+function commit(ctx, message, opts) {
+  const always = !!(opts && opts.always);
   if (!isEnabled(ctx) || !isRepo(ctx)) return false;
   const add = git(ctx, ['add', '-A']);
   if (!add || add.code !== 0) return false;
   const st = git(ctx, ['status', '--porcelain']);
-  if (!st || !String(st.stdout || '').trim()) return false; // nothing to commit
-  const r = git(ctx, IDENT.concat(['commit', '-q', '-m', 'keyflip: ' + String(message || 'update')]));
+  if (!st || (!always && !String(st.stdout || '').trim())) return false; // nothing to commit
+  const how = ['commit', '-q'].concat(always ? ['--allow-empty'] : []);
+  const r = git(ctx, IDENT.concat(how, ['-m', 'keyflip: ' + String(message || 'update')]));
   return !!(r && r.code === 0);
 }
 
@@ -210,12 +213,12 @@ function tracked(ctx) {
     .filter(Boolean);
 }
 
-// Auto-version hook for the mutation funnel: ensure the repo, then commit with a label.
-function autoCommit(ctx, label) {
+// Auto-version hook for the mutation funnel: ensure the repo, then commit with a label (opts: see commit).
+function autoCommit(ctx, label, opts) {
   try {
     if (!isEnabled(ctx)) return false;
     ensureRepo(ctx);
-    return commit(ctx, label);
+    return commit(ctx, label, opts);
   } catch (e) {
     return false;
   }
@@ -265,6 +268,20 @@ function undo(ctx) {
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
   const count = git(ctx, ['rev-list', '--count', 'HEAD']);
   if (!count || parseInt(String(count.stdout || '0').trim(), 10) < 2) return { ok: false, reason: 'nothing-to-undo' };
+  // An entry for work that changed none of the files here (commit's `always`), but for keyflip's own log: going past it
+  // would take back an older change, which is not the last one.
+  const rest = ['.', ':(exclude)logs', ':(exclude).update-check.json'];
+  const same = git(ctx, ['diff', '--quiet', 'HEAD~1', 'HEAD', '--'].concat(rest));
+  if (same && same.code === 0) {
+    const last = log(ctx, 1)[0];
+    return {
+      ok: false,
+      reason:
+        'the last change' +
+        (last ? ' (' + last.subject.replace(/^keyflip: /, '') + ')' : '') +
+        ' left nothing that undo can take back. To go back further: keyflip history, then keyflip restore <ref>',
+    };
+  }
   const r = keepFiles(ctx, function () {
     return git(ctx, IDENT.concat(['revert', '--no-edit', 'HEAD']));
   });

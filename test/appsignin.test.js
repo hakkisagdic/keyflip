@@ -18,6 +18,7 @@ import * as desktopflow from '../src/kfagent/desktopflow.js';
 import * as journal from '../src/kfagent/journal.js';
 import * as lock from '../src/lock.js';
 import * as loginhealth from '../src/loginhealth.js';
+import * as platform from '../src/platform.js';
 import * as profiles from '../src/profiles.js';
 
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
@@ -945,4 +946,116 @@ test('after add --app the status names the right account without the Keychain, a
   const tokenIn = (n) => JSON.parse(fs.readFileSync(appauth.profilePath(m.ctx, n), 'utf8'))['oauth:tokenCacheV2'];
   assert.strictEqual(tokenIn('acct-a'), tokenOf('acct-a'));
   assert.strictEqual(tokenIn('acct-b'), tokenOf('acct-b'));
+});
+
+// ---- what the readings of FAB-4800 left ----
+
+test('a sign-in made by hand after the refusal is no refusal when the look comes late', async function (t) {
+  const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW + 26000 }));
+  const watch = (target) =>
+    appsignin.watch(m.ctx, { polls: 2, stepMs: 0, sleep: async () => {}, session: () => true, since: NOW, target });
+  const by = (from, to, ms) => appLog(m, lines(NOW + ms, signedInLines(from, to)));
+  // The switch to acct-a: keyflip ended after it had opened the app, and a person signed in there.
+  appLog(m, lines(NOW + 1000, signedInLines('acct-b', 'acct-a')) + lines(NOW + 2000, REFUSED));
+  assert.strictEqual(await watch('acct-a'), false, 'the account named before the refusal is no new sign-in');
+  by('acct-a', 'acct-a', 26000);
+  assert.strictEqual(await watch('acct-a'), true);
+  assert.strictEqual(await watch('acct-b'), false, 'another account than the one switched to');
+  // The copy the app was opened with is the refused one; one that was saved since is not.
+  appsignin.noteVerdict(m.ctx, 'acct-a', true, NOW);
+  assert.ok(appsignin.refusedAt(m.ctx, 'acct-a'), 'the old copy stays out of automatic switches');
+  fs.writeFileSync(appauth.profileCookiesPath(m.ctx, 'acct-a'), jar(NOW + 26000));
+  for (const ok of [true, false]) {
+    appsignin.noteVerdict(m.ctx, 'acct-a', ok, NOW);
+    assert.strictEqual(appsignin.refusedAt(m.ctx, 'acct-a'), null, 'the new copy is good: ' + ok);
+  }
+  by('acct-a', 'acct-b', 40000);
+  assert.strictEqual(await watch('acct-a'), false, 'the person went on to another account');
+});
+
+// The restart that follows the CLI, without the agent, from acct-b to acct-a.
+function follow(t, more) {
+  const m = mac(t, Object.assign({}, byHand, { cli: 'acct-a', app: 'acct-b', live: NOW - DAY }));
+  const s = { m: m, told: [], running: true };
+  const deps = Object.assign(
+    {
+      notify: async (_event, message) => void s.told.push(message),
+      gate: false,
+      pollMs: 1,
+      openWaitMs: 5,
+      detector: { check: () => ({ busy: false, reason: 'idle' }) },
+      desktopAccount: () => 'acct-b',
+      isRunning: () => s.running,
+      quit: async () => void (s.running = false),
+      open: () => void (s.running = true),
+      kinds: { account: async () => ({ ok: true }) },
+      signedIn: async () => true,
+    },
+    more(s),
+  );
+  desktoprestart.request(m.ctx, { kind: 'account', target: 'acct-a', reason: 'keyflip_switch' });
+  s.pass = () => desktoprestart.processPending(m.ctx, deps);
+  return s;
+}
+
+test('what the app shows after another switch by hand is not told of the account before', async function (t) {
+  for (const kept of [false, true]) {
+    const s = follow(t, (own) => ({
+      signedIn: async function () {
+        desktophold.recordManual(own.m.ctx, 'acct-b', { by: 'cli' }); // `keyflip acct-b --restart` meanwhile
+        return kept;
+      },
+    }));
+    assert.strictEqual((await s.pass()).state, 'restarted');
+    assert.doesNotMatch(s.told.join('\n'), /no longer accepted/);
+    assert.strictEqual(appsignin.refusedAt(s.m.ctx, 'acct-a'), null);
+    assert.strictEqual(desktophold.readManual(s.m.ctx).target, 'acct-b', 'the choice of the person stays');
+  }
+});
+
+test('a Claude that does not open again is no finished restart, and says nothing about the sign-in', async function (t) {
+  const s = follow(t, () => ({ open: () => {}, signedIn: async () => assert.fail('nothing to look at') }));
+  appsignin.noteVerdict(s.m.ctx, 'acct-a', false);
+  const out = await s.pass();
+  assert.strictEqual(out.state, 'open-failed', JSON.stringify(out));
+  assert.match(s.told.join('\n'), /Claude Desktop did not reopen .*Open it yourself/);
+  assert.ok(appsignin.refusedAt(s.m.ctx, 'acct-a'), 'an earlier refusal stands');
+  assert.strictEqual(desktoprestart.readPending(s.m.ctx), null);
+});
+
+test('a switch at the terminal says that Claude did not open again', async function (t) {
+  const m = mac(
+    t,
+    Object.assign({}, byHand, { app: 'acct-b', used: { 'acct-a': 1, 'acct-b': 0 }, live: NOW - DAY, allow: true }),
+  );
+  m.ctx.openWaitMs = 0;
+  appsignin.noteVerdict(m.ctx, 'acct-a', false);
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  const now = m.ctx.now;
+  m.ctx.now = function () {
+    // Asked for the backup of its login, once the app is closed: from there on it does not come up.
+    if (!platform.isDesktopAppRunning('darwin')) process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+    return now();
+  };
+  const r = await run(m, ['acct-a', '--only', 'app,cli', '--restart', '--no-verify']);
+  assert.match(r.text, /Claude did not open again\. Open it yourself/);
+  assert.doesNotMatch(r.text, /checking that Claude accepts/);
+  assert.ok(appsignin.refusedAt(m.ctx, 'acct-a'), 'an earlier refusal stands: nothing was seen');
+});
+
+test('one answered Keychain window is enough for a switch that asks a question', async function (t) {
+  const m = mac(
+    t,
+    Object.assign({}, byHand, { app: 'acct-b', used: { 'acct-a': 1, 'acct-b': 0 }, live: NOW - DAY, allow: true }),
+  );
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  t.after(() => delete process.env.KEYFLIP_TEST_CLAUDE);
+  atTerminal(t);
+  process.stdin.write('y\n');
+  const r = await run(m, ['acct-a', '--only', 'cli,app', '--no-verify']);
+  assert.match(r.text, /Continue\? \[y\/N\]/);
+  assert.match(r.text, /Switched to: acct-a@example\.test/);
+  assert.strictEqual(m.asked.length, 1, r.text);
+  noSecrets(r.text);
 });

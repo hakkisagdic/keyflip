@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import * as appauth from '../src/appauth.js';
 import * as profiles from '../src/profiles.js';
 import { tmpdir } from './helpers.js';
@@ -472,3 +473,83 @@ test('readLiveTokenCache decrypts v10 config cache read-only and reports missing
   assert.strictEqual(empty.cache, null);
   assert.match(empty.note, /no token cache/);
 });
+
+// FAB-4800: the token of one account beside the cookie of another would be saved as a login of the first one.
+test('applyFromProfile leaves the login that was there when the cookies cannot be written', function (t) {
+  const s = setup();
+  fs.chmodSync(s.cfg, 0o640);
+  fs.chmodSync(s.cookies, 0o600);
+  appauth.snapshotToProfile(s.ctx, 'A');
+  const other = JSON.stringify({ keep: 'me', 'oauth:tokenCacheV2': 'TOKEN-B-V2' });
+  fs.writeFileSync(s.cfg, other);
+  fs.writeFileSync(s.cookies, 'sessionKey COOKIES-B');
+  const now = () => [fs.readFileSync(s.cfg, 'utf8'), fs.readFileSync(s.cookies, 'utf8')];
+  const files = fs.readdirSync(s.ctx.appDataDir).sort();
+  const own = { copyFileSync: fs.copyFileSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  t.after(() => Object.assign(fs, own));
+  const fails = (name, at) =>
+    function () {
+      const file = String(arguments[at]);
+      if (!file.startsWith(s.cookies)) return own[name].apply(fs, arguments);
+      if (name === 'writeFileSync') own[name].call(fs, file, 'sess'); // the disk is full half way
+      throw Object.assign(new Error('made up'), { code: 'ENOSPC' });
+    };
+  for (const broken of [['writeFileSync'], ['writeFileSync', 'renameSync'], ['renameSync', 'writeInPlace']]) {
+    fs.copyFileSync = fails('copyFileSync', 1);
+    if (broken.includes('writeFileSync')) fs.writeFileSync = fails('writeFileSync', 0);
+    if (broken.includes('renameSync')) fs.renameSync = fails('renameSync', 1);
+    if (broken.includes('writeInPlace'))
+      fs.writeFileSync = function (file) {
+        if (file === s.cookies) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+        return own.writeFileSync.apply(fs, arguments);
+      };
+    const r = appauth.applyFromProfile(s.ctx, 'A');
+    Object.assign(fs, own);
+    assert.strictEqual(r.ok, false, broken.join());
+    assert.match(r.reason, /could not be put in place .*the app keeps the login it had/);
+    assert.deepStrictEqual(now(), [other, 'sessionKey COOKIES-B'], broken.join());
+    assert.deepStrictEqual(fs.readdirSync(s.ctx.appDataDir).sort(), files, 'no copy of a cookie is left');
+  }
+  assert.strictEqual(appauth.applyFromProfile(s.ctx, 'A').ok, true);
+  assert.match(now().join(), /TOKEN-A-V2[^]*COOKIES-A/);
+  if (process.platform !== 'win32') {
+    assert.strictEqual(fs.statSync(s.cfg).mode & 0o777, 0o640);
+    assert.strictEqual(fs.statSync(s.cookies).mode & 0o777, 0o600);
+  }
+});
+
+test(
+  'Ctrl+C does not leave the token of one account beside the cookie of another',
+  { skip: process.platform === 'win32' },
+  function () {
+    const s = setup();
+    appauth.snapshotToProfile(s.ctx, 'A');
+    fs.writeFileSync(s.cfg, JSON.stringify({ 'oauth:tokenCacheV2': 'TOKEN-B-V2' }));
+    fs.writeFileSync(s.cookies, 'sessionKey COOKIES-B');
+    const file = path.join(s.ctx.home, 'apply.mjs');
+    // The signal comes when the token is in place, and is given time to arrive.
+    fs.writeFileSync(
+      file,
+      `import fs from 'fs';
+import * as appauth from ${JSON.stringify(new URL('../src/appauth.js', import.meta.url).href)};
+const rename = fs.renameSync;
+fs.renameSync = function (a, b) {
+  rename(a, b);
+  if (!String(b).endsWith('config.json')) return;
+  process.kill(process.pid, 'SIGINT');
+  const t = Date.now();
+  while (Date.now() - t < 200);
+};
+const ctx = ${JSON.stringify({ platform: 'darwin', home: s.ctx.home, configDir: s.ctx.configDir, appDataDir: s.ctx.appDataDir })};
+ctx.now = () => '2026-01-01T00:00:00.000Z';
+console.log(appauth.applyFromProfile(ctx, 'A').ok);
+setTimeout(() => console.log('still running'), 3000);
+`,
+    );
+    const r = spawnSync(process.execPath, [file], { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL' });
+    assert.strictEqual(r.signal, 'SIGINT', r.stderr);
+    assert.strictEqual(r.stdout, 'true\n');
+    assert.match(fs.readFileSync(s.cfg, 'utf8'), /TOKEN-A-V2/);
+    assert.match(fs.readFileSync(s.cookies, 'utf8'), /COOKIES-A/);
+  },
+);
