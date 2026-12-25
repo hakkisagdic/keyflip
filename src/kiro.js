@@ -407,6 +407,17 @@ function readText(file) {
   }
 }
 
+// The same where the answer decides what is written over: null only when there is no such file. One that is there and
+// cannot be read is not taken for one that is not.
+function textOrStop(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').replace(/\n$/, '');
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null;
+    throw err(file + ' cannot be read (' + ((e && e.code) || 'error') + ')', 'KIRO_UNREADABLE');
+  }
+}
+
 function readJson(file) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -513,7 +524,12 @@ function sanitizeHash(hash) {
 
 function readIdeRaw(ctx) {
   const p = ideTokenPath(ctx);
-  const raw = readText(p);
+  let raw;
+  try {
+    raw = textOrStop(p);
+  } catch (e) {
+    return { present: false, corrupt: false, missing: false, unreadable: e.message, tokenPath: p };
+  }
   if (raw == null) return { present: false, corrupt: false, missing: true, tokenPath: p };
   const tok = parseJson(raw);
   if (!tok || !tok.accessToken) return { present: false, corrupt: true, tokenPath: p, bytes: raw.length };
@@ -590,7 +606,7 @@ function readWhoami(ctx, deps) {
 // long ago is used by nobody (a job with an API key runs without it).
 const RENEW_MARGIN_MS = 60 * 1000;
 const UNUSED_AFTER_MS = 10 * 60 * 1000;
-function inUse(ctx, opts) {
+function kiroInUse(ctx, opts) {
   const deps = depsOf(opts);
   if (!runningApps(ctx, deps, CLI_PROCS).some((name) => CLI_PROCS.includes(name))) return null;
   const raw = readCliRaw(ctx, deps);
@@ -799,19 +815,22 @@ function notInHand(cli) {
 }
 
 // The rule for every write of a login into a saved account: only one that is known to be the same login takes the place
-// of the copy that is there. Before any other, that copy is kept next to it, one of each kind. kind: 'cli' | 'ide'.
-// before: the login read before kiro-cli was asked, see renewedFrom.
+// of the copy that is there. Before any other, that copy is kept next to it, one of each kind; one that cannot be read
+// cannot be kept, so nothing is written then. kind: 'cli' | 'ide'. before: the login read before kiro-cli was asked, see
+// renewedFrom. -> the function that keeps it: ask for every login that is about to be written before the first write.
 function makeRoom(ctx, slug, kind, login, before) {
-  if (isSame(loginsIn(accountDir(ctx, slug))[kind], login, kind, before)) return;
+  const dir = accountDir(ctx, slug);
+  if (isSame(loginsIn(dir)[kind], login, kind, before)) return () => {};
   const parts = ['token', 'registration'].map((part) => ({
-    text: readText(path.join(accountDir(ctx, slug), kind + '-' + part + '.json')),
-    dest: path.join(accountDir(ctx, slug), kind + '-' + part + '.earlier.json'),
+    text: textOrStop(path.join(dir, kind + '-' + part + '.json')),
+    dest: path.join(dir, kind + '-' + part + '.earlier.json'),
   }));
-  if (!parts.some((p) => p.text)) return; // nothing takes the place of the copy that is there
-  parts.forEach(function (p) {
-    if (p.text) atomicWrite(p.dest, p.text, 0o600);
-    else fs.rmSync(p.dest, { force: true }); // the other half of an older login is no partner for this one
-  });
+  if (!parts.some((p) => p.text)) return () => {}; // nothing takes the place of the copy that is there
+  return () =>
+    parts.forEach(function (p) {
+      if (p.text) atomicWrite(p.dest, p.text, 0o600);
+      else fs.rmSync(p.dest, { force: true }); // the other half of an older login is no partner for this one
+    });
 }
 
 // The one condition for replacing a live login: the saved copy holds it word for word. Asked of the files on the
@@ -1007,8 +1026,8 @@ function listAccounts(ctx) {
 }
 
 // Every saved account for the question whose login one is, also those that listAccounts leaves out:
-// [{ name, email, cli, ide, unread }]. unread: what of it is there and cannot be read, so nobody can say that a login is
-// not its own.
+// [{ name, email, cli, ide, unread: { cli, ide } }]. unread: the file of it, for each kind of login, that is there and
+// cannot be read, so nobody can say that a login is not its own.
 function savedLogins(ctx) {
   let entries;
   try {
@@ -1032,8 +1051,9 @@ function savedLogins(ctx) {
         /* a folder that may not be looked into can hold anything */
       }
       const files = ['cli', 'ide'].filter((kind) => !there || there.includes(kind + '-token.json'));
-      const lost = ['cli', 'ide'].filter((kind) => !has[kind] && (files.includes(kind) || (meta && meta[kind])));
-      const unread = !meta && files.length ? 'meta.json' : lost.length ? lost[0] + '-token.json' : null;
+      const lost = (kind) => !has[kind] && (files.includes(kind) || (meta && meta[kind]));
+      const unreadOf = (kind) => (!meta && files.length ? 'meta.json' : lost(kind) ? kind + '-token.json' : null);
+      const unread = { cli: unreadOf('cli'), ide: unreadOf('ide') };
       return { name: name, email: normalizeEmail(meta && meta.email), cli: has.cli, ide: has.ide, unread: unread };
     });
 }
@@ -1106,8 +1126,8 @@ function ownerOfCli(ctx, email, liveCli, before) {
   if (same) return { name: same.name };
   const named = mail ? saved.filter((a) => a.email === mail) : [];
   // One that cannot be read, and that names no other e-mail, may be the one.
-  const unread = saved.filter((a) => a.unread && a.unread !== 'ide-token.json');
-  if (mail && unread.length) return { name: null, why: unreadWhy(ctx, unread) };
+  const unread = saved.filter((a) => a.unread.cli);
+  if (mail && unread.length) return { name: null, why: unreadWhy(ctx, unread, 'cli') };
   if (!named.length) return null;
   // The device registration is no sign: kiro-cli takes the one that is there for the next sign-in too, whoever signs in.
   // An account saved with its IDE login only has nothing to compare: it is the one when there is no other.
@@ -1123,15 +1143,15 @@ function ownerOfIde(ctx, email, ide) {
   const saved = savedLogins(ctx).filter((a) => !a.email || a.email === normalizeEmail(email));
   const same = saved.find((a) => isSame(a.ide, ide, 'ide'));
   if (same) return { name: same.name };
-  const unread = saved.filter((a) => a.unread && a.unread !== 'cli-token.json');
-  if (unread.length) return { name: null, why: unreadWhy(ctx, unread) };
+  const unread = saved.filter((a) => a.unread.ide);
+  if (unread.length) return { name: null, why: unreadWhy(ctx, unread, 'ide') };
   const named = saved.filter((a) => a.email).map((a) => a.name);
   if (named.length > 1) return { name: null, why: 'its e-mail is that of ' + named.join(', ') };
   return named.length ? { name: named[0] } : null;
 }
 
-function unreadWhy(ctx, unread) {
-  const files = unread.map((a) => path.join(accountDir(ctx, a.name), a.unread));
+function unreadWhy(ctx, unread, kind) {
+  const files = unread.map((a) => path.join(accountDir(ctx, a.name), a.unread[kind]));
   return 'it may be that of ' + unread.map((a) => a.name).join(', ') + ', and this cannot be read: ' + files.join(', ');
 }
 
@@ -1262,7 +1282,7 @@ function captureAccount(ctx, opts) {
   }
   if (wantIde && required.indexOf('ide') !== -1 && !ideOk) {
     throw err(
-      ide.corrupt
+      ide.corrupt || ide.unreadable
         ? 'the Kiro IDE token file is unreadable/corrupt: ' + ideTokenPath(ctx)
         : ide.registrationUnreadable
           ? 'could not read the Kiro IDE registration file for this token.'
@@ -1320,7 +1340,7 @@ function captureAccount(ctx, opts) {
 
   const there = savedLogins(ctx).find((a) => a.name === slug);
   const known = !!there && (cliOk ? isSame(there.cli, cli, 'cli', before) : isSame(there.ide, ide, 'ide'));
-  if (there && there.unread === 'meta.json' && !known)
+  if (there && there.unread.cli === 'meta.json' && !known)
     throw err(
       'nothing was saved: the folder of ' +
         slug +
@@ -1331,24 +1351,31 @@ function captureAccount(ctx, opts) {
     );
 
   const dir = accountDir(ctx, slug);
+  const twins = cliOk && opts.source ? twinsOf(ctx, slug, cli) : [];
+  let rooms;
+  try {
+    rooms = cliOk ? [slug].concat(twins).map((name) => makeRoom(ctx, name, 'cli', cli, before)) : [];
+    if (ideOk) rooms.push(makeRoom(ctx, slug, 'ide', ide));
+  } catch (e) {
+    throw err('nothing was saved: a login saved before would be written over, and ' + e.message, e.code);
+  }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(dir, 0o700);
   } catch (e) {
     /* best effort */
   }
+  rooms.forEach((keep) => keep());
 
   const captured = { cli: false, ide: false };
   let accounts = null;
   if (cliOk) {
-    const twins = opts.source ? twinsOf(ctx, slug, cli) : [];
     try {
       accounts = opts.cliAccounts || cliAccounts(ctx, deps);
     } catch (e) {
       /* the login is saved without the names */
     }
     [slug].concat(twins).forEach(function (name) {
-      makeRoom(ctx, name, 'cli', cli, before);
       atomicWrite(path.join(accountDir(ctx, name), 'cli-token.json'), cli.token, 0o600);
       atomicWrite(path.join(accountDir(ctx, name), 'cli-registration.json'), cli.registration, 0o600);
     });
@@ -1359,7 +1386,6 @@ function captureAccount(ctx, opts) {
     captured.cli = true;
   }
   if (ideOk) {
-    makeRoom(ctx, slug, 'ide', ide);
     atomicWrite(path.join(dir, 'ide-token.json'), ide.token, 0o600);
     atomicWrite(path.join(dir, 'ide-registration.json'), ide.registration, 0o600);
     captured.ide = true;
@@ -1418,8 +1444,9 @@ function rollbackSnapshot(ctx, bundle, liveCli) {
   return {
     cli: liveCli && liveCli.present ? { token: liveCli.token, registration: liveCli.registration } : null,
     ide: {
-      token: { path: ideTokenFile, content: readText(ideTokenFile) },
-      registration: ideRegFile ? { path: ideRegFile, content: readText(ideRegFile) } : null,
+      // What cannot be read could not be put back.
+      token: { path: ideTokenFile, content: textOrStop(ideTokenFile) },
+      registration: ideRegFile ? { path: ideRegFile, content: textOrStop(ideRegFile) } : null,
     },
   };
 }
@@ -1508,7 +1535,7 @@ function switchAccount(ctx, target, opts) {
   }
 
   const running = runningApps(ctx, deps);
-  // Before kiro-cli is asked anything: a running one may be renewing the login, see inUse.
+  // Before kiro-cli is asked anything: a running one may be renewing the login, see kiroInUse.
   if (running.length && !opts.force && !opts.dryRun) {
     throw err(
       'quit ' +
@@ -1602,11 +1629,18 @@ function switchAccount(ctx, target, opts) {
   const replaced = [];
   if (bundle.cli) replaced.push({ kind: 'cli', label: 'CLI', live: liveCli, there: !!liveCli.present });
   if (bundle.ide)
-    replaced.push({ kind: 'ide', label: 'IDE', live: liveIde, there: liveIde.present || !!liveIde.bytes });
+    replaced.push({
+      kind: 'ide',
+      label: 'IDE',
+      live: liveIde,
+      there: liveIde.present || !!liveIde.bytes || !!liveIde.unreadable,
+    });
   for (const r of replaced) {
     if (!r.there || (savedAs[r.kind] && savedExactly(ctx, savedAs[r.kind], r.kind, r.live))) continue;
     if (r.kind === 'cli' && liveRefused) continue;
-    const why = notSaved[r.kind] || (r.live.present ? 'it has no usable registration' : 'it could not be understood');
+    const why =
+      notSaved[r.kind] ||
+      (r.live.present ? 'it has no usable registration' : r.live.unreadable || 'it could not be understood');
     throw err(
       'Kiro was not switched, nothing was changed: the ' +
         r.label +
@@ -1843,7 +1877,7 @@ function status(ctx, deps) {
   const at = nowIso(ctx, deps);
   // kiro-cli reads the login itself to answer who is signed in: the same consent as a read by keyflip.
   const mayRead = canReadKeychain || ctx.platform !== 'darwin';
-  const used = mayRead ? inUse(ctx, deps) : null;
+  const used = mayRead ? kiroInUse(ctx, deps) : null;
   let liveWho = mayRead && !used ? readWhoami(ctx, deps) : null;
   if (used) {
     const slug = nameForLive(ctx, used.raw, null);
@@ -2024,14 +2058,23 @@ function importLegacy(ctx, slugs, opts) {
       return;
     }
     const dir = accountDir(ctx, slug);
+    let rooms;
+    try {
+      rooms = [
+        cliTok && makeRoom(ctx, slug, 'cli', { token: cliTok.text }),
+        ideTok && makeRoom(ctx, slug, 'ide', { token: ideTok.text }),
+      ];
+    } catch (e) {
+      skipped.push({ name: slug, reason: e.message });
+      return;
+    }
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
       fs.chmodSync(dir, 0o700);
     } catch (e) {
       /* best effort */
     }
-    if (cliTok) makeRoom(ctx, slug, 'cli', { token: cliTok.text });
-    if (ideTok) makeRoom(ctx, slug, 'ide', { token: ideTok.text });
+    rooms.forEach((keep) => keep && keep());
     if (cliTok) atomicWrite(path.join(dir, 'cli-token.json'), cliTok.text, 0o600);
     if (cliReg) atomicWrite(path.join(dir, 'cli-registration.json'), cliReg.text, 0o600);
     if (ideTok) atomicWrite(path.join(dir, 'ide-token.json'), ideTok.text, 0o600);
@@ -2097,7 +2140,7 @@ export {
   readCliRaw,
   checkLogin,
   readIdeRaw,
-  inUse,
+  kiroInUse,
   renewCopy,
   ensureHelper,
   listAccounts,

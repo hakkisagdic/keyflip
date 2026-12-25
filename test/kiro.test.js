@@ -1596,3 +1596,181 @@ test('FAB-3513: a sign-in made while a switch checks itself is not saved as the 
   assert.deepStrictEqual([r.target, r.refreshed], ['b', false]);
   assert.deepStrictEqual(savedCli(t.ctx, 'b'), [t.b.cliToken, t.b.cliReg]);
 });
+
+// Every file that a save goes by, in each state in which it says nothing: it is gone, it is damaged, nobody may read it.
+// `denied`: a file, or a folder with all that is in it.
+function denying(denied, fn) {
+  const names = ['readFileSync', 'readdirSync'];
+  const real = names.map((n) => fs[n]);
+  names.forEach(function (n, i) {
+    fs[n] = function (p, ...rest) {
+      if (denied && (String(p) + path.sep).startsWith(denied + path.sep))
+        throw Object.assign(new Error('no'), { code: 'EACCES' });
+      return real[i](p, ...rest);
+    };
+  });
+  try {
+    return fn();
+  } finally {
+    names.forEach((n, i) => (fs[n] = real[i]));
+  }
+}
+const STATES = {
+  gone: (f) => fs.rmSync(f, { recursive: true }),
+  empty: (f) => fs.writeFileSync(f, ''),
+  half: (f) => fs.writeFileSync(f, fs.readFileSync(f, 'utf8').slice(0, 40)),
+  denied: (f) => f,
+};
+// Is this text still in a file of that account, under any name?
+const keeps = (ctx, slug, text) =>
+  fs.readdirSync(kiro.accountDir(ctx, slug)).some((n) => fs.readFileSync(fileOf(ctx, slug, n), 'utf8') === text);
+
+test('FAB-3513: no file that is gone, damaged or not to be read costs an account its saved login', function () {
+  const files = ['meta.json', 'cli-token.json', 'cli-registration.json', 'ide-token.json', 'ide-registration.json'];
+  // What is in place: the login of `b` renewed, another one of the same person, somebody else's; the IDE login likewise.
+  const page = { start_url: 'https://other.awsapps.com/start' };
+  const inPlace = {
+    renewed: (t) => [rotated(t.b, 'L3'), t.b.cliReg, t.b.ideToken],
+    'another page': (t) => [
+      renewed(rotated(t.b, 'org'), page),
+      renewed(t.b.cliReg, { client_id: 'CID-org' }),
+      renewed(t.b.ideToken, { accessToken: 'IDE-AT-org', refreshToken: 'IDE-RT-org' }),
+    ],
+  };
+  const legacy = 'keyflip:surface:kiro:b:';
+  const doing = {
+    switch: (t, deps) => kiro.switchAccount(t.ctx, 'a', deps()),
+    'capture without a name': (t, deps) => kiro.captureAccount(t.ctx, deps()),
+    'capture of the CLI login': (t, deps) => kiro.captureAccount(t.ctx, deps({ surfaces: ['cli'] })),
+    'capture of the IDE login': (t, deps) => kiro.captureAccount(t.ctx, deps({ surfaces: ['ide'] })),
+    'capture as b': (t, deps) => kiro.captureAccount(t.ctx, deps({ name: 'b' })),
+    'capture as b, IDE': (t, deps) => kiro.captureAccount(t.ctx, deps({ name: 'b', surfaces: ['ide'] })),
+    'read of the quota': (t, deps) =>
+      kiro.renewCopy(t.ctx, kiro.readCliRaw(t.ctx, deps()), t.b.email, deps({ readKeychain: true })),
+    import: function (t, deps) {
+      t.state.kv[legacy + 'token'] = rotated(t.b, 'legacy');
+      t.state.kv[legacy + 'device-registration'] = t.b.cliReg;
+      t.state.kv['keyflip:surface:kiro-ide:b:token'] = renewed(t.b.ideToken, { refreshToken: 'IDE-RT-legacy' });
+      t.state.kv['keyflip:surface:kiro-ide:b:device-registration'] = t.b.ideReg;
+      kiro.importLegacy(t.ctx, ['b'], deps({ force: true }));
+    },
+  };
+  let tried = 0;
+  for (const [l, live] of Object.entries(inPlace))
+    for (const [d, act] of Object.entries(doing))
+      for (const slug of ['b', 'work'])
+        for (const f of files.concat('.'))
+          for (const [s, make] of Object.entries(STATES)) {
+            if (f === '.' && s !== 'denied') continue;
+            const t = sameMailTwice();
+            // `work` has a login of its own, next to that of `b`, for the IDE too.
+            fs.writeFileSync(fileOf(t.ctx, 'work', 'ide-token.json'), renewed(t.b.ideToken, { refreshToken: 'IDE-W' }));
+            const had = ['b', 'work'].flatMap((n) =>
+              ['cli-token.json', 'ide-token.json'].map((x) => [n, x, textOf(t.ctx, n, x)]),
+            );
+            const [token, reg, ide] = live(t);
+            t.state.kv[kiro.CLI_TOKEN_SVC] = token;
+            t.state.kv[kiro.CLI_REG_SVC] = reg;
+            t.state.emailByToken.set(JSON.parse(token).access_token, t.b.email);
+            fs.writeFileSync(kiro.ideTokenPath(t.ctx), ide);
+            const file = path.join(kiro.accountDir(t.ctx, slug), f);
+            if (s !== 'denied') make(file);
+            try {
+              denying(s === 'denied' ? path.resolve(file) : null, () => act(t, t.deps));
+            } catch (e) {
+              assert.match(String(e.code), /^KIRO_/, e.stack);
+            }
+            const what = [slug + '/' + f, s, l, d].join(', ');
+            tried++;
+            for (const [n, x, text] of had) {
+              if (n === slug && x === f && s !== 'denied') continue; // the state itself took it away
+              const same = n === 'b' && l === 'renewed' && x === 'cli-token.json';
+              // The same login, renewed: only the newest counts.
+              const newer = same && [textOf(t.ctx, n, x)].some((v) => v === rotated(t.b, 'L3'));
+              assert.ok(keeps(t.ctx, n, text) || newer, what + ': ' + n + '/' + x);
+            }
+          }
+  assert.ok(tried > 600, String(tried));
+});
+
+test('FAB-3513: a saved login that may not be read is never written over, and the message names it', function () {
+  const other = (t) => {
+    t.state.kv[kiro.CLI_TOKEN_SVC] = rotated(t.b, 'again');
+    t.state.kv[kiro.CLI_REG_SVC] = renewed(t.b.cliReg, { client_id: 'CID-again' });
+    t.state.emailByToken.set('AT-b@example.com-again', t.b.email);
+    fs.writeFileSync(kiro.ideTokenPath(t.ctx), t.a.ideToken);
+  };
+  const all = ['cli-token.json', 'cli-registration.json', 'ide-token.json', 'ide-registration.json'];
+  for (const f of all) {
+    const t = refusing(null);
+    other(t);
+    const before = all.concat('meta.json').map((n) => textOf(t.ctx, 'b', n));
+    const file = fileOf(t.ctx, 'b', f);
+    denying(file, function () {
+      assert.throws(
+        () => kiro.captureAccount(t.ctx, t.deps({ name: 'b' })),
+        (e) => e.code === 'KIRO_UNREADABLE' && e.message.includes(file + ' cannot be read (EACCES)'),
+        f,
+      );
+      const kind = f.startsWith('ide') ? 'kiro-ide' : 'kiro';
+      const svc = 'keyflip:surface:' + kind + ':b:';
+      t.state.kv[svc + 'token'] = kind === 'kiro' ? rotated(t.b, 'old') : renewed(t.a.ideToken, { refreshToken: 'L' });
+      t.state.kv[svc + 'device-registration'] = kind === 'kiro' ? t.b.cliReg : t.a.ideReg;
+      const r = kiro.importLegacy(t.ctx, ['b'], t.deps({ force: true }));
+      assert.ok(r.skipped[0].reason.includes(file + ' cannot be read (EACCES)'), f);
+    });
+    assert.deepStrictEqual(
+      all.concat('meta.json').map((n) => textOf(t.ctx, 'b', n)),
+      before,
+      f + ': nothing was written, the other login included',
+    );
+    assert.deepStrictEqual(
+      fs.readdirSync(kiro.accountDir(t.ctx, 'b')).filter((n) => n.includes('earlier')),
+      [],
+    );
+  }
+});
+
+test('FAB-3513: a live IDE login that cannot be read is not taken for none', function () {
+  const t = refusing(null);
+  const file = kiro.ideTokenPath(t.ctx);
+  const there = fs.readFileSync(file, 'utf8');
+  denying(file, function () {
+    assert.throws(
+      () => kiro.switchAccount(t.ctx, 'b', t.deps()),
+      (e) => e.code === 'KIRO_NOT_SAVED' && e.message.includes(file + ' cannot be read (EACCES)'),
+    );
+    assert.throws(() => kiro.captureAccount(t.ctx, t.deps({ surfaces: ['ide'], require: ['ide'] })), {
+      code: 'KIRO_NO_IDE',
+    });
+  });
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), there);
+  // Neither is the registration that the switch would write over: it could not be put back.
+  const reg = path.join(path.dirname(file), t.b.hash + '.json');
+  fs.writeFileSync(reg, t.b.ideReg);
+  denying(reg, () => assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps()), { code: 'KIRO_UNREADABLE' }));
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), there);
+});
+
+test('FAB-3513: an old IDE capture brought over a saved login by hand leaves that one next to it', function () {
+  const t = refusing(null);
+  t.state.kv['keyflip:surface:kiro-ide:b:token'] = renewed(t.b.ideToken, { refreshToken: 'IDE-RT-legacy' });
+  t.state.kv['keyflip:surface:kiro-ide:b:device-registration'] = t.b.ideReg;
+  assert.deepStrictEqual(kiro.importLegacy(t.ctx, ['b'], t.deps({ force: true })).skipped, []);
+  assert.strictEqual(textOf(t.ctx, 'b', 'ide-token.earlier.json'), t.b.ideToken);
+});
+
+test('FAB-3513: a folder that cannot be listed, or whose record names a login that is not there, may be the owner', function () {
+  const t = sameMailTwice();
+  t.state.kv[kiro.CLI_TOKEN_SVC] = rotated(t.b, 'L3');
+  t.state.emailByToken.set('AT-b@example.com-L3', t.b.email);
+  const which = { code: 'KIRO_WHICH_ACCOUNT' };
+  denying(kiro.accountDir(t.ctx, 'work'), () => assert.throws(() => kiro.captureAccount(t.ctx, t.deps()), which));
+  denying(kiro.surfaceRoot(t.ctx), () => assert.throws(() => kiro.captureAccount(t.ctx, t.deps())));
+  assert.deepStrictEqual(cliFiles(t.ctx, 'b'), [t.b.cliToken, t.b.cliReg]);
+  const u = refusing(null);
+  u.state.kv[kiro.CLI_TOKEN_SVC] = rotated(u.b, 'L3');
+  u.state.emailByToken.set('AT-b@example.com-L3', u.b.email);
+  fs.rmSync(fileOf(u.ctx, 'b', 'cli-token.json'));
+  assert.throws(() => kiro.captureAccount(u.ctx, u.deps()), which);
+});

@@ -634,7 +634,7 @@ const WRAPPER_ALLOWLIST = [
   },
   {
     file: 'src/kiro.js',
-    fn: 'inUse',
+    fn: 'kiroInUse',
     callee: 'readCliRaw',
     count: 1,
     disposition: 'explicit',
@@ -670,10 +670,10 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/kiro.js',
     fn: 'status',
-    callee: 'inUse',
+    callee: 'kiroInUse',
     count: 1,
     disposition: 'gated',
-    guardPattern: /mayRead\s*\?\s*inUse\(/,
+    guardPattern: /mayRead\s*\?\s*kiroInUse\(/,
     reason: 'The same gate as the read it stands for.',
   },
   {
@@ -986,7 +986,7 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/toolusage.js',
     fn: 'readKiro',
-    callee: 'inUse',
+    callee: 'kiroInUse',
     count: 1,
     disposition: 'gated',
     guardPattern: /if\s*\(\s*!kcAllowed\s*&&\s*plat\s*===\s*'darwin'\s*\)/,
@@ -1330,7 +1330,7 @@ const WRAPPER_RULES = [
   { callee: 'antigravity.switchTo', re: /_?antigravity\.switchTo\s*\(|\bagy\.switchTo\s*\(/ },
   { callee: 'readCliRaw', re: /\breadCliRaw\s*\(/ },
   { callee: 'keychainRead', re: /\bkeychainRead\s*\(/ },
-  { callee: 'inUse', re: /\binUse\s*\(/ },
+  { callee: 'kiroInUse', re: /\bkiroInUse\s*\(/ },
   { callee: 'antigravity.renewCopy', re: /_?antigravity\.renewCopy\s*\(|\bagy\.renewCopy\s*\(/ },
   { callee: 'readWhoami', re: /\breadWhoami\s*\(/ },
   { callee: 'askWhoami', re: /\baskWhoami\s*\(/ },

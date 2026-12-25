@@ -75,7 +75,7 @@ const kiroUnknown = (why) => ({ state: 'unknown', reason: KIRO_NOT_READ + why })
 
 // The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
 // is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js), nor while
-// another kiro-cli works and renews the login itself (kiro.inUse).
+// another kiro-cli works and renews the login itself (kiro.kiroInUse).
 // -> { email: who is signed in, when it said so } or { why: the login must not be read now }
 function wakeKiroCli(ctx, deps, run) {
   let who;
@@ -107,7 +107,7 @@ async function readKiro(ctx, deps) {
   const run = deps.run || execRun;
   const held = kirohold.blocked(ctx, deps);
   if (held) return kiroUnknown(held);
-  const used = kiro.inUse(ctx, { run: run, running: deps.running });
+  const used = kiro.kiroInUse(ctx, { run: run, running: deps.running });
   if (used && used.renewing) return kiroUnknown('kiro-cli is running and renews it now');
   // Read before kiro-cli is asked too: it may renew the login, and this one says which saved account it is.
   const before = used ? null : kiro.readCliRaw(ctx, { run: run });
