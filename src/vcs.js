@@ -267,10 +267,16 @@ function readLog(ctx, n) {
 // usage and spending lists): they get lines between two entries too, and none may be lost. And what is true of this
 // machine whatever the settings are: the time of the last look for a new version, the account a person chose for the
 // desktop app and the fleet commands carried out here (going back moves no login and calls no command back). An older
-// keyflip versioned the last two: they can still be in the commit that is taken back or read.
+// keyflip versioned the last two: they can still be in the commit that is taken back or read. So can an older .gitignore,
+// and files it did not name yet: brought back, the next `git add -A` would version what is private today, and an old
+// copy of a login would replace the one in use. The list and all that it names stay as they are now.
 const RECORDS = ['logs', '*.log', '*.jsonl', '.update-check.json'];
-const GOES_BACK = ['.'].concat(
+const NEVER_VERSIONED = GITIGNORE.split('\n')
+  .filter((line) => line && line[0] !== '#')
+  .map((line) => ':(exclude,icase,glob)**/' + (line.slice(-1) === '/' ? line + '**' : line));
+const GOES_BACK = ['.', ':(exclude).gitignore'].concat(
   RECORDS.concat('desktop-manual.json', 'fleet-applied.json').map((p) => ':(exclude)' + p),
+  NEVER_VERSIONED,
 );
 
 // Undo the most recent change (a NEW commit that reverses it — history is preserved). `git revert` would refuse as soon
@@ -329,10 +335,20 @@ function undo(ctx) {
   return failed(r);
 }
 
+// The tree with nothing in it, which git knows without it being stored.
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+
 // Restore the tracked files to a past ref (checkout the tree, then commit the result).
 function restore(ctx, ref) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
+  // The list as this keyflip has it, before anything is staged: the entry made below would version what an older one
+  // does not name.
+  ensureRepo(ctx);
+  // An entry can hold none of the files that go back; git refuses to check nothing out.
+  const held = git(ctx, ['diff', '--name-only', EMPTY_TREE, String(ref) + '^{commit}', '--'].concat(GOES_BACK));
+  if (!held || held.code !== 0) return { ok: false, reason: 'bad-ref', detail: held && held.stderr };
+  if (!String(held.stdout || '').trim()) return { ok: true };
   const co = git(ctx, ['checkout', String(ref), '--'].concat(GOES_BACK));
   if (!co || co.code !== 0) return { ok: false, reason: 'bad-ref', detail: co && co.stderr };
   commit(ctx, 'restore ' + String(ref));

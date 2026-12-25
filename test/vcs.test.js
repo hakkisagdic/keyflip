@@ -116,6 +116,58 @@ test('undo reverts the last change; restore returns to a past ref', function (t)
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
 });
 
+// An older keyflip's .gitignore named fewer private folders and files: what it versioned is still in its commits.
+test('undo and restore bring back neither an older .gitignore nor a private file it did not name', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  ['restore', 'restore first', 'undo'].forEach(function (how) {
+    const ctx = makeCtx();
+    const at = (n) => path.join(ctx.configDir, n);
+    const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' }).trim();
+    const secrets = ['cloud-chats/a.json', 'app/work.json', 'deep/app/x.json', 'auth.json', 'deep/work.cred'];
+    const write = (n, text) => {
+      fs.mkdirSync(path.dirname(at(n)), { recursive: true });
+      fs.writeFileSync(at(n), text);
+    };
+    write('.gitignore', 'creds/\n');
+    write('v.json', 'ONE');
+    secrets.forEach((n) => write(n, 'OLD'));
+    git('init', '-q');
+    git('add', '-A');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'old keyflip');
+    const first = git('rev-parse', '--short', 'HEAD');
+
+    write('v.json', 'TWO');
+    secrets.forEach((n) => write(n, 'NEW'));
+    // `restore first`: the first command of the new keyflip, with the old list still in place.
+    if (how !== 'restore first') {
+      vcs.autoCommit(ctx, 'set two');
+      assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json'], how);
+    }
+
+    assert.strictEqual((how === 'undo' ? vcs.undo(ctx) : vcs.restore(ctx, first)).ok, true, how);
+    assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE', how);
+    assert.strictEqual(fs.readFileSync(at('.gitignore'), 'utf8'), vcs.GITIGNORE, how);
+    secrets.forEach((n) => assert.strictEqual(fs.readFileSync(at(n), 'utf8'), 'NEW', how + ': ' + n));
+    assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json'], how);
+    write('creds/new.cred', 'NEW');
+    vcs.commit(ctx, 'next');
+    assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json'], how + ', next entry');
+  });
+});
+
+test('restore to an entry that holds only the list of private files changes nothing; a wrong ref is said', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  vcs.ensureRepo(ctx);
+  const first = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+  vcs.autoCommit(ctx, 'set one');
+
+  assert.deepStrictEqual(vcs.restore(ctx, first), { ok: true });
+  assert.strictEqual(fs.readFileSync(path.join(ctx.configDir, 'v.json'), 'utf8'), 'ONE');
+  assert.strictEqual(vcs.restore(ctx, 'nothere').reason, 'bad-ref');
+});
+
 // FAB-4800: going back in the history moves no login, so the account a person chose for the desktop app stays chosen.
 test('undo and restore keep the chosen account and the applied fleet commands, also when versioned before', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
