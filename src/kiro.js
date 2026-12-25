@@ -1055,37 +1055,55 @@ function nameForLive(ctx, liveCli, liveIde) {
   return null;
 }
 
-// The saved account of the CLI login in place: by the login itself, else by its e-mail. A copy that says another e-mail
-// is not taken for it. -> { name, guess } or null; guess: the first account with that e-mail is only believed to be it.
-// Several have it, with different logins, and none has this one; or the one that has it signed in at another page (one
-// person can have a personal and a company account with one e-mail).
-function ownerOfCli(ctx, email, liveCli) {
+// Is `after` the login `before` was, only renewed? Asked of the one read just before kiro-cli was run and the one it
+// left: a renewal changes the tokens, and keeps the device registration and the sign-in page.
+function renewedFrom(before, after) {
+  if (!before || !before.present || !after || !after.present) return false;
+  if (before.token === after.token) return true;
+  return !!before.registration && before.registration === after.registration && pageOf(before) === pageOf(after);
+}
+
+// One person can have a personal and a company account with one e-mail: the sign-in page tells them apart. '' when the
+// login names none, which is not the same as any page.
+function pageOf(cli) {
+  return String((cli && (parseJson(cli.token) || {}).start_url) || '');
+}
+
+// The saved account of the CLI login in place: by the login itself (also as it was before kiro-cli was asked and may
+// have renewed it: `before`), else by e-mail and sign-in page. A copy that says another e-mail is not taken for it. -> { name, maybe } or null (no account has that e-mail). name null: it may be any of `maybe`, and
+// then it is written to none of them.
+function ownerOfCli(ctx, email, liveCli, before) {
   const mail = normalizeEmail(email);
-  const accounts = listAccounts(ctx).map((a) => ({ name: a.name, email: normalizeEmail(a.email) }));
-  const same = accounts.find((a) => {
-    const b = !mail || !a.email || a.email === mail ? loadBundle(ctx, a.name) : null;
-    return !!b && sameLogin(b.cli, liveCli, 'refresh_token');
-  });
-  if (same) return { name: same.name, guess: false };
-  const named = mail ? accounts.filter((a) => a.email === mail) : [];
-  const logins = named.map((a) => (loadBundle(ctx, a.name) || {}).cli);
-  const page = (cli) => (cli && (parseJson(cli.token) || {}).start_url) || null;
-  const [had, now] = [page(logins[0]), page(liveCli)];
-  const guess =
-    (!!had && !!now && had !== now) || logins.some((cli, i) => i > 0 && !sameLogin(cli, logins[0], 'refresh_token'));
-  return named.length ? { name: named[0].name, guess: guess } : null;
+  const saved = listAccounts(ctx)
+    .map((a) => ({ name: a.name, email: normalizeEmail(a.email) }))
+    .filter((a) => !mail || !a.email || a.email === mail)
+    .map((a) => Object.assign(a, { cli: (loadBundle(ctx, a.name) || {}).cli || null }));
+  const known = [liveCli].concat(renewedFrom(before, liveCli) ? before : []);
+  const same = known.map((login) => saved.find((a) => sameLogin(a.cli, login, 'refresh_token'))).find(Boolean);
+  if (same) return { name: same.name, maybe: [] };
+  const named = mail ? saved.filter((a) => a.email === mail) : [];
+  if (!named.length) return null;
+  // The device registration is no sign: kiro-cli takes the one that is there for the next sign-in too, whoever signs in.
+  // An account saved with its IDE login only has nothing to compare: it is the one when there is no other.
+  const [first, ...rest] = named.filter((a) => !a.cli || pageOf(a.cli) === pageOf(liveCli));
+  const one = !!first && rest.every((a) => sameLogin(a.cli, first.cli, 'refresh_token'));
+  return one ? { name: first.name, maybe: [] } : { name: null, maybe: named.map((a) => a.name) };
+}
+function notOne(maybe) {
+  return 'its e-mail is that of ' + maybe.join(', ') + ', and nothing saved says that it is the same login';
 }
 
 // Kiro renews its login where it stands, and the saved copy falls behind: once its refresh token no longer counts, a
 // later switch to it ends at a sign-in. So a login that just answered is saved again. No guess between two accounts.
-// raw: the login that answered, email: whose it is, when kiro-cli said so. An account without a saved CLI login gets none
-// (a switch to it leaves the CLI alone). A switch or another kiro-cli may have changed the login while it was asked: then
-// raw is older than what they saved, so it is saved only while it is still in place.
+// raw: the login that answered, email: whose it is, when kiro-cli said so, before: the login read before it was asked.
+// An account without a saved CLI login gets none (a switch to it leaves the CLI alone). A switch or another kiro-cli may
+// have changed the login while it was asked: then raw is older than what they saved, so it is saved only while it is
+// still in place.
 // -> the account renewed, or null. Never throws.
-function renewCopy(ctx, raw, email, opts) {
+function renewCopy(ctx, raw, email, opts, before) {
   try {
-    const owner = raw && raw.present ? ownerOfCli(ctx, email, raw) : null;
-    if (!owner || owner.guess) return null;
+    const owner = raw && raw.present ? ownerOfCli(ctx, email, raw, before) : null;
+    if (!owner || !owner.name) return null;
     const meta = readMeta(ctx, owner.name) || {};
     const kept = loadBundle(ctx, owner.name);
     if (!kept || !kept.cli || (meta.cliAccounts && kept.cli.token === raw.token)) return null;
@@ -1215,6 +1233,7 @@ function captureAccount(ctx, opts) {
   }
 
   let email = normalizeEmail(opts.email);
+  const read = cli;
   // null = the caller has asked already and got no answer: not asked twice.
   if (!email && opts.email === undefined) {
     email = readWhoami(ctx, deps);
@@ -1224,8 +1243,17 @@ function captureAccount(ctx, opts) {
   }
   let slug;
   if (opts.name) slug = resolveNamedSlug(ctx, opts.name, email);
-  else if (email) slug = autoSlug(ctx, email);
-  else {
+  else if (email) {
+    const owner = cliOk ? ownerOfCli(ctx, email, cli, read) : null;
+    if (owner && !owner.name)
+      throw err(
+        'nothing was saved: it is not clear which account the Kiro login in place belongs to (' +
+          notOne(owner.maybe) +
+          '). Say which: keyflip kiro capture <name>',
+        'KIRO_WHICH_ACCOUNT',
+      );
+    slug = owner ? owner.name : autoSlug(ctx, email);
+  } else {
     throw err(
       'could not detect the Kiro account email (is `kiro-cli user whoami` working?); pass a name: keyflip kiro capture <name>',
       'KIRO_NO_EMAIL',
@@ -1243,7 +1271,7 @@ function captureAccount(ctx, opts) {
   const captured = { cli: false, ide: false };
   let accounts = null;
   if (cliOk) {
-    const twins = opts.source && !opts.guess ? twinsOf(ctx, slug, cli) : [];
+    const twins = opts.source ? twinsOf(ctx, slug, cli) : [];
     try {
       accounts = opts.cliAccounts || cliAccounts(ctx, deps);
     } catch (e) {
@@ -1462,7 +1490,7 @@ function switchAccount(ctx, target, opts) {
   let capturedOutgoing = null;
   const savedAs = { cli: null, ide: null };
   const notSaved = { cli: '', ide: '' };
-  const saveOutgoing = function (surfaces, name, email, guess) {
+  const saveOutgoing = function (surfaces, name, email) {
     try {
       const c = captureAccount(ctx, {
         name: name,
@@ -1471,7 +1499,6 @@ function switchAccount(ctx, target, opts) {
         ide: liveIde,
         surfaces: surfaces,
         source: 'live-outgoing',
-        guess: guess,
         cliAccounts: askedAccounts,
         deps: deps,
       });
@@ -1482,15 +1509,18 @@ function switchAccount(ctx, target, opts) {
     }
   };
   if (liveCli.present || liveIde.present) {
-    const found = liveCli.present && !liveCli.owner ? ownerOfCli(ctx, liveWho, liveCli) : null;
+    const found = liveCli.present && !liveCli.owner ? ownerOfCli(ctx, liveWho, liveCli, asked) : null;
     const cliOwner = (liveCli.present && (liveCli.owner || (found && found.name))) || undefined;
-    if (found && found.guess) keepEarlier(ctx, found.name, 'cli');
+    // Two accounts can have it: written to the wrong one it would take the place of a good login. So it is written to
+    // none, and the switch stops below.
+    const unclear = !!found && !found.name;
+    if (unclear) notSaved.cli = notOne(found.maybe);
     // An IDE login that is known goes to its own account, one that is not to the CLI's: most often both are one
     // person. That is a guess, so it is made only when the IDE login is replaced, and what that account had stays.
     const ideApart = liveIde.present && (!liveCli.present || (!!ideOwner && ideOwner !== cliOwner));
-    const ideAlong = liveIde.present && !ideApart && (!!ideOwner || !!bundle.ide);
+    const ideAlong = liveIde.present && !ideApart && !unclear && (!!ideOwner || !!bundle.ide);
     if (ideAlong && !ideOwner && cliOwner) keepEarlier(ctx, cliOwner, 'ide');
-    if (liveCli.present) saveOutgoing(ideAlong ? ['cli', 'ide'] : ['cli'], cliOwner, liveWho, !!found && found.guess);
+    if (liveCli.present && !unclear) saveOutgoing(ideAlong ? ['cli', 'ide'] : ['cli'], cliOwner, liveWho);
     if (ideApart) saveOutgoing(['ide'], ideOwner || undefined, null);
     bundle = loadBundle(ctx, slug) || bundle;
   }

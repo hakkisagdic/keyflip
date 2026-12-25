@@ -969,7 +969,7 @@ const WRAPPER_ALLOWLIST = [
     file: 'src/toolusage.js',
     fn: 'readKiro',
     callee: 'readCliRaw',
-    count: 1,
+    count: 2,
     disposition: 'gated',
     guardPattern: /if\s*\(\s*!kcAllowed\s*&&\s*plat\s*===\s*'darwin'\s*\)/,
     reason:

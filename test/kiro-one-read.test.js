@@ -469,13 +469,15 @@ test('a kiro-cli call out of time leaves no waiting child', { skip: !POSIX }, as
   const seen = [];
   const run = function (cmd, args, input, opts) {
     if (cmd === '/usr/bin/pgrep') return { code: 1, stdout: '' };
+    if (cmd === '/usr/bin/security') return seen.push('security') && { code: 44, stdout: '' };
     seen.push(opts);
     // through /bin/sh: macOS may hold a program file it has never seen for seconds at its first start
     return execRun('/bin/sh', [cmd].concat(args), input, Object.assign({}, opts, { timeoutMs: 1500 }));
   };
   const deps = { run: run, kiroCli: fake, fetch: fetchOk, readKeychain: true, platform: 'darwin' };
   const r = await toolusage.readKiro(ctx, deps);
-  assert.strictEqual(seen.length, 1, 'security is not asked after kiro-cli gave no answer');
+  assert.strictEqual(seen.length, 2, 'security is not asked after kiro-cli gave no answer');
+  assert.strictEqual(seen.shift(), 'security');
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
   const gone = () => {
     try {
@@ -531,6 +533,30 @@ test('FAB-3513: quota reader: a login that answered is saved again; a working ki
   put(4, -30);
   await toolusage.readKiro(ctx, deps);
   assert.strictEqual(asked(), n + 1);
+});
+
+test('FAB-3513: quota reader: a login that is renewed when it is asked about goes to the account that had it', async function () {
+  const ctx = makeCtx();
+  const kc = fakeKeychain('a');
+  const put = (n) =>
+    JSON.stringify({ access_token: 'FAKE-AT-' + n, refresh_token: 'FAKE-RT-' + n, expires_at: '2099-01-01T00:00:00Z' });
+  const save = (name) =>
+    kiro.captureAccount(ctx, { name: name, run: kc.run, kiroCli: 'kiro-cli', running: [], helper: '/fake/kfkc' });
+  const saved = (name) => kiro.loadBundle(ctx, name).cli.token;
+  // two accounts with one e-mail, signed in through one device registration
+  for (const name of ['a', 'work']) {
+    kc.kv[kiro.CLI_TOKEN_SVC] = put(name);
+    save(name);
+  }
+  const run = function (cmd, args, input) {
+    if (path.basename(cmd) === 'kiro-cli') kc.kv[kiro.CLI_TOKEN_SVC] = put('work-2');
+    return kc.run(cmd, args, input);
+  };
+  const body = { usageBreakdownList: [{ currentUsageWithPrecision: 1, usageLimitWithPrecision: 10 }] };
+  const fetch = async () => ({ ok: true, status: 200, json: async () => body });
+  const r = await toolusage.readKiro(ctx, { run: run, fetch: fetch, readKeychain: true, platform: 'darwin' });
+  assert.strictEqual(r.used, 10);
+  assert.deepStrictEqual([saved('a'), saved('work')], [put('a'), put('work-2')]);
 });
 
 test('FAB-3513: quota reader: a login that left its place during the usage call is not saved over the newer copy', async function () {

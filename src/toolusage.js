@@ -109,6 +109,9 @@ async function readKiro(ctx, deps) {
   if (held) return kiroUnknown(held);
   const used = kiro.inUse(ctx, { run: run, running: deps.running });
   if (used && used.renewing) return kiroUnknown('kiro-cli is running and renews it now');
+  // Read before kiro-cli is asked too: it may renew the login, and this one says which saved account it is.
+  const before = used ? null : kiro.readCliRaw(ctx, { run: run });
+  if (before && before.held && !before.present) return kiroUnknown(before.held);
   const woke = used ? { email: null } : wakeKiroCli(ctx, deps, run);
   if (woke.why) return kiroUnknown(woke.why);
   const raw = used ? used.raw : kiro.readCliRaw(ctx, { run: run });
@@ -128,7 +131,7 @@ async function readKiro(ctx, deps) {
   if (!r.body)
     return { reason: 'the usage call answered HTTP ' + (r.status || '?') + ' (sign in again: kiro-cli login)' };
   // The service took this login: the saved copy gets what was renewed since.
-  kiro.renewCopy(ctx, raw, woke.email, { run: run });
+  kiro.renewCopy(ctx, raw, woke.email, { run: run }, before);
   const p = parseKiro(r.body);
   if (!p || p.used === null) return { reason: 'the usage answer carried no limit' };
   return {
