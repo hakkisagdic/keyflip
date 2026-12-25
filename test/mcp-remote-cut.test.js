@@ -100,24 +100,6 @@ test('cutShown(): only the value that the cut hides is masked, the rest stays as
   assert.strictEqual(cutShown('run FAKEbuild2 has passed now', 23), 'run FAKEbuild2 has pass');
 });
 
-test('threads: the slug made from a title holds no value of the title', async function (t) {
-  const ctx = mkctx(t);
-  for (const [title, value] of [
-    ['ask ayse@fakemail.example', 'ayse'],
-    ['password: FAKEkiraz', 'fakekiraz'],
-  ]) {
-    const made = threads.create(ctx, { title: title });
-    assert.ok(made.slug && !made.slug.includes(value), made.slug);
-    assert.strictEqual(made.title, title); // the owner's own copy stays whole
-    assert.ok(
-      !JSON.stringify(await call(ctx, 'keyflip_threads', {}, true))
-        .toLowerCase()
-        .includes(value),
-    );
-  }
-  assert.strictEqual(threads.create(ctx, { title: 'Loganalyzer sync' }).slug, 'loganalyzer-sync');
-});
-
 test('threads: a long note keeps what the owner wrote, but for the value at its cut', async function (t) {
   const ctx = mkctx(t);
   const notes = words(2500) + 'ayse@fakemail.example ' + words(1473) + 'bora@fakemail.example tail';

@@ -28,7 +28,7 @@ import * as fsutil from './fsutil.js';
 import * as config from './config.js';
 import * as vcs from './vcs.js';
 import { safeCause } from './redact.js';
-import { cutShown, maskRemote } from './remotemask.js';
+import { cutShown } from './remotemask.js';
 
 const SCHEMA_VERSION = 1;
 const DIR_NAME = 'threads';
@@ -265,8 +265,7 @@ function read(ctx, selection, maskText) {
 
 function create(ctx, opts) {
   opts = opts || {};
-  // A slug made from the title is shown as it is, also to a remote reader: it is made from the masked title.
-  const slug = slugify(opts.slug || maskRemote(String(opts.title || ''), true));
+  const slug = slugify(opts.slug || opts.title);
   if (!SLUG_RE.test(slug))
     throw new Error(
       'a thread needs a name of letters, digits and dashes — e.g. `keyflip threads create loganalyzer-sync`',

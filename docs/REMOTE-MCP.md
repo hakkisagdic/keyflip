@@ -145,8 +145,8 @@ Nothing tells whether a title was cut, so the end of every title is read this wa
 (`ACL`), or the port at the end of a URL, is masked too, and a search in titles does not find it.
 
 **What masking promises.** Masked are keys, tokens, passwords and e-mail addresses. Phone numbers, names, postal addresses
-and ID numbers are not. The slug of a thread is shown as it is, because you address the thread with it; a new one made from a
-title is made from the masked title.
+and ID numbers are not. The slug of a thread is shown as it is, because you address the thread with it. Without `slug` it is
+made from the title, so do not name a thread after a private value.
 
 Masking keeps a remote reader from reading a masked value. It does not keep someone who
 already knows or guesses a whole value from confirming it. A guess can be confirmed in these ways:
