@@ -512,6 +512,11 @@ test("undo and restore name git's lock file when it is what stops them", functio
     assert.doesNotMatch(r.reason, /a file was changed|bad-ref/);
     assert.strictEqual(fs.readFileSync(f, 'utf8'), 'TWO');
   }
+  // With a change that has no entry yet it is still the lock that is named, and the change stays.
+  fs.writeFileSync(f, 'THREE');
+  assert.match(vcs.restore(ctx, first).reason, /git cannot lock its index/);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'THREE');
+  fs.writeFileSync(f, 'TWO');
   fs.rmSync(held);
   assert.strictEqual(vcs.undo(ctx).ok, true);
 });
@@ -543,6 +548,61 @@ test("a skill's own folder named like one of keyflip's stays in the history", fu
   vcs.autoCommit(ctx, 'two');
   assert.strictEqual(vcs.undo(ctx).ok, true);
   kept.forEach((n) => assert.strictEqual(fs.readFileSync(path.join(ctx.configDir, n), 'utf8'), 'ONE', n));
+});
+
+test('files that an older keyflip left out of the history stay when the first command after the update is undone', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const older = vcs.GITIGNORE.replace(/^\/(?=[a-z-]+\/$)/gm, ''); // `agent/` and the like, at every depth
+  assert.notStrictEqual(older, vcs.GITIGNORE);
+  const setUp = function () {
+    const ctx = makeCtx();
+    const at = (n) => path.join(ctx.configDir, n);
+    fs.mkdirSync(at('agent-skills/a/agent'), { recursive: true });
+    fs.mkdirSync(at('agent-skills/a/[x] runner/runner'), { recursive: true });
+    fs.writeFileSync(at('.gitignore'), older);
+    fs.writeFileSync(at('agent-skills/a/agent/ş.md'), 'MINE');
+    fs.writeFileSync(at('agent-skills/a/[x] runner/runner/run.sh'), 'MINE');
+    fs.writeFileSync(at('v.json'), 'ONE');
+    gitIn(ctx.configDir, ['init', '-q']);
+    const who = ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false'];
+    const entry = function (says) {
+      gitIn(ctx.configDir, ['add', '-A']);
+      gitIn(ctx.configDir, who.concat(['commit', '-q', '-m', says]));
+    };
+    entry('keyflip: init');
+    fs.writeFileSync(at('v.json'), 'TWO');
+    entry('keyflip: two');
+    assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json']);
+    const stay = function () {
+      assert.strictEqual(fs.readFileSync(at('agent-skills/a/agent/ş.md'), 'utf8'), 'MINE');
+      assert.strictEqual(fs.readFileSync(at('agent-skills/a/[x] runner/runner/run.sh'), 'utf8'), 'MINE');
+      assert.strictEqual(vcs.tracked(ctx).length, 4);
+    };
+    return { ctx, at, stay };
+  };
+
+  const a = setUp();
+  fs.writeFileSync(a.at('v.json'), 'THREE');
+  fs.writeFileSync(a.at('new.json'), 'x');
+  vcs.autoCommit(a.ctx, 'three');
+  assert.strictEqual(vcs.undo(a.ctx).ok, true);
+  assert.strictEqual(fs.readFileSync(a.at('v.json'), 'utf8'), 'TWO');
+  assert.ok(!fs.existsSync(a.at('new.json')), 'a file of the command itself is taken back');
+  a.stay();
+
+  // undo itself comes first, and once more: the entry of those files is not one to take back.
+  const b = setUp();
+  assert.strictEqual(vcs.undo(b.ctx).ok, true);
+  vcs.autoCommit(b.ctx, 'undo');
+  assert.strictEqual(fs.readFileSync(b.at('v.json'), 'utf8'), 'ONE');
+  const again = vcs.undo(b.ctx);
+  assert.strictEqual(again.ok, false);
+  assert.match(again.reason, /left nothing that undo can take back/);
+  b.stay();
+  assert.deepStrictEqual(
+    fs.readdirSync(b.at('.git')).filter((n) => /^keyflip-/.test(n)),
+    [],
+  );
 });
 
 test('a private file that could not be taken out of the history is taken out by the next command', function (t) {

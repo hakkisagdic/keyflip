@@ -158,11 +158,15 @@ function git(ctx, args, input, env) {
 function ensureRepo(ctx) {
   if (!isEnabled(ctx) || !dirExists(ctx)) return false;
   const gi = path.join(ctx.configDir, '.gitignore');
+  let older = null;
   // REFRESH the managed .gitignore every run (not just when absent) so an already-init'd
   // repo picks up newly-added secret patterns — otherwise a stale .gitignore keeps leaking.
   try {
     const cur = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf8') : null;
-    if (cur !== GITIGNORE) fs.writeFileSync(gi, GITIGNORE);
+    if (cur !== GITIGNORE) {
+      fs.writeFileSync(gi, GITIGNORE);
+      older = cur;
+    }
   } catch (e) {
     /* ignore */
   }
@@ -173,6 +177,7 @@ function ensureRepo(ctx) {
     git(ctx, ['config', 'user.name', 'keyflip']);
     commit(ctx, 'init keyflip versioning');
   } else {
+    if (older !== null) recordNewlyCovered(ctx, older);
     // Untrack anything now-ignored that was committed before the rule existed (e.g. app/ oauth
     // cache leaked by an older keyflip). This stops FUTURE commits from carrying it; it does not
     // scrub history. Every time: once it failed (git's lock file was there), nothing else would.
@@ -184,6 +189,44 @@ function ensureRepo(ctx) {
     /* another owner's, or a file system without modes */
   }
   return isRepo(ctx);
+}
+
+// A line in the entry of recordNewlyCovered, by which undo knows it.
+const COVERED = 'Keyflip-Entry: newly-covered';
+
+// Files that lay here all along and that `older`, the list of private files of the keyflip before this one, left out:
+// into an entry of their own. In the entry of the command that comes first, undo would take them for new files of that
+// command and delete them. Made in an index of its own, so that nothing of the command gets into it.
+function recordNewlyCovered(ctx, older) {
+  const list = path.join(ctx.configDir, '.git', 'keyflip-older-ignore');
+  const env = { GIT_INDEX_FILE: path.join(ctx.configDir, '.git', 'keyflip-covered-index') };
+  const parts = function (names, each) {
+    for (let i = 0; i < names.length; i += 500) each(names.slice(i, i + 500));
+  };
+  try {
+    const head = commitId(ctx, 'HEAD');
+    if (!head) return; // no entry yet: the first one takes everything, and undo takes nothing back from it
+    fs.writeFileSync(list, older);
+    const names = [];
+    parts(listed(git(ctx, ['ls-files', '-o', '-z', '--exclude-standard'])), function (some) {
+      const was = ['--literal-pathspecs', 'ls-files', '-o', '-i', '-z', '--exclude-from=' + list, '--'];
+      names.push(...listed(git(ctx, was.concat(some))));
+    });
+    if (!names.length) return;
+    git(ctx, ['read-tree', head], undefined, env);
+    parts(names, (some) => git(ctx, ['--literal-pathspecs', 'add', '--'].concat(some), undefined, env));
+    const tree = git(ctx, ['write-tree'], undefined, env);
+    if (!tree || tree.code !== 0) return;
+    const says = ['-m', 'keyflip: files that an older keyflip left out of the history', '-m', COVERED];
+    const made = git(ctx, IDENT.concat(['commit-tree', String(tree.stdout).trim(), '-p', head], says));
+    if (!made || made.code !== 0) return;
+    git(ctx, ['update-ref', '-m', 'keyflip: newly covered files', 'HEAD', String(made.stdout).trim(), head]);
+    parts(names, (some) => git(ctx, ['--literal-pathspecs', 'add', '--'].concat(some)));
+  } catch {
+    /* best effort, as every entry is */
+  } finally {
+    for (const f of [list, env.GIT_INDEX_FILE]) fs.rmSync(f, { force: true });
+  }
 }
 
 // Drop from the git index any tracked file the current .gitignore now excludes.
@@ -347,8 +390,10 @@ function undo(ctx) {
   const last = log(ctx, 1, head)[0] || { ref: '', subject: '' };
   // An entry for work that changed none of the files here (commit's `always`), but for keyflip's own records: going past
   // it would take back an older change, which is not the last one.
+  // Nor one for files that lay here before it (recordNewlyCovered): taking it back would delete them.
+  const covered = git(ctx, ['log', '-1', '--format=%b', head]);
   const same = git(ctx, ['diff', '--quiet', before, head, '--'].concat(GOES_BACK));
-  if (same && same.code === 0) {
+  if ((same && same.code === 0) || listed(covered).join('').split('\n').indexOf(COVERED) !== -1) {
     return {
       ok: false,
       reason:
