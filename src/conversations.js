@@ -27,6 +27,7 @@ import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
 import * as _config from './config.js';
+import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
 import * as _raw from './convraw.js';
 import * as _secretscan from './secretscan.js';
@@ -2044,6 +2045,32 @@ function discoveryBucket(src) {
   return src && src.surface === 'subagent' ? (src.app || 'other') + ' (subagent)' : (src && src.app) || 'other';
 }
 
+// The folder an app keeps its chats in is there and cannot be read (no permission, or macOS keeps it from this process):
+// it has no source to say so, and the app must not look like one that was never used.
+function unreadableFolders(ctx, asks) {
+  const folders = [
+    ['claude', claudeRoot(ctx)],
+    ['claude', archiveRoot(ctx)],
+    ['codex', path.join(codexRoot(ctx), 'sessions')],
+    ['kiro', path.join(kiroRoot(ctx), 'sessions')],
+    ['qoder', qoderRoot(ctx)],
+    ['cowork', cowork.coworkDir(ctx)],
+    ['traycer', path.join(traycerchat.traycerRoot(ctx), 'epic-chat-transcripts')],
+    ['droid', droid.root(ctx)],
+  ];
+  const issues = [];
+  folders.forEach(([app, dir]) => {
+    if (!dir || !asks(app)) return;
+    try {
+      fs.readdirSync(dir);
+    } catch (e) {
+      if (!isMissing(e))
+        issues.push({ path: dir, app: app, error: 'the folder could not be read (' + causeOf(e) + ')' });
+    }
+  });
+  return issues;
+}
+
 // All readable sources, newest first. `apps` filters by app name when given.
 function discover(ctx, opts) {
   opts = opts || {};
@@ -2159,7 +2186,7 @@ function discover(ctx, opts) {
   // another app's complaint.
   const askedCursor = !want || want.has('cursor');
   const askedOpencode = !want || want.has('opencode');
-  const issues = [];
+  const issues = unreadableFolders(ctx, asks);
   const storeWarnings = [];
   if (askedCursor) {
     issues.push.apply(issues, cursorFamily.issues || []);

@@ -19,6 +19,9 @@
 // output counts as empty, as in `conv index`: it gets no row, so neither layer holds it. A check of named sources,
 // which archiving does before it removes a live file, excuses none of these.
 //
+// A store an app keeps its chats in that could not be read, or only in part, yields no source for what it hides: it is
+// listed under `stores` and makes the result red. Named sources are checked without a look at the stores.
+//
 // The result names conversations by id (and the file's base name), counts and short hash prefixes; it never carries text.
 import fs from 'fs';
 import path from 'path';
@@ -424,7 +427,12 @@ function verify(ctx, opts) {
     gapsDropped: 0,
     gapKinds: {},
     leftOut: [],
+    // [{ app, path, error, part? }]: not read; `part`: read, but not all of it
+    stores: (sources.storeIssues || [])
+      .map((s) => ({ app: s.app, path: s.path, error: s.error }))
+      .concat((sources.storeWarnings || []).map((s) => ({ app: s.app, path: s.path, error: s.error, part: true }))),
   };
+  if (report.stores.length) report.ok = false;
   // Without an index there is nothing that could be a few minutes behind.
   const strict = Array.isArray(opts.sources) || !idx.meta;
   const seenRows = new Set();
