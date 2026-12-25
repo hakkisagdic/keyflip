@@ -206,7 +206,7 @@ function cutShown(s, max, fold) {
     });
   };
   // From the cut backwards: nearly always it is the last value, or none.
-  for (let i = values.length; !safe(); ) {
+  for (let i = values.length; !safe();) {
     if (!i) return line(s.slice(0, from)) + all.slice(0, cut); // a mask that cannot be taken apart
     hidden.add(values[--i]);
   }
