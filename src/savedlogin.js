@@ -170,7 +170,7 @@ function keepParts(ctx, account, kind, parts, why, renewed) {
     fs.renameSync(tmp, dir);
     return dir;
   } catch (e) {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmQuiet(tmp);
     throw stop('not-kept', 'the login that is there could not be copied to ' + base + ' (' + causeOf(e) + ')');
   }
 }
@@ -208,14 +208,12 @@ function holdsStill(k) {
 
 // Of the copies that a newer one of the same login followed, the last few stay. The others are never touched here.
 function clearRenewed(ctx, account, kind) {
-  const old = list(ctx, account, kind).filter((k) => k.note && k.note.renewed === true);
-  old.slice(0, Math.max(0, old.length - KEEP_RENEWED)).forEach(function (k) {
-    try {
-      fs.rmSync(k.dir, { recursive: true, force: true });
-    } catch {
-      /* it goes the next time */
-    }
-  });
+  try {
+    const old = list(ctx, account, kind).filter((k) => k.note && k.note.renewed === true);
+    old.slice(0, Math.max(0, old.length - KEEP_RENEWED)).forEach((k) => rmQuiet(k.dir));
+  } catch {
+    /* they go the next time */
+  }
 }
 
 // ---- the three things a module may do --------------------------------------------------------------
@@ -232,79 +230,104 @@ function readSaved(login) {
  *   how.why says what is not clear.
  * how.holds: does it hold a sign-in that can be used? Say false, never leave it out.
  * how.same: is it the login that is saved there, gone on (renewed)? Only when that is shown; the default is no.
+ * @typedef {{ owner: string | null, holds: boolean, same?: boolean, why?: string }} How
  * @param {any} ctx
  * @param {Login} login
  * @param {Record<string, Content>} next  the content of every part of `login`
- * @param {{ owner: string | null, holds: boolean, same?: boolean, why?: string }} how
+ * @param {How} how
  * @returns {{ ok: boolean, wrote?: boolean, kept?: string | null, reason?: string, detail?: string }}
  *   kept: where the login is that it took the place of. reason: unclear | empty | unreadable | not-kept | not-written.
  */
 function save(ctx, login, next, how) {
-  const names = Object.keys(login.parts);
-  if (typeof how.holds !== 'boolean') throw new TypeError('savedlogin.save: how.holds is missing');
-  if (names.some((n) => next[n] === undefined)) throw new TypeError('savedlogin.save: a part is missing');
-  const what = 'the ' + login.kind + ' login saved as ' + login.account;
-  if (OWNERS.indexOf(String(how.owner)) === -1)
-    return refuse('unclear', what + ' stays: ' + (how.why || 'it is not clear whose the new one is'));
-  try {
-    const now = {};
-    names.forEach(function (n) {
-      const c = next[n];
-      now[n] = c && typeof c === 'object' && !Buffer.isBuffer(c) ? readPlace(c.folder) : c;
-    });
-    if (!how.holds || names.every((n) => isEmptyPart(now[n])))
-      return refuse('empty', what + ' stays: ' + (how.why || 'the new one holds no sign-in'));
-    putBackCut(login);
-    keepLeftOver(ctx, login);
-    const was = readSaved(login);
-    if (sameSums(sumsOf(was), sumsOf(now)) && names.every((n) => (was[n] == null) === (now[n] == null)))
-      return { ok: true, wrote: false, kept: null };
-    const hadOne = names.some((n) => !isEmptyPart(was[n]));
-    const kept = hadOne
-      ? keepParts(ctx, login.account, login.kind, was, how.same ? 'renewed' : 'replaced', how.same === true)
-      : null;
-    putParts(login, next, was);
-    if (kept && how.same === true) clearRenewed(ctx, login.account, login.kind);
-    return { ok: true, wrote: true, kept: kept };
-  } catch (e) {
-    if (!e.reason) throw e;
-    return refuse(e.reason, what + ' stays, and the new one was not saved: ' + e.message);
-  }
+  const r = saveAll(ctx, [{ login: login, next: next, how: how }]);
+  return r.ok ? Object.assign({ ok: true }, r.saved[0]) : refuse(r.reason, r.detail);
 }
 
-// All parts or none. The old ones are in the kept copy by now.
-function putParts(login, next, was) {
-  const names = Object.keys(login.parts);
-  const staged = {};
-  const done = [];
-  const isFolder = (c) => !!c && typeof c === 'object' && !Buffer.isBuffer(c);
-  try {
-    names.forEach(function (n) {
-      const c = next[n];
-      if (c != null && !isFolder(c)) staged[n] = stageWrite(login.parts[n], /** @type {any} */ (c), 0o600);
+/**
+ * The same for logins that belong together: all of them are written, or none is.
+ * @param {any} ctx
+ * @param {{ login: Login, next: Record<string, Content>, how: How }[]} items
+ * @returns {{ ok: boolean, saved: { wrote: boolean, kept: string | null }[], reason?: string, detail?: string }}
+ */
+function saveAll(ctx, items) {
+  const no = (login, reason, why) =>
+    Object.assign(refuse(reason, 'the ' + login.kind + ' login saved as ' + login.account + ' stays' + why), {
+      saved: [],
     });
-    names.forEach(function (n) {
-      const place = login.parts[n];
-      const c = next[n];
-      done.push(n);
-      if (staged[n]) {
-        staged[n].put();
-        delete staged[n];
+  let at = items[0] && items[0].login;
+  const todo = [];
+  try {
+    for (const { login, next, how } of items) {
+      at = login;
+      const names = Object.keys(login.parts);
+      if (typeof how.holds !== 'boolean') throw new TypeError('savedlogin.save: how.holds is missing');
+      if (names.some((n) => next[n] === undefined)) throw new TypeError('savedlogin.save: a part is missing');
+      if (OWNERS.indexOf(String(how.owner)) === -1)
+        return no(login, 'unclear', ': ' + (how.why || 'it is not clear whose the new one is'));
+      const now = {};
+      names.forEach((n) => (now[n] = contentOf(next[n])));
+      if (!how.holds || names.every((n) => isEmptyPart(now[n])))
+        return no(login, 'empty', ': ' + (how.why || 'the new one holds no sign-in'));
+      todo.push({ login: login, next: next, now: now, same: how.same === true, kept: null, wrote: false, was: {} });
+    }
+    // Every copy first, then the first write.
+    for (const t of todo) {
+      at = t.login;
+      const names = Object.keys(t.login.parts);
+      putBackCut(t.login);
+      keepLeftOver(ctx, t.login);
+      t.was = readSaved(t.login);
+      if (sameSums(sumsOf(t.was), sumsOf(t.now)) && names.every((n) => (t.was[n] == null) === (t.now[n] == null)))
+        continue;
+      t.wrote = true;
+      if (names.some((n) => !isEmptyPart(t.was[n])))
+        t.kept = keepParts(ctx, t.login.account, t.login.kind, t.was, t.same ? 'renewed' : 'replaced', t.same);
+    }
+    putParts(
+      todo
+        .filter((t) => t.wrote)
+        .flatMap((t) =>
+          Object.keys(t.login.parts).map((n) => ({ place: t.login.parts[n], next: t.next[n], was: t.was[n] })),
+        ),
+    );
+  } catch (e) {
+    if (!e.reason) throw e;
+    return no(at, e.reason, ', and the new one was not saved: ' + e.message);
+  }
+  todo.forEach((t) => t.kept && t.same && clearRenewed(ctx, t.login.account, t.login.kind));
+  return { ok: true, saved: todo.map((t) => ({ wrote: t.wrote, kept: t.kept })) };
+}
+
+function contentOf(c) {
+  return isFolder(c) ? readPlace(/** @type {any} */ (c).folder) : c;
+}
+const isFolder = (c) => !!c && typeof c === 'object' && !Buffer.isBuffer(c);
+
+// All parts or none. The old ones are in the kept copy by now.
+function putParts(parts) {
+  const staged = new Map();
+  const done = [];
+  try {
+    parts.forEach(function (p) {
+      if (p.next != null && !isFolder(p.next)) staged.set(p, stageWrite(p.place, p.next, 0o600));
+    });
+    parts.forEach(function (p) {
+      done.push(p);
+      if (staged.has(p)) {
+        staged.get(p).put();
+        staged.delete(p);
       } else {
-        if (was[n] != null) fs.renameSync(place, place + '.old');
-        if (isFolder(c)) fs.renameSync(/** @type {any} */ (c).folder, place);
+        if (p.was != null) fs.renameSync(p.place, p.place + '.old');
+        if (isFolder(p.next)) fs.renameSync(p.next.folder, p.place);
       }
     });
   } catch (e) {
-    const back = done.filter((n) => !putBack(login.parts[n], was[n]));
-    throw stop(
-      'not-written',
-      causeOf(e) + (back.length ? '; ' + back.map((n) => login.parts[n]).join(' and ') + ' could not be put back' : ''),
-    );
+    const lost = done.filter((p) => !putBack(p.place, p.was)).map((p) => p.place);
+    throw stop('not-written', causeOf(e) + (lost.length ? '; ' + lost.join(' and ') + ' could not be put back' : ''));
   } finally {
-    Object.keys(staged).forEach((n) => rmQuiet(staged[n].tmp));
+    staged.forEach((x) => rmQuiet(x.tmp));
   }
-  names.forEach((n) => rmQuiet(login.parts[n] + '.old'));
+  parts.forEach((p) => rmQuiet(p.place + '.old'));
 }
 
 function putBack(place, was) {
@@ -325,7 +348,7 @@ function rmQuiet(p) {
   try {
     fs.rmSync(p, { recursive: true, force: true });
   } catch {
-    /* a leftover that is in the kept copy too */
+    /* it goes the next time, or stays: a leftover, or a login that is in a kept copy too */
   }
 }
 
@@ -346,7 +369,7 @@ function keepLeftOver(ctx, login) {
   });
   if (Object.keys(old).some((n) => !isEmptyPart(old[n])))
     keepParts(ctx, login.account, login.kind, old, 'replaced', false);
-  Object.keys(old).forEach((n) => fs.rmSync(login.parts[n] + '.old', { recursive: true, force: true }));
+  Object.keys(old).forEach((n) => rmQuiet(login.parts[n] + '.old'));
 }
 function readKind(p) {
   try {
@@ -369,10 +392,7 @@ function readKind(p) {
 function keep(ctx, account, kind, parts) {
   try {
     const now = {};
-    Object.keys(parts).forEach(function (n) {
-      const c = parts[n];
-      now[n] = c && typeof c === 'object' && !Buffer.isBuffer(c) ? readPlace(c.folder) : c;
-    });
+    Object.keys(parts).forEach((n) => (now[n] = contentOf(parts[n])));
     if (Object.keys(now).every((n) => isEmptyPart(now[n]))) return { ok: true, kept: null };
     return { ok: true, kept: keepParts(ctx, account, kind, now, 'replaced in place', false) };
   } catch (e) {
@@ -382,38 +402,41 @@ function keep(ctx, account, kind, parts) {
 }
 
 /**
- * Take a saved login away. how.person: a person removes this account: the login is deleted, and so are the kept copies
+ * Take saved logins away. how.person: a person removes this account: the login is deleted, and so are the kept copies
  * that a newer one of the same login followed; the others may be somebody's only copy, and `stays` names them. Without a
- * person it goes to the kept ones.
+ * person it goes to the kept ones. how.folder: the account's own folder, which goes with all that is left in it.
  * @param {any} ctx
- * @param {Login} login
- * @param {{ person: boolean }} how
+ * @param {Login | Login[]} logins
+ * @param {{ person: boolean, folder?: string }} how
  * @returns {{ ok: boolean, kept?: string | null, stays?: { path: string, why: string }[], reason?: string, detail?: string }}
  */
-function remove(ctx, login, how) {
-  const names = Object.keys(login.parts);
+function remove(ctx, logins, how) {
   const stays = [];
   let kept = null;
   try {
-    if (!how.person) {
-      putBackCut(login);
-      keepLeftOver(ctx, login);
-      const was = readSaved(login);
-      if (names.some((n) => !isEmptyPart(was[n])))
-        kept = keepParts(ctx, login.account, login.kind, was, 'removed', false);
-    }
-    names.forEach(function (n) {
-      [login.parts[n], login.parts[n] + '.old'].forEach((p) => fs.rmSync(p, { recursive: true, force: true }));
-    });
-    if (how.person)
-      list(ctx, login.account, login.kind).forEach(function (k) {
-        if (k.note && k.note.renewed === true) fs.rmSync(k.dir, { recursive: true, force: true });
-        else stays.push({ path: k.dir, why: 'a login that another one took the place of; it may be the only copy' });
+    [].concat(/** @type {any} */ (logins)).forEach(function (/** @type {Login} */ login) {
+      const names = Object.keys(login.parts);
+      if (!how.person) {
+        putBackCut(login);
+        keepLeftOver(ctx, login);
+        const was = readSaved(login);
+        if (names.some((n) => !isEmptyPart(was[n])))
+          kept = keepParts(ctx, login.account, login.kind, was, 'removed', false);
+      }
+      names.forEach(function (n) {
+        [login.parts[n], login.parts[n] + '.old'].forEach((p) => fs.rmSync(p, { recursive: true, force: true }));
       });
+      if (how.person)
+        list(ctx, login.account, login.kind).forEach(function (k) {
+          if (k.note && k.note.renewed === true) fs.rmSync(k.dir, { recursive: true, force: true });
+          else stays.push({ path: k.dir, why: 'a login that another one took the place of; it may be the only copy' });
+        });
+    });
+    if (how.folder) fs.rmSync(how.folder, { recursive: true, force: true });
     return { ok: true, kept: kept, stays: stays };
   } catch (e) {
     return refuse(e.reason || 'not-removed', e.reason ? e.message : 'it could not be removed (' + causeOf(e) + ')');
   }
 }
 
-export { ROOT, NOTE, NOBODY, KEEP_RENEWED, keptDir, list, save, keep, remove, putBackCut };
+export { ROOT, NOTE, NOBODY, KEEP_RENEWED, keptDir, list, save, saveAll, keep, remove, putBackCut };

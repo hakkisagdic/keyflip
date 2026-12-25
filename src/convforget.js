@@ -217,8 +217,9 @@ function putAside(ctx, key, files) {
 }
 
 // Where else the conversation of an index row can be read: `others`, the same one under another id ({ id, path, subId }),
-// and `files`, where keyflip's copies of it are. The id comes from another app's file and names one of ours. Warp knows a chat by one id on this machine and by another in its cloud. One
-// Droid session id can be in two folders here, and then the copy may be the other one's.
+// and `files`, where keyflip's copies of it are. The id comes from another app's file and names one of ours. Warp knows
+// a chat by one id on this machine and by another in its cloud. One Droid session id can be in two folders here, and
+// then the copy may be the other one's.
 function sameChat(ctx, row, id) {
   const app = String(id).split(':')[0];
   if (!row || !row.path || !ctx || !ctx.configDir || !cloudchats.APPS.includes(app)) return { others: [], files: [] };
@@ -231,10 +232,13 @@ function sameChat(ctx, row, id) {
       ? path.basename(row.path, '.jsonl')
       : row.cloudId || (me && me.cloudId);
   const cloudId = cloudchats.isId(named) ? named : null;
-  const twins = here.filter((c) => c === me || (cloudId && c.cloudId === cloudId));
+  // An older keyflip took longer ids too. No pull asks for such a chat, but its copy is there.
+  const isOld = !cloudId && typeof named === 'string' && cloudaside.isCopyName(named + '.jsonl');
+  const old = isOld ? path.join(dir, named + '.jsonl') : null;
+  const twins = here.filter((c) => c === me || ((cloudId || old) && c.cloudId === named));
   if (app === 'droid' && me && twins.length > 1) return { others: [], files: [] };
   const copy = cloudId ? { id: cloudId, path: path.join(dir, cloudId + '.jsonl') } : null;
-  const files = twins.map((c) => c.file).concat(copy ? copy.path : null);
+  const files = twins.map((c) => c.file).concat(copy ? copy.path : old);
   return {
     others: (app === 'warp' ? twins.concat(copy || []) : [])
       .filter((c) => !isMe(c))
@@ -267,39 +271,41 @@ export function forgottenChats(ctx, core) {
     }
     return state;
   };
-  return {
-    stamp: stamp,
-    leaveOut: function (app, under) {
-      const { keys, sources } = known();
-      if (!keys.size) return null;
-      const all = under.map((c) => ({
-        id: app + ':' + conversations.safeId(c.id),
-        file: c.file,
-        src: { app: app, path: c.path || c.file, subId: c.subId, cloudId: c.cloudId },
-      }));
-      const hit = all.find((c) => sources.is(c.src, c.id) !== false);
-      if (!hit) return null;
-      const of = forgetOf(ctx, keys, hit);
-      if (!of) return { notMoved: [] };
-      const more = all.filter((c) => !keys.has(idKey(c.id)));
-      if (more.length)
-        core.withMetaLock(ctx, { timeoutMs: DEFAULT_LOCK_WAIT_MS }, function () {
-          const cur = readForgotten(ctx, core.dirOf);
-          if (!cur.has(of)) return; // undone meanwhile
-          more.forEach((c) => cur.set(idKey(c.id), Object.assign({ of: of }, entryOf(ctx, c.src, nowIso(ctx)))));
-          writeForgotten(ctx, core.dirOf, cur);
-        });
-      // Of two Droid sessions here with this id, one may not be forgotten, and the copy may be that one's.
-      if (app === 'droid' && othersHere(ctx, sources, hit.id)) return { notMoved: [] };
-      return {
-        notMoved: putAside(
-          ctx,
-          of,
-          all.map((c) => c.file),
-        ).left,
-      };
-    },
+  const leaveOut = function (app, under) {
+    const { keys, sources } = known();
+    if (!keys.size) return null;
+    const all = under.map((c) => ({
+      id: app + ':' + conversations.safeId(c.id),
+      file: c.file,
+      src: { app: app, path: c.path || c.file, subId: c.subId, cloudId: c.cloudId },
+    }));
+    const hit = all.find((c) => sources.is(c.src, c.id) !== false);
+    if (!hit) return null;
+    const of = forgetOf(ctx, keys, hit);
+    if (!of) return { notMoved: [] };
+    const more = all.filter((c) => !keys.has(idKey(c.id)));
+    // Of two Droid sessions here with this id, one may not be forgotten, and the copy may be that one's.
+    const files =
+      app === 'droid' && othersHere(ctx, sources, hit.id) ? [] : all.map((c) => c.file).filter((f) => f && isThere(f));
+    if (!more.length && !files.length) return { notMoved: [] };
+    // Under the lock that `--undo` takes the entry away with: a copy put aside after that would be nobody's.
+    let undone = false;
+    let left = [];
+    const got = core.withMetaLock(ctx, { timeoutMs: DEFAULT_LOCK_WAIT_MS }, function () {
+      const cur = readForgotten(ctx, core.dirOf);
+      undone = !cur.has(of);
+      if (undone) return;
+      if (more.length) {
+        more.forEach((c) => cur.set(idKey(c.id), Object.assign({ of: of }, entryOf(ctx, c.src, nowIso(ctx)))));
+        writeForgotten(ctx, core.dirOf, cur);
+      }
+      left = putAside(ctx, of, files).left;
+    });
+    if (!got.acquired) left = files.map((f) => ({ file: f, reason: 'another keyflip is at work (meta.lock)' }));
+    // Another forget may name the chat too.
+    return undone ? leaveOut(app, under) : { notMoved: left };
   };
+  return { stamp: stamp, leaveOut: leaveOut };
 }
 
 // The key of the forget that `c` was found by: its id, or the place it is read from.
@@ -1363,12 +1369,16 @@ function undo(ctx, ref, opts, core) {
     }
     // First the copies: as long as the entry is there, a run that stops here can be run again.
     const of = rootOf(keys, key);
-    const put = ctx.configDir ? cloudaside.putBack(ctx, of) : { back: [], left: [] };
+    const putBack = () => (ctx.configDir ? cloudaside.putBack(ctx, of) : { back: [], left: [] });
+    const first = putBack();
     const mut = mutateForgotten(ctx, core, key, { op: 'delete' }, opts, deadlineMs);
     if (!mut.acquired) {
-      putAside(ctx, of, put.back);
+      putAside(ctx, of, first.back);
       throw busy('CONV_FORGET_BUSY', 'meta.lock');
     }
+    // A pull may have put one aside again until the entry was gone.
+    const last = putBack();
+    const put = { back: Array.from(new Set(first.back.concat(last.back))), left: last.left };
     const res = {
       id: trimmed,
       title: null,
