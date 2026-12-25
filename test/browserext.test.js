@@ -1288,6 +1288,18 @@ test('align(): a sign-out that only deletes, and an id under another key, are re
   }
 });
 
+test('snapshotExtension(): a copy that a person made and that does not name alpha is never cleared away', function () {
+  const w = known({ copy: 'a sign-in without an id' });
+  for (let i = 0; i < 6; i++) {
+    put(w, LOCAL, row('1', 'renewed ' + i));
+    const r = autoSave(w, 'alpha');
+    assert.deepStrictEqual([r.ok, !!r.kept], [true, i === 0]);
+  }
+  const all = keptDirs(w, 'alpha').map((d) => inSnapshot(d, LOCAL));
+  assert.strictEqual(all[0], 'a sign-in without an id');
+  assert.strictEqual(all.length, 1 + savedlogin.KEEP_RENEWED);
+});
+
 test('forgetAccount(): what a finished restore left does not stop every later switch', async function () {
   const w = known({ copy: row('1', 'good') });
   await align(w, 'gamma');

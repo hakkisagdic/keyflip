@@ -89,6 +89,11 @@ test('leveldb.read(): the newest of all entries of a key counts, from the files 
   );
   fs.copyFileSync(file(other, '000009.ldb'), file(dir, '000009.ldb'));
   assert.deepStrictEqual(Object.keys(textIn(dir)).sort(), ['a', 'c', 'long']);
+  // Nor does a log that is in a table by now.
+  const older = tmpdir('ldb');
+  writeDb(older, Array(9).fill(['a', 'from an old log']), [], { log: '000001.log' });
+  fs.copyFileSync(file(older, '000001.log'), file(dir, '000001.log'));
+  assert.strictEqual(textIn(dir).a, 'two');
   // An empty folder, or one with the program's own lists only, holds nothing.
   const empty = tmpdir('ldb');
   fs.writeFileSync(file(empty, 'LOCK'), '');
