@@ -319,6 +319,12 @@ test('keep(): a login that is about to be written over in a program is copied, o
     savedlogin.keep(w.ctx, null, 'app', { cookies: 'x' }),
   );
   assert.deepStrictEqual([no.ok, no.reason], [false, 'not-kept']);
+  const root = path.join(w.ctx.configDir, savedlogin.ROOT);
+  fs.rmSync(root, { recursive: true });
+  fs.writeFileSync(root, 'a file in the way');
+  assert.strictEqual(savedlogin.keep(w.ctx, null, 'app', { cookies: 'x' }).reason, 'not-kept');
+  savedlogin.save(w.ctx, w.login, two('1'), person);
+  assert.strictEqual(savedlogin.save(w.ctx, w.login, two('2'), person).reason, 'not-kept');
 });
 
 test('remove(): by a person the login goes, and what may be the only copy of another stays and is named', function () {
