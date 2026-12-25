@@ -38,6 +38,19 @@ function removeOpeners(dir) {
   }
 }
 
+// The same for a reading that waits for its tool: `start` gets the environment with the refusing `open` first.
+function withoutOpeners(start) {
+  const env = Object.assign({}, process.env);
+  if (process.platform === 'win32') return start(env);
+  const shims = refusingOpeners();
+  try {
+    env.PATH = shims + path.delimiter + (env.PATH || '');
+    return start(env);
+  } finally {
+    removeOpeners(shims);
+  }
+}
+
 const KILL_GRACE_MS = 1500;
 const REAP_WAIT_MS = 1000;
 // A caller with a time budget gets its answer, and no process left behind, before the budget ends: the request to end
@@ -492,4 +505,4 @@ async function readOnce(ctx, opts) {
   };
 }
 
-export { AGY_TIMEOUT_MS, normalizePoolName, parseUsageJson, parseCreditsJson, poolStats, readUsage };
+export { AGY_TIMEOUT_MS, normalizePoolName, parseUsageJson, parseCreditsJson, poolStats, readUsage, withoutOpeners };

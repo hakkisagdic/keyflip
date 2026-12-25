@@ -1524,8 +1524,14 @@ test('switch: a failed look for the login in place is not "none there": one that
     };
     assert.throws(
       () => kiro.switchAccount(t.ctx, 'b', t.deps({ run: run })),
-      (e) => e.code === code && untouched(e),
-      code,
+      function (e) {
+        assert.strictEqual(e.code, code);
+        // the IDE login was put aside before this look: the error says so and names the copy
+        assert.match(e.message, /the login in place was not changed/);
+        assert.ok(e.message.endsWith(' is kept in ' + e.kept), e.message);
+        assert.ok(fs.existsSync(path.join(e.kept, 'ide-token.json')));
+        return true;
+      },
     );
     assert.strictEqual(looks, 1);
     assert.deepStrictEqual(t.writes(), []);

@@ -163,6 +163,30 @@ test('FAB-3513: a runner that stands in for the start of agy gets what keeps agy
   });
 });
 
+test(
+  'a reading of another command line tool opens no sign-in page either',
+  { skip: process.platform === 'win32' && 'no refusing `open` there' },
+  async function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-fakegemini-'));
+    const mark = path.join(dir, 'opened');
+    const ran = path.join(dir, 'ran');
+    fs.writeFileSync(path.join(dir, 'open'), '#!/bin/sh\necho "$1" > "' + mark + '"\n', { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(dir, 'gemini'),
+      '#!/bin/sh\nif read line; then rd=data; else rd=eof; fi\necho $rd > "' +
+        ran +
+        '"\nopen https://sign-in.example\nexit 1\n',
+      { mode: 0o755 },
+    );
+    const ctx = agyCtx();
+    fs.mkdirSync(path.join(ctx.home, '.gemini'), { recursive: true });
+    const res = await withPath(dir, () => provusage.readOne(ctx, 'gemini', {}));
+    assert.strictEqual(res.status, 'unknown');
+    assert.strictEqual(fs.readFileSync(ran, 'utf8').trim(), 'eof', 'the tool was started, without an input');
+    assert.strictEqual(fs.existsSync(mark), false);
+  },
+);
+
 // The fake agy reads its own tty column with `ps`; where ps cannot run (kit gate sandbox) the column is empty and the
 // check would assert on nothing, so the test is skipped there with the reason.
 test(
