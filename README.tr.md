@@ -265,7 +265,7 @@ keyflip fleet keys            # her makinenin imza-anahtarı parmak izini denetl
 keyflip fleet trust <makine>  # meşru bir yeniden-anahtarlama SONRASI makinenin imza anahtarını yeniden sabitle (aşağıdaki "Filo — origin authentication")
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # her hesabın + kopyanın sohbet dizinini birleştir; her biri TÜM sohbetleri görsün
                                                  #   --dry-run yalnızca planı gösterir (uygulama açıkken de çalışır)
-keyflip remove <ad|numara>    # kayıtlı hesabı sil (onay ister; --force ile atla)
+keyflip remove <ad|numara>    # kayıtlı hesabı, girişlerini ve yedeklerini sil (onay ister; --force ile atla)
 keyflip logout [--browser] [--desktop]   # canlı oturum(lar)dan çık — kayıtlı hesaplar korunur
 keyflip history | undo | restore <ref>   # git-versiyonlu config: her değişikliği incele / geri al / geri dön (sırlar asla commit edilmez)
 keyflip doctor --history      # bir sır eski bir commit'te hâlâ okunabilir mi? (her blob'u tarar, türü bildirir)
@@ -1150,6 +1150,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # dosyay
   eski sohbete **hesap verilmez**, tahmin de verilmez; keyflip'in hesabını yönetmediği araçlar (Qoder,
   Gemini) de hesap almaz; sildiğiniz hesap asla adlandırılmaz. `conv list`te tahmin edilen adın sonunda
   `*` vardır ve açıklama satırı bunu söyler.
+- **Slack günleri ajan sohbetlerinin yanında aranabilir.** `keyflip config set conv.slackDir <klasör>`,
+  içinde `<kanal>/YYYY-MM-DD.json` (Slack'in kendi dışa aktarımı) ya da `.jsonl` (arşiv betiğinin satır satır
+  mesajları) bulunan bir klasörü gösterir. Her kanal ve gün, `slack` uygulamasının bir sohbeti olur. Kendi adınızı
+  `conv.slackMe`ye yazın: yalnız o mesajlar sizin sayılır (`--mine`), ötekiler yazanın adını taşır. keyflip
+  klasörü yalnız okur, Slack'e bağlanmaz; ayar varsayılan olarak boştur, yani kaynak kapalıdır.
 - **İndeks kendini güncel tutar.** `keyflip conv index --schedule [--interval N]` indeksi bir zamanlayıcıya
   koyar (macOS'ta launchd ajanı, Linux'ta crontab satırı) böylece `conv search` az önce yaptığınız sohbeti
   bulur, bayat olanı değil — **gece saatinde değil, aralıkla** çalışır, çünkü günlük indeks bir gün geride
@@ -1581,16 +1586,18 @@ Override hesabın mevcut meta JSON'unda durur; yeni bir durum dosyası oluşmaz.
 
 `keyflip proxy stats` hesap başına şunları gösterir: istek sayısı, yeni
 giriş/çıkış token'ı, cache okuma/yazma ve tahmini **liste fiyatı** maliyeti.
-Motor faturadaki gibi hesaplar — cache okuma giriş ücretinin 0.1×'i, 5 dakikalık
-cache yazımı 1.25×, 1 saatlik yazım 2×, prompt'u **200K token**'ı geçen istek
-tümüyle 2× giriş / 1.5× çıkış (cache token'ları eşiğe sayılır ve o oranla
-fiyatlanır), hızlı (fast) mod ise düz 6×. Maliyet proxy kaydederken **istek
+Motor faturadaki gibi hesaplar — cache okuma giriş ücretinin 0.1×'i (Opus ve
+Sonnet 5.5 ile 5.6'da 0.05×, Fable 5.1 ile 5.2'de 0.025×), 5 dakikalık cache
+yazımı 1.25×, 1 saatlik yazım 2×, hızlı (fast) mod 5.x modellerinde 2× (4.x'te
+6×). 4.6 ve sonrası bütün bağlam boyunca aynı ücretledir. Var olan uzun bağlam
+kademeleri — **100K token** üstünde Haiku 5.5, 200K üstünde Sonnet 4.5 — isteğin
+tümüne uygulanır (cache token'ları eşiğe sayılır ve o oranla fiyatlanır). Maliyet proxy kaydederken **istek
 bazında** hesaplanır; uzun bağlamlı veya hızlı bir istek ortalamada kaybolmaz.
 `keyflip cost by-project` her transkript satırını aynı şekilde fiyatlar.
 
 ```bash
-keyflip cost rates                  # ücret tablosu: giriş/çıkış, cache kademeleri, 200K primi, fast
-keyflip cost rates claude-opus-4-8  # tek model; bilinmeyen kimlik (işaretli) fallback kartını gösterir
+keyflip cost rates                  # ücret tablosu: giriş/çıkış, cache kademeleri, uzun bağlam, fast
+keyflip cost rates claude-opus-5-6  # tek model; bilinmeyen kimlik (işaretli) fallback kartını gösterir
 keyflip proxy stats [--json]        # hesap başına cache token'ı + tahmini harcama
 ```
 
@@ -1853,7 +1860,7 @@ keyflip ledger calls --days 30          # her komut ve MCP aracı kaç kez kulla
 ```
 
 - `--owner` `<araç>:<oturum-ya-da-ad>` biçimindedir; araç claude,
-  claude-desktop, kiro, agy, qoder, cursor, codex, chatgpt, script ya da other
+  claude-desktop, kiro, agy, qoder, cursor, codex, copilot, chatgpt, script ya da other
   olur. Komut iş kimliğini hemen döner; iş tablosu keyflip yapılandırma
   dizininde `runner/jobs/` altında durur ve runner yeniden başlasa da kalır
   (canlı işler yeniden sahiplenilir).
@@ -2172,7 +2179,8 @@ yakalaman kusursuzdur ve keyflip tarafında hiçbir değişiklik olmadan *sanki*
 gelmiş gibi görünür. `keyflip doctor` kurulu paketin tarihini okur ve "uygulama GÜNCELLENDİ
 <tarih> (vX)…" der, bozuk bir yakalama ima etmek yerine. `keyflip add --dry-run` ise bir yakalamanın
 *ne* kaydedeceğini ve uygulamanın kavanozunda şu an kullanılabilir bir oturum olup olmadığını hiçbir
-şey yazmadan gösterir.
+şey yazmadan gösterir. Mac'te Keychain penceresi açmaz; uygulamanın hangi hesapta olduğunu da okuması için
+`--read-keychain` ekleyin.
 
 > Deneysel: uygulama kapalıyken `config.json` girişini yeniden yazar. Kayıtlı
 > token tamamen süresi dolmuşsa uygulama yeniden giriş isteyebilir; o hesabı

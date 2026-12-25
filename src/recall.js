@@ -207,4 +207,4 @@ async function semanticSearch(ctx, query, opts) {
   }
 }
 
-export { tokenize, corpus, rank, search, answer, semanticSearch };
+export { tokenize, corpus, rank, search, snippet, answer, semanticSearch };

@@ -53,18 +53,21 @@ function parseRecord(j, state) {
               })[0] || {}
             ).text
           : null;
-    if (text) state.preview = String(text).replace(/\s+/g, ' ').trim().slice(0, 100);
+    const shown = text && state.maskText ? state.maskText(String(text).trimStart().slice(0, 5000)) : text;
+    if (shown) state.preview = String(shown).replace(/\s+/g, ' ').trim().slice(0, 100);
   }
 }
 
-function summarize(file) {
+// `maskText(text)`: for a remote client the preview is masked before it is cut, with enough behind the cut to see a whole
+// value.
+function summarize(file, maskText) {
   let fd;
   try {
     fd = fs.openSync(file, 'r');
   } catch (e) {
     return null;
   }
-  const state = { cwd: null, preview: null, startedAt: null, entrypoint: null };
+  const state = { cwd: null, preview: null, startedAt: null, entrypoint: null, maskText: maskText };
   try {
     const dec = new StringDecoder('utf8');
     const buf = Buffer.alloc(CHUNK_BYTES);
@@ -283,7 +286,7 @@ function list(ctx, opts) {
   for (let i = 0; i < rows.length && out.length < (opts.limit || 40); i++) {
     if (i >= scanLimit && !opts.search) break;
     const r = rows[i];
-    const s = summarize(r.file) || {};
+    const s = summarize(r.file, opts.maskText) || {};
     r.cwd = s.cwd || decodeProjectDir(r.project);
     r.preview = s.preview || '';
     r.entrypoint = s.entrypoint || null;

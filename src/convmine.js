@@ -45,11 +45,12 @@ function speakerOf(label, rest) {
 }
 
 // [{ who, at, from, to }] of one chunk's text, from `start` on; `lead` says who was speaking there. `at` is
-// where the label begins, `from` where the words do.
-function segments(text, start, lead) {
+// where the label begins, `from` where the words do. `own`: how many of the line ends before `start` are the
+// conversation's; the splitter puts a blank line of its own there, and that one makes no label.
+function segments(text, start, lead, own) {
   const out = [];
   let cur = { who: lead, at: start, from: start, to: text.length };
-  LABEL.lastIndex = Math.max(0, start - 2); // the blank line before `start` may belong to a label
+  LABEL.lastIndex = start - own;
   let m;
   while ((m = LABEL.exec(text))) {
     cur.to = m.index;
@@ -83,22 +84,42 @@ function sameHead(prev, text) {
   return prev.slice(0, Math.min(200, end)) === text.slice(0, Math.min(200, end)) ? end + 4 : -1;
 }
 
-// The owner's own words in each chunk of one conversation, '' where there are none.
-function ownerTexts(chunks, overlap) {
+// How `text` goes on from the chunk before it, when both are pieces of one long turn or text: { body, exact }, else null.
+// `body` is where its own text starts, behind the copied question; `exact` says that this text starts with the overlap.
+function seam(prev, text, overlap) {
+  if (prev.length > overlap && text.startsWith(prev.slice(-overlap))) return { body: 0, exact: true };
+  const at = continuation(prev, text, overlap);
+  if (at >= 0) return { body: at, exact: true };
+  const loose = sameHead(prev, text);
+  if (loose >= 0) return { body: loose, exact: false };
+  if (prev.length < 1000) return null; // too short to have been cut
+  let same = 0; // a short question is copied without the ' …'
+  while (same < HEAD_MAX && same < text.length && prev[same] === text[same]) same++;
+  const gap = same > 2 ? text.lastIndexOf('\n\n', same - 2) : -1;
+  return gap > 0 ? { body: gap + 2, exact: false } : null;
+}
+
+// The owner's own words in each chunk of one conversation, '' where there are none. `part(i, from, to)`: what to show for
+// that part of chunk `i`, instead of the text itself.
+function ownerTexts(chunks, overlap, part) {
   let prev = '';
   let prevSegs = [];
-  return chunks.map((c) => {
+  return chunks.map((c, i) => {
     const text = String((c && c.text) || '');
     let start = continuation(prev, text, overlap);
     let lead = 'unknown';
-    if (start >= 0) lead = speakerAt(prevSegs, prev.length - overlap);
-    else start = Math.max(0, sameHead(prev, text));
-    const segs = segments(text, start, lead);
+    let own = 0;
+    if (start >= 0) {
+      const cut = prev.length - overlap; // the same place in the previous chunk, with what really stands before it
+      lead = speakerAt(prevSegs, cut);
+      own = /\n*$/.exec(prev.slice(Math.max(0, cut - 2), cut))[0].length;
+    } else start = Math.max(0, sameHead(prev, text));
+    const segs = segments(text, start, lead, own);
     prev = text;
     prevSegs = segs;
     return segs
       .filter((s) => s.who === 'user')
-      .map((s) => stripReminders(text.slice(s.from, s.to)))
+      .map((s) => stripReminders(part ? part(i, s.from, s.to) : text.slice(s.from, s.to)))
       .filter(Boolean)
       .join('\n\n');
   });
@@ -130,4 +151,4 @@ function typedText(text) {
   return speakerOf('User', s) === 'machine' ? '' : stripReminders(s);
 }
 
-export { ownerTexts, joinPieces, typedText };
+export { seam, ownerTexts, joinPieces, typedText };

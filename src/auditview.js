@@ -77,6 +77,8 @@ function parseTs(s) {
 //   opts.grep  — case-insensitive substring match on the message
 //   opts.since — ISO timestamp; only entries at/after it (an unparseable `since`
 //                is ignored rather than hiding everything)
+//   opts.maskText — what grep looks at instead of the message itself (a remote client must not search what it is not
+//                shown); view() then reads no deeper than MAX_BYTES, because every line has to be masked
 //   opts.bytes — read deeper than MAX_BYTES (still bounded by HARD_MAX_BYTES). A plain
 //                `keyflip log` view wants the cheap tail; a caller that reconstructs a
 //                timeline from the whole file must ask for it explicitly.
@@ -109,7 +111,7 @@ function collect(ctx, opts) {
       const ems = parseTs(e.ts);
       if (ems === null || ems < sinceMs) continue; // exclude undatable / older entries
     }
-    if (grep !== null && e.msg.toLowerCase().indexOf(grep) === -1) continue;
+    if (grep !== null && (opts.maskText ? opts.maskText(e.msg) : e.msg).toLowerCase().indexOf(grep) === -1) continue;
     out.push(e);
   }
   return { entries: out.slice(-limit), truncated: chunk.truncated, maxBytes: maxBytes, firstMs: firstMs }; // newest last
@@ -136,8 +138,9 @@ function view(ctx, opts) {
     if (!r.truncated || r.entries.length >= limit) return true;
     return sinceMs !== null && r.firstMs !== null && r.firstMs <= sinceMs;
   };
+  const deep = opts.maskText && opts.grep ? MAX_BYTES : HARD_MAX_BYTES;
   let r = collect(ctx, opts);
-  if (!settled(r) && r.maxBytes < HARD_MAX_BYTES) r = collect(ctx, Object.assign({}, opts, { bytes: HARD_MAX_BYTES }));
+  if (!settled(r) && r.maxBytes < deep) r = collect(ctx, Object.assign({}, opts, { bytes: deep }));
   return { entries: r.entries, truncated: !settled(r) };
 }
 

@@ -873,6 +873,14 @@ const WRAPPER_ALLOWLIST = [
     disposition: 'write-only',
     reason: 'Deletes stale `Claude Code-credentials` via `.delLive()` when file backend is active.',
   },
+  {
+    file: 'src/stores/index.js',
+    fn: 'keychainBeside',
+    callee: 'KeychainStore',
+    count: 1,
+    disposition: 'core-store',
+    reason: 'Removing an account under the file backend: reads and deletes keyflip-owned `keyflip:<name>` items only.',
+  },
   // src/stores/keychain.js
   {
     file: 'src/stores/keychain.js',

@@ -10,8 +10,11 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import * as cli from '../src/cli.js';
+import * as appauth from '../src/appauth.js';
 import * as profiles from '../src/profiles.js';
-import { makeCtx } from './helpers.js';
+import { execFileSync } from 'child_process';
+import { makeCtx, withHalfSwitch } from './helpers.js';
+import { SQLITE_SKIP } from './sqlite.js';
 
 const PW = 'unit-test-safe-storage';
 const ORG = '11111111-2222-3333-4444-555555555555';
@@ -103,6 +106,118 @@ test('an app login keyflip has never saved is skipped, not guessed into a profil
     false,
     'nothing was captured into a profile that is not this account',
   );
+});
+
+// The app is on yahoo; a switch to `other` replaced the cookies, could not write the token and could not go back.
+function halfSwitched() {
+  process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+  const ctx = darwinCtx(tokenBlob(JSON.stringify({ subscriptionUUID: ORG })));
+  fs.mkdirSync(path.dirname(appJson(ctx)), { recursive: true });
+  fs.writeFileSync(appJson(ctx), JSON.stringify({ 'oauth:tokenCacheV2': 'SAVED-YAHOO' }));
+  fs.writeFileSync(appCookies(ctx), 'sessionKey SAVED-YAHOO');
+  fs.writeFileSync(appauth.profilePath(ctx, 'other'), JSON.stringify({ 'oauth:tokenCacheV2': 'SAVED-OTHER' }));
+  fs.writeFileSync(appauth.profileCookiesPath(ctx, 'other'), 'sessionKey SAVED-OTHER');
+  const live = () => ['config.json', 'Cookies'].map((n) => fs.readFileSync(path.join(ctx.appDataDir, n), 'utf8'));
+  const before = live();
+  const r = withHalfSwitch(ctx, () => appauth.applyFromProfile(ctx, 'other'));
+  assert.strictEqual(r.ok, false);
+  assert.match(r.reason, /Cookies could not be put back either/);
+  assert.deepStrictEqual(live(), [before[0], 'sessionKey SAVED-OTHER'], 'the token of one, the cookies of the other');
+  return ctx;
+}
+const savedYahoo = (ctx) => [appJson(ctx), appCookies(ctx)].map((f) => fs.readFileSync(f, 'utf8'));
+const SAVED_YAHOO = [JSON.stringify({ 'oauth:tokenCacheV2': 'SAVED-YAHOO' }), 'sessionKey SAVED-YAHOO'];
+
+test('the files of two accounts that a failed switch left are not saved, until a switch succeeds', function () {
+  const ctx = halfSwitched();
+  const said = [];
+  const write = process.stdout.write;
+  let r;
+  process.stdout.write = (s) => said.push(String(s)) > 0;
+  try {
+    r = cli.preserveOutgoingAppLogin(ctx);
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.strictEqual(r, null);
+  assert.deepStrictEqual(savedYahoo(ctx), SAVED_YAHOO, 'the saved login is left alone');
+  assert.strictEqual(said.length, 1, said.join(''));
+  assert.match(said[0], /not saved to 'yahoo': a switch of the desktop app did not finish/);
+
+  // One that fails and leaves the files as they were changes nothing about that.
+  const token = path.join(ctx.appDataDir, 'config.json');
+  const rename = fs.renameSync;
+  const writeFile = fs.writeFileSync;
+  const busy = (own, at) =>
+    function () {
+      if (arguments[at] === token) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+      return own.apply(fs, arguments);
+    };
+  fs.renameSync = busy(rename, 1);
+  fs.writeFileSync = busy(writeFile, 0);
+  try {
+    assert.match(appauth.applyFromProfile(ctx, 'other').reason, /the app keeps the login it had$/);
+  } finally {
+    fs.renameSync = rename;
+    fs.writeFileSync = writeFile;
+  }
+  assert.strictEqual(appauth.snapshotToProfile(ctx, 'yahoo', { preserve: true }).unfinished, true);
+
+  assert.strictEqual(appauth.applyFromProfile(ctx, 'other').ok, true);
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(appJson(ctx))).sort(), [
+    'other.cookies',
+    'other.json',
+    'yahoo.cookies',
+    'yahoo.json',
+  ]);
+  assert.strictEqual(appauth.snapshotToProfile(ctx, 'other', { preserve: true }).ok, true);
+});
+
+test('a sign-in made in the app after a failed switch is saved again', function () {
+  const ctx = halfSwitched();
+  // A made-up sqlite3 that knows when the sign-in was made (Chromium: microseconds since 1601).
+  const madeAt = (ms) => (cmd, args) =>
+    args[0] === '-separator'
+      ? { code: 0, stdout: (ms + 11644473600000) * 1000 + '\t0\n', stderr: '' }
+      : { code: 1, stdout: '', stderr: '' };
+  const save = (ms) => appauth.snapshotToProfile(ctx, 'yahoo', { preserve: true, run: madeAt(ms) });
+  assert.strictEqual(save(Date.now() - 86400000).unfinished, true, 'the sign-in the switch put there');
+  assert.deepStrictEqual(savedYahoo(ctx), SAVED_YAHOO);
+  assert.strictEqual(save(Date.now() + 60000).ok, true);
+});
+
+test(
+  'without the sqlite3 program a new sign-in after a failed switch is seen as well',
+  { skip: SQLITE_SKIP },
+  function () {
+    const ctx = halfSwitched();
+    const jar = path.join(ctx.appDataDir, 'Cookies');
+    const noProgram = () => ({ code: 1, stdout: '', stderr: '' }); // as exec.js answers for a missing program
+    const save = (ms) => {
+      fs.rmSync(jar, { force: true });
+      const at = (ms + 11644473600000) * 1000;
+      execFileSync('sqlite3', [
+        jar,
+        'CREATE TABLE cookies(creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, name TEXT NOT NULL, expires_utc INTEGER);' +
+          `INSERT INTO cookies VALUES(${at}, '.claude.ai', 'sessionKey', 0);` +
+          `INSERT INTO cookies VALUES(${at + 9e15}, '.example.com', 'sessionKey', 0);`,
+      ]);
+      return appauth.snapshotToProfile(ctx, 'yahoo', { preserve: true, run: noProgram });
+    };
+    assert.strictEqual(save(Date.now() - 86400000).unfinished, true, 'the sign-in the switch put there');
+    assert.deepStrictEqual(savedYahoo(ctx), SAVED_YAHOO);
+    assert.strictEqual(save(Date.now() + 60000).ok, true);
+  },
+);
+
+test('an empty mark of a failed switch still counts', function () {
+  const ctx = halfSwitched();
+  fs.writeFileSync(path.join(path.dirname(appJson(ctx)), '.unfinished-switch'), '');
+  const made = (cmd, args) =>
+    args[0] === '-separator' ? { code: 0, stdout: '13400000000000000\t0\n' } : { code: 1, stdout: '' };
+  assert.strictEqual(appauth.switchUnfinished(ctx), true);
+  assert.strictEqual(appauth.snapshotToProfile(ctx, 'yahoo', { preserve: true, run: made }).unfinished, true);
+  assert.deepStrictEqual(savedYahoo(ctx), SAVED_YAHOO);
 });
 
 // ---- browser-session capture: the other thing that makes an account's cloud Chat

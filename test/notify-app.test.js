@@ -353,6 +353,38 @@ test('CLI notify send exits 1 when the app fails with exit 1', DARWIN_ONLY, func
   assert.strictEqual(rFail.status, 1);
 });
 
+test('a refused notification is written to notify.log with its reason, never with its text', async function () {
+  const ctx = makeCtx({ platform: 'darwin' });
+  const calls = [];
+  const send = (params) =>
+    notify.sendDesktop(ctx, Object.assign({ title: 'Panel', body: 'private words' }, params), {
+      appPath: path.join(ctx.home, 'Keyflip.app'),
+      run: (bin, argv) => {
+        calls.push(argv);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+  const bad = [
+    [{ group: 'owner Panel' }, 'invalid-group'],
+    [{ group: 'ş' }, 'invalid-group'],
+    [{ open: 'file:///etc/hosts' }, 'invalid-open-url'],
+    [{ title: ' ' }, 'invalid-title'],
+    [{ body: '' }, 'invalid-body'],
+  ];
+  for (const b of bad) {
+    const r = await send(b[0]);
+    assert.deepStrictEqual([r.ok, r.code, r.reason], [false, 2, b[1]]);
+  }
+  assert.match((await send({ group: 'a b' })).message, /invalid --group value: use letters, digits/);
+  assert.strictEqual(calls.length, 0, 'the app is never asked');
+  const lines = fs.readFileSync(notify.notifyLogPath(ctx), 'utf8').trim().split('\n');
+  assert.deepStrictEqual(
+    lines.map((l) => /status=(\S+) exit=(\d)/.exec(l).slice(1).join(' ')),
+    bad.map((b) => b[1] + ' 2').concat('invalid-group 2'),
+  );
+  assert.ok(!/private words|Panel|hosts/.test(lines.join('\n')), lines.join('\n'));
+});
+
 test('dependency failures, timeouts, empty/unknown runner results, and pre-existing notify.log behave safely', async function () {
   const ctx = makeCtx({ platform: 'darwin' });
   const logFile = notify.notifyLogPath(ctx);

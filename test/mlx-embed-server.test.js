@@ -65,6 +65,7 @@ test('--help advertises the supported flags and no --host option', function () {
     '--hold-file',
     '--batch-tokens',
     '--precision',
+    '--double-check',
     '--idle-unload-s',
     '--verify-url',
     '--verify-texts',

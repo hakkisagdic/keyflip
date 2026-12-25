@@ -105,7 +105,7 @@ const CATALOG = [
     group: 'accounts',
     safe: false,
     usage: 'keyflip remove <name|number> [--force]',
-    desc: 'Delete a saved account (its credential is removed for good).',
+    desc: 'Delete a saved account: its saved logins (CLI, desktop app, browsers) and their backups are removed for good.',
   },
   {
     name: 'browser',
@@ -705,7 +705,7 @@ const CATALOG = [
     group: 'cost',
     safe: true,
     usage: 'keyflip cost [status|predict <acct>|by-project|rates [model]|prices [--refresh|--clear|--pin <sha256>]]',
-    desc: 'Spend/utilization, time-to-limit, per-repo attribution, billable rate cards (cache tiers, 200K premium, fast mode), and the self-updating price table.',
+    desc: 'Spend/utilization, time-to-limit, per-repo attribution, billable rate cards (cache tiers, long context, fast mode), and the self-updating price table.',
   },
   {
     name: 'api',

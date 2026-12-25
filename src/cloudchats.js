@@ -16,6 +16,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as _fsutil from './fsutil.js';
+import * as _lock from './lock.js';
 import * as warp from './warp.js';
 import * as droid from './droid.js';
 
@@ -31,10 +32,15 @@ const MAX_WAIT_MS = 60000;
 // A pull ends after this long, and after this many failures in a row; the next one goes on where it stopped.
 const MAX_PULL_MS = 30 * 60000;
 const MAX_FAILURES = 5;
+// Two copies that differ in more pairs of messages than this are put one after the other.
+const MAX_PAIRS = 16e6;
 const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
-// An id names a file, and it comes from a server.
-const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+// A longer message is cut when it is shown (MAX_MESSAGE_CHARS in src/conversations.js).
+const SEEN_CHARS = 200000;
+// An id names a file, and it comes from a server. Not longer than what a conversation id keeps of it (safeId in
+// src/conversations.js), so two chats never become one.
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/;
 
 // Warp's run sources behind which a person typed the prompt. The rest are programs: the API, a schedule, a webhook,
 // an orchestrating agent, `oz agent run` in a script.
@@ -254,20 +260,62 @@ const droidSource = {
 const SOURCES = { warp: warpSource, droid: droidSource };
 
 // ---- the copies ----
+// What a copy says may be in no other place. So one that cannot be read, or not all of it, is not taken for a missing
+// one: the two readers answer null only where there is no file, and throw for everything else.
+
+const damagedCopy = (cause) => new Error('unreadable copy of a cloud chat', { cause: cause });
+
+function headOf(line) {
+  let head;
+  try {
+    head = JSON.parse(line);
+  } catch (e) {
+    throw damagedCopy(e);
+  }
+  if (!head || head.cloudChat !== 1) throw damagedCopy();
+  return head;
+}
 
 function readHead(file) {
   let fd = -1;
+  let line;
   try {
     fd = fs.openSync(file, 'r');
     const buf = Buffer.alloc(HEAD_BYTES);
-    const n = fs.readSync(fd, buf, 0, HEAD_BYTES, 0);
-    const head = JSON.parse(buf.toString('utf8', 0, n).split('\n')[0]);
-    return head && head.cloudChat === 1 ? head : null;
-  } catch {
-    return null;
+    line = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, HEAD_BYTES, 0)).split('\n')[0];
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw damagedCopy(e);
   } finally {
     if (fd !== -1) fs.closeSync(fd);
   }
+  return headOf(line);
+}
+
+// { head, messages }, every line of the file accounted for.
+function readCopy(file) {
+  let lines;
+  try {
+    lines = fs.readFileSync(file, 'utf8').split('\n');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw damagedCopy(e);
+  }
+  const head = headOf(lines[0]);
+  const messages = lines
+    .slice(1)
+    .filter((l) => l.trim())
+    .map((l) => {
+      let m;
+      try {
+        m = JSON.parse(l);
+      } catch (e) {
+        throw damagedCopy(e);
+      }
+      if (!m || typeof m.role !== 'string') throw damagedCopy();
+      return m;
+    });
+  return { head: head, messages: messages };
 }
 
 function save(file, chat, messages) {
@@ -276,10 +324,10 @@ function save(file, chat, messages) {
     app: chat.app,
     id: chat.id,
     title: chat.title ? chat.title.slice(0, 300) : null,
-    parentId: chat.parentId,
+    parentId: isId(chat.parentId) ? chat.parentId : null,
     createdAt: chat.createdAt,
     updatedAt: chat.updatedAt,
-    origin: chat.origin,
+    origin: chat.origin ? chat.origin.slice(0, 100) : null,
     program: chat.program,
     partial: chat.partial,
   };
@@ -296,27 +344,162 @@ function save(file, chat, messages) {
   if (at) fs.utimesSync(file, new Date(at), new Date(at));
 }
 
+// The words of a message with single spaces. Merging asks for them again and again.
+const plainOf = new WeakMap();
+function plain(m) {
+  if (!plainOf.has(m))
+    plainOf.set(
+      m,
+      String(m.text || '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    );
+  return plainOf.get(m);
+}
+
+// Are the words of `m` in message `other` of the same side, as whole words and where a reader still sees them?
+function says(other, m) {
+  if (other.role !== m.role) return false;
+  const text = plain(other);
+  const words = plain(m);
+  const letter = /[\p{L}\p{N}]/u;
+  const joined = (a, b) => letter.test(a) && letter.test(b);
+  for (let i = text.indexOf(words); i !== -1; i = text.indexOf(words, i + 1)) {
+    const end = i + words.length;
+    if (end !== text.length && end > SEEN_CHARS) return false;
+    if (!joined(text.charAt(i - 1), words.charAt(0)) && !joined(words.slice(-1), text.charAt(end))) return true;
+  }
+  return false;
+}
+
+// The same message: a longer one that begins with its words is another.
+const same = (a, b) =>
+  a.role === b.role && plain(a) === plain(b) && (a.tools || []).join('\n') === (b.tools || []).join('\n');
+
+// The same message as `old`, or that one written further: a copy can be made while an answer is still coming.
+const grown = (now, old) =>
+  same(now, old) || (now.role === old.role && !!old.ts && now.ts === old.ts && plain(now).startsWith(plain(old)));
+
+// Does `more` hold every message of `less`, in the same order? Only then may it take its place: neither a date nor a
+// count tells an old copy from a chat that went on here.
+function covers(more, less, match) {
+  let at = 0;
+  return less.every((m) => {
+    while (at < more.length && !match(more[at], m)) at++;
+    return at++ < more.length;
+  });
+}
+
+// Every message of two copies of one conversation, in the order of both, and once where they share it. A vendor can
+// answer with less than it gave before. What only the older copy says stands before what only the newer one says.
+function together(older, newer, match) {
+  if (covers(newer, older, match)) return newer;
+  if (covers(older, newer, same)) return older;
+  let from = 0;
+  while (from < older.length && from < newer.length && match(newer[from], older[from])) from++;
+  const a = older.slice(from);
+  const b = newer.slice(from);
+  if (a.length * b.length > MAX_PAIRS) return newer.slice(0, from).concat(a, b);
+  // shared[i][j]: how many messages a from i and b from j have in common at most.
+  const width = b.length + 1;
+  const shared = new Uint16Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      shared[i * width + j] = match(b[j], a[i])
+        ? shared[(i + 1) * width + j + 1] + 1
+        : Math.max(shared[(i + 1) * width + j], shared[i * width + j + 1]);
+  const out = newer.slice(0, from);
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (match(b[j], a[i])) {
+      out.push(b[j++]);
+      i++;
+    } else if (shared[(i + 1) * width + j] >= shared[i * width + j + 1]) out.push(a[i++]);
+    else out.push(b[j++]);
+  }
+  return out.concat(a.slice(i), b.slice(j));
+}
+
+// The prompts of a copy. One that has nothing else ends with the status of its run, which is no part of the
+// conversation, and the conversation can hold a prompt inside a longer message.
+const typed = (messages) => messages.filter((m) => m.role === 'user');
+
+// Can the copy at `whole` stand for the copy at `early`?
+function replaces(whole, early) {
+  try {
+    const less = readCopy(early);
+    const more = less && readCopy(whole);
+    if (!more) return false;
+    return less.head.partial
+      ? covers(more.messages, typed(less.messages), says)
+      : covers(more.messages, less.messages, grown);
+  } catch {
+    return false;
+  }
+}
+
+// id -> { updatedAt, turn } of the chats that a pull asked for without getting them whole: as they were then, and in
+// which pull it was.
+const failedFile = (ctx, app) => path.join(dirOf(ctx, app), 'failed.json');
+
+function readFailed(ctx, app) {
+  try {
+    const doc = JSON.parse(fs.readFileSync(failedFile(ctx, app), 'utf8'));
+    return doc && typeof doc === 'object' ? doc : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveFailed(ctx, app, failed) {
+  if (Object.keys(failed).length) _fsutil.atomicWrite(failedFile(ctx, app), JSON.stringify(failed) + '\n', 0o600);
+  else fs.rmSync(failedFile(ctx, app), { force: true });
+}
+
 // Copies the chats of one app updated since `opts.sinceMs`. `net` is { key, fetch, team?, sleep?, clock? }. Returns
+//   invalid             items of the list that name no chat
+//   forgotten           chats that `conv forget` was told of: they are not asked for, and what is here is put aside
+//   notMoved            [{ file, reason }] of those that could not be put aside; no answer shows them
 //   listed, unchanged   chats seen, and those not asked for again because they did not change since the last pull
 //   saved               whole conversations written
 //   partial             chats written with the prompt only: the vendor did not give the conversation
+//   damaged             of the failed ones, the copies that are there and cannot be read: they stay as they are
 //   kept                chats that changed but could not be read whole: the whole copy of before stays as it is
 //   empty, failed       chats without messages, and chats that could not be read and have no copy
 //   more                `opts.limit` ended the pull early
-//   stopped, left       why the pull gave up (null when it did not), and how many chats it had still to ask for
+//   stopped, left       why the pull gave up or the list broke off (null when neither did), and how many chats it had still to ask for
+//   unread              of the partial ones, those where the vendor answered with an error and not with "not there"
+// Chats that an earlier pull did not get whole are asked for after the others, the one that waited longest first, so
+// none of them keeps another from its turn. One pull of an app at a time: it reads a copy and writes it anew.
+// `opts.forgotten` (forgottenChats in src/convforget.js) knows the forgotten ones.
 // `opts.onProgress(done, total)` is called after each chat. Throws CloudError when the list itself cannot be read.
 async function pull(ctx, app, net, opts) {
+  const lock = await _lock.acquire(ctx.configDir, { resource: 'cloud-chats-' + app });
+  try {
+    return await pullLocked(ctx, app, net, opts);
+  } finally {
+    lock.release();
+  }
+}
+
+async function pullLocked(ctx, app, net, opts) {
   const source = SOURCES[app];
   const asked = Object.assign({ now: Date.now(), clock: Date.now }, net);
   asked.deadline = asked.clock() + MAX_PULL_MS;
   const out = {
+    invalid: 0,
     listed: 0,
+    forgotten: 0,
+    notMoved: [],
     unchanged: 0,
     saved: 0,
     partial: 0,
+    unread: 0,
     kept: 0,
     empty: 0,
     failed: 0,
+    damaged: [],
     more: false,
     stopped: null,
     left: 0,
@@ -324,28 +507,73 @@ async function pull(ctx, app, net, opts) {
   const fileOf = (chat) => path.join(dirOf(ctx, app), chat.id + '.jsonl');
   const seen = new Set();
   const chatOfRun = new Map();
-  const wanted = [];
-  for await (const chat of source.list(asked, opts)) {
-    if (!isId(chat.id) || !isId(chat.ref)) {
-      out.failed++;
-      continue;
+  const triedBefore = readFailed(ctx, app);
+  const turnOf = (chat) => (triedBefore[chat.id] && triedBefore[chat.id].turn) || 0;
+  const turn = Math.max(0, ...Object.values(triedBefore).map((t) => (t && t.turn) || 0)) + 1;
+  const fresh = [];
+  const again = [];
+  const chats = [];
+  let broken = null;
+  try {
+    for await (const chat of source.list(asked, opts)) {
+      if (!isId(chat.id) || !isId(chat.ref)) {
+        out.invalid++;
+        continue;
+      }
+      chatOfRun.set(chat.ref, chat.id);
+      if (seen.has(chat.id)) continue;
+      seen.add(chat.id);
+      chats.push(chat);
     }
-    chatOfRun.set(chat.ref, chat.id);
-    if (seen.has(chat.id)) continue;
-    seen.add(chat.id);
-    out.listed++;
-    const had = readHead(fileOf(chat));
-    if (had && !had.partial && chat.updatedAt && had.updatedAt === chat.updatedAt) {
-      out.unchanged++;
-      continue;
-    }
-    if (wanted.length >= opts.limit) {
-      out.more = true;
-      break;
-    }
-    wanted.push(chat);
+  } catch (e) {
+    if (!(e instanceof CloudError) || !seen.size) throw e;
+    broken = 'the list ends early: ' + e.message;
   }
-
+  // A run gets its conversation id only once the conversation exists; a copy made before that has the run's id.
+  const runsOf = new Map();
+  chatOfRun.forEach((id, ref) => {
+    if (id !== ref) runsOf.set(id, (runsOf.get(id) || []).concat(ref));
+  });
+  const earlyCopies = (chat) => (runsOf.get(chat.id) || []).map((ref) => fileOf({ id: ref }));
+  const forgotten = function (chat) {
+    const ids = [chat.id].concat(runsOf.get(chat.id) || []);
+    const gone =
+      opts.forgotten &&
+      opts.forgotten.leaveOut(
+        app,
+        ids.map((id) => ({ id: id, file: fileOf({ id: id }) })),
+      );
+    if (!gone) return false;
+    out.forgotten++;
+    out.notMoved.push(...gone.notMoved);
+    return true;
+  };
+  chats.forEach((chat) => {
+    out.listed++;
+    if (forgotten(chat)) return;
+    let had = null;
+    try {
+      had = readHead(fileOf(chat));
+      if (had && !had.partial && chat.updatedAt && had.updatedAt === chat.updatedAt) {
+        readCopy(fileOf(chat));
+        out.unchanged++;
+        return;
+      }
+    } catch {
+      out.failed++;
+      out.damaged.push(fileOf(chat));
+      return;
+    }
+    // Changed since then, it may well be there now.
+    const before = triedBefore[chat.id];
+    const tried =
+      (had && had.partial && had.updatedAt === chat.updatedAt) || (before && before.updatedAt === chat.updatedAt);
+    (tried ? again : fresh).push(chat);
+  });
+  again.sort((a, b) => turnOf(a) - turnOf(b));
+  const wanted = fresh.concat(again).slice(0, opts.limit);
+  out.more = fresh.length + again.length > wanted.length;
+  const tried = {};
   let at = 0;
   let done = 0;
   let failures = 0; // in a row
@@ -366,28 +594,63 @@ async function pull(ctx, app, net, opts) {
       }
       error = e;
     }
+    chat.answered = !error || error.status !== 401;
     // A missing conversation (404) is about this one chat; the other errors will meet the next chat too.
     if (!error) failures = 0;
     else if (error.status !== 404) failures++;
     if (error && (error.status === 401 || failures >= MAX_FAILURES) && !out.stopped) out.stopped = error.message;
 
     chat.partial = !messages.length;
+    const wait = () => {
+      if (chat.answered) tried[chat.id] = { updatedAt: chat.updatedAt, turn: turn };
+    };
+    if (chat.partial) wait();
+    // What is there already. Without the conversation the early copies count too: one of them may have it whole.
+    const files = [fileOf(chat)].concat(chat.partial ? earlyCopies(chat) : []);
+    const copies = [];
+    for (const file of files) {
+      try {
+        copies.push(readCopy(file));
+      } catch {
+        wait();
+        out.failed++;
+        out.damaged.push(file);
+        return;
+      }
+    }
     if (chat.partial) {
-      const had = readHead(fileOf(chat));
-      if (had && !had.partial) {
+      if (copies.some((c) => c && !c.head.partial)) {
         out.kept++;
         return;
       }
       if (chat.prompt) messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
+      // `status` names the run, whose next status takes the place of this one.
       if (chat.prompt && chat.outcome)
-        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
-      if (!messages.length) {
-        out[error ? 'failed' : 'empty']++;
-        return;
-      }
+        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt, status: chat.ref });
     }
+    // What the copy of before says is in no other place: the prompt of an earlier run of the same conversation, or a
+    // part that this answer leaves out.
+    const had = copies[0];
+    if (had && had.head.partial && !chat.partial) messages = together(typed(had.messages), messages, says);
+    else if (had)
+      messages = together(
+        had.messages.filter((m) => !m.status || m.status !== chat.ref),
+        messages,
+        grown,
+      );
+    if (had) {
+      chat.title = chat.title || had.head.title;
+      if (had.head.createdAt && !(chat.createdAt < had.head.createdAt)) chat.createdAt = had.head.createdAt;
+    }
+    if (!messages.length) {
+      out[error ? 'failed' : 'empty']++;
+      return;
+    }
+    // It may have been forgotten since this pull began.
+    if (forgotten(chat)) return;
     save(fileOf(chat), chat, messages);
     out[chat.partial ? 'partial' : 'saved']++;
+    if (chat.partial && error && error.status !== 404) out.unread++;
   };
   const work = async function () {
     while (at < wanted.length && !out.stopped) {
@@ -398,59 +661,129 @@ async function pull(ctx, app, net, opts) {
   };
   await Promise.all(Array.from({ length: PARALLEL }, work));
   out.left += wanted.length - at;
+  if (broken && !out.stopped) out.stopped = broken;
+  // The early copy goes only when the one with the conversation's id says all that it says.
+  chatOfRun.forEach((id, ref) => {
+    if (id !== ref && replaces(fileOf({ id: id }), fileOf({ id: ref })))
+      fs.rmSync(fileOf({ id: ref }), { force: true });
+  });
+  const answered = new Set(wanted.slice(0, at).filter((chat) => chat.answered));
+  again.forEach((chat) => {
+    if (!answered.has(chat)) tried[chat.id] = triedBefore[chat.id] || { updatedAt: chat.updatedAt, turn: 0 };
+  });
+  // Those that a list which broke off did not come to wait on.
+  if (broken) Object.keys(triedBefore).forEach((id) => seen.has(id) || (tried[id] = triedBefore[id]));
+  saveFailed(ctx, app, tried);
   return out;
 }
 
-// The ids of the chats that this machine has in the app's own store, which holds more of them than a copy does.
-function localIds(ctx, app, copies) {
-  if (app === 'droid') {
-    const local = droid.discover(ctx).filter((s) => copies.has(s.sessionId) && droid.hasMessages(s.path));
-    return new Set(local.map((s) => s.sessionId));
-  }
-  return new Set(
-    warp
-      .discover(ctx)
-      .map((s) => s.serverId)
-      .filter(Boolean),
-  );
+// The chats of an app in its own store here: [{ id, cloudId, path, subId, file }], `file` keyflip's own copy of it if it
+// was read from one.
+function chatsHere(ctx, app) {
+  if (app === 'droid')
+    return droid.discover(ctx).map((s) => ({ id: s.sessionId, cloudId: s.sessionId, path: s.path, file: null }));
+  return warp.discover(ctx).map((s) => ({
+    id: s.sessionId,
+    cloudId: s.serverId,
+    path: s.path,
+    subId: s.sessionId,
+    file: s.chatFile,
+  }));
 }
 
-// The copies of one app: [{ path, sessionId, title, parentId, program }].
+// The chats that have a copy and that this machine has in the app's own store: [{ copy, id, path, subId, standsFor }].
+// `standsFor(file)` says whether the copy may be listed in place of the chat here. Mostly it may not. An older Warp
+// chat, or one whose tasks cannot be read, has the prompts only; then the copy may, if it has them all.
+function localChats(ctx, app, copies) {
+  if (app === 'droid')
+    return droid
+      .discover(ctx)
+      .filter((s) => copies.has(s.sessionId))
+      .map((s) => ({
+        copy: s.sessionId,
+        id: 'droid:' + s.sessionId,
+        path: s.path,
+        standsFor: () => !droid.hasMessages(s.path),
+      }));
+  return warp
+    .discover(ctx)
+    .filter((s) => s.serverId && copies.has(s.serverId))
+    .map((s) => ({
+      copy: s.serverId,
+      id: 'warp:' + s.sessionId,
+      path: s.path,
+      subId: s.sessionId,
+      standsFor: (file) => {
+        let chat;
+        let copy;
+        try {
+          chat = warp.loadChat({ path: s.path, subId: s.sessionId, chatFile: s.chatFile });
+          copy = readCopy(file);
+        } catch {
+          return false; // what one of the two says is not known
+        }
+        // keyflip's copies from before this was written down do not say it.
+        const whole =
+          chat.whole === undefined ? !chat.partial && chat.messages.some((m) => m.role !== 'user') : chat.whole;
+        return !whole && !!copy && covers(copy.messages, chat.messages.filter(plain), says);
+      },
+    }));
+}
+
+// The copies of one app that hold more than this machine's own store does: [{ path, sessionId, title, parentId, program,
+// insteadOf }]. `insteadOf` names the local chats that a copy is listed for: [{ id, path, subId }]. What cannot be read
+// is in `.skipped`: [{ file, reason }].
 function discover(ctx, app) {
-  if (!ctx || !ctx.configDir) return [];
+  const out = [];
+  out.skipped = [];
+  if (!ctx || !ctx.configDir) return out;
   let names;
   try {
     names = fs.readdirSync(dirOf(ctx, app)).filter((n) => /\.jsonl$/.test(n));
-  } catch {
-    return [];
+  } catch (e) {
+    if (e.code !== 'ENOENT') out.skipped.push({ file: dirOf(ctx, app), reason: 'unreadable folder of cloud chats' });
+    return out;
   }
-  if (!names.length) return [];
-  const local = localIds(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length))));
-  const out = [];
+  if (!names.length) return out;
+  const local = new Map();
+  localChats(ctx, app, new Set(names.map((n) => n.slice(0, -'.jsonl'.length)))).forEach((c) => {
+    local.set(c.copy, (local.get(c.copy) || []).concat(c));
+  });
   names.forEach((name) => {
     const id = name.slice(0, -'.jsonl'.length);
-    if (local.has(id)) return;
     const file = path.join(dirOf(ctx, app), name);
-    const head = readHead(file);
-    if (head)
-      out.push({ path: file, sessionId: id, title: head.title, parentId: head.parentId, program: !!head.program });
+    let head;
+    try {
+      head = readHead(file);
+    } catch (e) {
+      out.skipped.push({ file: file, reason: e.message });
+      return;
+    }
+    const here = local.get(id) || [];
+    if (!head || (here.length && head.partial) || !here.every((c) => c.standsFor(file))) return;
+    const copy = { path: file, sessionId: id, title: head.title, parentId: head.parentId, program: !!head.program };
+    if (here.length) copy.insteadOf = here.map((c) => ({ id: c.id, path: c.path, subId: c.subId }));
+    out.push(copy);
   });
   return out;
 }
 
-// `input` is a string or a line reader (a function that calls back once per line).
+// `input` is a string or a line reader (a function that calls back once per line). `damaged` says that a line of it is
+// none of ours.
 function parse(input) {
-  const out = { head: {}, messages: [] };
+  const out = { head: {}, messages: [], damaged: false };
   const onLine = function (line) {
     if (!line || !line.trim()) return;
     let rec;
     try {
       rec = JSON.parse(line);
     } catch {
+      out.damaged = true;
       return;
     }
     if (rec && rec.cloudChat === 1) out.head = rec;
     else if (rec && rec.role) out.messages.push(rec);
+    else out.damaged = true;
   };
   if (typeof input === 'function') input(onLine);
   else
@@ -460,4 +793,4 @@ function parse(input) {
   return out;
 }
 
-export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf };
+export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf, isId, chatsHere, together, grown };

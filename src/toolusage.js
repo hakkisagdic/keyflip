@@ -418,6 +418,60 @@ async function copilotKeychainHasToken(ctx, user, deps) {
   return findCopilotSecurityAccount(user, deps) !== null;
 }
 
+// Copilot takes no classic personal access token (ghp_).
+function copilotTakes(token) {
+  const t = String(token || '').trim();
+  return t !== '' && t.indexOf('ghp_') !== 0;
+}
+
+// What ~/.copilot/config.json says of a sign-in: { token, user }. Without a usable keychain the CLI keeps its token
+// there in plain text; the token is only looked for, never returned. null: there is a file and it cannot be read.
+function copilotConfigSignIn(ctx, deps) {
+  if (!copilotConfigPresent(ctx, deps)) return { token: false, user: false };
+  try {
+    const raw = fs.readFileSync(copilotConfigPath(ctx, deps), 'utf8');
+    const c = JSON.parse(stripJsonLineComments(raw)) || {};
+    const users = [c.lastLoggedInUser, c.last_logged_in_user].concat(c.loggedInUsers || [], c.logged_in_users || []);
+    return { token: /"(?:gh[ou]_|github_pat_)/.test(raw), user: users.some((u) => !!(u && u.login)) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The sign-in a Copilot CLI run with this environment would use, looked for in the CLI's own order: the three token
+ * variables, its own sign-in, then the gh CLI. Reads no secret from the Keychain. -> { source } where `source` is
+ * 'unknown' when it cannot be told from here, or null when there is none.
+ */
+function copilotSignIn(ctx, deps) {
+  deps = deps || {};
+  const env = deps.env || process.env;
+  const names = ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'];
+  const named = names.find((n) => copilotTakes(env[n]));
+  if (named) return { source: named };
+  // A provider of one's own (in the environment or in providers.json) and the offline mode need no GitHub sign-in;
+  // another home is not read here.
+  if (['COPILOT_PROVIDER_BASE_URL', 'COPILOT_PROVIDERS_CONFIG', 'COPILOT_OFFLINE', 'COPILOT_HOME'].some((n) => env[n]))
+    return { source: 'unknown' };
+  if (fs.existsSync(path.join(copilotHome(ctx, deps), '.copilot', 'providers.json'))) return { source: 'unknown' };
+  const run = deps.run || execRun;
+  const mac = (deps.platform || (ctx && ctx.platform) || process.platform) === 'darwin';
+  if (mac) {
+    const item = run('/usr/bin/security', ['find-generic-password', '-s', COPILOT_SERVICE], undefined, {
+      timeoutMs: 5000,
+    });
+    // 44: there is no such item. A Keychain that is locked or did not answer says nothing.
+    if (!item || item.code !== 44) return { source: item && item.code === 0 ? 'copilot login' : 'unknown' };
+  }
+  const own = copilotConfigSignIn(ctx, deps);
+  if (!own) return { source: 'unknown' };
+  // On a Mac the name alone is no proof: the Keychain was asked, and it has no token for it.
+  if (own.token || (own.user && !mac)) return { source: 'copilot login' };
+  const gh = run('gh', ['auth', 'token'], undefined, { timeoutMs: 8000 });
+  if (gh && gh.timedOut) return { source: 'unknown' };
+  return gh && gh.code === 0 && copilotTakes(gh.stdout) ? { source: 'gh' } : null;
+}
+
 function parseGhUserLogin(stdout) {
   try {
     const j = JSON.parse(String(stdout || ''));
@@ -748,6 +802,7 @@ export {
   copilotLogin,
   copilotConfigPresent,
   copilotKeychainHasToken,
+  copilotSignIn,
   extractCopilotCredits,
   parseKiro,
 };

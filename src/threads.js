@@ -28,6 +28,7 @@ import * as fsutil from './fsutil.js';
 import * as config from './config.js';
 import * as vcs from './vcs.js';
 import { safeCause } from './redact.js';
+import { cutShown } from './remotemask.js';
 
 const SCHEMA_VERSION = 1;
 const DIR_NAME = 'threads';
@@ -42,6 +43,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const CHAT_ID_RE = /^[0-9a-f][0-9a-f-]{7,63}$/i;
 const SLUG_RE = /^[a-z0-9][a-z0-9-]*$/;
 const BAK_SUFFIX = '.keyflip-bak';
+// Titles, labels and notes are stored cut; cutShown() masks what a cut would hide from the mask of a remote answer.
 const MAX_TITLE = 200;
 const MAX_NOTES = 4000;
 const DEFAULT_MAX_MESSAGES = 4000; // per member
@@ -96,7 +98,7 @@ function normalizeMember(raw) {
   if (kind === 'session' && !SESSION_ID_RE.test(id)) return null;
   if (kind === 'chat' && !CHAT_ID_RE.test(id)) return null;
   const out = { kind: kind, id: id };
-  if (typeof raw.label === 'string' && raw.label.trim()) out.label = raw.label.trim().slice(0, MAX_TITLE);
+  if (typeof raw.label === 'string' && raw.label.trim()) out.label = cutShown(raw.label.trim(), MAX_TITLE);
   if (typeof raw.account === 'string' && raw.account.trim()) out.account = raw.account.trim().slice(0, 120);
   if (typeof raw.project === 'string' && raw.project.trim()) out.project = raw.project.trim().slice(0, 200);
   if (typeof raw.addedAt === 'string') out.addedAt = raw.addedAt;
@@ -128,8 +130,8 @@ function normalizeThread(raw, fallbackSlug) {
   const out = {
     schemaVersion: SCHEMA_VERSION,
     slug: slug,
-    title: typeof raw.title === 'string' ? raw.title.slice(0, MAX_TITLE) : '',
-    notes: typeof raw.notes === 'string' ? raw.notes.slice(0, MAX_NOTES) : '',
+    title: typeof raw.title === 'string' ? cutShown(raw.title, MAX_TITLE) : '',
+    notes: typeof raw.notes === 'string' ? cutShown(raw.notes, MAX_NOTES) : '',
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
     members: members,
@@ -214,7 +216,9 @@ function threadRow(t, base, file, error) {
 // One thread by exact slug, unique slug prefix, or unique title match. Throws on an ambiguous prefix
 // (the sessions.find convention) and on a corrupt file, because a caller about to WRITE must never
 // mistake damage for emptiness and overwrite the user's thread.
-function read(ctx, selection) {
+// `maskText(title)`: what a title has to match instead of the title itself (a remote client must not search what it is
+// not shown).
+function read(ctx, selection, maskText) {
   const exact = slugify(selection);
   if (SLUG_RE.test(exact)) {
     const file = path.join(dir(ctx), exact + '.json');
@@ -238,7 +242,8 @@ function read(ctx, selection) {
   if (!low) return null;
   const hits = list(ctx).filter(function (r) {
     if (r.corrupt) return false;
-    return r.slug.indexOf(low) === 0 || (r.title || '').toLowerCase().indexOf(low) !== -1;
+    const title = maskText ? maskText(r.title || '') : r.title || '';
+    return r.slug.indexOf(low) === 0 || title.toLowerCase().indexOf(low) !== -1;
   });
   if (!hits.length) return null;
   if (hits.length > 1)
@@ -273,8 +278,8 @@ function create(ctx, opts) {
   if (m) m.addedAt = now;
   return save(ctx, {
     slug: slug,
-    title: String(opts.title || opts.slug || slug).slice(0, MAX_TITLE),
-    notes: String(opts.notes || '').slice(0, MAX_NOTES),
+    title: cutShown(String(opts.title || opts.slug || slug), MAX_TITLE),
+    notes: cutShown(String(opts.notes || ''), MAX_NOTES),
     createdAt: now,
     updatedAt: now,
     members: m ? [m] : [],
@@ -359,8 +364,8 @@ function update(ctx, selection, patch) {
   const t = read(ctx, selection);
   if (!t) return null;
   patch = patch || {};
-  if (typeof patch.title === 'string' && patch.title.trim()) t.title = patch.title.trim().slice(0, MAX_TITLE);
-  if (typeof patch.notes === 'string') t.notes = patch.notes.slice(0, MAX_NOTES);
+  if (typeof patch.title === 'string' && patch.title.trim()) t.title = cutShown(patch.title.trim(), MAX_TITLE);
+  if (typeof patch.notes === 'string') t.notes = cutShown(patch.notes, MAX_NOTES);
   t.updatedAt = ctx.now();
   return save(ctx, t);
 }
@@ -510,7 +515,7 @@ function accountOf(ctx, member, assigned) {
 // Enrich every member with what is true on this machine right now — file, folder, size, last write,
 // account — plus a REASON when the pointer resolves to nothing (an id from another machine, a deleted
 // session, a chat that lives server-side). Showing a missing member as missing is the point: a silent
-// gap would read as "the work never happened there".
+// gap would read as "the work never happened there". opts.maskText: see sessions.summarize().
 function expand(ctx, thread, opts) {
   opts = opts || {};
   const idx = opts.index || index(ctx);
@@ -556,7 +561,7 @@ function expand(ctx, thread, opts) {
     }
     // The transcript's own cwd is the only trustworthy folder: the project DIR name folds every
     // non-alphanumeric to '-', so decoding it is lossy (see sessions.list).
-    const s = sessions.summarize(loc.file) || {};
+    const s = sessions.summarize(loc.file, opts.maskText) || {};
     const cwd = s.cwd || sessions.decodeProjectDir(loc.project);
     return {
       kind: 'session',
@@ -696,7 +701,7 @@ function timeline(ctx, thread, opts) {
   const maxBytes = opts.maxBytes || mergeMaxBytes(ctx);
   const maxMessages = opts.maxMessages || DEFAULT_MAX_MESSAGES;
   const idx = opts.index || index(ctx);
-  const exp = expand(ctx, thread, { index: idx });
+  const exp = expand(ctx, thread, { index: idx, maskText: opts.maskText });
   const all = [];
   const unavailable = [];
   let capped = 0;
@@ -1027,7 +1032,7 @@ function candidates(ctx, opts) {
   opts = opts || {};
   let rows = [];
   try {
-    rows = sessions.list(ctx, { limit: opts.limit || 400 });
+    rows = sessions.list(ctx, { limit: opts.limit || 400, maskText: opts.maskText });
   } catch (e) {
     return [];
   }

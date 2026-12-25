@@ -1065,6 +1065,43 @@ test('daemon status / doctor: not installed is said plainly; a dead daemon is a 
   assert.strictEqual(needshuman.list(ctx).length, 0);
 });
 
+test('daemon status / doctor: a periodic part whose last run failed is named, not shown as waiting for the next', async function () {
+  const ctx = makeCtx();
+  const live = process.pid;
+  const row = (state, lastExit) => ({ state: state, pid: state === 'running' ? live : null, lastExit: lastExit });
+  const exit = (code, signal) => ({ code: code, signal: signal || null, at: '2026-01-01T00:00:00.000Z' });
+  const write = function (usage, sampled) {
+    const parts = {};
+    d.partNames(ctx).forEach(function (n) {
+      // a service part keeps the exit of the run before its restart: that is no failed run
+      parts[n] = d.PARTS[n].kind === 'service' ? row('running', exit(1)) : row('waiting', exit(0));
+    });
+    parts.usage = usage;
+    parts['limit-watch'] = sampled;
+    fs.writeFileSync(d.statePath(ctx), JSON.stringify({ pid: live, startedAt: '2026-01-01T00:00:00Z', parts: parts }));
+  };
+  const check = async () => (await doctor.diagnose(ctx, { platform: 'linux' })).checks.find((x) => x.name === 'daemon');
+  write(row('waiting', exit(1)), row('waiting', exit(null, 'SIGTERM')));
+  let c = await check();
+  assert.strictEqual(c.ok, 'warn');
+  assert.match(c.detail, /the last run failed: usage \(exit 1\), limit-watch \(signal SIGTERM\)/);
+  assert.strictEqual(c.fix, 'keyflip daemon logs usage');
+  const out = [];
+  await daemoncli.daemonCli(
+    ctx,
+    ['status'],
+    { print: (s) => out.push(s) },
+    { launchd: { run: () => ({ code: 1, stdout: '' }), platform: 'linux' } },
+  );
+  assert.deepStrictEqual(
+    out.filter((l) => /LAST RUN FAILED/.test(l)).map((l) => l.trim().split(/\s+/)[0]),
+    ['usage', 'limit-watch'],
+  );
+  write(row('waiting', exit(0)), row('running', exit(0)));
+  c = await check();
+  assert.strictEqual(c.ok, true, c.detail);
+});
+
 test('state files the daemon and the agent write at the top of configDir are never accounts', async function () {
   const ctx = seed(['low']);
   // write each one the way its own module does

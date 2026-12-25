@@ -9,8 +9,8 @@
 // only the no-secret set (the same metadata `keyflip backup` already snapshots).
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { run } from './exec.js';
-import { atomicWrite } from './fsutil.js';
 import * as secretpaths from './secretpaths.js';
 import { isMissing, unreadable } from './readfault.js';
 
@@ -31,7 +31,7 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     // per-machine runtime state: a pending Desktop restart (P5), an engaged API failover (P4)
     '.desktop-restart.json',
     // the account a person chose for the desktop app on THIS machine (src/desktophold.js), and the commands of other
-    // machines that were carried out here (src/fleet.js): one that is forgotten can run again. See keepFiles
+    // machines that were carried out here (src/fleet.js): one that is forgotten can run again. See GOES_BACK
     'desktop-manual.json',
     'fleet-applied.json',
     '.failover-state.json',
@@ -62,6 +62,28 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'compute/',
     // per-day call counts of this machine (src/callcount.js)
     'calls/',
+    // What the background service and the job runner write as they work: their logs, the journal of a desktop switch
+    // (an older copy opens a finished switch again), what they measured last. Nobody goes back to these, and with them
+    // in it nearly every entry held a file that was changed again a minute later, so that `undo` had to refuse.
+    'agent/',
+    'agent-state.json',
+    'daemon/',
+    'daemon-record.json',
+    'daemon-state.json',
+    'runner/',
+    'pools/*-usage.json',
+    'pools/odometer.json',
+    'pools/last/',
+    'pools/pick-last.json',
+    'reset-cache.json',
+    'limit-watch.json',
+    'breakers.json',
+    'pace-state.json',
+    'pace-standstill.json',
+    'toolswitch-state.json',
+    'tool-usage.json',
+    'usage-sources.json',
+    'notify-app-state.json',
     '# transient runtime junk',
     '.lock',
     '.lock-*',
@@ -112,10 +134,12 @@ function dirExists(ctx) {
   }
 }
 
-function git(ctx, args, input) {
+// env: variables on top of the ones of this process.
+function git(ctx, args, input, env) {
   try {
     return run('git', ['-C', ctx.configDir].concat(args), input, {
       timeoutMs: Number(process.env.KEYFLIP_VCS_GIT_TIMEOUT_MS) || 20000,
+      env: env && Object.assign({}, process.env, env),
     });
   } catch (e) {
     return { code: 1, stdout: '', stderr: String(e && e.message) };
@@ -151,31 +175,37 @@ function ensureRepo(ctx) {
     // keyflip). This stops FUTURE commits from carrying it; it does not scrub history.
     purgeIgnoredFromIndex(ctx);
   }
+  try {
+    fs.chmodSync(path.join(ctx.configDir, '.git'), 0o700); // an entry holds files that only their owner may read
+  } catch {
+    /* another owner's, or a file system without modes */
+  }
   return isRepo(ctx);
 }
 
 // Drop from the git index any tracked file the current .gitignore now excludes.
 function purgeIgnoredFromIndex(ctx) {
-  const ls = git(ctx, ['ls-files', '-i', '-c', '--exclude-standard']);
+  const ls = git(ctx, ['ls-files', '-i', '-c', '-z', '--exclude-standard']); // -z: git quotes a name that is not ASCII
   if (!ls || ls.code !== 0) return;
   const files = String(ls.stdout || '')
-    .split('\n')
-    .map(function (s) {
-      return s.trim();
-    })
+    .split('\0')
     .filter(Boolean);
-  if (!files.length) return;
-  git(ctx, ['rm', '--cached', '-q', '--'].concat(files));
+  // In parts: thousands of names (job logs an older keyflip versioned) do not fit in one command line.
+  for (let i = 0; i < files.length; i += 500)
+    git(ctx, ['--literal-pathspecs', 'rm', '--cached', '-q', '--'].concat(files.slice(i, i + 500)));
 }
 
 // Stage everything (minus .gitignore'd secrets) and commit IF something changed. Best-effort.
-function commit(ctx, message) {
+// opts.always: also when nothing changed, for work that leaves no trace in the versioned files (see undo).
+function commit(ctx, message, opts) {
+  const always = !!(opts && opts.always);
   if (!isEnabled(ctx) || !isRepo(ctx)) return false;
   const add = git(ctx, ['add', '-A']);
   if (!add || add.code !== 0) return false;
   const st = git(ctx, ['status', '--porcelain']);
-  if (!st || !String(st.stdout || '').trim()) return false; // nothing to commit
-  const r = git(ctx, IDENT.concat(['commit', '-q', '-m', 'keyflip: ' + String(message || 'update')]));
+  if (!st || (!always && !String(st.stdout || '').trim())) return false; // nothing to commit
+  const how = ['commit', '-q'].concat(always ? ['--allow-empty'] : []);
+  const r = git(ctx, IDENT.concat(how, ['-m', 'keyflip: ' + String(message || 'update')]));
   return !!(r && r.code === 0);
 }
 
@@ -200,31 +230,28 @@ function hasRemote(ctx) {
 // verify no secret ever slipped into version control. Empty if not a repo.
 function tracked(ctx) {
   if (!isRepo(ctx)) return [];
-  const r = git(ctx, ['ls-files']);
+  const r = git(ctx, ['ls-files', '-z']);
   if (!r || r.code !== 0) return [];
   return String(r.stdout || '')
-    .split('\n')
-    .map(function (s) {
-      return s.trim();
-    })
+    .split('\0')
     .filter(Boolean);
 }
 
-// Auto-version hook for the mutation funnel: ensure the repo, then commit with a label.
-function autoCommit(ctx, label) {
+// Auto-version hook for the mutation funnel: ensure the repo, then commit with a label (opts: see commit).
+function autoCommit(ctx, label, opts) {
   try {
     if (!isEnabled(ctx)) return false;
     ensureRepo(ctx);
-    return commit(ctx, label);
+    return commit(ctx, label, opts);
   } catch (e) {
     return false;
   }
 }
 
-// Recent history (newest first): [{ ref, subject, date }].
-function log(ctx, n) {
+// Recent history (newest first): [{ ref, subject, date }]. from: the commit to begin at, instead of HEAD.
+function log(ctx, n, from) {
   if (!isRepo(ctx)) return [];
-  const r = git(ctx, ['log', '--pretty=%h\x01%s\x01%cI', '-n', String(n || 20)]);
+  const r = git(ctx, ['log', '--pretty=%h\x01%s\x01%cI', '-n', String(n || 20)].concat(from || []));
   if (!r || r.code !== 0) return [];
   return String(r.stdout || '')
     .trim()
@@ -259,43 +286,147 @@ function readLog(ctx, n) {
   return out;
 }
 
-// Undo the most recent change (a NEW commit that reverses it — history is preserved).
+// What going back in the history leaves alone, as pathspecs. The records of what happened (keyflip.log, the ledger, the
+// usage and spending lists): they get lines between two entries too, and none may be lost. And what is true of this
+// machine whatever the settings are: the time of the last look for a new version, the account a person chose for the
+// desktop app and the fleet commands carried out here (going back moves no login and calls no command back). An older
+// keyflip versioned the last two: they can still be in the commit that is taken back or read. So can an older .gitignore,
+// and files it did not name yet: brought back, the next `git add -A` would version what is private today, and an old
+// copy of a login would replace the one in use. The list and all that it names stay as they are now.
+const RECORDS = ['logs', '*.log', '*.jsonl', '.update-check.json'];
+const NEVER_VERSIONED = GITIGNORE.split('\n')
+  .filter((line) => line && line[0] !== '#')
+  .map((line) => ':(exclude,icase,glob)**/' + (line.slice(-1) === '/' ? line + '**' : line));
+const GOES_BACK = ['.', ':(exclude).gitignore'].concat(
+  RECORDS.concat('desktop-manual.json', 'fleet-applied.json').map((p) => ':(exclude)' + p),
+  NEVER_VERSIONED,
+);
+
+// The full id of the commit that `ref` names, '' when this repository has none of that name. A name that begins with a
+// dash is never one: git would read it as an option.
+function commitId(ctx, ref) {
+  if (ref[0] === '-') return '';
+  const r = git(ctx, ['rev-parse', '-q', '--verify', ref + '^{commit}']);
+  const id = r && r.code === 0 ? String(r.stdout || '').trim() : '';
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id) ? id : ''; // SHA-1 or SHA-256
+}
+
+// Undo the most recent change (a NEW commit that reverses it — history is preserved). `git revert` would refuse as soon
+// as a record got one more line, so the tree to go to is put together in an index of its own: HEAD with the files that
+// go back as they were before it. Only files that differ between the two are touched, and git refuses when one of them
+// was changed since the last entry.
 function undo(ctx) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
-  const count = git(ctx, ['rev-list', '--count', 'HEAD']);
+  // Read once: another command may commit meanwhile, and its change is not the one to take back.
+  const head = commitId(ctx, 'HEAD');
+  const before = head + '~1';
+  const count = head && git(ctx, ['rev-list', '--count', head]);
   if (!count || parseInt(String(count.stdout || '0').trim(), 10) < 2) return { ok: false, reason: 'nothing-to-undo' };
-  const r = keepFiles(ctx, function () {
-    return git(ctx, IDENT.concat(['revert', '--no-edit', 'HEAD']));
-  });
-  return { ok: !!(r && r.code === 0), detail: r && r.stderr };
+  const last = log(ctx, 1, head)[0] || { ref: '', subject: '' };
+  // An entry for work that changed none of the files here (commit's `always`), but for keyflip's own records: going past
+  // it would take back an older change, which is not the last one.
+  const same = git(ctx, ['diff', '--quiet', before, head, '--'].concat(GOES_BACK));
+  if (same && same.code === 0) {
+    return {
+      ok: false,
+      reason:
+        'the last change' +
+        (last.subject ? ' (' + last.subject.replace(/^keyflip: /, '') + ')' : '') +
+        ' left nothing that undo can take back. To go back further: keyflip history, then keyflip restore <ref>',
+    };
+  }
+  const failed = function (r, why) {
+    const said = String((r && r.stderr) || '').split('\n')[0];
+    return { ok: false, reason: (why || 'git failed') + (said ? ' (' + said + ')' : ''), detail: r && r.stderr };
+  };
+  const index = path.join(ctx.configDir, '.git', 'keyflip-undo-index');
+  let tree = '';
+  try {
+    for (const args of [['read-tree', head], ['reset', '-q', before, '--'].concat(GOES_BACK), ['write-tree']]) {
+      const r = git(ctx, args, undefined, { GIT_INDEX_FILE: index });
+      if (!r || r.code !== 0) return failed(r);
+      tree = String(r.stdout || '').trim();
+    }
+  } finally {
+    try {
+      fs.rmSync(index, { force: true });
+    } catch {
+      /* the next undo writes it anew */
+    }
+  }
+  git(ctx, ['update-index', '-q', '--refresh']); // a file that was only touched is not a changed one
+  const changed = listed(git(ctx, ['diff', '--name-only', '-z', head, tree, '--']));
+  const put = keepModes(ctx, changed, () => git(ctx, ['read-tree', '-m', '-u', head, tree]));
+  if (!put || put.code !== 0) return failed(put, 'nothing was taken back: a file was changed since the last entry');
+  // The new lines of the records go with it: left over, they would be the next entry, and the one a second undo sees.
+  // Not those of a private file: one that an older keyflip versioned is still tracked when undo is the first command.
+  const records = listed(git(ctx, ['ls-files', '-m', '-z', '--'].concat(RECORDS, NEVER_VERSIONED)));
+  if (records.length) git(ctx, ['add', '-u', '--'].concat(records));
+  const says = ['-m', 'Revert "' + last.subject + '"', '-m', 'This reverts commit ' + last.ref + '.'];
+  const r = git(ctx, IDENT.concat(['commit', '-q'], says));
+  if (r && r.code === 0) return { ok: true, detail: r.stderr };
+  // No entry, so nothing is taken back either: to where the history ends now, which may no longer be `head`.
+  keepModes(ctx, changed, () => git(ctx, ['read-tree', '-m', '-u', tree, 'HEAD']));
+  return failed(r);
 }
 
-// Going back in the history moves no login and calls no fleet command back, so the record of the account a person chose
-// for the desktop app and the list of the commands carried out here must not go back either. An older keyflip versioned
-// both files: they can still be in the commit that is taken back or read.
-function keepFiles(ctx, fn) {
-  const kept = ['desktop-manual.json', 'fleet-applied.json'].map(function (name) {
-    const file = path.join(ctx.configDir, name);
-    return { file: file, before: fs.existsSync(file) ? fs.readFileSync(file) : null };
+// git writes every file it changes with the mode of a new one. Run `put`, then give each file of `names` the mode it had,
+// and one that was not there the mode keyflip gives its files.
+function keepModes(ctx, names, put) {
+  const at = (n) => path.join(ctx.configDir, n);
+  const modes = names.map(function (n) {
+    try {
+      return fs.lstatSync(at(n)).mode & 0o777;
+    } catch {
+      return 0o600;
+    }
   });
-  try {
-    return fn();
-  } finally {
-    kept.forEach(function (k) {
-      if (k.before === null) fs.rmSync(k.file, { force: true });
-      else atomicWrite(k.file, k.before, 0o600);
-    });
-  }
+  const r = put();
+  names.forEach(function (n, i) {
+    try {
+      if (fs.lstatSync(at(n)).isFile()) fs.chmodSync(at(n), modes[i]);
+    } catch {
+      /* the entry has none of it */
+    }
+  });
+  return r;
+}
+
+// The names git printed with -z.
+function listed(r) {
+  return String((r && r.stdout) || '')
+    .split('\0')
+    .filter(Boolean);
+}
+
+// The tree with nothing in it, which git knows without it being stored, named the way the repository of `id` does it.
+function emptyTree(id) {
+  return crypto
+    .createHash(id.length === 64 ? 'sha256' : 'sha1')
+    .update('tree 0\0')
+    .digest('hex');
 }
 
 // Restore the tracked files to a past ref (checkout the tree, then commit the result).
 function restore(ctx, ref) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
-  const co = keepFiles(ctx, function () {
-    return git(ctx, ['checkout', String(ref), '--', '.']);
-  });
+  const id = commitId(ctx, String(ref));
+  if (!id) return { ok: false, reason: 'bad-ref', detail: 'the history has no entry ' + String(ref) };
+  // The list as this keyflip has it, before anything is staged: the entry made below would version what an older one
+  // does not name.
+  ensureRepo(ctx);
+  // An entry can hold none of the files that go back; git refuses to check nothing out.
+  const held = git(ctx, ['diff', '--name-only', '-z', emptyTree(id), id, '--'].concat(GOES_BACK));
+  if (!held || held.code !== 0) return { ok: false, reason: 'bad-ref', detail: held && held.stderr };
+  if (!listed(held).length) return { ok: true };
+  // What was changed since the last entry would be lost for good.
+  commit(ctx, 'before restore ' + String(ref));
+  const open = git(ctx, ['status', '--porcelain', '-z', '--'].concat(GOES_BACK));
+  if (!open || open.code !== 0 || listed(open).length)
+    return { ok: false, reason: 'unrecorded', detail: 'a change made since the last entry could not be recorded' };
+  const co = keepModes(ctx, listed(held), () => git(ctx, ['checkout', id, '--'].concat(GOES_BACK)));
   if (!co || co.code !== 0) return { ok: false, reason: 'bad-ref', detail: co && co.stderr };
   commit(ctx, 'restore ' + String(ref));
   return { ok: true };

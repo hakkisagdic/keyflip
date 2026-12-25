@@ -218,12 +218,17 @@ SCHEMA['desktop.cpuBusyPercent'] = {
 SCHEMA['agent.endpoint'] = {
   type: 'string',
   default: 'http://127.0.0.1:8787',
-  help: 'Local gateway endpoint used by the embedded agent when calling a decision model.',
+  help: 'Local gateway endpoint used by the embedded agent when calling a decision model (agent.decisionProvider wins).',
 };
 SCHEMA['agent.decisionModel'] = {
   type: 'string',
   default: '',
   help: 'Optional decision model identifier for K1-K4 agent judgment calls (empty = rules only).',
+};
+SCHEMA['agent.decisionProvider'] = {
+  type: 'string',
+  default: '',
+  help: 'The keyflip provider profile (its address and its key, so the account that pays) that agent.decisionModel is asked through, e.g. the one in agent.apiProvider. Empty: agent.endpoint, with the key of agent.provider when that profile has the same address. Never a subscription login.',
 };
 SCHEMA['agent.decisionTimeoutMs'] = {
   type: 'int',
@@ -294,7 +299,7 @@ SCHEMA['failover.cliTarget'] = {
 };
 SCHEMA['failover.modelIds'] = {
   type: 'string',
-  default: 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5',
+  default: 'claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5',
   help: 'Comma-separated real model IDs the gateway must serve for cli-settings.',
 };
 SCHEMA['failover.probeModels'] = {
@@ -465,6 +470,16 @@ SCHEMA['conv.extraOpencodeDbs'] = {
   pathOnly: true,
   default: [],
   help: 'opencode databases outside the known folders, to index as well: absolute paths (a file, or the folder that holds opencode.db), separated by commas or as a JSON array.',
+};
+SCHEMA['conv.slackDir'] = {
+  type: 'string',
+  default: '',
+  help: 'Folder with Slack days to index as conversations of the app "slack": <folder>/<channel>/YYYY-MM-DD.json (Slack\'s own export) or .jsonl (one message per line). Absolute path; empty = off. keyflip only reads it. After a change of names in its users.json run `keyflip conv index --force`.',
+};
+SCHEMA['conv.slackMe'] = {
+  type: 'string',
+  default: '',
+  help: "Your name or user id in the files of conv.slackDir, comma-separated when there are several: those messages count as typed by you (--mine), the others carry their author's name. After a change run `keyflip conv index --force`.",
 };
 SCHEMA['conv.maxLoadFactor'] = {
   type: 'float',

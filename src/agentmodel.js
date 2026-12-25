@@ -83,6 +83,38 @@ async function profileCandidate(ctx, name, profileName, model, hint, deps) {
   };
 }
 
+function originOf(url) {
+  try {
+    return new URL(String(url)).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where the decision model (agent.decisionModel, K1-K4) is asked, and with whose key: { ok:true, endpoint, key,
+ * provider } | { ok:false, provider, reason }. agent.decisionProvider names the provider profile, so the account
+ * that pays is chosen there. Empty: agent.endpoint, with the key of agent.provider when that profile is at the same
+ * address (a key goes to no other). Never a subscription token.
+ */
+async function decisionEndpoint(ctx, deps) {
+  const chosen = String(cfg(ctx, 'agent.decisionProvider', ''));
+  const name = chosen || String(cfg(ctx, 'agent.provider', 'keysmith-agent'));
+  let c;
+  try {
+    c = await profileCandidate(ctx, 'decision', name, '', ' (agent.decisionProvider)', deps || {});
+  } catch (e) {
+    c = { ok: false, reason: errText(e) };
+  }
+  if (chosen) {
+    if (!c.ok) return { ok: false, provider: name, reason: c.reason };
+    return { ok: true, endpoint: c.baseUrl.replace(/\/v1$/, ''), key: c.key, provider: name };
+  }
+  const endpoint = String(cfg(ctx, 'agent.endpoint', 'http://127.0.0.1:8787'));
+  const same = c.ok && originOf(c.baseUrl) !== null && originOf(c.baseUrl) === originOf(endpoint);
+  return { ok: true, endpoint: endpoint, key: same ? c.key : null, provider: same ? name : null };
+}
+
 /** Every candidate in the configured order, each ready ({ok:true}) or with the reason it is not. */
 async function candidates(ctx, deps) {
   deps = deps || {};
@@ -111,7 +143,7 @@ async function candidates(ctx, deps) {
             cfg(ctx, 'agent.model', 'cheap'),
             ' — add one with a keysmith key scoped to the agent alias: keyflip provider add ' +
               prof +
-              ' --base-url http://127.0.0.1:8787 --key-stdin (or set agent.provider)',
+              ' --base-url http://127.0.0.1:8787 --key-file - (or set agent.provider)',
             deps,
           ),
         );
@@ -136,7 +168,7 @@ async function candidates(ctx, deps) {
             name,
             prof,
             cfg(ctx, 'agent.apiModel', 'claude-haiku-5-5'),
-            ' (keyflip provider add ' + prof + ' --base-url https://api.anthropic.com --key-stdin)',
+            ' (keyflip provider add ' + prof + ' --base-url https://api.anthropic.com --key-file -)',
             deps,
           ),
         );
@@ -150,7 +182,8 @@ async function candidates(ctx, deps) {
 
 /**
  * One chat turn on the first candidate that answers. messages: OpenAI chat messages; opts.tools:
- * OpenAI tool definitions. Returns { ok:true, message, model, via } or { ok:false, reason, tried }.
+ * OpenAI tool definitions. Returns { ok:true, message, model, via, provider } (via: the source's name in
+ * agent.models; provider: the profile whose key paid) or { ok:false, reason, tried }.
  * Never throws.
  */
 async function chat(ctx, messages, opts) {
@@ -186,7 +219,7 @@ async function chat(ctx, messages, opts) {
         tried.push({ name: c.name, reason: 'empty answer' });
         continue;
       }
-      return { ok: true, message: message, model: c.model, via: c.name, tried: tried };
+      return { ok: true, message: message, model: c.model, via: c.name, provider: c.provider || null, tried: tried };
     } catch (e) {
       tried.push({ name: c.name, reason: ledger.scrub(errText(e), null, 200) });
     }
@@ -217,7 +250,7 @@ async function complete(ctx, instruction, text, opts) {
   if (!r.ok) return r;
   const t = String(r.message.content || '').trim();
   if (!t) return { ok: false, reason: r.via + ': empty answer', tried: r.tried };
-  return { ok: true, text: t, model: r.model, via: r.via };
+  return { ok: true, text: t, model: r.model, via: r.via, provider: r.provider };
 }
 
-export { DEFAULT_ORDER, KNOWN, isSubscriptionToken, candidates, chat, complete };
+export { DEFAULT_ORDER, KNOWN, isSubscriptionToken, candidates, decisionEndpoint, chat, complete };
