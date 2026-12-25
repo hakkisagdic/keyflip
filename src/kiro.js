@@ -419,17 +419,20 @@ function textOrStop(file) {
   }
 }
 
-function readJson(file) {
+// The record of an account: { meta }, null for none or a damaged one. error: it may be there, and could not be read.
+function recordOf(ctx, slug) {
+  let text = null;
+  let error = null;
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    text = fs.readFileSync(metaPath(ctx, slug), 'utf8');
   } catch (e) {
-    return null;
+    if (e.code !== 'ENOENT') error = e.code || 'error';
   }
+  const m = text === null ? null : parseJson(text);
+  return { meta: m && typeof m === 'object' && m.name ? m : null, error: error };
 }
-
 function readMeta(ctx, slug) {
-  const m = readJson(metaPath(ctx, slug));
-  return m && typeof m === 'object' && m.name ? m : null;
+  return recordOf(ctx, slug).meta;
 }
 
 const NO_ANSWER = 'the Keychain gave no answer in time';
@@ -817,6 +820,7 @@ function notInHand(cli) {
 
 // Where a login of an account is saved, for savedlogin.js, which alone writes and removes it. kind: 'cli' | 'ide'.
 function placeOf(ctx, slug, kind, suffix) {
+  /** @type {Record<string, string>} */
   const parts = {};
   ['token', 'registration'].forEach(function (part) {
     parts[kind + '-' + part + '.json'] = path.join(accountDir(ctx, slug), kind + '-' + part + (suffix || '') + '.json');
@@ -992,19 +996,18 @@ function resolveNamedSlug(ctx, name, email) {
 }
 
 function autoSlug(ctx, email) {
+  const mail = normalizeEmail(email);
+  // Each record is read once: what the second read of it says may differ from the first.
+  const takes = function (slug) {
+    const m = readMeta(ctx, slug);
+    return !m || normalizeEmail(m.email) === mail;
+  };
   const base = profiles.sanitizeName(email);
-  if (!readMeta(ctx, base)) return base;
-  if (normalizeEmail(readMeta(ctx, base).email) === normalizeEmail(email)) return base;
+  if (takes(base)) return base;
   const dom = parseDomain(email);
   const stem = dom ? base + '-' + dom : base;
-  if (!readMeta(ctx, stem)) return stem;
-  if (normalizeEmail(readMeta(ctx, stem).email) === normalizeEmail(email)) return stem;
-  let n = 1;
   let candidate = stem;
-  while (readMeta(ctx, candidate) && normalizeEmail(readMeta(ctx, candidate).email) !== normalizeEmail(email)) {
-    n += 1;
-    candidate = stem + '-' + n;
-  }
+  for (let n = 2; !takes(candidate); n++) candidate = stem + '-' + n;
   return candidate;
 }
 
@@ -1056,19 +1059,21 @@ function savedLogins(ctx) {
     .sort((a, b) => a.localeCompare(b))
     .map(function (name) {
       const dir = accountDir(ctx, name);
-      const meta = readMeta(ctx, name);
+      const { meta, error } = recordOf(ctx, name);
       const has = loginsIn(dir);
-      let there = null;
-      try {
-        there = fs.readdirSync(dir);
-      } catch {
-        /* a folder that may not be looked into can hold anything */
-      }
-      const files = ['cli', 'ide'].filter((kind) => !there || there.includes(kind + '-token.json'));
+      const files = tokenFiles(dir);
       const lost = (kind) => !has[kind] && (files.includes(kind) || (meta && meta[kind]));
       const unreadOf = (kind) => (!meta && files.length ? 'meta.json' : lost(kind) ? kind + '-token.json' : null);
       const unread = { cli: unreadOf('cli'), ide: unreadOf('ide') };
-      return { name: name, email: normalizeEmail(meta && meta.email), cli: has.cli, ide: has.ide, unread: unread };
+      return {
+        name: name,
+        meta: meta,
+        metaError: error,
+        email: normalizeEmail(meta && meta.email),
+        cli: has.cli,
+        ide: has.ide,
+        unread: unread,
+      };
     });
 }
 
@@ -1213,6 +1218,17 @@ function loadBundle(ctx, slug) {
     : null;
 }
 
+// Which logins have a file there, readable or not.
+function tokenFiles(dir) {
+  let there = null;
+  try {
+    there = fs.readdirSync(dir);
+  } catch {
+    /* a folder that may not be looked into can hold anything */
+  }
+  return ['cli', 'ide'].filter((kind) => !there || there.includes(kind + '-token.json'));
+}
+
 // The logins in the folder of an account, whatever its record says: { cli, ide }, null for one that is not there or
 // cannot be read.
 function loginsIn(dir) {
@@ -1328,12 +1344,13 @@ function captureAccount(ctx, opts) {
 
   let email = normalizeEmail(opts.email);
   const read = cli;
-  // null = the caller has asked already and got no answer: not asked twice.
-  if (!email && opts.email === undefined) {
+  // null = the caller has asked already and got no answer: not asked twice. kiro-cli speaks of the CLI login only: when
+  // that is not saved here, its answer is not about anything that is, and it is not asked.
+  if (!email && opts.email === undefined && cliOk) {
     email = readWhoami(ctx, deps);
     // kiro-cli may have renewed the login to answer, or removed one that was refused: the one read before is spent then
     // and is no copy of anything.
-    if (cliOk && !opts.cli) {
+    if (!opts.cli) {
       cli = readCliRaw(ctx, deps);
       cliOk = whole(cli);
       if (!cliOk)
@@ -1360,6 +1377,14 @@ function captureAccount(ctx, opts) {
         'KIRO_WHICH_ACCOUNT',
       );
     slug = owner ? owner.name : autoSlug(ctx, email);
+  } else if (!cliOk) {
+    slug = nameForLive(ctx, null, ide);
+    if (!slug)
+      throw err(
+        'nothing was saved: the Kiro IDE login in place names no account, and no saved account has it. ' +
+          'Say whose it is: keyflip kiro capture <name> --ide-only',
+        'KIRO_WHICH_ACCOUNT',
+      );
   } else {
     throw err(
       'could not detect the Kiro account email (is `kiro-cli user whoami` working?); pass a name: keyflip kiro capture <name>',
@@ -1367,9 +1392,11 @@ function captureAccount(ctx, opts) {
     );
   }
 
-  const there = savedLogins(ctx).find((a) => a.name === slug);
+  const all = savedLogins(ctx);
+  const there = all.find((a) => a.name === slug);
   const known = !!there && (cliOk ? isSame(there.cli, cli, 'cli', before) : isSame(there.ide, ide, 'ide'));
-  if (there && there.unread.cli === 'meta.json' && !known)
+  // The same login in a folder with a damaged record mends that record; one that cannot be read now is not written over.
+  if (there && there.unread.cli === 'meta.json' && (!known || there.metaError))
     throw err(
       'nothing was saved: the folder of ' +
         slug +
@@ -1378,12 +1405,16 @@ function captureAccount(ctx, opts) {
         ' cannot be read. Choose another name, or move that folder away.',
       'KIRO_UNREADABLE',
     );
+  // The name was settled by an earlier read of the record, which may have failed.
+  if (there && there.email && email && there.email !== email) resolveNamedSlug(ctx, slug, email);
 
   const dir = accountDir(ctx, slug);
   const twins = cliOk && opts.source ? twinsOf(ctx, slug, cli) : [];
-  // A name given for both logins says whose the CLI login is. An IDE login that another account has saved stays there.
-  const ideOf = ideOk && cliOk ? nameForLive(ctx, null, ide) : null;
-  const claim = ideOk ? ideClaim(ctx, slug, ide, !!opts.name && (!ideOf || ideOf === slug)) : { why: '' };
+  // A name given for both logins says whose the CLI login is, also when there is none. An IDE login that another account
+  // has saved stays there, and one that cannot be read may be it.
+  const elsewhere = (a) => a.name !== slug && (a.unread.ide || isSame(a.ide, ide, 'ide'));
+  const free = !!from || !wantCli || !all.some(elsewhere);
+  const claim = ideOk ? ideClaim(ctx, slug, ide, !!opts.name && free) : { why: '' };
   if (ideOk && !claim.how && (!cliOk || required.indexOf('ide') !== -1))
     throw err(
       'nothing was saved: it is not clear which account the Kiro IDE login in place belongs to: ' +
@@ -1421,14 +1452,16 @@ function captureAccount(ctx, opts) {
       /* the login is saved without the names */
     }
     twins.forEach(function (name) {
-      const cliMeta = Object.assign({}, readMeta(ctx, name).cli, { expiresAt: cli.expiresAt || null });
-      writeJsonStable(metaPath(ctx, name), Object.assign(readMeta(ctx, name), { cli: cliMeta }), 0o600);
+      const m = (all.find((a) => a.name === name) || {}).meta;
+      if (!m) return; // its login is saved, its record says when the one before ran out
+      const cliMeta = Object.assign({}, m.cli, { expiresAt: cli.expiresAt || null });
+      writeJsonStable(metaPath(ctx, name), Object.assign({}, m, { cli: cliMeta }), 0o600);
     });
     captured.cli = true;
   }
   captured.ide = !!claim.how;
 
-  const prev = readMeta(ctx, slug) || {};
+  const prev = (there && there.meta) || {};
   const at = nowIso(ctx, deps);
   const meta = {
     schemaVersion: 1,
@@ -1472,6 +1505,8 @@ function captureAccount(ctx, opts) {
       return (s === 'cli' && !captured.cli) || (s === 'ide' && !captured.ide && !ideOk);
     }),
     ideNotSaved: ideOk && !captured.ide ? claim.why : null,
+    // Saved in a capture of both logins, though nothing shows that it is that account's: the person is told.
+    ideAssumed: captured.ide && wantCli && !from && !claim.how.same,
     kept: saved.map((x) => x.kept).filter(Boolean),
   };
 }
@@ -1539,14 +1574,25 @@ function rollbackAll(ctx, snap, deps, wrote) {
   return failures;
 }
 
-function switchAccount(ctx, target, opts) {
-  opts = opts || {};
-  const deps = depsOf(opts);
-  const slug = resolveAccount(ctx, target);
-  if (!slug) throw err("no such Kiro account: '" + target + "' (see `keyflip kiro list`)", 'KIRO_NOT_FOUND');
-  let bundle = loadBundle(ctx, slug);
+// The saved logins of an account for a switch to it: every one that has a file, each with its registration. Throws
+// when one is missing or cannot be read.
+function loadWhole(ctx, slug) {
+  const bundle = loadBundle(ctx, slug);
   if (!bundle) throw err("Kiro account '" + slug + "' has no readable capture (meta.json missing)", 'KIRO_CORRUPT');
   if (!bundle.cli && !bundle.ide) throw err("Kiro account '" + slug + "' has no captured tokens", 'KIRO_CORRUPT');
+  // A login that cannot be read is not one that was never saved: the switch would move the other one alone.
+  const lost = tokenFiles(bundle.dir).filter((kind) => !bundle[kind]);
+  if (lost.length)
+    throw err(
+      "Kiro account '" +
+        slug +
+        "' has a saved login that cannot be read: " +
+        path.join(bundle.dir, lost[0] + '-token.json') +
+        '. Nothing was changed. Re-run `keyflip kiro capture ' +
+        slug +
+        '` while logged in.',
+      'KIRO_INCOMPLETE',
+    );
   if (bundle.cli && (!bundle.cli.registration || (bundle.meta.cli && bundle.meta.cli.registration === false))) {
     throw err(
       "Kiro account '" +
@@ -1572,7 +1618,15 @@ function switchAccount(ctx, target, opts) {
       'KIRO_INCOMPLETE',
     );
   }
+  return bundle;
+}
 
+function switchAccount(ctx, target, opts) {
+  opts = opts || {};
+  const deps = depsOf(opts);
+  const slug = resolveAccount(ctx, target);
+  if (!slug) throw err("no such Kiro account: '" + target + "' (see `keyflip kiro list`)", 'KIRO_NOT_FOUND');
+  let bundle = loadWhole(ctx, slug);
   const running = runningApps(ctx, deps);
   // Before kiro-cli is asked anything: a running one may be renewing the login, see kiroInUse.
   if (running.length && !opts.force && !opts.dryRun) {
@@ -1625,6 +1679,7 @@ function switchAccount(ctx, target, opts) {
   if (opts.dryRun) return { dryRun: true, plan: plan };
 
   // Preserve the outgoing account first (its refresh token may have rotated since capture).
+  /** @type {any} */
   let capturedOutgoing = null;
   const savedAs = { cli: null, ide: null };
   const notSaved = { cli: '', ide: '' };
@@ -1667,7 +1722,7 @@ function switchAccount(ctx, target, opts) {
       if (kept.ok) ideAside = kept.kept;
       else notSaved.ide = kept.detail;
     }
-    bundle = loadBundle(ctx, slug) || bundle;
+    bundle = loadWhole(ctx, slug); // saving the one in place may have renewed it
   }
   // Every login this switch replaces must be in a saved copy, word for word, before the first delete or write. One
   // that is only next to it (the IDE login of a CLI switch) is saved when it can be and stops nothing.
@@ -2122,6 +2177,12 @@ function importLegacy(ctx, slugs, opts) {
       return;
     }
     const dir = accountDir(ctx, slug);
+    const record = recordOf(ctx, slug);
+    if (record.error) {
+      skipped.push({ name: slug, reason: metaPath(ctx, slug) + ' is there and cannot be read (' + record.error + ')' });
+      return;
+    }
+    const prev = record.meta || {};
     // A person named the account.
     const writes = [];
     const add = (kind, tok, reg) =>
@@ -2154,7 +2215,6 @@ function importLegacy(ctx, slugs, opts) {
       /* best effort */
     }
     const at = nowIso(ctx, deps);
-    const prev = readMeta(ctx, slug) || {};
     const meta = {
       schemaVersion: 1,
       name: slug,

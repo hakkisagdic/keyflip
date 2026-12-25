@@ -321,12 +321,6 @@ test('FAB-3513: agy switch says whether the previous login is really back', asyn
     return real(blob('stranger@x.com'), v);
   };
   await assert.rejects(agy.switchTo(ctx, 'b', opts), /did not read back .* could NOT be put back$/);
-  // --force over a login that could not be read
-  kc.adapter.read = async () => ({ found: false, error: 'User interaction is not allowed' });
-  await assert.rejects(
-    agy.switchTo(ctx, 'b', Object.assign({ force: true }, opts)),
-    /denied; the previous login could not be read, so it cannot be put back$/,
-  );
 });
 
 test('FAB-3513: agy capture does not write one account over the saved login of another', async () => {
@@ -393,6 +387,39 @@ test('FAB-3513: an agy login that cannot be read is not written over, and --forc
   const r = await agy.switchTo(ctx, 'a', Object.assign({ force: true }, opts));
   assert.deepStrictEqual(keptAgy(ctx, null), [stranger]);
   assert.ok(String(r.aside).startsWith(savedlogin.keptDir(ctx, null, 'antigravity')));
+});
+
+test('FAB-3513: agy switch --force loses no login: a newer one of the same account is kept, one that cannot be read stays', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const force = Object.assign({ force: true }, opts);
+  const old = savedAgy(ctx, 'a');
+  const again = (kc.st.cur = blob('a@x.com', 'AT-2', 'RT-2')); // signed in again since the capture
+  const r = await agy.switchTo(ctx, 'a', force);
+  assert.deepStrictEqual([kc.st.cur, savedAgy(ctx, 'a'), keptAgy(ctx, 'a')], [old, old, [again]]);
+  assert.ok(String(r.aside).startsWith(savedlogin.keptDir(ctx, 'a', 'antigravity')));
+  // One that is saved needs no copy.
+  assert.strictEqual((await agy.switchTo(ctx, 'a', force)).aside, null);
+  // A login without a refresh token does not go over the saved one. It is kept as well.
+  const weak = 'go-keyring-base64:' + Buffer.from(JSON.stringify({ id_token_email: 'a@x.com' })).toString('base64');
+  kc.st.cur = weak;
+  await agy.switchTo(ctx, 'b', opts);
+  assert.deepStrictEqual([savedAgy(ctx, 'a'), keptAgy(ctx, 'a').includes(weak)], [old, true]);
+  kc.adapter.read = async () => ({ found: false, error: 'User interaction is not allowed' });
+  const writes = kc.st.writes;
+  for (const o of [opts, force])
+    await assert.rejects(agy.switchTo(ctx, 'a', o), /nothing was changed: the login in place could not be read/);
+  assert.strictEqual(kc.st.writes, writes);
+});
+
+test('FAB-3513: a saved agy login that another one took the place of stays, however many follow', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const all = [savedAgy(ctx, 'a')];
+  for (let i = 0; i < 6; i++) {
+    kc.st.cur = blob('a@x.com', 'AT-n' + i, 'RT-n' + i); // each signed in anew: none is the one before, renewed
+    await agy.capture(ctx, 'a', opts);
+    all.push(kc.st.cur);
+  }
+  assert.deepStrictEqual(keptAgy(ctx, 'a').sort(), all.slice(0, -1).sort());
 });
 
 test('FAB-3513: a reading that worked renews the saved copy, one that did not leaves it', async () => {

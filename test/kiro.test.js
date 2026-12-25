@@ -193,6 +193,9 @@ test('capture writes 0600 surface files and a secret-free meta', function () {
   const res = kiro.captureAccount(ctx, depsFor(state));
   assert.strictEqual(res.slug, 'live');
   assert.deepStrictEqual(res.captured, { cli: true, ide: true });
+  // Nothing in an IDE login says whose it is: the first time that is said, afterwards it is known.
+  assert.strictEqual(res.ideAssumed, true);
+  assert.strictEqual(kiro.captureAccount(ctx, depsFor(state)).ideAssumed, false);
   const dir = kiro.accountDir(ctx, 'live');
   ['cli-token.json', 'cli-registration.json', 'ide-token.json', 'ide-registration.json', 'meta.json'].forEach(
     function (f) {
@@ -536,7 +539,7 @@ test('switch: an IDE login nobody knows does not go with the CLI account: the ID
   assert.deepStrictEqual(r.captured, { cli: false, ide: true });
   assert.strictEqual(t.saved('b', 'ide-token.json'), now);
   assert.deepStrictEqual(keptTexts(t.ctx, 'b', 'kiro-ide'), [t.b.ideToken, t.b.ideReg]);
-  assert.strictEqual(kiro.listAccounts(t.ctx).find((x) => x.name === 'b').email, 'b@example.com');
+  assert.strictEqual(kiro.listAccounts(t.ctx).find((x) => x.name === 'b').email, '', 'nobody said one');
 });
 
 test('FAB-3513: a capture without a name writes no IDE login that may be of another account', function () {
@@ -554,6 +557,7 @@ test('FAB-3513: a capture without a name writes no IDE login that may be of anot
     fs.writeFileSync(path.join(path.dirname(t.idePath), t.b.hash + '.json'), t.b.ideReg);
     const r = kiro.captureAccount(t.ctx, depsFor(t.state));
     assert.deepStrictEqual([r.slug, r.captured, r.missing], ['a', { cli: true, ide: false }, []]);
+    assert.strictEqual(r.ideAssumed, false);
     assert.match(r.ideNotSaved, why);
     assert.deepStrictEqual(saved(), before);
   }
@@ -567,6 +571,74 @@ test('FAB-3513: a capture without a name writes no IDE login that may be of anot
     code: 'KIRO_WHICH_ACCOUNT',
   });
   assert.deepStrictEqual(saved(), before);
+});
+
+test('FAB-3513: a capture of the IDE login says nothing about whom the CLI is signed in as', function () {
+  // a is saved. The CLI is on b, Kiro on a with a login that is newer than the saved one.
+  for (const known of [true, false]) {
+    const t = aSavedBLive();
+    if (known) kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'b' }));
+    const mail = (n) => (kiro.listAccounts(t.ctx).find((x) => x.name === n) || {}).email;
+    const bs = [t.b.cliToken, t.b.cliReg];
+    const now = renewed(t.a.ideToken, { accessToken: 'IDE-AT-2', refreshToken: 'IDE-RT-2' });
+    fs.writeFileSync(t.idePath, now);
+    fs.writeFileSync(path.join(path.dirname(t.idePath), t.a.hash + '.json'), t.a.ideReg);
+    const r = kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'a', surfaces: ['ide'], require: ['ide'] }));
+    assert.deepStrictEqual([r.slug, r.captured, t.saved('a', 'ide-token.json')], ['a', { cli: false, ide: true }, now]);
+    assert.strictEqual(mail('a'), 'a@example.com', 'not the e-mail of the CLI');
+    // The same without a name goes to the account that has the login.
+    assert.strictEqual(kiro.captureAccount(t.ctx, depsFor(t.state, { surfaces: ['ide'] })).slug, 'a');
+    assert.strictEqual(mail('a'), 'a@example.com');
+    // So the next capture and the next switch still know who is who.
+    assert.notStrictEqual(kiro.captureAccount(t.ctx, depsFor(t.state)).slug, 'a');
+    assert.strictEqual(t.saved('a', 'cli-token.json'), t.a.cliToken);
+    assert.strictEqual(kiro.switchAccount(t.ctx, 'a', depsFor(t.state)).verified, true);
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken);
+    assert.ok(
+      bs.every((x) =>
+        ['b'].some((n) => [t.saved(n, 'cli-token.json'), t.saved(n, 'cli-registration.json')].includes(x)),
+      ),
+    );
+  }
+});
+
+test('FAB-3513: kiro-cli is not asked for a capture of the IDE login alone, nor for one without a CLI login', function () {
+  const t = aSavedBLive();
+  const asked = () => t.state.calls.filter((c) => /kiro-cli/.test(c.cmd)).length;
+  const before = asked();
+  // A new account that has its IDE login only gets no e-mail: nobody said one.
+  const r = kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'new', surfaces: ['ide'] }));
+  assert.deepStrictEqual([r.meta.email, asked()], ['', before]);
+  // Signed out of the CLI, with Kiro on the login that is saved as `new`: `capture a` is meant for the CLI as well.
+  delete t.state.kv[kiro.CLI_TOKEN_SVC];
+  const was = t.saved('a', 'ide-token.json');
+  assert.throws(
+    () => kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'a' })),
+    (e) => e.code === 'KIRO_WHICH_ACCOUNT' && /it is the login that is saved as new/.test(e.message),
+  );
+  assert.strictEqual(t.saved('a', 'ide-token.json'), was);
+  // A person who asks for the IDE login alone means it.
+  assert.ok(kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'a', surfaces: ['ide'] })).captured.ide);
+  assert.strictEqual(asked(), before);
+});
+
+test('FAB-3513: a saved Kiro login that another one took the place of stays, however many follow', function () {
+  const t = aSavedBLive();
+  const [clis, ides] = [[t.saved('a', 'cli-token.json')], [t.saved('a', 'ide-token.json')]];
+  seedLive(t.ctx, t.state, t.a);
+  for (let i = 0; i < 6; i++) {
+    clis.push(renewed(t.a.cliToken, { access_token: 'AT-a@example.com-' + i, refresh_token: 'RT-n' + i }));
+    ides.push(renewed(t.a.ideToken, { accessToken: 'IDE-AT-n' + i, refreshToken: 'IDE-RT-n' + i }));
+    t.state.kv[kiro.CLI_TOKEN_SVC] = clis[i + 1];
+    t.state.kv[kiro.CLI_REG_SVC] = renewed(t.a.cliReg, { client_id: 'CID-n' + i });
+    fs.writeFileSync(t.idePath, ides[i + 1]);
+    kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'a' }));
+  }
+  const kept = keptTexts(t.ctx, 'a', 'kiro-cli').concat(keptTexts(t.ctx, 'a', 'kiro-ide'));
+  clis
+    .slice(0, -1)
+    .concat(ides.slice(0, -1))
+    .forEach((x) => assert.ok(kept.includes(x), x));
 });
 
 test('FAB-3513: a login that an older keyflip kept beside the saved one is not lost', function () {
@@ -1612,7 +1684,7 @@ test('FAB-3513: a folder whose record cannot be read is no free name for somebod
   fs.writeFileSync(fileOf(ctx, 'jane', 'meta.json'), '{"name": "ja');
   seedLive(ctx, state, fixture('jane@hotmail.com'));
   assert.throws(() => kiro.captureAccount(ctx, depsFor(state)), { code: 'KIRO_WHICH_ACCOUNT' });
-  assert.throws(() => kiro.captureAccount(ctx, depsFor(state, { surfaces: ['ide'] })), { code: 'KIRO_UNREADABLE' });
+  assert.throws(() => kiro.captureAccount(ctx, depsFor(state, { surfaces: ['ide'] })), { code: 'KIRO_WHICH_ACCOUNT' });
   for (const surfaces of [['cli', 'ide'], ['cli'], ['ide']])
     assert.throws(() => kiro.captureAccount(ctx, depsFor(state, { name: 'jane', surfaces: surfaces })), {
       code: 'KIRO_UNREADABLE',
@@ -1826,6 +1898,76 @@ test('FAB-3513: a saved login that may not be read is never written over, and th
     );
     assert.deepStrictEqual(keptTexts(t.ctx, 'b', f.startsWith('ide') ? 'kiro-ide' : 'kiro-cli'), [], f);
   }
+});
+
+// One read of the records that fails once, at any place in the command: whoever is asked again answers, so the first
+// answer must not have settled whose the login is.
+test('FAB-3513: a single failed read never gives an account the login or the e-mail of another', function () {
+  const asOther = { name: 'other' };
+  const doing = {
+    capture: (ctx, deps) => kiro.captureAccount(ctx, deps()),
+    'capture of the CLI login': (ctx, deps) => kiro.captureAccount(ctx, deps({ surfaces: ['cli'] })),
+    'capture of the IDE login': (ctx, deps) => kiro.captureAccount(ctx, deps({ surfaces: ['ide'] })),
+    'capture as other': (ctx, deps) => kiro.captureAccount(ctx, deps(asOther)),
+    switch: (ctx, deps) => kiro.switchAccount(ctx, 'other', deps()),
+    'read of the quota': (ctx, deps) =>
+      kiro.renewCopy(ctx, kiro.readCliRaw(ctx, deps()), 'live@two.example', deps({ readKeychain: true })),
+  };
+  const real = {};
+  const reads = ['readFileSync', 'readdirSync', 'lstatSync', 'statSync'];
+  reads.forEach((m) => (real[m] = fs[m]));
+  let tried = 0;
+  // In place: the CLI login of live@two.example, saved nowhere, and the IDE login of live@one.example, saved as `live`.
+  for (const [d, act] of Object.entries(doing))
+    for (let at = 1, hit = true; hit; at++) {
+      const ctx = makeCtx();
+      const state = fakeState();
+      const [one, two, other] = ['live@one.example', 'live@two.example', 'other@one.example'].map((m) => fixture(m));
+      for (const [name, fx] of [
+        ['other', other],
+        ['live', one],
+      ]) {
+        seedLive(ctx, state, fx);
+        kiro.captureAccount(ctx, depsFor(state, { name: name, surfaces: ['cli'] }));
+        kiro.captureAccount(ctx, depsFor(state, { name: name, surfaces: ['ide'] }));
+      }
+      state.kv[kiro.CLI_TOKEN_SVC] = two.cliToken;
+      state.kv[kiro.CLI_REG_SVC] = two.cliReg;
+      state.emailByToken.set(JSON.parse(two.cliToken).access_token, two.email);
+      const root = path.dirname(kiro.accountDir(ctx, 'live'));
+      let n = 0;
+      hit = false;
+      reads.forEach(function (m) {
+        fs[m] = function (p, ...rest) {
+          if (String(p).startsWith(root) && ++n === at) {
+            hit = true;
+            throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+          }
+          return real[m].call(fs, p, ...rest);
+        };
+      });
+      try {
+        act(ctx, (extra) => depsFor(state, extra));
+      } catch (e) {
+        assert.match(String(e.code), /^(KIRO_|EMFILE)/, e.stack);
+      } finally {
+        reads.forEach((m) => (fs[m] = real[m]));
+      }
+      const what = d + ', read ' + at;
+      tried++;
+      const saved = (name, f) => fs.readFileSync(path.join(root, name, f), 'utf8');
+      assert.strictEqual(saved('live', 'cli-token.json'), one.cliToken, what);
+      assert.strictEqual(saved('live', 'ide-token.json'), one.ideToken, what);
+      assert.strictEqual(saved('other', 'ide-token.json'), other.ideToken, what);
+      assert.strictEqual(saved('other', 'cli-token.json'), other.cliToken, what);
+      kiro.listAccounts(ctx).forEach(function (a) {
+        const mail = { live: one.email, other: other.email }[a.name] || two.email;
+        assert.strictEqual(a.email, mail, what);
+        if (mail === two.email) assert.strictEqual(a.ide, null, what);
+      });
+      fs.rmSync(ctx.home, { recursive: true, force: true });
+    }
+  assert.ok(tried > 60, String(tried));
 });
 
 test('FAB-3513: a live IDE login that cannot be read is not taken for none', function () {

@@ -407,21 +407,29 @@ function readSaved(ctx, slug) {
   }
 }
 
+// The saved account that the login in place is of, or null.
+function ownerOfLive(ctx, token) {
+  const was = decodeBlob(token);
+  const captures = listCaptures(ctx);
+  return (
+    captures.find((c) => was && was.email && c.email === was.email) ||
+    captures.find((c) => sameAccount(readSaved(ctx, c.slug), token)) ||
+    null
+  );
+}
+
 // Bring the login in place into a saved copy before another takes its place. Throws when that cannot be done: then it
 // would be lost, and going back to it would need a sign-in.
 function saveOutgoing(ctx, token) {
-  const was = decodeBlob(token);
-  const captures = listCaptures(ctx);
-  const mine =
-    captures.find((c) => was && was.email && c.email === was.email) ||
-    captures.find((c) => sameAccount(readSaved(ctx, c.slug), token));
+  const mine = ownerOfLive(ctx, token);
   if (mine) {
     try {
       saveLive(ctx, mine.slug, token);
     } catch (e) {
       throw new Error('the login in place could not be saved to "' + mine.slug + '" first: ' + ((e && e.message) || e));
     }
-  } else if (!captures.some((c) => readSaved(ctx, c.slug) === token)) {
+  } else if (!isSaved(ctx, token)) {
+    const was = decodeBlob(token);
     throw new Error(
       'agy is signed in as ' +
         ((was && was.email) || 'an account keyflip cannot read') +
@@ -429,6 +437,8 @@ function saveOutgoing(ctx, token) {
     );
   }
 }
+
+const isSaved = (ctx, token) => listCaptures(ctx).some((c) => readSaved(ctx, c.slug) === token);
 
 // Switch the active Antigravity account to the given slug: save the live login back to its own capture (agy
 // refreshes its token in the keychain, so the saved copy would be older), write the target's token, then READ
@@ -459,7 +469,8 @@ async function switchTo(ctx, slug, opts) {
   const unchanged = 'agy was not switched, nothing was changed: ';
 
   const before = await kc.read();
-  if (before && !before.found && before.error && !force) {
+  // Not with --force either: what cannot be read cannot be kept.
+  if (before && !before.found && before.error) {
     throw new Error(unchanged + 'the login in place could not be read (' + before.error + ')');
   }
   const was = before && before.found ? decodeBlob(before.token) : null;
@@ -471,8 +482,11 @@ async function switchTo(ctx, slug, opts) {
       if (!(force && same)) saveOutgoing(ctx, before.token);
     } catch (e) {
       if (!force) throw new Error(unchanged + e.message);
-      // A person replaces it all the same. It may be the only copy, so it is kept aside.
-      const kept = savedlogin.keep(ctx, null, 'antigravity', { 'token.json': before.token });
+    }
+    // What is replaced and is in no saved copy may be the only one there is, also when it is of the same account.
+    if (!already && !isSaved(ctx, before.token)) {
+      const owner = ownerOfLive(ctx, before.token);
+      const kept = savedlogin.keep(ctx, owner && owner.slug, 'antigravity', { 'token.json': before.token });
       if (!kept.ok) throw new Error(unchanged + kept.detail);
       aside = kept.kept || null;
     }
@@ -481,7 +495,6 @@ async function switchTo(ctx, slug, opts) {
   if (!already) {
     // Whatever goes wrong from here on, the login of before is put back, and the message says whether it is there again.
     const undo = async function () {
-      if (before && before.error) return 'the previous login could not be read, so it cannot be put back';
       if (!before || !before.found) return 'there was no login before';
       const there = async () => {
         const r = await kc.read();

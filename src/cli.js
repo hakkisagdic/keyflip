@@ -20843,6 +20843,10 @@ async function cmdKiro(ctx, rest) {
       print(style.warn('·') + ' the Kiro IDE login in place was not saved: ' + r.ideNotSaved + '.');
       print('  Say whose it is: ' + style.bold('keyflip kiro capture <name> --ide-only'));
     }
+    if (r.ideAssumed) {
+      print(style.warn('·') + ' the Kiro IDE login names no account; it was saved as ' + r.slug + '.');
+      print('  If Kiro is signed in as somebody else: ' + style.bold('keyflip kiro capture <name> --ide-only'));
+    }
     printKeptLogins('the login that was saved there before is kept in ', r.kept);
     print(style.dim('  tokens live in ' + r.dir + ' (0600); meta.json holds no secrets.'));
     jsonOut({
@@ -20850,6 +20854,7 @@ async function cmdKiro(ctx, rest) {
       captured: r.captured,
       missing: r.missing,
       ideNotSaved: r.ideNotSaved,
+      ideAssumed: r.ideAssumed,
       kept: r.kept,
     });
     return;
@@ -21561,7 +21566,7 @@ async function cmdAntigravity(ctx, rest) {
           ? ' Antigravity is on ' + style.bold(slug) + ' already; its login stays as it is'
           : ' switched Antigravity to ' + style.bold(slug)),
     );
-    if (r.aside) printKeptLogins('the login that was in place is not saved for any account; it is kept in ', [r.aside]);
+    if (r.aside) printKeptLogins('the login that was in place is in no saved copy; it is kept in ', [r.aside]);
     jsonOut(r);
     return;
   }
