@@ -192,6 +192,11 @@ function build(facts, opts) {
             plan.skips,
             'the Claude extension in ' + b.browser + ' is on another account and stays there while the browser is open',
           );
+        else if (b.extension === 'signed-out')
+          push(
+            plan.skips,
+            'the Claude extension in ' + b.browser + ' is signed out and stays so while the browser is open',
+          );
       });
     } else if (facts.browserCaptured) plan.writes.push('the browser claude.ai session → ' + facts.target);
     else

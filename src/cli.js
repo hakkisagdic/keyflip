@@ -19814,7 +19814,8 @@ function printExtensionLines(name, em, rows) {
         print(
           '    ' +
             style.dim(
-              'it was not signed in as the account the browser left, so the copy saved for that one before was kept.',
+              'it was not signed in as the account the browser left, so the copy saved for that one before was kept.' +
+                (r.aside ? ' A copy of what it had is in ' + r.aside + '.' : ''),
             ),
         );
       else if (r.unsaved)
@@ -19823,6 +19824,15 @@ function printExtensionLines(name, em, rows) {
             style.dim(
               'the sign-in it had was saved under no account: keyflip did not know whose it was (capture it next time).' +
                 (r.aside ? ' A copy is in ' + r.aside + '.' : ''),
+            ),
+        );
+      if (r.earlier)
+        print(
+          '    ' +
+            style.dim(
+              'nothing showed whose sign-in this was when it was saved: if it is another account, look in ' +
+                r.earlier.join(' and ') +
+                '.',
             ),
         );
     } else if (r.extension === 'no-snapshot') {
@@ -19835,6 +19845,14 @@ function printExtensionLines(name, em, rows) {
             r.detail +
             '. Signing in again replaces it: quit the browser and run `keyflip browser capture <its account>` first.',
         );
+    } else if (r.extension === 'signed-out') {
+      print(
+        '  ' +
+          style.warn('⚠') +
+          ' ' +
+          r.browser +
+          ': the Claude extension is signed out. Quit the browser and run the switch again to bring its saved sign-in back.',
+      );
     } else if (r.extension === 'other-account') {
       print(
         '  ' +

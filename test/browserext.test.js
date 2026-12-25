@@ -799,6 +799,233 @@ test('align(): an extension signed in by hand as somebody else is not saved unde
   assert.match(saved(w, 'alpha'), /again/);
 });
 
+// A browser that was closed and opened again: LevelDB has sorted its log into a table and begun a new log.
+function sorted(w, name, text, log) {
+  put(w, LOCAL, log || '');
+  table(w, name, text);
+}
+const beside = (w, name, slot) => browser.extensionSnapshotPath(w.ctx.configDir, name, 'chrome') + slot;
+const inTable = (dir, name) => fs.readFileSync(path.join(dir, LOCAL, name), 'utf8');
+const autoSave = (w, name) => browser.snapshotExtension(w.ctx.configDir, name, w.b, { run: w.run, auto: 'jar' });
+
+test('align(): a sign-in by hand that was sorted into a table takes the place of no good copy', async function () {
+  const good = row('1', 'good');
+  for (const target of ['gamma', 'beta', 'alpha']) {
+    // The table names the other account, one that keyflip has saved or not: it is not alpha's.
+    for (const who of ['5', '9']) {
+      const w = known({ copy: good });
+      sorted(w, '000005.ldb', good + row(who, 'by-hand'));
+      const r = (await align(w, target)).extensions[0];
+      assert.strictEqual(saved(w, 'alpha'), good, target + who);
+      assert.match(inTable(target === 'beta' ? w.profile : asideDir(w), '000005.ldb'), /by-hand/);
+      assert.strictEqual(r.extension, target === 'beta' ? 'no-snapshot' : 'restored', target + who);
+    }
+  }
+  // A packed table names nobody. It is most often alpha's own sign-in, so it is saved; the copy before it stays.
+  const w = known({ copy: good });
+  const names = [];
+  const turn = async function (name, text) {
+    names.push(name);
+    sorted(w, name, 'org-alpha ' + text);
+    assert.deepStrictEqual(autoSave(w, 'alpha').ok, true, text);
+  };
+  await turn('000005.ldb', 'packed one');
+  assert.match(inSnapshot(beside(w, 'alpha', '.known'), LOCAL), /good/);
+  await turn('000007.ldb', 'packed two');
+  await turn('000009.ldb', 'packed three');
+  assert.match(inTable(beside(w, 'alpha', ''), '000009.ldb'), /three/);
+  assert.match(inTable(beside(w, 'alpha', '.earlier'), '000007.ldb'), /two/);
+  assert.match(inSnapshot(beside(w, 'alpha', '.known'), LOCAL), /good/, 'the last one that was known stays');
+  if (POSIX) assert.strictEqual(fs.statSync(beside(w, 'alpha', '.known')).mode & 0o777, 0o700);
+  // Going on from there is the same sign-in, and moves nothing.
+  fs.appendFileSync(path.join(w.profile, LOCAL, '000003.log'), row('1', 'renewed'));
+  assert.deepStrictEqual(autoSave(w, 'alpha'), { ok: true, stores: [LOCAL] });
+  assert.match(inTable(beside(w, 'alpha', '.earlier'), '000007.ldb'), /two/);
+  // Coming back to alpha, the person is told where the other copies are.
+  await align(w, 'gamma');
+  const back = (await align(w, 'alpha')).extensions[0];
+  assert.deepStrictEqual(back, {
+    browser: 'Chrome',
+    extension: 'restored',
+    earlier: [beside(w, 'alpha', '.known'), beside(w, 'alpha', '.earlier')],
+  });
+  // The person's own capture says whose it is.
+  assert.deepStrictEqual(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }), {
+    ok: true,
+    stores: [LOCAL],
+  });
+  await align(w, 'gamma');
+  assert.strictEqual((await align(w, 'alpha')).extensions[0].earlier, undefined);
+});
+
+test('align(): alpha signed in again after the table was sorted is alpha', async function () {
+  const w = known({ copy: row('1', 'good') });
+  sorted(w, '000005.ldb', row('1', 'good') + row('5', 'by-hand'), row('1', 'again'));
+  assert.strictEqual(autoSave(w, 'alpha').ok, true);
+  assert.match(saved(w, 'alpha'), /again/);
+});
+
+test("align(): another account's id that the good copy has too says nothing when it turns up in a table", async function () {
+  const good = row('5', 'old') + row('1', 'good');
+  const w = known({ copy: good });
+  sorted(w, '000005.ldb', good);
+  assert.strictEqual(autoSave(w, 'alpha').kept, beside(w, 'alpha', '.known'));
+  assert.strictEqual(inSnapshot(beside(w, 'alpha', '.known'), LOCAL), good);
+});
+
+test('snapshotExtension(): without an id of its own nothing says that it is the same sign-in, unless nothing changed', function () {
+  // The organization that mate shares, or no id at all.
+  for (const [first, next] of [
+    ['org-alpha good', 'org-alpha other'],
+    ['no id', 'nor here'],
+  ]) {
+    const w = known({ copy: first });
+    const file = path.join(w.ctx.configDir, 'mate.json');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('org-mate', 'org-alpha'));
+    assert.deepStrictEqual(autoSave(w, 'alpha'), { ok: true, stores: [LOCAL] });
+    put(w, LOCAL, next);
+    assert.strictEqual(autoSave(w, 'alpha').kept, beside(w, 'alpha', '.known'), next);
+    for (let i = 0; i < 2; i++) assert.deepStrictEqual(autoSave(w, 'alpha'), { ok: true, stores: [LOCAL] });
+    assert.strictEqual(inSnapshot(beside(w, 'alpha', '.known'), LOCAL), first);
+    assert.ok(!fs.existsSync(beside(w, 'alpha', '.earlier')));
+    assert.strictEqual(browser.extensionSnapshotInfo(w.ctx.configDir, 'alpha', w.b).sure, false);
+  }
+});
+
+test('snapshotExtension(): the first automatic save files nobody else under the account of the cookies', function () {
+  const first = function (fill) {
+    const w = known({ copy: row('1', 'x') });
+    fs.rmSync(beside(w, 'alpha', ''), { recursive: true });
+    fs.rmSync(ownerFile(w));
+    fill(w);
+    const r = autoSave(w, 'alpha');
+    return r.ok ? !!browser.extensionSnapshotInfo(w.ctx.configDir, 'alpha', w.b).sure : r.reason;
+  };
+  assert.strictEqual(
+    first((w) => put(w, LOCAL, row('5', 'mate'))),
+    'other-account',
+  );
+  assert.strictEqual(
+    first((w) => put(w, LOCAL, row('1', 'old') + row('5', 'mate'))),
+    'other-account',
+  );
+  assert.strictEqual(
+    first((w) => sorted(w, '000005.ldb', row('5', 'mate'))),
+    'other-account',
+  );
+  assert.strictEqual(
+    first((w) => put(w, LOCAL, row('5', 'old') + row('1', 'good'))),
+    true,
+  );
+  // An old value in a table says nothing against it, and an extension that writes no id is taken as before.
+  assert.strictEqual(
+    first((w) => sorted(w, '000005.ldb', row('5', 'old') + row('1', 'good'))),
+    false,
+  );
+  assert.strictEqual(
+    first((w) => put(w, LOCAL, 'no id')),
+    false,
+  );
+});
+
+test('snapshotExtension(): a copy that cannot be read is not deleted by the save that takes its place', function () {
+  const w = known({ copy: row('1', 'good') });
+  const real = fs.readFileSync;
+  const unread = function (fn) {
+    fs.readFileSync = function (p, ...rest) {
+      if (/alpha__chrome\.ext\W.*000003\.log$/.test(String(p)))
+        throw Object.assign(new Error('no'), { code: 'EACCES' });
+      return real(p, ...rest);
+    };
+    try {
+      return fn();
+    } finally {
+      fs.readFileSync = real;
+    }
+  };
+  put(w, LOCAL, row('1', 'good') + row('5', 'by-hand'));
+  assert.strictEqual(unread(() => autoSave(w, 'alpha')).reason, 'other-account');
+  put(w, LOCAL, row('1', 'good') + row('1', 'renewed'));
+  assert.strictEqual(unread(() => autoSave(w, 'alpha')).kept, beside(w, 'alpha', '.known'));
+  assert.strictEqual(inSnapshot(beside(w, 'alpha', '.known'), LOCAL), row('1', 'good'));
+});
+
+test('snapshotExtension(): a save cut before the older copy has its place finishes that the next time', function () {
+  const w = known({ copy: row('1', 'good') });
+  sorted(w, '000005.ldb', 'org-alpha packed');
+  const real = fs.renameSync;
+  fs.renameSync = function (from, to) {
+    if (/\.known$/.test(String(to))) throw Object.assign(new Error('cut'), { code: 'EIO' });
+    return real(from, to);
+  };
+  try {
+    assert.strictEqual(autoSave(w, 'alpha').reason, 'copy-failed');
+  } finally {
+    fs.renameSync = real;
+  }
+  assert.match(inSnapshot(beside(w, 'alpha', '.old'), LOCAL), /good/);
+  assert.strictEqual(autoSave(w, 'alpha').ok, true);
+  assert.match(inSnapshot(beside(w, 'alpha', '.known'), LOCAL), /good/);
+  assert.ok(!fs.existsSync(beside(w, 'alpha', '.old')));
+});
+
+test('align(): the only copy of an unknown sign-in is not lost to the next one, nor to an empty extension', async function () {
+  const good = row('1', 'good');
+  const w = known({ copy: good });
+  put(w, LOCAL, good + row('9', 'stranger'));
+  await align(w, 'gamma');
+  assert.match(inSnapshot(asideDir(w), LOCAL), /stranger/);
+  // Installed again, nobody signed in: that is no reason to give the stranger's copy away.
+  await align(w, 'alpha');
+  put(w, LOCAL, 'nobody');
+  const r = (await align(w, 'gamma')).extensions[0];
+  assert.deepStrictEqual([r.extension, r.signedOut, r.aside], ['restored', true, asideDir(w) + '.earlier']);
+  assert.match(inSnapshot(asideDir(w), LOCAL), /stranger/);
+  assert.match(inSnapshot(asideDir(w) + '.earlier', LOCAL), /nobody/);
+  // Another stranger: the first one moves over.
+  await align(w, 'alpha');
+  put(w, LOCAL, good + row('8', 'second'));
+  await align(w, 'gamma');
+  assert.match(inSnapshot(asideDir(w), LOCAL), /second/);
+  assert.match(inSnapshot(asideDir(w) + '.earlier', LOCAL), /stranger/);
+});
+
+test('align(): cookies on the account already, its extension signed out: the saved sign-in comes back, or that is said', async function () {
+  const w = known({ copy: row('1', 'good') });
+  put(w, LOCAL, 'nobody');
+  const dry = () => bs.preview(w.ctx, 'alpha', { browser: w.br, run: w.run, restoresTabs: () => true })[0].extension;
+  w.running = true;
+  assert.strictEqual(dry(), 'signed-out');
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [
+    { browser: 'Chrome', extension: 'signed-out', detail: 'browser-running' },
+  ]);
+  assert.strictEqual(whose(w, LOCAL), 'nobody');
+  w.running = false;
+  assert.strictEqual(dry(), 'moves');
+  const r = (await align(w, 'alpha')).extensions[0];
+  assert.deepStrictEqual([r.extension, r.signedOut, r.aside], ['restored', true, asideDir(w)]);
+  assert.strictEqual(whose(w, LOCAL), row('1', 'good'));
+  assert.strictEqual(dry(), undefined);
+});
+
+test('align(): a sign-in that could not be saved under the account it stayed on is said', async function () {
+  const w = known({ copy: row('1', 'good') });
+  await align(w, 'beta'); // nothing saved for beta: the extension stays on alpha
+  put(w, LOCAL, row('1', 'good') + row('1', 'renewed'));
+  fs.rmSync(beside(w, 'gamma', ''), { recursive: true });
+  const real = fs.copyFileSync;
+  fs.copyFileSync = () => {
+    throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+  };
+  try {
+    assert.deepStrictEqual((await align(w, 'gamma')).extensions, [
+      { browser: 'Chrome', extension: 'no-snapshot', detail: LOCAL + ' (ENOSPC)' },
+    ]);
+  } finally {
+    fs.copyFileSync = real;
+  }
+});
+
 test('align(): stores that cannot be read are not taken for a signed-out extension', async function () {
   const w = world({ jar: 'alpha' });
   signIn(w, 'alpha', 'good');
@@ -878,6 +1105,29 @@ test('CLI switch: says what to do when claude.ai has ended the sign-in that came
   signIn(v, 'alpha', 'renewed');
   v.target = 'alpha';
   assert.match(await runCli(v, ['alpha', '--only', 'browser']), /still on this account and stays as it is/);
+});
+
+test('CLI switch: names the copies that a sign-in of nobody known took the place of, and a signed-out extension', async function () {
+  const w = known({ copy: row('1', 'good') });
+  sorted(w, '000005.ldb', 'org-alpha packed');
+  await align(w, 'gamma');
+  w.target = 'alpha';
+  const back = await runCli(w, ['alpha', '--only', 'browser']);
+  assert.match(back, /nothing showed whose sign-in this was .* look in .*alpha__chrome\.ext\.known\./);
+  // on alpha now; the table that names nobody is gone with the next good copy
+  put(w, LOCAL, row('1', 'good'));
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  put(w, LOCAL, 'nobody');
+  w.running = true;
+  assert.match(
+    await runCli(w, ['alpha', '--only', 'browser']),
+    /the Claude extension is signed out\. Quit the browser/,
+  );
+  w.running = false;
+  assert.match(
+    await runCli(w, ['alpha', '--only', 'browser']),
+    /A copy of what it had is in .*\.replaced__chrome\.ext/,
+  );
 });
 
 test('browser sync (execute): several profiles of one browser are written in one restart', async function () {

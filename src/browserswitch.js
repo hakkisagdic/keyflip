@@ -287,17 +287,25 @@ function movedOn(ctx, name, b, br) {
   return typeof br.extensionMoved === 'function' && br.extensionMoved(ctx.configDir, name, b);
 }
 
+// The cookies are on `name`. Is the extension not? 'other-account', 'signed-out' (its own data has no sign-in of `name`
+// any more, and the saved copy has), or null.
+function extensionOff(ctx, name, b, br) {
+  const owner = br.extensionOwner(ctx.configDir, b).account;
+  if ((owner && owner !== name) || movedOn(ctx, name, b, br)) return 'other-account';
+  return typeof br.lostItsSignIn === 'function' && br.lostItsSignIn(ctx.configDir, name, b) ? 'signed-out' : null;
+}
+
 // What align() would do with the Claude extension of this browser, read from keyflip's own files: 'moves' (its saved
-// sign-in comes back), 'no-snapshot' (it stays as it is, nothing is saved), 'other-account' (it is on another account
-// and stays there while the browser is open), or null (nothing to say).
+// sign-in comes back), 'no-snapshot' (it stays as it is, nothing is saved), 'other-account' or 'signed-out' (it is on
+// another account, or on none, and stays so while the browser is open), or null (nothing to say).
 function extensionOutlook(ctx, name, b, br, s) {
   if (typeof br.extensionSnapshotInfo !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
   try {
     const present = br.extensionStorePaths(b).length > 0;
     if (s.d.action === 'already') {
-      const owner = br.extensionOwner(ctx.configDir, b).account;
-      if (!present || ((!owner || owner === name) && !movedOn(ctx, name, b, br))) return null;
-      if (s.running) return 'other-account';
+      const off = present ? extensionOff(ctx, name, b, br) : null;
+      if (!off) return null;
+      if (s.running) return off;
     }
     if (br.extensionSnapshotInfo(ctx.configDir, name, b)) {
       const jar = signedIn(s.ck) ? orgOwner(ctx.configDir, s.ck.org) : '';
@@ -350,15 +358,15 @@ function moveExtension(ctx, name, b, br, run, saved) {
   return out;
 }
 
-// The cookies are on `name` already, the extension is known to be on another account: with the browser closed its saved
-// sign-in comes back as in a switch, with the browser open that is said. Null when there is nothing to do or say.
+// The cookies are on `name` already, the extension is known to be on another account, or on none any more: with the
+// browser closed its saved sign-in comes back as in a switch, with the browser open that is said. Null when there is
+// nothing to do or say.
 function extensionBehind(ctx, name, b, br, run) {
   if (typeof br.extensionOwner !== 'function' || typeof br.extensionStorePaths !== 'function') return null;
   try {
-    const owner = br.extensionOwner(ctx.configDir, b).account;
-    if ((!owner || owner === name) && !movedOn(ctx, name, b, br)) return null;
-    if (!br.extensionStorePaths(b).length) return null;
-    if (br.isRunning(b, run)) return { browser: b.name, extension: 'other-account', detail: 'browser-running' };
+    const off = br.extensionStorePaths(b).length ? extensionOff(ctx, name, b, br) : null;
+    if (!off) return null;
+    if (br.isRunning(b, run)) return { browser: b.name, extension: off, detail: 'browser-running' };
   } catch {
     return null;
   }
@@ -368,7 +376,7 @@ function extensionBehind(ctx, name, b, br, run) {
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
 //     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
-//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'failed', detail?, unsaved?, signedOut?, aside? }] } (extensions: only profiles that have the extension)
+//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'signed-out'|'failed', detail?, unsaved?, signedOut?, aside?, earlier? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;
