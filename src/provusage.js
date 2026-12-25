@@ -54,6 +54,9 @@ function resolveDeps(deps) {
   deps = deps || {};
   return {
     runner: deps.runner || defaultRunner,
+    // agy opens a sign-in page when its silent login fails, so agyusage.js starts it itself. Only a runner that the
+    // caller handed in (a test) stands in for that start; defaultRunner never does.
+    agyRunner: deps.runner,
     // fetch defaults to NULL (fail-closed), NOT the global fetch: an 'api' provider reads a
     // real token from env into an Authorization header, so implicitly defaulting to the global
     // fetch would send the user's live provider tokens over the network from any caller (incl.
@@ -678,7 +681,7 @@ const antigravityProvider = {
   },
   read: async function (ctx, deps) {
     const res = await _agyusage.readUsage(ctx, {
-      runner: deps.runner,
+      runner: deps.agyRunner,
       now: deps.now,
       timeoutMs: _agyusage.AGY_TIMEOUT_MS,
     });

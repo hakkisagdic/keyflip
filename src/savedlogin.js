@@ -12,6 +12,8 @@
 //   4. Kept copies are deleted only when a newer copy of the SAME login took their place (the last few of those stay), or
 //      when a person removes the account. One that may be the only copy of a login is never deleted: a person is told
 //      where it is.
+//   5. A command holds keyflip's lock while it writes. What runs without it (a reading) writes through renew(), which
+//      brings back no login that was removed or replaced meanwhile.
 // Every answer that is not `ok` has a `detail`, a sentence for the person: say it.
 //
 // test/saved-login-writes.test.js fails for a write that goes around this module.
@@ -19,6 +21,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { stageWrite } from './fsutil.js';
+import * as lock from './lock.js';
+import { pidAlive } from './pid.js';
 import { causeOf, isMissing } from './readfault.js';
 
 const ROOT = 'kept-logins';
@@ -175,23 +179,30 @@ function keepParts(ctx, account, kind, parts, why, renewed) {
   }
 }
 
-// What a run that was cut while it copied has left. The login itself was still in its place then.
-function clearUnfinished(base) {
-  let names = [];
+// The half copies in `dir`: `.unfinished-<pid>-*` and `*.tmp-<pid>-*`, of the file `of` when it is given. alive: its
+// process runs and may still finish it. Of a dead one nothing is lost: the login itself was still in its place then.
+// Throws when `dir` cannot be read.
+function halvesIn(dir, of) {
+  let names;
   try {
-    names = fs.readdirSync(base);
-  } catch {
-    return;
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    if (isMissing(e)) return [];
+    throw stop('unreadable', dir + ' cannot be read (' + causeOf(e) + ')');
   }
-  names.forEach(function (n) {
-    const m = /^\.unfinished-(\d+)-/.exec(n);
-    if (!m) return;
-    try {
-      process.kill(Number(m[1]), 0);
-    } catch (e) {
-      if (e && e.code === 'ESRCH') rmQuiet(path.join(base, n));
-    }
-  });
+  return names
+    .filter((n) => !of || n.startsWith(of + '.tmp-'))
+    .map((n) => ({ path: path.join(dir, n), pid: /^\.unfinished-(\d+)-/.exec(n) || /\.tmp-(\d+)-\d+$/.exec(n) }))
+    .filter((h) => h.pid)
+    .map((h) => ({ path: h.path, alive: pidAlive(h.pid[1]) }));
+}
+
+function clearUnfinished(base) {
+  try {
+    halvesIn(base).forEach((h) => h.alive || rmQuiet(h.path));
+  } catch {
+    /* they go the next time */
+  }
 }
 
 function writeNote(dir, note) {
@@ -373,8 +384,11 @@ function rmQuiet(p) {
   }
 }
 
-// A run that was cut between two renames left the login under its `.old` name. Every reader of a folder asks for this
-// first.
+// A run that was cut between two renames left the login under its `.old` name. Every reader asks here where a saved file
+// is now; only who holds the lock gives it its name back (putBackCut).
+function placeNow(p) {
+  return !fs.existsSync(p) && fs.existsSync(p + '.old') ? p + '.old' : p;
+}
 function putBackCut(login) {
   Object.keys(login.parts).forEach(function (n) {
     const place = login.parts[n];
@@ -433,10 +447,94 @@ function keep(ctx, account, kind, parts) {
   }
 }
 
+// The error of a switch that failed after keep() put a login aside: it names the copy (also as `kept`), and it says no more
+// that nothing was changed.
+function tellKept(e, kept) {
+  if (!kept) return e;
+  const out = e instanceof Error ? e : new Error(String(e));
+  const text = out.message
+    .replace(/nothing was changed/g, 'the login in place was not changed')
+    .replace(/Nothing was changed/g, 'The login in place was not changed');
+  out.message = text.replace(/\.?$/, '.') + ' The login that was in place is kept in ' + kept;
+  return Object.assign(out, { kept: kept });
+}
+
+// Which login is saved there now, for renew(); null: none, or one that cannot be read.
+function markOf(login) {
+  try {
+    const sums = sumsOf(readSaved(login));
+    return Object.keys(sums).length ? JSON.stringify(sums) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Take saved logins away. how.person: a person removes this account: the login is deleted, and so are the kept copies
- * that a newer one of the same login followed; the others may be somebody's only copy, and `stays` names them. Without a
- * person it goes to the kept ones. how.folder: the account's own folder, which goes with all that is left in it.
+ * The write of a reading, which runs without keyflip's lock: `write` is called under the lock, and only while the login is
+ * still there that was there before the reading asked for the new one. It must not wait for a Keychain or a program. When
+ * another keyflip has the lock it is left for the next reading.
+ * @template T
+ * @param {any} ctx
+ * @param {Login} login
+ * @param {string | null} was  markOf(login) of before
+ * @param {() => T} write
+ * @returns {T | null} null: nothing was written
+ */
+function renew(ctx, login, was, write) {
+  const held = was === null ? null : lock.tryAcquire(ctx.configDir);
+  if (!held) return null;
+  try {
+    return markOf(login) === was ? write() : null;
+  } finally {
+    held.release();
+  }
+}
+
+// What else is on disk of a login that a person removes. go: the kept copies that a newer one of the same login followed,
+// what a run that was cut has left, and a copy of nobody's that is this very login. stays: what may be the only copy of a
+// login, or somebody else's, and what a running process still writes. Throws when the account's own cannot be listed.
+function leftOf(ctx, login) {
+  const own = list(ctx, login.account, login.kind);
+  const followed = own.filter((k) => k.note && k.note.renewed === true);
+  const sums = followed.map((k) => k.note.sums);
+  try {
+    sums.push(sumsOf(readSaved(login)));
+  } catch {
+    /* it goes all the same, only no copy can be known by it */
+  }
+  const isThis = (k) => !!k.note && sums.some((s) => sameSums(s, k.note.sums)) && holdsStill(k);
+  const stays = own
+    .filter((k) => !followed.includes(k))
+    .map((k) => ({ path: k.dir, why: 'a login that another one took the place of; it may be the only copy' }));
+  let halves = halvesIn(keptDir(ctx, login.account, login.kind));
+  Object.values(login.parts).forEach((p) => (halves = halves.concat(halvesIn(path.dirname(p), path.basename(p)))));
+  const nobodys = keptDir(ctx, null, login.kind);
+  let loose = [];
+  try {
+    loose = list(ctx, null, login.kind);
+    halves = halves.concat(halvesIn(nobodys));
+  } catch (e) {
+    stays.push({ path: nobodys, why: e.message });
+  }
+  const unnamed = loose.filter((k) => !isThis(k)).length;
+  const what = login.kind === 'app' ? 'desktop' : login.kind;
+  if (unnamed)
+    stays.push({
+      path: nobodys,
+      why: unnamed + ' ' + what + ' login(s) a switch replaced; they do not say whose they are',
+    });
+  halves
+    .filter((h) => h.alive)
+    .forEach((h) => stays.push({ path: h.path, why: 'a half copy; the process that writes it is still running' }));
+  const go = followed.concat(loose.filter(isThis)).map((k) => k.dir);
+  return { go: go.concat(halves.filter((h) => !h.alive).map((h) => h.path)), stays: stays };
+}
+
+/**
+ * Take saved logins away. how.person: a person removes this account: the login is deleted, and so is all that leftOf()
+ * knows as its own; `stays` names the rest, and what could not be deleted once the login was gone. Without a person it goes
+ * to the kept ones. how.folder: the account's own folder, which goes with all that is left in it.
+ * Not ok: the login is still there, or `detail` says which part of it is gone.
  * @param {any} ctx
  * @param {Login | Login[]} logins
  * @param {{ person: boolean, folder?: string }} how
@@ -444,13 +542,15 @@ function keep(ctx, account, kind, parts) {
  */
 function remove(ctx, logins, how) {
   const all = /** @type {Login[]} */ ([].concat(/** @type {any} */ (logins)));
-  const stays = [];
   const aside = [];
+  let left = [];
   let kept = null;
   try {
-    if (!how.person)
+    all.forEach(putBackCut);
+    // Listed before the first login goes: what cannot be listed stops the removal while all is still there.
+    if (how.person) left = all.map((login) => leftOf(ctx, login));
+    else
       all.forEach(function (login) {
-        putBackCut(login);
         keepLeftOver(ctx, login);
         const was = readSaved(login);
         if (Object.keys(was).some((n) => !isEmptyPart(was[n])))
@@ -465,24 +565,15 @@ function remove(ctx, logins, how) {
       aside.push(p);
     });
     const gone = [];
-    places.forEach(function (p) {
+    while (aside.length) {
+      const p = aside[0];
       try {
         fs.rmSync(p + '.old', { recursive: true, force: true });
-        aside.splice(0, aside.length, ...aside.filter((x) => x !== p));
-        gone.push(p);
       } catch (e) {
         throw gone.length ? stop('not-removed', causeOf(e) + ' at ' + p + '; removed: ' + gone.join(', ')) : e;
       }
-    });
-    if (how.person)
-      all.forEach(function (login) {
-        list(ctx, login.account, login.kind).forEach(function (k) {
-          if (k.note && k.note.renewed === true) fs.rmSync(k.dir, { recursive: true, force: true });
-          else stays.push({ path: k.dir, why: 'a login that another one took the place of; it may be the only copy' });
-        });
-      });
-    if (how.folder) fs.rmSync(how.folder, { recursive: true, force: true });
-    return { ok: true, kept: kept, stays: stays };
+      gone.push(aside.shift());
+    }
   } catch (e) {
     aside.forEach(function (p) {
       try {
@@ -493,6 +584,60 @@ function remove(ctx, logins, how) {
     });
     return refuse(e.reason || 'not-removed', e.reason ? e.message : 'it could not be removed (' + causeOf(e) + ')');
   }
+  // The logins are gone. From here on nothing says "not removed": what does not go is named.
+  const stays = left.flatMap((l) => l.stays);
+  const drop = function (p) {
+    try {
+      fs.rmSync(p, { recursive: true, force: true });
+    } catch (e) {
+      stays.push({ path: p, why: 'could not be removed (' + causeOf(e) + ')' });
+    }
+  };
+  left.flatMap((l) => l.go).forEach(drop);
+  if (how.folder) withoutBusy(how.folder, stays).forEach(drop);
+  if (how.person)
+    all.forEach((login) => [login.account, null].forEach((name) => dropEmpty(keptDir(ctx, name, login.kind))));
+  return { ok: true, kept: kept, stays: stays };
 }
 
-export { ROOT, NOTE, NOBODY, KEEP_RENEWED, keptDir, list, save, saveAll, keep, remove, putBackCut };
+// The folder, or, when something in it stays, all the rest of it.
+function withoutBusy(folder, stays) {
+  const busy = stays.map((s) => s.path).filter((p) => path.dirname(p) === folder);
+  if (!busy.length) return [folder];
+  try {
+    return fs
+      .readdirSync(folder)
+      .map((n) => path.join(folder, n))
+      .filter((p) => !busy.includes(p));
+  } catch (e) {
+    stays.push({ path: folder, why: 'could not be read (' + causeOf(e) + ')' });
+    return [];
+  }
+}
+
+function dropEmpty(dir) {
+  try {
+    fs.rmdirSync(dir);
+    fs.rmdirSync(path.dirname(dir));
+  } catch {
+    /* not there, or something stays in it */
+  }
+}
+
+export {
+  ROOT,
+  NOTE,
+  NOBODY,
+  KEEP_RENEWED,
+  keptDir,
+  list,
+  save,
+  saveAll,
+  keep,
+  tellKept,
+  markOf,
+  renew,
+  remove,
+  placeNow,
+  putBackCut,
+};

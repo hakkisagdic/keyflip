@@ -20752,8 +20752,8 @@ function printKeptLogins(what, dirs) {
 
 function printStayingLogins(stays) {
   if (!stays.length) return;
-  print(style.warn('·') + ' older logins that may be somebody’s only copy are still there; delete them yourself:');
-  stays.forEach((x) => print('    ' + x.path));
+  print(style.warn('·') + ' still on this machine; look at each, and delete yourself what you do not need:');
+  stays.forEach((x) => print('    ' + x.path + ' (' + x.why + ')'));
 }
 
 async function cmdKiro(ctx, rest) {
@@ -20996,6 +20996,7 @@ async function cmdKiro(ctx, rest) {
     const r = _kiro.importLegacy(ctx, positional, { force: force });
     r.imported.forEach(function (a) {
       print(style.ok('✓') + ' imported ' + style.bold(a.name) + ' (legacy Keychain capture)');
+      printKeptLogins('the login that was saved there before is kept in ', a.kept);
     });
     r.skipped.forEach(function (s) {
       print(style.dim('·') + ' skipped ' + s.name + ': ' + s.reason);

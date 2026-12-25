@@ -454,3 +454,125 @@ test('list(): a copy that says nothing about itself counts as one that may be th
   assert.strictEqual(kept(w, w.login).length, 1 + savedlogin.KEEP_RENEWED);
   assert.strictEqual(savedlogin.remove(w.ctx, w.login, { person: true }).stays.length, 1);
 });
+
+const put = function (p, text) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, text);
+  return p;
+};
+
+test('remove(): the half copies of a run that died go with the login; those of a running process stay and are named', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  const halves = (pid) => [
+    put(path.join(savedlogin.keptDir(w.ctx, 'alpha', 'tool'), '.unfinished-' + pid + '-ab', 'token.json'), 'half'),
+    put(path.join(savedlogin.keptDir(w.ctx, null, 'tool'), '.unfinished-' + pid + '-ab', 'token.json'), 'half'),
+    put(w.at('token.json.tmp-' + pid + '-1'), 'half'),
+  ];
+  const dead = halves(999999999); // no process has this number
+  const alive = halves(process.pid);
+  put(w.at('meta.json'), '{}');
+  const dir = path.dirname(w.at('x'));
+  const r = savedlogin.remove(w.ctx, w.login, { person: true, folder: dir });
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(dead.map(textOf), [null, null, null]);
+  assert.deepStrictEqual(alive.map(textOf), ['half', 'half', 'half']);
+  const named = [path.dirname(alive[0]), path.dirname(alive[1]), alive[2]];
+  assert.deepStrictEqual(r.stays.map((s) => s.path).sort(), named.sort());
+  r.stays.forEach((s) => assert.match(s.why, /still running/));
+  assert.deepStrictEqual(fs.readdirSync(dir), [path.basename(alive[2])], 'all the rest of the folder goes');
+});
+
+test('remove(): a copy of nobody’s that is this very login goes too, any other one is named; no empty folder is left', function () {
+  const w = world();
+  for (const who of ['alpha 0', 'alpha 1']) savedlogin.keep(w.ctx, null, 'tool', two(who));
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true });
+  assert.deepStrictEqual(savedlogin.remove(w.ctx, w.login, { person: true }).stays, []);
+  assert.deepStrictEqual(fs.readdirSync(path.join(w.ctx.configDir, savedlogin.ROOT)), []);
+
+  savedlogin.keep(w.ctx, null, 'tool', two('a stranger'));
+  savedlogin.save(w.ctx, w.login, two('alpha 2'), person);
+  const { stays } = savedlogin.remove(w.ctx, w.login, { person: true });
+  assert.strictEqual(stays.length, 1);
+  assert.strictEqual(stays[0].path, savedlogin.keptDir(w.ctx, null, 'tool'));
+  assert.match(stays[0].why, /^1 tool login\(s\).*do not say whose/);
+  assert.strictEqual(savedlogin.list(w.ctx, null, 'tool').length, 1);
+});
+
+test('remove(): the kept copies are listed before the login goes, and what fails after it is named', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true });
+  const no = denying(savedlogin.keptDir(w.ctx, 'alpha', 'tool'), () =>
+    savedlogin.remove(w.ctx, w.login, { person: true }),
+  );
+  assert.deepStrictEqual([no.ok, no.reason], [false, 'unreadable']);
+  assert.deepStrictEqual(saved(w.login), Object.values(two('alpha 1')), 'not removed, as it says');
+
+  const copy = kept(w, w.login)[0].dir;
+  const dir = path.dirname(w.at('x'));
+  const r = failing('rmSync', /(?:kept-logins.*Z|tool.alpha)$/, 'EACCES', () =>
+    savedlogin.remove(w.ctx, w.login, { person: true, folder: dir }),
+  );
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(saved(w.login), [null, null]);
+  const why = 'could not be removed (EACCES)';
+  assert.deepStrictEqual(r.stays, [
+    { path: copy, why: why },
+    { path: dir, why: why },
+  ]);
+});
+
+test('placeNow(): the login of a removal that was cut is found under its `.old` name, and the next removal ends it', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  const p = w.at('token.json');
+  assert.strictEqual(savedlogin.placeNow(p), p);
+  fs.renameSync(p, p + '.old');
+  assert.strictEqual(savedlogin.placeNow(p), p + '.old');
+  assert.strictEqual(savedlogin.placeNow(w.at('none.json')), w.at('none.json'));
+  assert.ok(savedlogin.remove(w.ctx, w.login, { person: true }).ok);
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(p)), []);
+});
+
+test('renew(): a reading writes under the lock, and only over the login it knew', function () {
+  const w = world();
+  const lockFile = path.join(w.ctx.configDir, '.lock');
+  const write = function () {
+    assert.ok(fs.existsSync(lockFile), 'the lock is held');
+    return savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true }).wrote;
+  };
+  assert.strictEqual(savedlogin.markOf(w.login), null);
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, null, write), null, 'there was none');
+
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  const was = savedlogin.markOf(w.login);
+  assert.ok(was && !was.includes('token of'), 'the mark does not hold the login');
+  // Another keyflip has the lock.
+  put(lockFile, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'x' }));
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, was, write), null);
+  assert.deepStrictEqual(saved(w.login), Object.values(two('alpha 0')));
+  fs.rmSync(lockFile);
+
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, was, write), true);
+  assert.ok(!fs.existsSync(lockFile), 'and let go');
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, was, write), null, 'another one is there now');
+  const now = savedlogin.markOf(w.login);
+  savedlogin.remove(w.ctx, w.login, { person: true });
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, now, write), null, 'it was removed');
+  assert.deepStrictEqual(saved(w.login), [null, null]);
+});
+
+test('tellKept(): names the copy, and no more says that nothing was changed', function () {
+  const e = Object.assign(new Error('not switched, nothing was changed: x. Nothing was changed.'), { code: 'X' });
+  assert.strictEqual(savedlogin.tellKept(e, null), e);
+  assert.match(e.message, /nothing was changed: x/);
+  const told = savedlogin.tellKept(e, '/made-up/copy');
+  assert.deepStrictEqual([told === e, told.code, told.kept], [true, 'X', '/made-up/copy']);
+  assert.strictEqual(
+    told.message,
+    'not switched, the login in place was not changed: x. The login in place was not changed. ' +
+      'The login that was in place is kept in /made-up/copy',
+  );
+});

@@ -64,27 +64,37 @@ function killGroup(pid, sig) {
   }
 }
 
+// The one place that starts agy, whoever asks. `start` can stand in for the start of the process (a test does that);
+// what keeps agy from opening something is made here and handed to it: the PATH with the refusing `open` first, and a
+// session of its own. A `start` that does not take both from its options is not one for agy.
+async function startAgy(start, args, opts) {
+  const posix = process.platform !== 'win32';
+  let shims = null;
+  try {
+    const env = Object.assign({}, withUserBin(undefined) || process.env);
+    if (posix) {
+      shims = refusingOpeners();
+      env.PATH = shims + path.delimiter + (env.PATH || '');
+    }
+    return await start('agy', args, Object.assign({}, opts, { env: env, detached: posix }));
+  } finally {
+    removeOpeners(shims);
+  }
+}
+
 function defaultRunner(cmd, args, opts) {
-  const timeoutMs = (opts && opts.timeoutMs) || AGY_TIMEOUT_MS;
-  const graceMs = (opts && opts.graceMs) || KILL_GRACE_MS;
+  const timeoutMs = opts.timeoutMs || AGY_TIMEOUT_MS;
+  const graceMs = opts.graceMs || KILL_GRACE_MS;
   return new Promise(function (resolve) {
     let child;
     const posix = process.platform !== 'win32';
-    let shims = null;
     try {
-      const env = Object.assign({}, withUserBin(opts && opts.env) || process.env);
-      if (posix) {
-        shims = refusingOpeners();
-        env.PATH = shims + path.delimiter + (env.PATH || '');
-      }
-      child = spawn(cmd, args || [], {
-        detached: posix,
+      child = spawn(cmd, args, {
+        detached: opts.detached,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: env,
-        cwd: opts && opts.cwd,
+        env: opts.env,
       });
     } catch (e) {
-      removeOpeners(shims);
       resolve({ code: 1, stdout: '', stderr: '', error: e, timedOut: false });
       return;
     }
@@ -121,10 +131,7 @@ function defaultRunner(cmd, args, opts) {
         error: spawnError,
         timedOut: timedOut,
       };
-      const done = function () {
-        removeOpeners(shims);
-        resolve(result);
-      };
+      const done = () => resolve(result);
       if (!posix || !child.pid) return done();
       killGroup(child.pid, 'SIGKILL');
       // answer only once the group is really gone (a killed child stays a zombie until it is reaped)
@@ -419,7 +426,7 @@ async function readOnce(ctx, opts) {
 
   let usageRes;
   try {
-    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], usageOpts);
+    usageRes = await startAgy(runner, ['-p', '/usage', '--output-format', 'json'], usageOpts);
   } catch (e) {
     usageRes = null;
   }
@@ -454,7 +461,7 @@ async function readOnce(ctx, opts) {
     if (creditsOpts) {
       let credRes;
       try {
-        credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], creditsOpts);
+        credRes = await startAgy(runner, ['-p', '/credits', '--output-format', 'json'], creditsOpts);
       } catch (e) {
         credRes = null;
       }

@@ -9,6 +9,7 @@ import * as ts from '../src/toolswitch.js';
 import * as profiles from '../src/profiles.js';
 import * as needshuman from '../src/needshuman.js';
 import * as ledger from '../src/ledger.js';
+import * as savedlogin from '../src/savedlogin.js';
 
 const NOW = Date.parse('2026-12-04T10:00:00Z');
 const json = (b, status = 200) => ({ ok: status < 400, status, json: async () => b });
@@ -617,6 +618,32 @@ test('FAB-3513: toolswitch reports a failed rollback instead of "went back"', as
   assert.match(r.reason, /and going back to acct-a failed:/);
   assert.doesNotMatch(r.reason, /went back to/);
   assert.ok(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000));
+});
+
+test('FAB-3513: toolswitch says where the agy login is that it put aside, whether the move worked or not', async () => {
+  const ctx = makeCtx();
+  const s = await agyTwoCaptures(ctx);
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  // The saved login can be renewed and the one in place cannot: that one goes over no saved copy, it is kept beside.
+  const strong = JSON.stringify({ email: 'a@example.com', token: { refresh_token: 'RT-FAKE-a' } });
+  fs.writeFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'acct-a', 'token.json'), strong);
+  const base = { tools: ['antigravity'], nowMs, rows: agySpentRows(nowMs) };
+  const [r] = await ts.tick(ctx, Object.assign({ agy: { keychain: s.keychain, runner: s.runner } }, base));
+  assert.strictEqual(r.state, 'error');
+  const kept = savedlogin.list(ctx, 'acct-a', 'antigravity').map((k) => k.dir);
+  assert.strictEqual(kept.length, 1);
+  assert.strictEqual(fs.readFileSync(path.join(kept[0], 'token.json'), 'utf8'), s.tokA);
+  assert.ok(r.reason.includes(kept[0]), r.reason);
+
+  const adapter = {
+    active: async () => 'acct-a',
+    accounts: () => [{ slug: 'acct-a' }, { slug: 'acct-b' }],
+    busy: () => [],
+    switchTo: async () => ({ aside: '/made-up/copy' }),
+  };
+  const [ok] = await ts.tick(makeCtx(), Object.assign({ adapters: { antigravity: adapter } }, base));
+  assert.strictEqual(ok.state, 'switched');
+  assert.match(ok.reason, /kept in \/made-up\/copy$/);
 });
 
 test('Kiro: without opt-in readKiro skips on darwin even when run is injected; readKeychain enables it', async () => {

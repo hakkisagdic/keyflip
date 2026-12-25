@@ -266,13 +266,15 @@ function loginFailedPath(ctx, slug) {
 // Mark a capture's saved login as failed. True when the hold was written; false when there is no saved token.
 // A write error throws: the caller decides how to report it.
 function markLoginFailed(ctx, slug, nowMs) {
-  return loginhold.mark(loginFailedPath(ctx, slug), tokenPathOf(ctx, slug), nowMs, LOGIN_FAILED_REASON);
+  const token = savedlogin.placeNow(tokenPathOf(ctx, slug));
+  return loginhold.mark(loginFailedPath(ctx, slug), token, nowMs, LOGIN_FAILED_REASON);
 }
 
 // The live hold of a capture ({ at, reason }), or null, also for an invalid name. Never throws.
 function loginFailed(ctx, slug, nowMs) {
   try {
-    return loginhold.read(loginFailedPath(ctx, slug), tokenPathOf(ctx, slug), nowMs, LOGIN_FAILED_REASON);
+    const token = savedlogin.placeNow(tokenPathOf(ctx, slug));
+    return loginhold.read(loginFailedPath(ctx, slug), token, nowMs, LOGIN_FAILED_REASON);
   } catch (e) {
     return null;
   }
@@ -360,15 +362,17 @@ async function capture(ctx, slug, opts) {
 
 // agy renews its login in the keychain, and a person may sign in there again: the saved copy falls behind, and one that
 // no longer counts ends at a sign-in after a switch to it. So a login that just answered is saved again, when it is still
-// that account's. True when the copy was renewed. Never throws.
+// that account's. An account that was removed while the Keychain was asked stays removed. True when the copy was renewed.
+// Never throws.
 async function renewCopy(ctx, slug, opts) {
   try {
     if (!kcAllowed(opts)) return false;
     const cap = listCaptures(ctx).filter((c) => c.slug === slug)[0];
+    const was = cap ? savedlogin.markOf(loginOf(ctx, slug)) : null;
     const live = cap ? await keychainOf(opts).read() : null;
     const id = live && live.found ? decodeBlob(live.token) : null;
     if (!id || !id.email || id.email !== cap.email) return false;
-    return saveLive(ctx, slug, live.token);
+    return !!savedlogin.renew(ctx, loginOf(ctx, slug), was, () => saveLive(ctx, slug, live.token));
   } catch {
     return false; // the older copy stays
   }
@@ -401,7 +405,7 @@ function saveLogin(ctx, slug, token, owner) {
 // '' when there is none. One that is there and cannot be read says nothing here; savedlogin.js does not write over it.
 function readSaved(ctx, slug) {
   try {
-    return fs.readFileSync(tokenPathOf(ctx, slug), 'utf8').trim();
+    return fs.readFileSync(savedlogin.placeNow(tokenPathOf(ctx, slug)), 'utf8').trim();
   } catch {
     return '';
   }
@@ -444,13 +448,12 @@ const isSaved = (ctx, token) => listCaptures(ctx).some((c) => readSaved(ctx, c.s
 // refreshes its token in the keychain, so the saved copy would be older), write the target's token, then READ
 // IT BACK and compare the e-mail; on a mismatch the previous value is restored and the call throws.
 // The account that is signed in already keeps its live login: the saved copy can only be older. opts.force (a person's)
-// writes the saved copy all the same, and replaces a login that is not saved.
-async function switchTo(ctx, slug, opts) {
+// writes the saved copy all the same, and replaces a login that is not saved. told.kept: where the replaced one was put.
+async function switchTo(ctx, slug, opts, told) {
   opts = opts || {};
   const kc = keychainOf(opts);
   const force = opts.force === true;
-  const dir = captureDir(ctx, slug);
-  const tokenPath = path.join(dir, 'token.json');
+  const tokenPath = savedlogin.placeNow(tokenPathOf(ctx, slug));
 
   if (!fs.existsSync(tokenPath)) {
     throw new Error('no saved token for antigravity/' + slug);
@@ -488,7 +491,7 @@ async function switchTo(ctx, slug, opts) {
       const owner = ownerOfLive(ctx, before.token);
       const kept = savedlogin.keep(ctx, owner && owner.slug, 'antigravity', { 'token.json': before.token });
       if (!kept.ok) throw new Error(unchanged + kept.detail);
-      aside = kept.kept || null;
+      aside = told.kept = kept.kept || null;
     }
   }
 
@@ -511,14 +514,15 @@ async function switchTo(ctx, slug, opts) {
     };
     // The entry is updated in place (`-U`): removing it first would leave the owner signed out whenever the
     // write fails. `opts.logout` keeps the old remove-first behaviour for a caller that asks for it.
+    let back;
     try {
       if (opts.logout === true) await kc.remove();
       await kc.write(token);
+      back = await kc.read();
     } catch (e) {
       throw new Error('antigravity/' + slug + ': ' + ((e && e.message) || e) + '; ' + (await undo()));
     }
 
-    const back = await kc.read();
     const got = back && back.found ? decodeBlob(back.token) : null;
     if (!back || !back.found || (want.email ? !got || got.email !== want.email : back.token !== token)) {
       throw new Error('antigravity/' + slug + ': the keychain did not read back as that account; ' + (await undo()));
@@ -536,6 +540,16 @@ async function switchTo(ctx, slug, opts) {
     already: already,
     aside: aside,
   };
+}
+
+// switchTo; when it fails after the login in place was put aside, the error names that copy.
+async function switchAndTell(ctx, slug, opts) {
+  const told = { kept: null };
+  try {
+    return await switchTo(ctx, slug, opts, told);
+  } catch (e) {
+    throw savedlogin.tellKept(e, told.kept);
+  }
 }
 
 // List all captured Antigravity accounts.
@@ -558,7 +572,7 @@ function listCaptures(ctx) {
         if (!email) {
           // Captures made before the go-keyring value was decoded say "unknown": the saved login still knows.
           try {
-            const d = decodeBlob(fs.readFileSync(path.join(base, slug, 'token.json'), 'utf8'));
+            const d = decodeBlob(readSaved(ctx, slug));
             if (d && d.email) email = d.email;
           } catch (e) {
             /* stays unknown */
@@ -647,7 +661,7 @@ export {
   isValidSlug,
   resolveCapture,
   capture,
-  switchTo,
+  switchAndTell as switchTo,
   listCaptures,
   status,
   removeCapture,

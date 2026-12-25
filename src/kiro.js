@@ -645,7 +645,7 @@ const LOGIN_FAILED_REASON = 'refused by the sign-in service';
 
 function loginFailedPaths(ctx, slug) {
   const dir = accountDir(ctx, slug);
-  return [path.join(dir, loginhold.HOLD_FILE), path.join(dir, 'cli-token.json')];
+  return [path.join(dir, loginhold.HOLD_FILE), savedlogin.placeNow(path.join(dir, 'cli-token.json'))];
 }
 
 // True when the hold was written, false when no CLI login is saved. A write error throws.
@@ -1185,29 +1185,44 @@ function unreadWhy(ctx, unread, kind) {
 // raw: the login that answered, email: whose it is, when kiro-cli said so, before: the login read before it was asked.
 // An account without a saved CLI login gets none (a switch to it leaves the CLI alone). A switch or another kiro-cli may
 // have changed the login while it was asked: then raw is older than what they saved, so it is saved only while it is
-// still in place.
+// still in place. An account that was removed meanwhile stays removed, see savedlogin.renew.
 // -> the account renewed, or null. Never throws.
 function renewCopy(ctx, raw, email, opts, before) {
   try {
     const owner = raw && raw.present ? ownerOfCli(ctx, email, raw, before) : null;
     if (!owner || !owner.name) return null;
+    const place = placeOf(ctx, owner.name, 'cli');
+    const was = savedlogin.markOf(place);
     const meta = readMeta(ctx, owner.name) || {};
     const kept = loadBundle(ctx, owner.name);
     if (!kept || !kept.cli || (meta.cliAccounts && kept.cli.token === raw.token)) return null;
     if (readCliRaw(ctx, depsOf(opts)).token !== raw.token) return null;
-    captureAccount(ctx, {
-      name: owner.name,
-      email: normalizeEmail(email) || null,
-      cli: raw,
-      surfaces: ['cli'],
-      require: ['cli'],
-      source: 'renewed',
-      before: before,
-      deps: opts,
+    const names = namesOrNone(ctx, depsOf(opts)); // asks the Keychain: not under the lock
+    return savedlogin.renew(ctx, place, was, function () {
+      captureAccount(ctx, {
+        name: owner.name,
+        email: normalizeEmail(email) || null,
+        cli: raw,
+        surfaces: ['cli'],
+        require: ['cli'],
+        source: 'renewed',
+        before: before,
+        cliAccounts: names || false,
+        deps: opts,
+      });
+      return owner.name;
     });
-    return owner.name;
   } catch {
     return null; // the older copy stays
+  }
+}
+
+// A login is saved without the names of its items when they cannot be read.
+function namesOrNone(ctx, deps) {
+  try {
+    return cliAccounts(ctx, deps);
+  } catch {
+    return null;
   }
 }
 
@@ -1226,18 +1241,21 @@ function tokenFiles(dir) {
   } catch {
     /* a folder that may not be looked into can hold anything */
   }
-  return ['cli', 'ide'].filter((kind) => !there || there.includes(kind + '-token.json'));
+  return ['cli', 'ide'].filter(
+    (kind) => !there || there.includes(kind + '-token.json') || there.includes(kind + '-token.json.old'),
+  );
 }
 
 // The logins in the folder of an account, whatever its record says: { cli, ide }, null for one that is not there or
 // cannot be read.
 function loginsIn(dir) {
-  const cliToken = readText(path.join(dir, 'cli-token.json'));
-  const cliRegRaw = readText(path.join(dir, 'cli-registration.json'));
+  const textAt = (name) => readText(savedlogin.placeNow(path.join(dir, name)));
+  const cliToken = textAt('cli-token.json');
+  const cliRegRaw = textAt('cli-registration.json');
   const cliRegOk = validRegistration(cliRegRaw, 'client_id', 'client_secret');
   const cliTokObj = cliToken ? parseJson(cliToken) : null;
-  const ideToken = readText(path.join(dir, 'ide-token.json'));
-  const ideRegRaw = readText(path.join(dir, 'ide-registration.json'));
+  const ideToken = textAt('ide-token.json');
+  const ideRegRaw = textAt('ide-registration.json');
   const ideRegOk = validRegistration(ideRegRaw, 'clientId', 'clientSecret');
   const ideTokObj = ideToken ? parseJson(ideToken) : null;
   return {
@@ -1446,11 +1464,8 @@ function captureAccount(ctx, opts) {
   const captured = { cli: false, ide: false };
   let accounts = null;
   if (cliOk) {
-    try {
-      accounts = opts.cliAccounts || cliAccounts(ctx, deps);
-    } catch (e) {
-      /* the login is saved without the names */
-    }
+    // false: the caller has asked for them already and got none
+    accounts = opts.cliAccounts === false ? null : opts.cliAccounts || namesOrNone(ctx, deps);
     twins.forEach(function (name) {
       const m = (all.find((a) => a.name === name) || {}).meta;
       if (!m) return; // its login is saved, its record says when the one before ran out
@@ -1575,22 +1590,26 @@ function rollbackAll(ctx, snap, deps, wrote) {
 }
 
 // The saved logins of an account for a switch to it: every one that has a file, each with its registration. Throws
-// when one is missing or cannot be read.
+// when one is missing or cannot be read, also one that only the record speaks of: a removal that was cut took its file.
 function loadWhole(ctx, slug) {
   const bundle = loadBundle(ctx, slug);
   if (!bundle) throw err("Kiro account '" + slug + "' has no readable capture (meta.json missing)", 'KIRO_CORRUPT');
   if (!bundle.cli && !bundle.ide) throw err("Kiro account '" + slug + "' has no captured tokens", 'KIRO_CORRUPT');
   // A login that cannot be read is not one that was never saved: the switch would move the other one alone.
-  const lost = tokenFiles(bundle.dir).filter((kind) => !bundle[kind]);
+  const there = tokenFiles(bundle.dir);
+  const lost = ['cli', 'ide'].filter((kind) => !bundle[kind] && (there.includes(kind) || bundle.meta[kind]));
   if (lost.length)
     throw err(
       "Kiro account '" +
         slug +
-        "' has a saved login that cannot be read: " +
+        "' has a saved login that " +
+        (there.includes(lost[0]) ? 'cannot be read: ' : 'is gone: ') +
         path.join(bundle.dir, lost[0] + '-token.json') +
         '. Nothing was changed. Re-run `keyflip kiro capture ' +
         slug +
-        '` while logged in.',
+        '` while logged in, or finish removing it with `keyflip kiro remove ' +
+        slug +
+        ' --force`.',
       'KIRO_INCOMPLETE',
     );
   if (bundle.cli && (!bundle.cli.registration || (bundle.meta.cli && bundle.meta.cli.registration === false))) {
@@ -1621,7 +1640,18 @@ function loadWhole(ctx, slug) {
   return bundle;
 }
 
-function switchAccount(ctx, target, opts) {
+// switchAccount; when it fails after a login was put aside, the error names that copy.
+function switchAndTell(ctx, target, opts) {
+  const told = { kept: null };
+  try {
+    return switchAccount(ctx, target, opts, told);
+  } catch (e) {
+    throw savedlogin.tellKept(e, told.kept);
+  }
+}
+
+// told.kept: where a login was put aside that no account has.
+function switchAccount(ctx, target, opts, told) {
   opts = opts || {};
   const deps = depsOf(opts);
   const slug = resolveAccount(ctx, target);
@@ -1719,7 +1749,7 @@ function switchAccount(ctx, target, opts) {
         'ide-token.json': liveIde.token,
         'ide-registration.json': liveIde.registration,
       });
-      if (kept.ok) ideAside = kept.kept;
+      if (kept.ok) ideAside = told.kept = kept.kept;
       else notSaved.ide = kept.detail;
     }
     bundle = loadWhole(ctx, slug); // saving the one in place may have renewed it
@@ -1867,11 +1897,7 @@ function switchAccount(ctx, target, opts) {
       const want = normalizeEmail(bundle.meta.email);
       if (shownEmail && want && shownEmail !== want) {
         throw err(
-          'post-switch check failed: Kiro CLI reports ' +
-            shownEmail +
-            ', expected ' +
-            want +
-            '. Nothing was left changed.',
+          'post-switch check failed: Kiro CLI reports ' + shownEmail + ', expected ' + want + '.',
           'KIRO_VERIFY',
         );
       }
@@ -2202,9 +2228,10 @@ function importLegacy(ctx, slugs, opts) {
       );
     add('cli', cliTok, cliReg);
     add('ide', ideTok, ideReg);
+    let saved;
     try {
       adoptEarlier(ctx, slug);
-      saveLogins(ctx, writes);
+      saved = saveLogins(ctx, writes);
     } catch (e) {
       skipped.push({ name: slug, reason: e.message });
       return;
@@ -2245,7 +2272,7 @@ function importLegacy(ctx, slugs, opts) {
       userId: prev.userId || null,
     };
     writeJsonStable(metaPath(ctx, slug), meta, 0o600);
-    imported.push(publicAccount(meta));
+    imported.push(Object.assign(publicAccount(meta), { kept: saved.map((x) => x.kept).filter(Boolean) }));
   });
   return { imported: imported, skipped: skipped };
 }
@@ -2284,7 +2311,7 @@ export {
   loadBundle,
   resolveAccount,
   captureAccount,
-  switchAccount,
+  switchAndTell as switchAccount,
   status,
   running,
   usage,

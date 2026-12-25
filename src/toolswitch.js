@@ -17,6 +17,7 @@ import * as ledger from './ledger.js';
 import * as _config from './config.js';
 import { run as execRun } from './exec.js';
 import { hasKeychainConsent } from './keychainconsent.js';
+import { tellKept } from './savedlogin.js';
 
 const STATE_FILE = 'toolswitch-state.json';
 const MAX_READING_AGE_S = 30 * 60;
@@ -164,14 +165,14 @@ async function realAdapter(ctx, tool, opts) {
         if (!cfg.keychain && !hasKeychainConsent(ctx, opts)) {
           throw new Error('antigravity switch requires explicit Keychain consent on macOS');
         }
-        await agy.switchTo(ctx, slug, kc);
+        const moved = await agy.switchTo(ctx, slug, kc);
         const v = await agyusage.readUsage(ctx, {
           runner: runner,
           slug: slug,
           includeCredits: false,
           confirmRefusal: true,
         });
-        if (v && v.status === 'ok') return;
+        if (v && v.status === 'ok') return moved;
         let backErr = null;
         if (from) {
           try {
@@ -192,23 +193,30 @@ async function realAdapter(ctx, tool, opts) {
           // no answer says nothing about the login: it stays a target
           holdErr = ' (' + String((v && v.reason) || 'no answer').slice(0, 80) + '; not held back)';
         }
+        const kept = [moved.aside, backErr && backErr.kept].filter(Boolean).join(' and ');
         if (backErr) {
-          throw new Error(
-            'agy gave no reading as ' +
-              slug +
-              ' after the move, and going back to ' +
-              from +
-              ' failed: ' +
-              String(backErr.message || backErr).slice(0, 120) +
-              holdErr,
+          throw tellKept(
+            new Error(
+              'agy gave no reading as ' +
+                slug +
+                ' after the move, and going back to ' +
+                from +
+                ' failed: ' +
+                String(backErr.message || backErr).slice(0, 120) +
+                holdErr,
+            ),
+            kept,
           );
         }
-        throw new Error(
-          'agy gave no reading as ' +
-            slug +
-            ' after the move; went back to ' +
-            (from || 'the previous login') +
-            holdErr,
+        throw tellKept(
+          new Error(
+            'agy gave no reading as ' +
+              slug +
+              ' after the move; went back to ' +
+              (from || 'the previous login') +
+              holdErr,
+          ),
+          kept,
         );
       },
     };
@@ -413,7 +421,8 @@ async function tick(ctx, opts) {
         (spent.source || 'reading') +
         ')' +
         // Nobody is there to read what a switch says: the row and the ledger keep it.
-        (done && done.ideAside ? '; the IDE login in place is of no saved account, kept in ' + done.ideAside : '');
+        (done && done.ideAside ? '; the IDE login in place is of no saved account, kept in ' + done.ideAside : '') +
+        (done && done.aside ? '; the login in place was in no saved copy, kept in ' + done.aside : '');
       ledger.append(
         ctx,
         { kind: 'limit.switch', tool: tool, surface: 'agent', account: to, result: 'ok', reason: res.reason },
@@ -422,6 +431,7 @@ async function tick(ctx, opts) {
     } catch (e) {
       res.state = 'error';
       res.reason = String((e && e.message) || e).slice(0, 200);
+      if (e && e.kept && !res.reason.includes(e.kept)) res.reason += '…; the login in place is kept in ' + e.kept;
       ledger.append(
         ctx,
         { kind: 'limit.switch', tool: tool, surface: 'agent', result: 'error', reason: res.reason },

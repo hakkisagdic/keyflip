@@ -65,7 +65,7 @@ const owned = (n) => [
   'app/' + n + '.json.tmp-4242-1',
   'app/' + n + '.cookies.tmp-4242-2',
   'app/' + n + '.json.old',
-  'kept-logins/' + n + '/app/.unfinished-4242-ab/app.json',
+  'kept-logins/' + n + '/app/.unfinished-999999999-ab/app.json', // no process has this number
   'capture-backups/' + n + '/app/2026-12-01T10-00-00-000Z/cookies',
   'capture-backups/' + n + '/browser/2026-12-01T10-00-00-000Z/chrome.sql',
   'capture-backups/' + n + '/cli/2026-12-01T10-00-00-000Z/cli.json',

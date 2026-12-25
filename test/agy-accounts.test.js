@@ -446,6 +446,89 @@ test('FAB-3513: a reading that worked renews the saved copy, one that did not le
   assert.deepStrictEqual(asked, []);
 });
 
+test('FAB-3513: an agy account that is removed while a reading waits for the Keychain stays removed', async () => {
+  const { ctx, kc } = await agyTwo();
+  const lockFile = path.join(ctx.configDir, '.lock');
+  const next = (kc.st.cur = blob('a@x.com', 'AT-2', 'RT-2'));
+  const waiting = (during) => ({
+    keychain: Object.assign({}, kc.adapter, {
+      read: async () => {
+        assert.ok(!fs.existsSync(lockFile), 'the Keychain is not asked under the lock');
+        during();
+        return { found: true, token: next };
+      },
+    }),
+  });
+  // Another keyflip has the lock: the copy is left for the next reading, without an error.
+  const old = savedAgy(ctx, 'a');
+  const taken = () => fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'x' }));
+  assert.strictEqual(await agy.renewCopy(ctx, 'a', waiting(taken)), false);
+  assert.strictEqual(savedAgy(ctx, 'a'), old);
+  fs.rmSync(lockFile);
+  const removed = () => agy.removeCapture(ctx, 'a');
+  assert.strictEqual(await agy.renewCopy(ctx, 'a', waiting(removed)), false);
+  assert.ok(!fs.existsSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'a')));
+  assert.deepStrictEqual(keptAgy(ctx, 'a'), []);
+});
+
+test('FAB-3513: removing an agy account leaves no copy of its login behind without a word', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity', 'c');
+  // Put aside by `switch --force` as nobody's, and saved as c afterwards.
+  const c = (kc.st.cur = blob('c@x.com'));
+  const { aside } = await agy.switchTo(ctx, 'a', Object.assign({ force: true }, opts));
+  assert.deepStrictEqual(keptAgy(ctx, null), [c]);
+  kc.st.cur = c;
+  await agy.capture(ctx, 'c', opts);
+  const half = (pid) => path.join(dir, 'token.json.tmp-' + pid + '-1');
+  for (const pid of [999999999, process.pid]) fs.writeFileSync(half(pid), c); // the first is no process
+  const r = agy.removeCapture(ctx, 'c');
+  assert.deepStrictEqual(
+    r.stays.map((s) => s.path),
+    [half(process.pid)],
+  );
+  assert.deepStrictEqual(fs.readdirSync(dir), [path.basename(half(process.pid))]);
+  assert.ok(!fs.existsSync(aside));
+});
+
+test('FAB-3513: an agy login whose removal was cut is still read, switched to and removed', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const file = path.join(ctx.configDir, 'surfaces', 'antigravity', 'b', 'token.json');
+  const b = savedAgy(ctx, 'b');
+  fs.renameSync(file, file + '.old');
+  assert.strictEqual((await agy.switchTo(ctx, 'b', opts)).slug, 'b');
+  assert.strictEqual(kc.st.cur, b);
+  assert.deepStrictEqual(agy.removeCapture(ctx, 'b').stays, []);
+  assert.ok(!fs.existsSync(path.dirname(file)));
+});
+
+test('FAB-3513: an agy switch that fails after it put a login aside says where that one is', async () => {
+  const { ctx, kc, opts } = await agyTwo();
+  const c = (kc.st.cur = blob('c@x.com'));
+  const force = Object.assign({ force: true }, opts);
+  const { read, write } = kc.adapter;
+  const named = (re) => (e) => {
+    assert.match(e.message, re);
+    assert.ok(e.message.endsWith('. The login that was in place is kept in ' + e.kept), e.message);
+    assert.ok(!/nothing was changed/i.test(e.message));
+    assert.strictEqual(fs.readFileSync(path.join(e.kept, 'token.json'), 'utf8'), c);
+    return true;
+  };
+  kc.adapter.write = async () => {
+    throw new Error('denied');
+  };
+  await assert.rejects(agy.switchTo(ctx, 'a', force), named(/denied; the previous login is still in place/));
+  // The look at what was written fails: the login of before is put back as well.
+  kc.adapter.write = write;
+  let n = 0;
+  kc.adapter.read = async () => {
+    if (++n === 2) throw new Error('no answer');
+    return read();
+  };
+  await assert.rejects(agy.switchTo(ctx, 'a', force), named(/no answer; the previous login was put back/));
+  assert.strictEqual(kc.st.cur, c);
+});
+
 test('FAB-3513: one refusal after a switch is asked about again before the login is held back', async () => {
   const slow = { code: 1, stdout: '', stderr: 'Authentication required' };
   for (const [answers, status, refused, runs] of [

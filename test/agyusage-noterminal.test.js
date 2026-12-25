@@ -5,8 +5,13 @@ import assert from 'node:assert';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 import * as agyusage from '../src/agyusage.js';
-import { psSkipReason, slow } from './helpers.js';
+import * as provusage from '../src/provusage.js';
+import { fileBackendWithoutKeychain, homeEnv, makeCtx, psSkipReason, slow } from './helpers.js';
+
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 
 const USAGE = {
   status: 'SUCCESS',
@@ -82,10 +87,11 @@ test('agy reading: normal path still parses the usage JSON', async function () {
   assert.strictEqual(res.groups.gemini.windows['5h'].left, 50);
 });
 
-test('FAB-3513: agy reading: a failed silent login opens no sign-in page', async function () {
+// An agy whose silent login fails: 1.5.26 and later start `open <sign-in page>` without a terminal too. noneOpened()
+// checks that it ran, that no page was opened and that the folder with the refusing `open` is gone.
+function openingAgy() {
   const seen = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-opened-')), 'opened.txt');
   const where = seen + '.dir';
-  // agy 1.5.26 and later start `open <sign-in page>` without a terminal too
   const dir = fakeAgy(
     'for o in open xdg-open; do "$o" https://example.invalid/sign-in; done\n' +
       'dirname "$(command -v open)" > "' +
@@ -94,10 +100,67 @@ test('FAB-3513: agy reading: a failed silent login opens no sign-in page', async
   );
   for (const name of ['open', 'xdg-open'])
     fs.writeFileSync(path.join(dir, name), '#!/bin/sh\necho "$1" >> "' + seen + '"\n', { mode: 0o755 });
-  const res = await withPath(dir, () => agyusage.readUsage(null, OPTS));
+  const noneOpened = function () {
+    assert.strictEqual(fs.existsSync(seen), false, 'no page was opened');
+    assert.strictEqual(fs.existsSync(fs.readFileSync(where, 'utf8').trim()), false, 'the temp folder is gone');
+  };
+  return { dir, noneOpened };
+}
+// A machine whose only other AI tool is agy.
+function agyCtx() {
+  const ctx = makeCtx();
+  const dir = path.join(ctx.configDir, 'surfaces', 'antigravity');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'active.json'), '{"activeSlug":"a"}');
+  return ctx;
+}
+
+test('FAB-3513: agy reading: a failed silent login opens no sign-in page', async function () {
+  const agy = openingAgy();
+  const res = await withPath(agy.dir, () => agyusage.readUsage(null, OPTS));
   assert.deepStrictEqual([res.status, res.refused], ['unknown', true]);
-  assert.strictEqual(fs.existsSync(seen), false, 'no page was opened');
-  assert.strictEqual(fs.existsSync(fs.readFileSync(where, 'utf8').trim()), false, 'the temp folder is gone');
+  agy.noneOpened();
+});
+
+test('FAB-3513: nor does the reading of all providers, the one behind the live quota and the MCP tool', async function () {
+  const agy = openingAgy();
+  const res = await withPath(agy.dir, () => provusage.readOne(agyCtx(), 'antigravity', {}));
+  assert.deepStrictEqual([res.present, res.status], [true, 'unknown']);
+  agy.noneOpened();
+});
+
+test('FAB-3513: nor does `keyflip usage --providers`', async function () {
+  const agy = openingAgy();
+  const ctx = agyCtx();
+  fileBackendWithoutKeychain(ctx.home);
+  const env = Object.assign(homeEnv(ctx.home), {
+    PATH: agy.dir + path.delimiter + process.env.PATH,
+    KEYFLIP_VCS: 'off',
+    KEYFLIP_TEST_OFFLINE: 'no-network', // any value but 1 lets the fake agy start; nothing else goes out with it
+    NODE_TEST_CONTEXT: 'child-v8', // and src/spawnguard.js stays armed
+  });
+  for (const k of ['OPENROUTER_API_KEY', 'CURSOR_API_KEY', 'GITHUB_COPILOT_TOKEN', 'CODEX_HOME']) delete env[k];
+  const r = spawnSync(process.execPath, [BIN, 'usage', '--providers', '--json'], { encoding: 'utf8', env: env });
+  assert.strictEqual(r.status, 0, r.stderr);
+  const row = JSON.parse(r.stdout).providerUsage.find((p) => p.id === 'antigravity');
+  assert.strictEqual(row.status, 'unknown');
+  agy.noneOpened();
+});
+
+test('FAB-3513: a runner that stands in for the start of agy gets what keeps agy from opening something', async function () {
+  const got = [];
+  const runner = async function (cmd, args, opts) {
+    const first = opts.env.PATH.split(path.delimiter)[0];
+    got.push({ cmd, detached: opts.detached, first, there: fs.existsSync(path.join(first, 'open')) });
+    return { code: 0, stdout: JSON.stringify(USAGE), stderr: '' };
+  };
+  assert.strictEqual((await provusage.readOne(agyCtx(), 'antigravity', { runner: runner })).status, 'ok');
+  assert.ok(got.length > 0);
+  if (process.platform === 'win32') return; // no refusing `open` there
+  got.forEach(function (g) {
+    assert.deepStrictEqual([g.cmd, g.detached, g.there], ['agy', true, true]);
+    assert.strictEqual(fs.existsSync(g.first), false, 'gone afterwards');
+  });
 });
 
 // The fake agy reads its own tty column with `ps`; where ps cannot run (kit gate sandbox) the column is empty and the
