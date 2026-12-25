@@ -13,6 +13,7 @@ import * as savedlogin from '../src/savedlogin.js';
 import * as kiro from '../src/kiro.js';
 import * as config from '../src/config.js';
 import * as toolswitch from '../src/toolswitch.js';
+import * as toolusage from '../src/toolusage.js';
 
 function makeCtx() {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-kiro-'));
@@ -597,6 +598,16 @@ test('FAB-3513: a login that is renewed while a switch checks it is saved, also 
   assert.throws(() => kiro.switchAccount(t.ctx, 'b', t.deps({ run: run })), /reports somebody@example.com/);
   assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken);
   assert.strictEqual(savedCli(t.ctx, 'b')[0], next);
+});
+
+test('FAB-3513: a login that kiro-cli renewed for a usage reading is saved, whatever the service answers', async function () {
+  const t = refusing(null);
+  seedLive(t.ctx, t.state, t.b);
+  const r = renewing(t, t.b);
+  const fetch = async () => ({ ok: false, status: 500, json: async () => ({}), text: async () => '' });
+  const deps = { run: r.run, kiroCli: '/fake/kiro-cli', fetch: fetch, readKeychain: true, platform: 'darwin' };
+  assert.match((await toolusage.readKiro(t.ctx, deps)).reason, /HTTP 500/);
+  assert.strictEqual(savedCli(t.ctx, 'b')[0], r.next);
 });
 
 test('FAB-3513: `kiro status` saves the login that kiro-cli renewed to answer it', function () {
