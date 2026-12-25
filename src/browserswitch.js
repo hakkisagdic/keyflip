@@ -294,7 +294,10 @@ function extensionOutlook(ctx, name, b, br, s) {
       if (!present || !owner || owner === name) return null;
       if (s.running) return 'other-account';
     }
-    if (br.extensionSnapshotInfo(ctx.configDir, name, b)) return 'moves';
+    if (br.extensionSnapshotInfo(ctx.configDir, name, b)) {
+      const jar = signedIn(s.ck) ? orgOwner(ctx.configDir, s.ck.org) : '';
+      return typeof br.extensionStays === 'function' && br.extensionStays(ctx.configDir, name, b, jar) ? null : 'moves';
+    }
     return present ? 'no-snapshot' : null;
   } catch {
     return null;
@@ -320,9 +323,11 @@ function saveLeavingExtension(ctx, jarAccount, name, b, br, run) {
   }
 }
 // `saved` is what saveLeavingExtension said. A sign-in that is replaced without having been saved under an account is
-// reported (`unsaved`, and `aside` = where it is kept); one that could not be kept at all is not replaced.
+// reported (`unsaved`, and `aside` = where it is kept); one that could not be kept at all is not replaced. 'current': it
+// is on `name` already and newer than the saved copy, so it stays.
 function moveExtension(ctx, name, b, br, run, saved) {
   if (typeof br.switchExtension !== 'function') return null;
+  if (saved && saved.stays) return { browser: b.name, extension: 'current' };
   if (saved && saved.reason && !saved.saved && !saved.aside)
     return { browser: b.name, extension: 'failed', detail: 'the sign-in it holds could not be kept: ' + saved.reason };
   let r;
@@ -333,7 +338,11 @@ function moveExtension(ctx, name, b, br, run, saved) {
   }
   if (!r) return null;
   const lost = r.extension === 'restored' && saved && !saved.saved;
-  return Object.assign({ browser: b.name }, r, lost ? { unsaved: true, aside: saved.aside } : null);
+  const out = Object.assign({ browser: b.name }, r, lost ? { unsaved: true, aside: saved.aside } : null);
+  if (lost && saved.signedOut) out.signedOut = true;
+  // It stays, unsaved, and the person is about to be told to sign in over it.
+  if (r.extension === 'no-snapshot' && saved && saved.lost) out.detail = saved.lost;
+  return out;
 }
 
 // The cookies are on `name` already, the extension is known to be on another account: with the browser closed its saved
@@ -347,13 +356,13 @@ function extensionBehind(ctx, name, b, br, run) {
   } catch {
     return null;
   }
-  return moveExtension(ctx, name, b, br, run, saveLeavingExtension(ctx, '', name, b, br, run));
+  return moveExtension(ctx, name, b, br, run, saveLeavingExtension(ctx, name, name, b, br, run));
 }
 
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
 //     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
-//     extensions: [{ browser, extension: 'restored'|'no-snapshot'|'other-account'|'failed', detail?, unsaved?, aside? }] } (extensions: only profiles that have the extension)
+//     extensions: [{ browser, extension: 'restored'|'current'|'no-snapshot'|'other-account'|'failed', detail?, unsaved?, signedOut?, aside? }] } (extensions: only profiles that have the extension)
 async function align(ctx, name, opts) {
   opts = opts || {};
   const br = opts.browser || _browser;

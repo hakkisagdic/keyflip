@@ -19791,10 +19791,33 @@ function printBrowserLeg(name, em, res) {
 
 // One line per browser for the Claude in Chrome extension's own sign-in (FAB-648).
 function printExtensionLines(name, em, rows) {
+  const again =
+    'sign in to the extension once as ' +
+    emailDomainLabel(name, em) +
+    ', quit the browser, then `keyflip browser capture ' +
+    name +
+    '`';
   (rows || []).forEach(function (r) {
-    if (r.extension === 'restored') {
-      print('  ' + style.ok('↳') + ' ' + r.browser + ": the Claude extension's saved sign-in is back too.");
-      if (r.unsaved)
+    if (r.extension === 'restored' || r.extension === 'current') {
+      print(
+        '  ' +
+          style.ok('↳') +
+          ' ' +
+          r.browser +
+          (r.extension === 'restored'
+            ? ": the Claude extension's saved sign-in is back too."
+            : ': the Claude extension was still on this account and stays as it is (newer than the saved copy).'),
+      );
+      // Only claude.ai knows whether it still accepts it.
+      print('    ' + style.dim('if its panel asks for a sign-in, claude.ai has ended this one: ' + again + '.'));
+      if (r.signedOut)
+        print(
+          '    ' +
+            style.dim(
+              'it was not signed in as the account the browser left, so the copy saved for that one before was kept.',
+            ),
+        );
+      else if (r.unsaved)
         print(
           '    ' +
             style.dim(
@@ -19803,17 +19826,15 @@ function printExtensionLines(name, em, rows) {
             ),
         );
     } else if (r.extension === 'no-snapshot') {
-      print(
-        '  ' +
-          style.warn('⚠') +
-          ' ' +
-          r.browser +
-          ': no saved extension sign-in — sign in to the extension once as ' +
-          emailDomainLabel(name, em) +
-          ', quit the browser, then `keyflip browser capture ' +
-          name +
-          '`.',
-      );
+      print('  ' + style.warn('⚠') + ' ' + r.browser + ': no saved extension sign-in — ' + again + '.');
+      if (r.detail)
+        print(
+          '    ' +
+            style.warn('⚠') +
+            ' the sign-in it holds now could not be saved: ' +
+            r.detail +
+            '. Signing in again replaces it: quit the browser and run `keyflip browser capture <its account>` first.',
+        );
     } else if (r.extension === 'other-account') {
       print(
         '  ' +

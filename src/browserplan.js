@@ -146,6 +146,8 @@ async function execute(ctx, name, p, deps) {
     };
   const out = { synced: [], skipped: [], verified: false, verify: [], asides: [], extensions: [] };
   const wantOrg = targetOrg(ctx, name);
+  // Profiles of one browser share its process: it is quit once and opened again once, after all of them are written.
+  const reopen = {};
   for (let i = 0; i < p.browsers.length; i++) {
     const row = p.browsers[i];
     const b = row._b;
@@ -154,8 +156,8 @@ async function execute(ctx, name, p, deps) {
       out.skipped.push({ browser: row.browser, reason: 'no-snapshot' });
       continue;
     }
-    const was = !!br.isRunning(b, run);
-    if (was) {
+    if (!reopen[b.proc] && br.isRunning(b, run)) {
+      reopen[b.proc] = b;
       br.quit(b, run);
       for (let t = 0; t < 24 && br.isRunning(b, run); t++) await sleep(250);
     }
@@ -176,7 +178,6 @@ async function execute(ctx, name, p, deps) {
     const kept = _bs.keepLeavingLogin(ctx, ck, name, b, br, run);
     if (kept.lost) {
       out.skipped.push({ browser: row.browser, reason: 'outgoing-unsaved', detail: kept.lost });
-      if (was) br.reopen(b, run);
       continue;
     }
     if (kept.aside) out.asides.push({ browser: row.browser, path: kept.aside });
@@ -184,17 +185,16 @@ async function execute(ctx, name, p, deps) {
       const leaving = ck && _bs.signedIn(ck) ? _bs.orgOwner(ctx.configDir, ck.org) : '';
       extSaved = _bs.saveLeavingExtension(ctx, leaving, name, b, br, run);
     }
-    const r = br.restoreClaudeCookies(b, sql, { force: true });
+    const r = br.restoreClaudeCookies(b, sql, { force: true, run: run });
     if (!r || !r.ok) {
       out.skipped.push({ browser: row.browser, reason: 'restore-failed' });
-      if (was) br.reopen(b, run);
       continue;
     }
     out.synced.push(row.browser);
     const ext = _bs.moveExtension(ctx, name, b, br, run, extSaved);
     if (ext) out.extensions.push(ext);
-    if (was) br.reopen(b, run);
   }
+  Object.keys(reopen).forEach((proc) => br.reopen(reopen[proc], run));
   if (out.synced.length) {
     await sleep(deps.verifyWaitMs == null ? 3000 : deps.verifyWaitMs);
     out.synced.forEach(function (n) {

@@ -14,6 +14,7 @@ import { decryptCookie, sqliteRoArg } from './chat.js';
 import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import { atomicWrite } from './fsutil.js';
+import * as profiles from './profiles.js';
 
 function supported(platform) {
   return platform === 'darwin' || platform === 'win32';
@@ -489,8 +490,9 @@ function loadSession(configDir, name, b) {
 //
 // The extension does not sign in through the cookie jar: it keeps its state in the profile's extension
 // storage. Which of Chromium's stores holds the sign-in is the extension's choice and can change with a
-// version, so all of them move together, as whole folders. Nothing here opens, prints or returns a file's
-// content: results carry store names (relative to the profile) and error codes only.
+// version, so all of them move together, as whole folders. Nothing here prints or returns a file's content:
+// results carry store names (relative to the profile) and error codes only. The one thing looked for inside a
+// store is an account id keyflip already knows (extensionIds).
 const CLAUDE_EXTENSION_ID = 'fcoeoabgfenejglbffodgkkbkcdhcgfn';
 const EXT_META = 'keyflip-ext.json';
 
@@ -559,12 +561,38 @@ function extensionSnapshotPath(configDir, name, browserId) {
   return path.join(configDir, 'browser-sessions', name + '__' + browserId + '.ext');
 }
 
+// Where the saved copy really is: a save that was cut between its two renames leaves it under the `.old` name.
+function snapshotDir(configDir, name, browserId) {
+  const dest = extensionSnapshotPath(configDir, name, browserId);
+  return !isDir(dest) && isDir(dest + '.old') ? dest + '.old' : dest;
+}
+
+// A save that was cut also leaves its unfinished copy, which holds a sign-in: cleared once that process is gone.
+function clearCutSaves(dest) {
+  const prefix = path.basename(dest) + '.tmp-';
+  let names = [];
+  try {
+    names = fs.readdirSync(path.dirname(dest));
+  } catch {
+    return; // nothing saved yet
+  }
+  names.forEach(function (n) {
+    const pid = n.indexOf(prefix) === 0 ? Number(n.slice(prefix.length)) : 0;
+    if (!(pid > 0)) return;
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if (e && e.code === 'ESRCH') rmTree(path.join(path.dirname(dest), n));
+    }
+  });
+}
+
 // { at, stores } of a saved extension snapshot, or null. Never touches the stores themselves.
 function extensionSnapshotInfo(configDir, name, b) {
   const id = typeof b === 'string' ? b : b && b.id;
   if (!configDir || !name || !id) return null;
   try {
-    const m = JSON.parse(fs.readFileSync(path.join(extensionSnapshotPath(configDir, name, id), EXT_META), 'utf8'));
+    const m = JSON.parse(fs.readFileSync(path.join(snapshotDir(configDir, name, id), EXT_META), 'utf8'));
     return m && Array.isArray(m.stores) && m.stores.length ? { at: m.at || null, stores: m.stores } : null;
   } catch {
     return null;
@@ -661,12 +689,72 @@ function undoCutRestore(configDir, b, extId) {
   all.forEach((s) => rmTree(s.live + '.keyflip-new'));
 }
 
+// The ids by which a saved account can be told in the extension's stores.
+function accountIds(configDir, name) {
+  const m = profiles.read(configDir, name);
+  const o = (m && m.oauthAccount) || {};
+  return [o.accountUuid, o.organizationUuid].filter((v) => typeof v === 'string' && v.length >= 8);
+}
+
+// Which of `ids` occur in the extension's stores under `root` (a profile, or a saved copy). A plain byte search, as
+// hasSessionCookie() does for cookie names. An id that is there says that the account was signed in at some time (LevelDB
+// keeps old values for a while); one that is not there says nothing by itself: the extension may not write it.
+function extensionIds(root, ids, extId) {
+  const found = new Set();
+  const look = function (dir) {
+    fs.readdirSync(dir, { withFileTypes: true }).forEach(function (e) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) return look(p);
+      if (!e.isFile() || found.size === ids.length) return;
+      const buf = fs.readFileSync(p);
+      ids.forEach((id) => buf.includes(id) && found.add(id));
+    });
+  };
+  if (ids.length)
+    extensionStoreCandidates(extId).forEach(function (rel) {
+      try {
+        if (isDir(path.join(root, rel))) look(path.join(root, rel));
+      } catch {
+        /* a store that cannot be read says nothing */
+      }
+    });
+  return found;
+}
+
+// A switch that found no saved sign-in for the account it went to left the extension on the one before. On the way back
+// to that one its live state is newer than the saved copy, and claude.ai renews the sign-in while it is used: the saved
+// copy may be refused by now, and must not replace the live one. True when the mark says that the extension is still on
+// `name`, the stores carry its id, and no other saved account's id came into them since. `jarAccount`: the account of
+// the cookies ('' = not known).
+function extensionStays(configDir, name, b, jarAccount, opts) {
+  const extId = opts && opts.extId;
+  const root = profileDirOf(b);
+  if (!root || extensionOwner(configDir, b).account !== name) return false;
+  const own = accountIds(configDir, name);
+  if (!extensionIds(root, own, extId).size) return false;
+  const idsOf = (n) => accountIds(configDir, n).filter((id) => own.indexOf(id) === -1);
+  if (jarAccount && jarAccount !== name && extensionIds(root, idsOf(jarAccount), extId).size) return false;
+  const others = [].concat(...profiles.list(configDir).map((n) => (n === name ? [] : idsOf(n))));
+  const before = extensionIds(snapshotDir(configDir, name, b.id), others, extId);
+  return [...extensionIds(root, others, extId)].every((id) => before.has(id));
+}
+
+// The saved copy shows whose it is and the profile no longer does: the extension was signed out, or installed again.
+function lostItsSignIn(configDir, name, b, extId) {
+  const own = accountIds(configDir, name);
+  return (
+    extensionIds(snapshotDir(configDir, name, b.id), own, extId).size > 0 &&
+    !extensionIds(profileDirOf(b), own, extId).size
+  );
+}
+
 function storeError(rel, e) {
   return rel + ' (' + ((e && e.code) || 'error') + ')';
 }
 
 // Save the extension's state under `name`. Returns { ok, reason?, detail?, stores? }; reason is
-// no-extension-state | browser-running | other-account | copy-failed.
+// no-extension-state | browser-running | other-account | signed-out | copy-failed.
+// signed-out (automatic saves only): the saved copy is a sign-in of `name` and the profile holds none; the copy stays.
 // opts.auto: 'jar' = the caller only knows the cookies' account (refused when the extension is known to
 // be on another one); 'refresh' = only when the extension is known to be on `name`. Without it the
 // user named the account (`keyflip browser capture`).
@@ -688,13 +776,16 @@ function snapshotExtension(configDir, name, b, opts) {
   if (!stores.length) return { ok: false, reason: 'no-extension-state' };
   if (opts.auto && owner.account !== name && (owner.known || opts.auto === 'refresh'))
     return { ok: false, reason: 'other-account' };
+  if (opts.auto && lostItsSignIn(configDir, name, b, opts.extId)) return { ok: false, reason: 'signed-out' };
   const dest = extensionSnapshotPath(configDir, name, b.id);
   const tmp = dest + '.tmp-' + process.pid;
   const old = dest + '.old';
   const root = profileDirOf(b);
   let at = '';
   try {
+    clearCutSaves(dest);
     rmTree(tmp);
+    if (!isDir(dest) && isDir(old)) fs.renameSync(old, dest); // the only saved copy, see snapshotDir()
     stores.forEach(function (rel) {
       at = rel;
       copyStore(path.join(root, rel), path.join(tmp, rel));
@@ -735,7 +826,7 @@ function restoreExtension(configDir, name, b, opts) {
   const root = profileDirOf(b);
   if (!info || !root) return { ok: false, reason: 'no-snapshot' };
   if (isRunning(b, opts.run)) return { ok: false, reason: 'browser-running' };
-  const from = extensionSnapshotPath(configDir, name, b.id);
+  const from = snapshotDir(configDir, name, b.id);
   const all = extensionStoreCandidates(opts.extId);
   const stores = info.stores.filter(function (rel) {
     return all.indexOf(rel) !== -1; // the list is ours, but it is read from a file: never leave these folders
@@ -807,9 +898,12 @@ const ASIDE = '.replaced';
 
 // Before the extension moves to `target`, with the browser closed: save what it holds under `jarAccount`, the saved
 // account the cookies are on ('' = none), if nothing says that it is on another one. The mark alone names nobody
-// here: after a switch that left the extension alone the person may have signed it in again. What cannot be saved
+// here: after a switch that left the extension alone the person may have signed it in again. With the stores agreeing
+// (extensionStays) it does, and the newest state goes to that account. What cannot be saved
 // under a name is kept aside, one copy per browser, when `target` has a saved sign-in that would replace it.
-// Returns { saved: name|null, aside: path|null, reason? }, or null when the profile has no such extension.
+// Returns { saved: name|null, aside: path|null, reason?, stays?, signedOut?, lost? }, or null when the profile has no
+// such extension. stays: it is on `target` already and newer than the saved copy (extensionStays); leave it. signedOut:
+// not saved, because it is not signed in as `jarAccount` any more. lost: the copy under `jarAccount` failed, and why.
 function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
   opts = opts || {};
   if (!extensionStorePaths(b, opts.extId).length && !cutRestore(configDir, b, opts.extId)) return null;
@@ -823,10 +917,19 @@ function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
   if (!extensionStorePaths(b, opts.extId).length) return null; // a cut restore into an empty profile was undone
   const save = (name, o) =>
     snapshotExtension(configDir, name, b, Object.assign({ run: opts.run, extId: opts.extId }, o));
-  if (jarAccount && save(jarAccount, { auto: 'jar' }).ok) return { saved: jarAccount, aside: null };
-  if (!extensionSnapshotInfo(configDir, target, b)) return { saved: null, aside: null };
+  const kept = jarAccount ? save(jarAccount, { auto: 'jar' }) : null;
+  if (kept && kept.ok) return { saved: jarAccount, aside: null };
+  if (extensionStays(configDir, target, b, jarAccount, opts)) return { saved: null, aside: null, stays: true };
+  const left = extensionOwner(configDir, b).account;
+  if (left && left !== jarAccount && extensionStays(configDir, left, b, jarAccount, opts))
+    if (save(left, { auto: 'refresh' }).ok) return { saved: left, aside: null };
+  const why = {};
+  if (kept && kept.reason === 'signed-out') why.signedOut = true;
+  if (kept && kept.reason === 'copy-failed') why.lost = kept.detail || kept.reason;
+  if (!extensionSnapshotInfo(configDir, target, b)) return Object.assign({ saved: null, aside: null }, why);
   const r = save(ASIDE, { aside: true });
-  return { saved: null, aside: r.ok ? extensionSnapshotPath(configDir, ASIDE, b.id) : null, reason: r.reason };
+  const aside = r.ok ? extensionSnapshotPath(configDir, ASIDE, b.id) : null;
+  return Object.assign({ saved: null, aside: aside, reason: r.reason }, why);
 }
 
 // The extension half of putting a browser on `name`, with the browser closed. Returns the word the
@@ -880,6 +983,7 @@ export {
   extensionSnapshotPath,
   extensionSnapshotInfo,
   extensionOwner,
+  extensionStays,
   snapshotExtension,
   restoreExtension,
   saveLeavingExtension,

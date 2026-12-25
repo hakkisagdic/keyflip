@@ -8,6 +8,7 @@ import * as browser from '../src/browser.js';
 import * as bs from '../src/browserswitch.js';
 import * as bp from '../src/browserplan.js';
 import * as cli from '../src/cli.js';
+import * as mcp from '../src/mcp.js';
 import * as switchplan from '../src/switchplan.js';
 import { makeCtx } from './helpers.js';
 
@@ -589,4 +590,159 @@ test('the dry run says what happens to the extension, as the switch then does it
   assert.match(lines(none, 'beta')[0], /no saved sign-in .* stays as it is; .*keyflip browser capture beta/);
   assert.strictEqual((await align(none, 'beta')).extensions[0].extension, 'no-snapshot');
   assert.strictEqual(dry(world({ jar: 'alpha' }), 'beta').extension, undefined, 'no extension, no line');
+});
+
+// ---- the newest sign-in wins, and a cut save is not a missing one -----------------------------------
+
+const org = (n) => ORG[n] || 'org-' + n;
+// The extension's local store as the extension writes it: the account's id beside the sign-in.
+function signIn(w, who, token, older) {
+  put(w, LOCAL, (older || '') + org(who) + ':' + token);
+}
+function saved(w, name) {
+  return inSnapshot(browser.extensionSnapshotPath(w.ctx.configDir, name, 'chrome'), LOCAL);
+}
+
+test('align(): back on the account the extension never left, its newer sign-in is not replaced by the saved one', async function () {
+  const w = world({ jar: 'alpha' });
+  signIn(w, 'alpha', 'first');
+  assert.deepStrictEqual((await align(w, 'beta')).extensions, [{ browser: 'Chrome', extension: 'no-snapshot' }]);
+  assert.strictEqual(saved(w, 'alpha'), 'org-alpha:first');
+  signIn(w, 'alpha', 'renewed'); // used meanwhile: claude.ai has renewed it and refuses the first one
+  const dry = bs.preview(w.ctx, 'alpha', { browser: w.br, run: w.run, restoresTabs: () => true })[0];
+  assert.strictEqual(dry.extension, undefined, 'the dry run promises no saved sign-in');
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [{ browser: 'Chrome', extension: 'current' }]);
+  assert.strictEqual(whose(w, LOCAL), 'org-alpha:renewed');
+  assert.ok(!fs.existsSync(asideDir(w)));
+  // Signed in as another account meanwhile: the saved one comes back, the other is kept aside.
+  await align(w, 'beta');
+  signIn(w, 'beta', 'by-hand', 'org-alpha:first '); // LevelDB keeps the older value for a while
+  assert.deepStrictEqual((await align(w, 'alpha')).extensions, [
+    { browser: 'Chrome', extension: 'restored', unsaved: true, aside: asideDir(w) },
+  ]);
+  assert.strictEqual(whose(w, LOCAL), 'org-alpha:renewed');
+  assert.match(inSnapshot(asideDir(w), LOCAL), /org-beta:by-hand/);
+});
+
+test('align(): on to a third account, the newest sign-in is saved under the account the extension stayed on', async function () {
+  const w = world({ jar: 'gamma' });
+  const meta = { name: 'gamma', oauthAccount: { organizationUuid: 'org-gamma' } };
+  fs.writeFileSync(path.join(w.ctx.configDir, 'gamma.json'), JSON.stringify(meta));
+  signIn(w, 'gamma', 'g');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'gamma', w.b, { run: w.run }).ok);
+  w.jar = 'alpha';
+  signIn(w, 'alpha', 'first');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  await align(w, 'beta'); // nothing saved for beta
+  signIn(w, 'alpha', 'renewed');
+  assert.deepStrictEqual((await align(w, 'gamma')).extensions, [{ browser: 'Chrome', extension: 'restored' }]);
+  assert.strictEqual(saved(w, 'alpha'), 'org-alpha:renewed');
+  assert.strictEqual(whose(w, LOCAL), 'org-gamma:g');
+});
+
+test('align(): an extension that was signed out does not replace the saved sign-in', async function () {
+  const w = world({ jar: 'alpha' });
+  signIn(w, 'alpha', 'good');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  put(w, LOCAL, 'nobody'); // removed and installed again
+  await align(w, 'beta');
+  assert.strictEqual(saved(w, 'alpha'), 'org-alpha:good');
+  const back = await align(w, 'alpha');
+  assert.strictEqual(back.extensions[0].extension, 'restored');
+  assert.strictEqual(whose(w, LOCAL), 'org-alpha:good');
+  // The person's own capture is taken as it is.
+  put(w, LOCAL, 'nobody');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  assert.strictEqual(saved(w, 'alpha'), 'nobody');
+});
+
+test('a save cut between its two renames: the copy is still found, and the unfinished one is cleared', function () {
+  const w = world({});
+  put(w, LOCAL, 'alpha');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  const dir = browser.extensionSnapshotPath(w.ctx.configDir, 'alpha', 'chrome');
+  fs.renameSync(dir, dir + '.old');
+  fs.cpSync(dir + '.old', dir + '.tmp-99999999', { recursive: true }); // no process has this id
+  put(w, LOCAL, 'beta');
+  assert.ok(browser.extensionSnapshotInfo(w.ctx.configDir, 'alpha', w.b), 'not "no saved sign-in"');
+  assert.strictEqual(browser.restoreExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok, true);
+  assert.strictEqual(whose(w, LOCAL), 'alpha');
+  // The next save fails (a full disk): the only copy is still there.
+  const real = fs.copyFileSync;
+  fs.copyFileSync = () => {
+    throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+  };
+  try {
+    const r = browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run });
+    assert.strictEqual(r.reason, 'copy-failed');
+  } finally {
+    fs.copyFileSync = real;
+  }
+  assert.strictEqual(saved(w, 'alpha'), 'alpha');
+  assert.ok(!fs.readdirSync(path.dirname(dir)).some((f) => /\.tmp-/.test(f)), 'no copy of a sign-in is left over');
+});
+
+test('CLI switch: a sign-in that could not be saved is named before the person signs in over it', async function () {
+  const w = world({ jar: 'alpha' });
+  put(w, LOCAL, 'alpha');
+  w.target = 'beta';
+  const real = fs.copyFileSync;
+  fs.copyFileSync = function (a, z) {
+    if (String(a).includes('Extension Settings')) throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+    return real(a, z);
+  };
+  let text;
+  try {
+    text = await runCli(w, ['beta', '--only', 'browser']);
+  } finally {
+    fs.copyFileSync = real;
+  }
+  assert.match(text, /the sign-in it holds now could not be saved: Local Extension Settings\/\w+ \(ENOSPC\)/);
+  assert.match(text, /no saved extension sign-in/);
+});
+
+test('CLI switch: says what to do when claude.ai has ended the sign-in that came back', async function () {
+  const w = twoSaved();
+  w.target = 'beta';
+  assert.match(
+    await runCli(w, ['beta', '--only', 'browser']),
+    /if its panel asks for a sign-in, claude\.ai has ended this one: sign in .*`keyflip browser capture beta`/,
+  );
+  const v = world({ jar: 'alpha' });
+  signIn(v, 'alpha', 'first');
+  await align(v, 'beta');
+  signIn(v, 'alpha', 'renewed');
+  v.target = 'alpha';
+  assert.match(await runCli(v, ['alpha', '--only', 'browser']), /still on this account and stays as it is/);
+});
+
+test('browser sync (execute): several profiles of one browser are written in one restart', async function () {
+  const w = world({ jar: 'alpha', running: true });
+  const second = path.join(w.ctx.home, 'profile', 'Profile 1');
+  const b2 = Object.assign({}, w.b, { id: 'chrome-Profile-1', name: 'Chrome (2)', profileDir: second });
+  const log = [];
+  w.br.quit = function () {
+    log.push('quit');
+    w.running = false;
+  };
+  w.br.reopen = function () {
+    log.push('reopen');
+    w.running = true;
+  };
+  w.br.restoreClaudeCookies = function (b) {
+    assert.ok(!w.running);
+    log.push(b.id);
+    return { ok: b.id === 'chrome' }; // one that fails does not keep the browser closed
+  };
+  const p = bp.plan(w.ctx, 'beta', { browser: w.br, run: w.run, installed: [w.b, b2] });
+  await bp.execute(w.ctx, 'beta', p, { browser: w.br, run: w.run, sleep: async () => {}, verifyWaitMs: 0 });
+  assert.deepStrictEqual(log, ['quit', 'chrome', 'chrome-Profile-1', 'reopen']);
+});
+
+test('MCP keyflip_browser_sync reports the extension and a login kept aside, as the command does', async function () {
+  const w = world({});
+  w.ctx.browser = Object.assign({}, w.br, { isRunning: () => false, restoreClaudeCookies: () => ({ ok: false }) });
+  const tool = mcp.TOOLS.find((t) => t.name === 'keyflip_browser_sync');
+  const r = await tool.run(w.ctx, { name: 'beta', confirm: true });
+  assert.deepStrictEqual([r.confirmed, r.extensions, r.asides], [true, [], []]);
 });
