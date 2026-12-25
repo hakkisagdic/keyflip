@@ -135,6 +135,7 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
     invalid: 1,
     listed: 3,
     forgotten: 0,
+    notMoved: [],
     unchanged: 0,
     saved: 2,
     partial: 1,

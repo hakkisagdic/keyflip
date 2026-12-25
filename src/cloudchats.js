@@ -38,8 +38,9 @@ const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
 // A longer message is cut when it is shown (MAX_MESSAGE_CHARS in src/conversations.js).
 const SEEN_CHARS = 200000;
-// An id names a file, and it comes from a server.
-const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+// An id names a file, and it comes from a server. Not longer than what a conversation id keeps of it (safeId in
+// src/conversations.js), so two chats never become one.
+const ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/;
 
 // Warp's run sources behind which a person typed the prompt. The rest are programs: the API, a schedule, a webhook,
 // an orchestrating agent, `oz agent run` in a script.
@@ -458,7 +459,8 @@ function saveFailed(ctx, app, failed) {
 
 // Copies the chats of one app updated since `opts.sinceMs`. `net` is { key, fetch, team?, sleep?, clock? }. Returns
 //   invalid             items of the list that name no chat
-//   forgotten           chats that `conv forget` was told of: they are not asked for, and what is here of them goes
+//   forgotten           chats that `conv forget` was told of: they are not asked for, and what is here is put aside
+//   notMoved            [{ file, reason }] of those that could not be put aside; no answer shows them
 //   listed, unchanged   chats seen, and those not asked for again because they did not change since the last pull
 //   saved               whole conversations written
 //   partial             chats written with the prompt only: the vendor did not give the conversation
@@ -489,6 +491,7 @@ async function pullLocked(ctx, app, net, opts) {
     invalid: 0,
     listed: 0,
     forgotten: 0,
+    notMoved: [],
     unchanged: 0,
     saved: 0,
     partial: 0,
@@ -532,18 +535,22 @@ async function pullLocked(ctx, app, net, opts) {
     if (id !== ref) runsOf.set(id, (runsOf.get(id) || []).concat(ref));
   });
   const earlyCopies = (chat) => (runsOf.get(chat.id) || []).map((ref) => fileOf({ id: ref }));
-  const forgotten = (chat) =>
-    !!opts.forgotten &&
-    opts.forgotten.leaveOut(
-      app,
-      [chat.id].concat(runsOf.get(chat.id) || []).map((id) => ({ id: id, file: fileOf({ id: id }) })),
-    );
+  const forgotten = function (chat) {
+    const ids = [chat.id].concat(runsOf.get(chat.id) || []);
+    const gone =
+      opts.forgotten &&
+      opts.forgotten.leaveOut(
+        app,
+        ids.map((id) => ({ id: id, file: fileOf({ id: id }) })),
+      );
+    if (!gone) return false;
+    out.forgotten++;
+    out.notMoved.push(...gone.notMoved);
+    return true;
+  };
   chats.forEach((chat) => {
     out.listed++;
-    if (forgotten(chat)) {
-      out.forgotten++;
-      return;
-    }
+    if (forgotten(chat)) return;
     let had = null;
     try {
       had = readHead(fileOf(chat));
@@ -617,14 +624,20 @@ async function pullLocked(ctx, app, net, opts) {
         return;
       }
       if (chat.prompt) messages = [{ role: 'user', text: chat.prompt, tools: [], ts: chat.createdAt }];
+      // `status` names the run, whose next status takes the place of this one.
       if (chat.prompt && chat.outcome)
-        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt });
+        messages.push({ role: 'assistant', text: chat.outcome, tools: [], ts: chat.updatedAt, status: chat.ref });
     }
     // What the copy of before says is in no other place: the prompt of an earlier run of the same conversation, or a
     // part that this answer leaves out.
     const had = copies[0];
     if (had && had.head.partial && !chat.partial) messages = together(typed(had.messages), messages, says);
-    else if (had) messages = together(had.messages, messages, grown);
+    else if (had)
+      messages = together(
+        had.messages.filter((m) => !m.status || m.status !== chat.ref),
+        messages,
+        grown,
+      );
     if (had) {
       chat.title = chat.title || had.head.title;
       if (had.head.createdAt && !(chat.createdAt < had.head.createdAt)) chat.createdAt = had.head.createdAt;
@@ -634,10 +647,7 @@ async function pullLocked(ctx, app, net, opts) {
       return;
     }
     // It may have been forgotten since this pull began.
-    if (forgotten(chat)) {
-      out.forgotten++;
-      return;
-    }
+    if (forgotten(chat)) return;
     save(fileOf(chat), chat, messages);
     out[chat.partial ? 'partial' : 'saved']++;
     if (chat.partial && error && error.status !== 404) out.unread++;
@@ -783,4 +793,4 @@ function parse(input) {
   return out;
 }
 
-export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf, chatsHere, together, grown };
+export { APPS, KEY_ENV, CloudError, pull, discover, parse, dirOf, isId, chatsHere, together, grown };

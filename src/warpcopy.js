@@ -301,10 +301,13 @@ async function pullStore(store, opts) {
     privateDir(dir);
     sweep(dir);
   });
+  const notMoved = [];
   const chats = Array.from(found.sessions.values()).filter((chat) => {
     const one = { id: chat.sessionId, path: store.list, subId: chat.sessionId, cloudId: chat.serverId };
     one.file = warp.chatFile(store.chats, chat.sessionId);
-    return !(opts.forgotten && opts.forgotten.leaveOut('warp', [one]));
+    const gone = opts.forgotten && opts.forgotten.leaveOut('warp', [one]);
+    if (gone) notMoved.push(...gone.notMoved);
+    return !gone;
   });
   const damaged = chats.map((chat) => writeChat(store, chat)).filter(Boolean);
   // Last, so that a pull that stopped half way counts as not done and the next one goes over everything again.
@@ -317,11 +320,13 @@ async function pullStore(store, opts) {
   };
   writeWhole(store.list, JSON.stringify(list) + '\n', liveAt);
   const row = rowOf(store, list, warp.chatFiles(store.chats), false);
-  return damaged.length ? Object.assign(row, { damaged: damaged }) : row;
+  if (damaged.length) row.damaged = damaged;
+  if (notMoved.length) row.notMoved = notMoved;
+  return row;
 }
 
 // Copies the chats of every Warp file in the macOS container. One row per file: { store, chats, older, partial,
-// leftOut, unchanged, warning?, damaged? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied
+// leftOut, unchanged, warning?, damaged?, notMoved? } or { store, error }. `chats` are in Warp's file now, `partial` of them copied
 // in part; `older` are only in the copies; `leftOut` could not be read; `damaged` are the copies that cannot be read and
 // stay as they are. After an error every chat copied before is still whole. `opts.onOpen()` is called before macOS may
 // ask; `opts.forgotten` (forgottenChats in src/convforget.js) knows the chats to leave out.

@@ -1206,10 +1206,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   re-parsed as usual. A model change re-embeds it from the stored text. The only way to remove one is
   `keyflip conv forget <id> --confirm` (CLI only; without `--confirm` it prints what it would remove and
   changes nothing; the source file is never touched). It takes the images, tool output and recorded file
-  writes (`conv writes`) of that conversation too, to the Trash, and the copies `conv pull` made of it, which no
-  later pull makes again; if it is interrupted, the next `conv index` finishes it. Only the
-  transcript you named is forgotten, not another one with the same session id: it stays forgotten when its file is later renamed, moved on the same disk or archived with `sessions archive`, but a copy (also
-  the one `sessions rebind` makes) counts as another conversation and is indexed until you forget it too.
+  writes (`conv writes`) of that conversation too, to the Trash, and puts the copies `conv pull` made of it aside in
+  `<config dir>/cloud-chats/forgotten/`: no later pull makes them again, `--undo` puts them back, and what you delete
+  there is gone for good. If it is interrupted, the next `conv index` finishes it. Only the transcript you named is
+  forgotten, not another one with the same session id: it stays forgotten when its file is later renamed, moved on the
+  same disk or archived with `sessions archive`, but a copy (also the one `sessions rebind` makes) counts as another
+  conversation and is indexed until you forget it too.
   `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
 
