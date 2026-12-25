@@ -603,6 +603,12 @@ function keyForRun() {
   return scope.inputs.get(APP_KEY);
 }
 
+// A dry run writes nothing, so no entry in the history either (lockedOnce).
+function onlyPlans() {
+  const scope = heldScope();
+  if (scope) scope.dryRun = true;
+}
+
 // The lines a second run said again before the question: shown after all when it takes another way.
 function showHidden(scope) {
   if (!scope || !scope.hidden) return;
@@ -652,7 +658,7 @@ async function lockedOnce(ctx, fn, resource, yes) {
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main(). Before the lock goes: an `undo` that waits for it
     // would find no entry of this change yet and take back the one before.
-    if (ok && !refused) {
+    if (ok && !refused && !scope.dryRun) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
       } catch (e) {
@@ -1485,6 +1491,7 @@ async function cmdSwitch(ctx, rest, held) {
   // read-back says the switch did not produce a usable machine. (NOT --force, which already means
   // "swap in place without closing the app".)
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
+  if (dryRun) onlyPlans();
   const noVerify = rest.indexOf('--no-verify') !== -1;
   const rollbackOnFail = rest.indexOf('--rollback-on-fail') !== -1;
 
@@ -4029,6 +4036,7 @@ function cmdBudget(ctx, rest) {
 // (default ./.env) or the process environment (--env). --dry-run lists candidates, keys REDACTED.
 async function cmdImportEnv(ctx, rest) {
   const dry = rest.indexOf('--dry-run') !== -1;
+  if (dry) onlyPlans();
   const useEnv = rest.indexOf('--env') !== -1;
   const file =
     rest.filter(function (a) {
@@ -7576,6 +7584,7 @@ async function cmdMigrate(ctx, rest) {
     // Reads the streaming container record-by-record; a legacy one-string bundle
     // still imports below the safe cap (or fails with an actionable message).
     // A real import copies every file it could touch to a private backup dir first.
+    if (dryRun) onlyPlans();
     const backup = dryRun ? null : migrate.createImportBackup(ctx, { force: force });
     let res;
     try {
@@ -18276,7 +18285,7 @@ async function cmdRun(ctx, rest) {
 }
 
 // Headless account import from a RAW credentials blob (file or stdin).
-async function cmdAddToken(ctx, rest) {
+async function cmdAddToken(ctx, rest, dryRun) {
   const force = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1;
   const ti = rest.indexOf('--token');
   const srcArg = ti !== -1 && rest[ti + 1] && rest[ti + 1].indexOf('--') !== 0 ? rest[ti + 1] : null;
@@ -18320,6 +18329,12 @@ async function cmdAddToken(ctx, rest) {
   }
   if (profiles.exists(ctx.configDir, name) && !force) {
     return fail("'" + name + "' already exists — pass --force to overwrite its credentials.");
+  }
+  if (dryRun) {
+    print(style.bold('keyflip add --dry-run') + style.dim(' — nothing is written.'));
+    print('  Would import the credential as ' + style.bold("'" + name + "'") + (email ? ' (' + email + ')' : '') + '.');
+    jsonOut({ dryRun: true, surface: 'cli', account: name, email: email });
+    return;
   }
   // Risky import: confirm on a TTY; piped stdin cannot prompt, so require --force.
   if (!force) {
@@ -19084,17 +19099,15 @@ const APP_NOT_READ =
 // `--app` limits it to the desktop app (use with a name when auto-detect can't
 // identify which account the app is signed into).
 async function cmdAdd(ctx, rest) {
-  if (rest.indexOf('--token') !== -1) {
-    logmod.log('add invoked');
-    return cmdAddToken(ctx, rest);
-  }
-  const appOnly = rest.indexOf('--app') !== -1;
   // #52: `add` writes to the git-versioned state repo and to a credential store, so like a switch
   // it must be plannable. --dry-run reports what it WOULD capture and stops before the first write
   // — INCLUDING the audit-log line, which is itself versioned into the state repo (same contract
   // as `keyflip <account> --dry-run`, which never logs `switch requested`).
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
-  if (!dryRun) logmod.log('add invoked');
+  if (dryRun) onlyPlans();
+  else logmod.log('add invoked');
+  if (rest.indexOf('--token') !== -1) return cmdAddToken(ctx, rest, dryRun);
+  const appOnly = rest.indexOf('--app') !== -1;
   const readKeychain = rest.indexOf('--read-keychain') !== -1; // may a dry run ask for the Keychain?
   // --as <slot>: save the app login into this slot even when the slot holds another email (explicit).
   const asIdx = rest.indexOf('--as');

@@ -1355,6 +1355,53 @@ test('undo, restore and a backup wait for the lock, and keep a fleet command car
   }
 });
 
+// FAB-4800: an undo that got the lock before the entry was made took back the change before this one.
+test('a command makes its entry in the history before it lets the lock go', async function (t) {
+  if (!withHistory(t)) return;
+  await claude(t, 'closed');
+  const ctx = accounts(t);
+  vcs.ensureRepo(ctx);
+  const git = path.join(ctx.configDir, '.git');
+  fs.mkdirSync(path.join(git, 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(git, 'hooks', 'pre-commit'), '#!/bin/sh\nls -a >.git/seen\n', { mode: 0o755 });
+  // A keyflip that waits for the lock has such a file for a moment.
+  fs.writeFileSync(path.join(ctx.configDir, '.lock.made-up.tmp'), '');
+  const r = await cli(ctx, ['disable', 'acct-a']);
+  assert.strictEqual(r.code, undefined, r.text);
+  assert.strictEqual(vcs.log(ctx, 1)[0].subject, 'keyflip: disable');
+  assert.ok(fs.readFileSync(path.join(git, 'seen'), 'utf8').split('\n').includes('.lock'));
+  assert.deepStrictEqual(
+    vcs.tracked(ctx).filter((n) => n.startsWith('.lock')),
+    [],
+  );
+  await free(ctx);
+});
+
+test('a dry run makes no entry in the history', async function (t) {
+  if (!withHistory(t)) return;
+  await claude(t, 'closed');
+  const ctx = accounts(t);
+  const token = path.join(ctx.home, 'token');
+  fs.writeFileSync(token, '{"claudeAiOauth":{"accessToken":"made-up"}}');
+  const env = path.join(ctx.home, 'made-up.env');
+  fs.writeFileSync(env, 'ANTHROPIC_BASE_URL=https://example.test\nANTHROPIC_AUTH_TOKEN=made-up-token-0123456789\n');
+  vcs.ensureRepo(ctx);
+  const at = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(path.join(ctx.configDir, 'made-up.json'), 'not in the history yet');
+  for (const argv of [
+    ['add', '--dry-run'],
+    ['add', '--plan'],
+    ['add', 'acct-d', '--token', token, '--force', '--dry-run'],
+    ['acct-a', '--dry-run'],
+    ['import-env', env, '--dry-run'],
+  ]) {
+    const r = await cli(ctx, argv);
+    assert.strictEqual(vcs.log(ctx, 1)[0].ref, at, argv.join(' ') + ': ' + r.text);
+  }
+  assert.strictEqual(profiles.exists(ctx.configDir, 'acct-d'), false);
+  assert.strictEqual(ctx.store.getProfile('acct-d') || null, null);
+});
+
 test('keyflip_fleet_push waits for the lock', async function (t) {
   await claude(t, 'closed');
   const f = fleetInbox(t);
