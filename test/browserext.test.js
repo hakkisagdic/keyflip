@@ -656,6 +656,63 @@ test('align(): an extension that was signed out does not replace the saved sign-
   assert.strictEqual(saved(w, 'alpha'), 'nobody');
 });
 
+test("align(): a sign-in that may be another person's is never saved over the copy of the account it stayed on", async function () {
+  const uuid = (n) => [8, 4, 4, 4, 12].map((len) => n.repeat(len)).join('-');
+  const row = (n, token) => 'accountUuid\x26"' + uuid(n) + '" ' + token + ' ';
+  const account = (w, n, id, o) =>
+    fs.writeFileSync(
+      path.join(w.ctx.configDir, n + '.json'),
+      JSON.stringify({ name: n, oauthAccount: { accountUuid: uuid(id), organizationUuid: o } }),
+    );
+  // What the extension held when alpha's copy was made, and after a sign-in by hand while the cookies were on beta.
+  const cases = {
+    'an account keyflip has not saved': [row('1', 'good'), row('1', 'good') + row('9', 'other')],
+    'only the organization, which mate shares': ['org-alpha good', 'org-alpha other'],
+    "an account whose old id is in alpha's copy too": [
+      row('5', 'old') + row('1', 'good'),
+      row('5', 'old') + row('1', 'good') + row('5', 'other'),
+    ],
+  };
+  for (const why of Object.keys(cases)) {
+    const w = world({ jar: 'alpha' });
+    account(w, 'alpha', '1', 'org-alpha');
+    account(w, 'mate', '5', 'org-alpha');
+    account(w, 'gamma', '3', 'org-gamma');
+    put(w, LOCAL, row('3', 'g'));
+    assert.ok(browser.snapshotExtension(w.ctx.configDir, 'gamma', w.b, { run: w.run }).ok);
+    put(w, LOCAL, cases[why][0]);
+    assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+    await align(w, 'beta'); // nothing saved for beta
+    put(w, LOCAL, cases[why][1]);
+    assert.strictEqual(browser.extensionStays(w.ctx.configDir, 'alpha', w.b, 'beta'), false, why);
+    const r = (await align(w, 'gamma')).extensions[0];
+    assert.strictEqual(saved(w, 'alpha'), cases[why][0], why);
+    assert.deepStrictEqual([r.extension, r.unsaved, r.aside], ['restored', true, asideDir(w)], why);
+    assert.strictEqual(inSnapshot(asideDir(w), LOCAL), cases[why][1], why);
+  }
+});
+
+test('align(): stores that cannot be read are not taken for a signed-out extension', async function () {
+  const w = world({ jar: 'alpha' });
+  signIn(w, 'alpha', 'good');
+  assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok);
+  signIn(w, 'alpha', 'renewed');
+  const real = { readFileSync: fs.readFileSync, copyFileSync: fs.copyFileSync };
+  Object.keys(real).forEach(function (fn) {
+    fs[fn] = function (p, ...rest) {
+      if (String(p).startsWith(w.profile)) throw Object.assign(new Error('locked'), { code: 'EBUSY' });
+      return real[fn](p, ...rest);
+    };
+  });
+  let ext;
+  try {
+    ext = (await align(w, 'beta')).extensions;
+  } finally {
+    Object.assign(fs, real);
+  }
+  assert.deepStrictEqual(ext, [{ browser: 'Chrome', extension: 'no-snapshot', detail: LOCAL + ' (EBUSY)' }]);
+});
+
 test('a save cut between its two renames: the copy is still found, and the unfinished one is cleared', function () {
   const w = world({});
   put(w, LOCAL, 'alpha');
