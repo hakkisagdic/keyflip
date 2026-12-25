@@ -553,10 +553,7 @@ merge. keyflip manages ChatGPT's _login_ (`keyflip chatgpt`), not its chat histo
 - The **Claude in Chrome extension** follows claude.ai by itself, so keyflip moves the cookies and
   leaves the extension alone. It keeps its sign-in only in the memory of the running browser and
   signs in from the browser's claude.ai session; for an account it has not seen before it asks once
-  in its side panel. keyflip cannot see whether it is signed in. Older versions of keyflip also saved
-  a copy of the extension's data per account and put it back at a switch, which only undid its
-  settings and permissions. Those copies are not used any more; they hold sign-ins, and go with the
-  account (`keyflip remove <account>`) or with `keyflip reset --force`.
+  in its side panel. keyflip cannot see whether it is signed in.
 - A **403 means the Cloudflare clearance went stale** — not that you are logged out.
   `keyflip chat --flush` closes and reopens the app once, then retries.
 - Search matches chat **titles**; message bodies are in your local transcripts — use

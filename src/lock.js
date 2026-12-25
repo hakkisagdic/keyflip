@@ -185,9 +185,9 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
     }
     const g = readRaw(guard);
     if (g === null) continue; // that remover just finished
-    if (leftGuards.get(guard) === g) {
-      fs.rmSync(guard, { force: true });
-      leftGuards.delete(guard);
+    if (leftGuards.get(guard) === g && depth < GUARD_DEPTH) {
+      // Under a guard of its own like any other: somebody else may have taken it for a dead one meanwhile.
+      if (removeIfSame(guard, g, GUARD_STALE_MS, st, depth + 1) !== 'busy') leftGuards.delete(guard);
       continue;
     }
     const v = judge(guard, g, GUARD_STALE_MS);

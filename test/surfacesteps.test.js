@@ -435,7 +435,8 @@ test('FAB-3513: the agy step switches only under the lock, and what it read befo
       }
       return { code: 1, stdout: '', stderr: '' };
     };
-    const tick = () => surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+    const tick = (laterMs = 0) =>
+      surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS + laterMs });
     return { ctx, kc, toks, tick, fresh };
   };
 
@@ -502,6 +503,30 @@ test('FAB-3513: the agy step switches only under the lock, and what it read befo
   assert.deepStrictEqual(surfacesteps.readPending(s.ctx), kept);
   s.kc.adapter.read = answer;
   assert.strictEqual((await s.tick()).event, 'agy-switched');
+
+  // The keychain falls silent only at the second look, under the lock: put off as well, and since when stays on record.
+  let silent = null;
+  s = await start(() => silent && silent());
+  const shut = lock.tryAcquire(s.ctx.configDir);
+  assert.strictEqual((await s.tick()).event, 'agy-switch-pending');
+  shut.release();
+  const since = surfacesteps.readPending(s.ctx);
+  const speak = s.kc.adapter.read;
+  silent = () => (s.kc.adapter.read = async () => ({ found: false, error: 'no answer' }));
+  const HOUR = 3600 * 1000;
+  const second = await s.tick(23 * HOUR);
+  assert.deepStrictEqual(
+    [second.event, second.antigravity.reason],
+    ['agy-switch-pending', 'the keychain gave no answer'],
+  );
+  assert.deepStrictEqual(surfacesteps.readPending(s.ctx), since);
+  // After a day the quota is read again first: the account that was spent has some, so nothing moves.
+  silent = null;
+  s.kc.adapter.read = speak;
+  s.fresh.push(s.toks.tokA);
+  assert.strictEqual((await s.tick(24 * HOUR)).event, 'below');
+  assert.strictEqual(s.kc.state.current, s.toks.tokA);
+  assert.strictEqual(surfacesteps.readPending(s.ctx), null);
 
   // The login in place is in no saved copy: where it is kept is in the answer and in the ledger.
   s = await start(null);

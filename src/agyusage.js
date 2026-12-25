@@ -8,7 +8,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { withUserBin } from './exec.js';
-import { liveSlug, writeLastUsage } from './antigravity.js';
+import { liveAccount, writeLastUsage } from './antigravity.js';
 import * as loginhold from './loginhold.js';
 
 const AGY_TIMEOUT_MS = 60000;
@@ -486,7 +486,9 @@ async function readOnce(ctx, opts) {
 
   if (opts.writeMeta !== false && ctx && ctx.configDir) {
     // The reading belongs to whoever is signed in NOW (keychain e-mail), not to what active.json last said.
-    const targetSlug = opts.slug || (await liveSlug(ctx, opts));
+    // When the keychain gives no answer nobody is known to be, and the reading is stored for nobody.
+    const live = opts.slug ? null : await liveAccount(ctx, opts);
+    const targetSlug = opts.slug || (live.unanswered ? null : live.slug);
     if (targetSlug) {
       writeLastUsage(ctx, targetSlug, {
         readAt: readAt,

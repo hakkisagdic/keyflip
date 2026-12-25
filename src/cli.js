@@ -23423,13 +23423,16 @@ async function cmdReset(ctx, rest) {
       /* best-effort */
     }
   }
-  print('  ✓ deleted all keyflip data (' + n + ' account(s)) and swept stray backups.');
+  const left = fs.existsSync(ctx.configDir);
+  if (left) {
+    process.exitCode = 1;
+    print('  ' + style.warn('⚠️') + ' some keyflip data could not be deleted and may hold logins: ' + ctx.configDir);
+  } else print('  ✓ deleted all keyflip data (' + n + ' account(s)) and swept stray backups.');
   print(
-    style.ok('✅') +
-      ' Factory reset complete.' +
+    (left ? style.warn('⚠️') + ' Factory reset not complete.' : style.ok('✅') + ' Factory reset complete.') +
       (logout ? ' Signed out of: ' + (out.join(', ') || 'nothing') + '.' : ''),
   );
-  jsonOut({ reset: 'factory', wiped: true, accountsDeleted: n, loggedOut: out });
+  jsonOut({ reset: 'factory', wiped: !left, accountsDeleted: n, loggedOut: out });
 }
 
 // `keyflip uninstall` — remove keyflip from this machine (npm-global or install.sh

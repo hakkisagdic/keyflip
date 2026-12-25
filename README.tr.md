@@ -522,10 +522,7 @@ birleştirilecek hesap-başına sohbet dizini yoktur. keyflip ChatGPT'nin *giri�
 - **Claude in Chrome eklentisi** claude.ai'ı kendiliğinden izler; bu yüzden keyflip çerezleri taşır,
   eklentiye dokunmaz. Eklenti girişini yalnızca çalışan tarayıcının belleğinde tutar ve tarayıcının
   claude.ai oturumundan giriş yapar; daha önce görmediği bir hesap için yan panelinde bir kez sorar.
-  keyflip eklentide giriş yapılmış olup olmadığını göremez. Eski keyflip sürümleri eklenti verisinin
-  hesap başına bir kopyasını da kaydeder ve geçişte geri koyardı; bu yalnızca eklentinin ayarlarını ve
-  izinlerini geri alıyordu. O kopyalar artık kullanılmaz; içlerinde giriş bilgisi vardır ve hesapla
-  birlikte (`keyflip remove <hesap>`) ya da `keyflip reset --force` ile silinir.
+  keyflip eklentide giriş yapılmış olup olmadığını göremez.
 - **403, Cloudflare doğrulamasının bayatladığı** demektir — çıkış yapıldığı değil.
   `keyflip chat --flush` uygulamayı bir kez kapatıp açar ve tekrar dener.
 - Arama yalnızca sohbet **başlıklarında** yapılır; mesaj içerikleri yerel kayıtlarında —

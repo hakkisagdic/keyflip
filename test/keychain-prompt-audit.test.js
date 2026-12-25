@@ -210,11 +210,11 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/agyusage.js',
     fn: 'readOnce',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'gated',
-    guardPattern: /liveSlug\(ctx,\s*opts\)/,
-    reason: 'Delegates to antigravity.liveSlug -> liveIdentity, which skips Keychain on darwin unless opted in.',
+    guardPattern: /liveAccount\(ctx,\s*opts\)/,
+    reason: 'Delegates to antigravity.liveAccount -> liveIdentity, which skips Keychain on darwin unless opted in.',
   },
   // src/antigravity.js
   {
@@ -919,7 +919,7 @@ const WRAPPER_ALLOWLIST = [
   {
     file: 'src/surfacesteps.js',
     fn: 'executeSwitch',
-    callee: 'liveSlug',
+    callee: 'liveAccount',
     count: 1,
     disposition: 'explicit',
     reason: 'Reached only through tickSwitch, which asks hasKeychainConsent first (onTick and afterSwitch).',
