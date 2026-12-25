@@ -4,6 +4,7 @@
 // wrong. Made-up accounts; no real app, account or credential is touched.
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawn } from 'child_process';
@@ -163,7 +164,7 @@ test('every quit of Claude and every write of its login in src is behind the gua
       followQuit: count('desktoprestart.js', 'quit()'),
       restartWrites: count('desktoprestart.js', 'applyActions()'),
       handover: count('handover.js', 'quit()') + count('handover.js', 'apply()'),
-      menu: count('menu.js', 'quitClaude()') + count('menu.js', 'applyFromProfile()'),
+      menu: count('menu.js', 'quitClaude()') + count('menu.js', 'kinds.account'),
       cli: ['quitClaude()', 'applyFromProfile()', 'signOutApp()'].map((w) => count('cli.js', w)).join(),
     },
     { flowQuits: 3, flowWrites: 2, followQuit: 1, restartWrites: 2, handover: 2, menu: 2, cli: '1,1,1' },
@@ -177,6 +178,8 @@ test('the scan sees a quit and a write outside the guard', function () {
   assert.strictEqual(bad('const a = () => appauth.applyFromProfile(c, n);'), 1);
   assert.strictEqual(bad('const close = _claudequit.quitClaude; close(c);'), 1);
   assert.strictEqual(bad('function f() { const fn = kinds.account; return fn(c); }'), 1);
+  assert.strictEqual(bad('function f() { return desktoprestart.KINDS.account(c, n, {}); }'), 1); // as the menu asks for it
+  assert.strictEqual(bad('guard.guarded(c, {}, function () { return desktoprestart.KINDS.account(c, n, {}); })'), 0);
   assert.strictEqual(bad('function guarded(o, act) { return act(); }'), 1);
   assert.strictEqual(bad('guarded(quit(), act);'), 1, 'called before the question');
   assert.strictEqual(bad('_guard.guarded(c, o, function () { return quit(); });'), 0);
@@ -814,6 +817,45 @@ test('of two commands that wait for the lock the one given last wins', async fun
   const call = () => tool.run(d, { name: 'acct-a', confirm: true }, { desktopAccount: () => 'acct-b' });
   await assert.rejects(whileHeld(d, call, later(d)), /a person chose acct-c .*nothing was changed/);
   assert.deepStrictEqual([both(d), dr.readPending(d)], [['acct-b', 'acct-b'], null]);
+});
+
+test('no command closes Claude for a saved login without a session cookie', async function (t) {
+  await claude(t, 'open');
+  const clone = ['--only', 'app', '--instance', 'claude/x'];
+  for (const only of [[], ['--only', 'cli,app'], ['--only', 'app'], clone]) {
+    const ctx = accounts(t);
+    ctx.instancesBase = path.join(ctx.home, 'instances');
+    fs.mkdirSync(path.join(ctx.instancesBase, 'claude', 'x'), { recursive: true });
+    fs.writeFileSync(appauth.profileCookiesPath(ctx, 'acct-a'), 'no login here');
+    const r = await cli(ctx, ['acct-a', '--no-verify', '--restart', '--no-browser'].concat(only));
+    assert.match(r.text, /has no session cookie/, only.join(' '));
+    assert.doesNotMatch(r.text, /Quitting Claude|Reopening/, only.join(' '));
+    assert.deepStrictEqual([both(ctx), r.code], [['acct-b', 'acct-b'], 1], only.join(' '));
+  }
+});
+
+test('the command tells where the copy of a login is that was saved to no account', async function (t) {
+  await claude(t, 'closed');
+  for (const only of ['cli,app', 'app']) {
+    const ctx = accounts(t);
+    // The app is on an organization that no saved account has.
+    ctx.safeStoragePassword = 'made up';
+    const key = crypto.pbkdf2Sync('made up', 'saltysalt', 1003, 16, 'sha1');
+    const c = crypto.createCipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
+    const org = 'dddddddd-4444-4444-8444-444444444444';
+    const token = Buffer.concat([Buffer.from('v10'), c.update(JSON.stringify({ org: org })), c.final()]).toString(
+      'base64',
+    );
+    fs.writeFileSync(
+      appauth.configPath(ctx),
+      JSON.stringify({ 'oauth:tokenCacheV2': token, ['dxt:allowlistLastUpdated:' + org]: '2026-07-03T00:00:00.000Z' }),
+    );
+    const r = await cli(ctx, ['acct-a', '--no-verify', '--only', only]);
+    assert.match(r.text, /saved to no account. A copy of it is in .*\.unknown/, only);
+    const dir = path.join(ctx.configDir, 'kept-logins', '.unknown', 'app');
+    const kept = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0], 'app.json'), 'utf8');
+    assert.deepStrictEqual([JSON.parse(kept)['oauth:tokenCacheV2'], both(ctx)[1]], [token, 'acct-a'], only);
+  }
 });
 
 test('the menu does not close Claude for a turn that began after the yes', async function (t) {

@@ -310,7 +310,8 @@ test(
           JSON.stringify({ claudeAiOauth: { accessToken: randVal() } }),
         );
       });
-      fs.writeFileSync(path.join(cfg, 'app', 'acct-a.json'), '{}');
+      fs.writeFileSync(path.join(cfg, 'app', 'acct-a.json'), '{"oauth:tokenCacheV2":"x"}');
+      fs.writeFileSync(path.join(cfg, 'app', 'acct-a.cookies'), 'sessionKey');
 
       const r = spawnSync(process.execPath, [BIN, 'acct-a', '--only', 'app', '--restart'], {
         encoding: 'utf8',

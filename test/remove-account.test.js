@@ -7,9 +7,12 @@ import { PassThrough } from 'stream';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, tmpdir } from './helpers.js';
+import * as appauth from '../src/appauth.js';
 import * as core from '../src/core.js';
 import * as profiles from '../src/profiles.js';
 import * as browser from '../src/browser.js';
+import * as savedlogin from '../src/savedlogin.js';
+import * as secretpaths from '../src/secretpaths.js';
 import * as session from '../src/session.js';
 import * as accountdir from '../src/accountdir.js';
 import * as mcp from '../src/mcp.js';
@@ -46,7 +49,8 @@ function files(dir) {
   return out.sort();
 }
 // All that keyflip can hold of one account's browser and desktop logins. `.ext.old` and `.ext.tmp-<pid>` are what a cut
-// save of the extension's state leaves.
+// save of the extension's state leaves; `.tmp-<pid>-<n>`, `.old` and `.unfinished-<pid>-<x>` what a cut save of the
+// desktop login does.
 const owned = (n) => [
   'browser-sessions/' + n + '__chrome.sql',
   'browser-sessions/' + n + '__chrome.meta.json',
@@ -58,6 +62,10 @@ const owned = (n) => [
   'app/' + n + '.json',
   'app/' + n + '.cookies',
   'app/' + n + '.cookies.new-4242',
+  'app/' + n + '.json.tmp-4242-1',
+  'app/' + n + '.cookies.tmp-4242-2',
+  'app/' + n + '.json.old',
+  'kept-logins/' + n + '/app/.unfinished-4242-ab/app.json',
   'capture-backups/' + n + '/app/2026-12-01T10-00-00-000Z/cookies',
   'capture-backups/' + n + '/browser/2026-12-01T10-00-00-000Z/chrome.sql',
   'capture-backups/' + n + '/cli/2026-12-01T10-00-00-000Z/cli.json',
@@ -83,11 +91,12 @@ test('removing an account takes its saved browser, desktop and backup logins, an
       save(ctx, n);
       owned(n).forEach((f) => put(ctx, f));
     });
-    // Another tool's account of the same name is not this account; `.replaced` is a login nobody could name.
+    // Another tool's account of the same name is not this account; `.replaced` and `.unknown` are logins nobody could name.
     const foreign = [
       'surfaces/kiro/' + name + '/auth.json',
       'surfaces/antigravity/' + name + '/token.json',
       'browser-sessions/.replaced__chrome.ext/keyflip-ext.json',
+      'kept-logins/.unknown/app/2026-12-01T10-00-00-000Z/cookies',
       'capture-backups/.replaced/browser/2026-12-01T10-00-00-000Z/chrome.sql',
     ];
     foreign.forEach((f) => put(ctx, f));
@@ -95,17 +104,24 @@ test('removing an account takes its saved browser, desktop and backup logins, an
     // It may be this account's login, so it is named.
     assert.deepStrictEqual(
       r.stays.map((s) => path.relative(ctx.configDir, s.path).split(path.sep).join('/')),
-      ['capture-backups/.replaced/browser', 'browser-sessions/.replaced__chrome.ext'],
+      ['kept-logins/.unknown/app', 'capture-backups/.replaced/browser', 'browser-sessions/.replaced__chrome.ext'],
       name,
     );
-    assert.match(r.stays[0].why, /^1 browser login\(s\).*do not say whose/);
+    assert.match(r.stays[0].why, /^1 desktop login\(s\).*do not say whose/);
+    assert.match(r.stays[1].why, /^1 browser login\(s\).*do not say whose/);
     const want = foreign.concat(
       ...all.filter((n) => n !== name).map((n) => owned(n).concat(n + '.json')),
       '.tombstones.json',
     );
     assert.deepStrictEqual(files(ctx.configDir), want.sort(), name);
-    assert.ok(!fs.existsSync(path.join(ctx.configDir, 'capture-backups', name)), 'no empty folder is left');
+    ['capture-backups', 'kept-logins'].forEach((d) =>
+      assert.ok(!fs.existsSync(path.join(ctx.configDir, d, name)), 'no empty folder is left'),
+    );
   }
+});
+
+test('a kept login is never versioned or backed up', function () {
+  assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
 });
 
 test('the mark of a removed account becomes "not known", so the next save does not file its extension sign-in elsewhere', function () {
@@ -122,6 +138,22 @@ test('the mark of a removed account becomes "not known", so the next save does n
   assert.deepStrictEqual(owner('brave'), { known: true, account: 'home' });
   const edge = JSON.parse(fs.readFileSync(path.join(ctx.configDir, 'browser-sessions/edge.ext-owner.json'), 'utf8'));
   assert.deepStrictEqual(edge, { account: null, restoring: { ...cut, from: { known: true, account: null } } });
+});
+
+test('of the kept copies of its desktop login, a removed account loses the renewed ones, and the others are named', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const login = { account: 'work', kind: 'app', parts: { 'app.json': appauth.profilePath(ctx, 'work') } };
+  const write = (text, same) =>
+    savedlogin.save(ctx, login, { 'app.json': text }, { owner: 'account', holds: true, same: same });
+  write('first', false);
+  const renewed = write('second', true).kept;
+  const replaced = write('third', false).kept;
+  assert.deepStrictEqual(
+    core.removeProfile(ctx, 'work').stays.map((s) => s.path),
+    [replaced],
+  );
+  assert.deepStrictEqual([renewed, replaced].map(fs.existsSync), [false, true]);
 });
 
 test("what is not known to be the removed account's stays and is named", function () {
