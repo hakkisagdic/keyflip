@@ -10,6 +10,7 @@ import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { Linter } from 'eslint';
 import * as appauth from '../src/appauth.js';
+import * as backup from '../src/backup.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
 import * as desktophold from '../src/desktophold.js';
@@ -306,7 +307,7 @@ test('a signal in src is behind the guard, or goes to a process that is no Claud
   );
   // The pids of Claude's sessions are signalled in one place; the others only show or count them.
   const lists = sources().filter((f) => /\bclaudeInstances\(/.test(f.code) && f.name !== 'platform.js');
-  assert.deepStrictEqual(lists.map((f) => f.name).sort(), ['cli.js', 'mcp.js']);
+  assert.deepStrictEqual(lists.map((f) => f.name).sort(), ['cli.js', 'core.js']);
 });
 
 test('what the guard lets through runs under the lock', function () {
@@ -870,6 +871,9 @@ test('"already on this account" is no choice when an MCP agent asks, and the ans
     else assert.strictEqual(r.desktopApp, undefined);
     assert.strictEqual(desktophold.readManual(ctx), null, 'an agent that asks every hour would hold the app for ever');
   }
+  // The token is there, the cookies are of another account: an app like that is on neither.
+  fs.writeFileSync(path.join(ctx.configDir, 'app', '.unfinished-switch'), String(Date.now()));
+  assert.strictEqual(dr.appSurface(ctx, 'acct-b', { desktopAccount: () => 'acct-b' }).on, false);
 });
 
 // ---- what ends a session: first the lock, then the guard, then the pids ----
@@ -1110,6 +1114,7 @@ function fleetInbox(t) {
   fs.writeFileSync(file, pass.passphrase);
   return {
     ctx: ctx,
+    peer: from.machineId,
     push: ['fleet', 'push', '--passphrase-file', file],
     send: (type, payload) => fleet.queue(peer, from, own.machineId, { type: type, payload: payload }),
     left: () => fleet.readInbox(ctx, own).map((c) => c.type),
@@ -1221,13 +1226,20 @@ test('fleet push: a number is asked about as the account it means, and again whe
   }
 });
 
-test('fleet push: what was carried out is in the history before the next question', async function (t) {
-  const off = process.env.KEYFLIP_VCS; // the test runner switches the history off
+// The history is on for this test (the test runner switches it off). -> false when there is no git
+function withHistory(t) {
+  const off = process.env.KEYFLIP_VCS;
   delete process.env.KEYFLIP_VCS;
   t.after(function () {
     if (off !== undefined) process.env.KEYFLIP_VCS = off;
   });
-  if (!vcs.gitAvailable()) return t.skip('git not installed');
+  if (vcs.gitAvailable()) return true;
+  t.skip('git not installed');
+  return false;
+}
+
+test('fleet push: what was carried out is in the history before the next question', async function (t) {
+  if (!withHistory(t)) return;
   await claude(t, 'closed');
   const f = fleetInbox(t);
   vcs.ensureRepo(f.ctx);
@@ -1246,6 +1258,116 @@ test('fleet push: what was carried out is in the history before the next questio
     return 'n';
   });
   assert.strictEqual(asked, 2);
+});
+
+test('fleet push: a machine paired with --accept-join is in the history before the first question', async function (t) {
+  if (!withHistory(t)) return;
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  const joiner = makeCtx();
+  t.after(() => fs.rmSync(joiner.home, { recursive: true, force: true }));
+  fleet.setConfig(joiner, { dir: path.join(f.ctx.home, 'fleet'), name: 'machine-c' });
+  const pass = { passphrase: 'made-up-passphrase' };
+  const code = path.join(f.ctx.home, 'code');
+  fs.writeFileSync(code, 'MADEUPCODE');
+  const host = fleet.invite(f.ctx, fleet.bus(f.ctx, pass), { code: 'MADEUPCODE' }).hostId;
+  fleet.join(joiner, fleet.bus(joiner, pass), { hostId: host, code: 'MADEUPCODE' });
+  const id = fleet.identity(joiner).machineId;
+  f.send('switch', { account: 'acct-a' });
+  vcs.autoCommit(f.ctx, 'the change before');
+  let asked = 0;
+  const r = await person(f.ctx, f.push.concat('--accept-join', host, '--code-file', code), async function () {
+    asked++;
+    // The person leaves here with Ctrl+C and takes back what was done.
+    assert.strictEqual(fleet.isPinned(f.ctx, id), true);
+    const u = vcs.undo(f.ctx);
+    assert.strictEqual(u.ok, true, u.reason || u.detail);
+    assert.strictEqual(fleet.isPinned(f.ctx, id), false, 'undo takes back the pairing');
+    assert.strictEqual(fleet.isPinned(f.ctx, f.peer), true, 'and not what came before it');
+    return 'n';
+  });
+  assert.strictEqual(asked, 1, r.text);
+});
+
+test('fleet push: a note alone is an entry of the history, so undo leaves the change before it', async function (t) {
+  if (!withHistory(t)) return;
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  const before = () => profiles.exists(f.ctx.configDir, 'acct-d');
+  profiles.write(f.ctx.configDir, { name: 'acct-d', email: 'acct-d@example.test', oauthAccount: {} });
+  await cli(f.ctx, f.push);
+  vcs.autoCommit(f.ctx, 'the change before');
+  const last = () => vcs.log(f.ctx, 1)[0];
+  const undone = async function (what, entry) {
+    assert.match(last().subject, entry || /fleet push/, what);
+    const u = await cli(f.ctx, ['undo']);
+    assert.strictEqual(u.code, 1, what + ': ' + u.text);
+    assert.match(u.text, /the last change \(.*\) left nothing that undo can take back.*keyflip restore/);
+    assert.strictEqual(before(), true, what);
+  };
+  // Left at the question after the note, and the whole push.
+  f.send('note', { text: 'made-up note' });
+  f.send('switch', { account: 'acct-a' });
+  await person(f.ctx, f.push, async function () {
+    await undone('at the question');
+    return 'n';
+  });
+  f.send('note', { text: 'made-up note' });
+  await cli(f.ctx, f.push);
+  await undone('at the end');
+  vcs.autoCommit(f.ctx, 'the log line of that undo');
+  await undone('and with nothing but a log line after it', /the log line/);
+  vcs.autoCommit(f.ctx, 'the log line of that undo');
+  const ref = last().ref;
+  await cli(f.ctx, f.push);
+  assert.strictEqual(last().ref, ref, 'a push that carried out nothing is no entry');
+});
+
+test('undo, restore and a backup wait for the lock, and keep a fleet command carried out meanwhile', async function (t) {
+  if (!withHistory(t)) return;
+  const tool = (name) => mcp.TOOLS.find((x) => x.name === name);
+  const file = (ctx) => path.join(ctx.configDir, 'made-up.json');
+  const cases = {
+    'keyflip undo': (ctx) => cli(ctx, ['undo']),
+    'keyflip restore': (ctx, at) => cli(ctx, ['restore', at.ref]),
+    keyflip_undo: (ctx) => tool('keyflip_undo').run(ctx, { confirm: true }),
+    keyflip_restore: (ctx, at) => tool('keyflip_restore').run(ctx, { ref: at.ref, confirm: true }),
+    keyflip_backup_restore: (ctx, at) => tool('keyflip_backup_restore').run(ctx, { which: at.backup, confirm: true }),
+  };
+  for (const what of Object.keys(cases)) {
+    const ctx = makeCtx();
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    fs.writeFileSync(file(ctx), 'ONE');
+    vcs.ensureRepo(ctx);
+    const at = { ref: vcs.log(ctx, 1)[0].ref, backup: backup.create(ctx).name };
+    fs.writeFileSync(file(ctx), 'TWO');
+    vcs.autoCommit(ctx, 'two');
+    await whileHeld(
+      ctx,
+      () => cases[what](ctx, at),
+      function () {
+        assert.strictEqual(fs.readFileSync(file(ctx), 'utf8'), 'TWO', what + ' waits');
+        fleet.markApplied(ctx, 'made-up-id');
+      },
+    );
+    assert.strictEqual(fs.readFileSync(file(ctx), 'utf8'), 'ONE', what);
+    assert.strictEqual(fleet.wasApplied(ctx, 'made-up-id'), true, what);
+  }
+});
+
+test('keyflip_fleet_push waits for the lock', async function (t) {
+  await claude(t, 'closed');
+  const f = fleetInbox(t);
+  f.send('switch', { account: 'acct-a' });
+  const push = mcp.TOOLS.find((x) => x.name === 'keyflip_fleet_push');
+  const r = await whileHeld(
+    f.ctx,
+    () => push.run(f.ctx, { passphrase_file: f.push[3], apply: true, confirm: true }),
+    () => assert.strictEqual(both(f.ctx)[0], 'acct-b', 'nothing is switched under the lock of another one'),
+  );
+  assert.strictEqual(r.applied[0].ok, true);
+  assert.strictEqual(both(f.ctx)[0], 'acct-a');
+  await free(f.ctx);
 });
 
 test('fleet push -y --json: an inbox that cannot be written does not hide what was carried out', async function (t) {

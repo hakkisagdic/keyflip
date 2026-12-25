@@ -132,6 +132,7 @@ import * as _convwhy from './convwhy.js';
 import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
+import * as _remotemask from './remotemask.js';
 import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
@@ -172,7 +173,7 @@ const confirmProp = {
 };
 
 const PROTOCOL_VERSION = '2025-06-18';
-const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 let VERSION = '0.0.0';
 try {
@@ -362,10 +363,58 @@ function convFilters(args) {
     account: a.account ? String(a.account) : null,
   };
 }
+// For a remote client (deps.remote): a text as it will be shown. It searches in that, and a text is masked before it is cut.
+const maskProse = function (s) {
+  return _remotemask.maskRemote(s, true);
+};
+const maskMessage = function (s) {
+  return _remotemask.maskRemote(s);
+};
+// What a search adds when it ended before every match was read, also when it found nothing.
+const CONV_PARTIAL = {
+  partial: true,
+  note: 'not every match was read, so more can be there: narrow it with app, cwd or since, or use a rarer word',
+};
+// A conversation for a remote client, for an answer of at most `cap` characters. Each message is masked as it was written: a
+// format escapes the quotes that show where a value ends. Messages that stand behind the cut anyway are left out.
+function convForRemote(conv, cap) {
+  const messages = [];
+  const marks = function (s) {
+    return (s.match(/\[REDACTED(?::[^\]\n]{0,40})?\]|«keyflip_redacted»/g) || []).length;
+  };
+  let used = 0;
+  let masked = 0;
+  for (const m of conv.messages || []) {
+    if (used > cap) break;
+    const text = String(m.text || '');
+    const shown = maskProse(text);
+    masked += Math.max(0, marks(shown) - marks(text));
+    used += shown.length;
+    messages.push(Object.assign({}, m, { text: shown }));
+  }
+  return {
+    // without `hash`, which is made of the unmasked text
+    conv: Object.assign({}, conv, {
+      title: _remotemask.maskTitle(conv.title || ''),
+      messages: messages,
+      hash: undefined,
+    }),
+    masked: masked,
+    cut: messages.length < (conv.messages || []).length,
+  };
+}
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
-function convByRef(ctx, ref, stats) {
+function convByRef(ctx, ref, stats, remote) {
   const cat = _convindex.catalog(ctx, {});
-  const m = _conversations.matchRef(cat.conversations, ref);
+  let m = _conversations.matchRef(cat.conversations, ref);
+  // A match that came from a title counts for a remote client only when the title it is shown matches too.
+  if (remote && !(m.match && m.match.id === ref))
+    m = _conversations.matchRef(
+      cat.conversations.map(function (r) {
+        return Object.assign({}, r, { title: _remotemask.maskTitle(r.title || '') });
+      }),
+      ref,
+    );
   if (!m.match) {
     const e = new Error(
       m.reason === 'ambiguous'
@@ -2053,9 +2102,21 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const f = convFilters(args);
-      const cat = _convindex.catalog(ctx, f);
+      const remote = !!(deps && deps.remote);
+      const cat = _convindex.catalog(ctx, remote ? Object.assign({}, f, { q: null, cwd: null }) : f);
+      if (remote) {
+        const holds = function (shown, wanted) {
+          return !wanted || shown.toLowerCase().indexOf(wanted.toLowerCase()) !== -1;
+        };
+        cat.conversations = cat.conversations.filter(function (r) {
+          return (
+            (!f.q || holds(_remotemask.maskTitle(r.title || ''), f.q)) &&
+            (!f.cwd || holds(_remotemask.maskRemote(r.cwd || ''), f.cwd))
+          );
+        });
+      }
       const limit = Math.max(1, Math.min(500, Number(args && args.limit) || 20));
       return {
         indexed: cat.indexed,
@@ -2088,21 +2149,29 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
+      const remote = !!(deps && deps.remote);
       const loadStats = { masked: 0 };
-      const loaded = convByRef(ctx, String(args.id), loadStats);
+      const loaded = convByRef(ctx, String(args.id), loadStats, remote);
       const mc = _convmask.maskConversation(loaded);
       const conv = mc.conv;
-      const maskedTotal = loadStats.masked + mc.count;
+      const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
+      const away = remote ? convForRemote(conv, cap) : null;
+      const maskedTotal = loadStats.masked + mc.count + (away ? away.masked : 0);
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
-      const r = _convexport.render(conv, {
+      const r = _convexport.render(away ? away.conv : conv, {
         format: format,
         redact: args.redact !== false,
         imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
         imageStore: _images.storeDir(ctx.configDir),
       });
-      const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
-      const truncated = r.content.length > cap;
+      let truncated = r.content.length > cap;
+      let content = truncated ? r.content.slice(0, cap) : r.content;
+      if (away) {
+        const start = _remotemask.maskStart(r.content, cap, true);
+        truncated = start.cut || away.cut;
+        content = start.text;
+      }
       // Which account worked on it — the user's word, or the switch timeline. The agent must be
       // able to tell the two apart, so the source travels with the answer.
       const acct = _convaccounts.explain(ctx, conv);
@@ -2123,7 +2192,7 @@ const TOOLS = [
         redacted: maskedTotal + (r.redacted || 0),
         masked: maskedTotal,
         truncated: truncated,
-        content: truncated ? r.content.slice(0, cap) + '\n…[truncated by keyflip]' : r.content,
+        content: truncated ? content + '\n…[truncated by keyflip]' : content,
       };
     },
   },
@@ -2131,7 +2200,7 @@ const TOOLS = [
     name: 'keyflip_conv_search',
     title: 'Search every conversation (BM25, embeddings, hybrid)',
     description:
-      'Search the CONTENT of every local conversation keyflip has indexed. Modes: lexical (BM25, always available), semantic (needs embeddings), hybrid (reciprocal-rank fusion; falls back to lexical with a warning when no vectors exist). Filters narrow by app/cwd/since. Snippets are masked for credential shapes by default. Results are chunk-level, one per conversation by default, so raise limit to page. Chunks hold the conversation: tool calls are indexed by name only and tool results not at all, except Cursor (its store keeps the payload in the message) where the text is capped at 800 chars and prefixed `Tool output:` — quote it as machine output, never as something a person said. With raw=true the raw layer is searched too: tool inputs and outputs, thinking text and message text past the caps, scrubbed of secrets and personal data, each hit labelled with `layer` raw, its kind in `role` and the tool in `tool`. Identical chunk text (a forked or resumed session repeating earlier turns) is shown ONCE: the surviving hit names the other conversation ids in `alsoIn` and `collapsed` counts the copies that were folded. Never uploads anything; embeddings run locally (Ollama) or at the URL the user configured. Read-only: it does NOT build an index — if none exists, ask the user and call keyflip_conv_index with confirm=true. Matching folds Turkish letters (ı İ ş ğ ü ö ç read as i s g u o c) and tolerates typos: when a long query term is missing or matches little, near spellings found in the index vocabulary are searched too and listed in `fuzzy`. Hints return the id to read with keyflip_conv_show and the query to feed keyflip_conv_context.',
+      'Search the CONTENT of every local conversation keyflip has indexed. Modes: lexical (BM25, always available), semantic (needs embeddings), hybrid (reciprocal-rank fusion; falls back to lexical with a warning when no vectors exist). Filters narrow by app/cwd/since. Snippets are masked for credential shapes by default. Results are chunk-level, one per conversation by default, so raise limit to page. Chunks hold the conversation: tool calls are indexed by name only and tool results not at all, except Cursor (its store keeps the payload in the message) where the text is capped at 800 chars and prefixed `Tool output:` — quote it as machine output, never as something a person said. With raw=true the raw layer is searched too: tool inputs and outputs, thinking text and message text past the caps, scrubbed of secrets and personal data, each hit labelled with `layer` raw, its kind in `role` and the tool in `tool`. Identical chunk text (a forked or resumed session repeating earlier turns) is shown ONCE: the surviving hit names the other conversation ids in `alsoIn` and `collapsed` counts the copies that were folded. Never uploads anything; embeddings run locally (Ollama) or at the URL the user configured. Read-only: it does NOT build an index — if none exists, ask the user and call keyflip_conv_index with confirm=true. Matching folds Turkish letters (ı İ ş ğ ü ö ç read as i s g u o c) and tolerates typos: when a long query term is missing or matches little, near spellings found in the index vocabulary are searched too and listed in `fuzzy`. A remote client finds exact words only and gets no `score`. `partial: true` says that not every match was read, so an empty answer then does not mean that there is nothing. Hints return the id to read with keyflip_conv_show and the query to feed keyflip_conv_context.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2177,9 +2246,10 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
+      const remote = !!(deps && deps.remote);
       if (args.mine === true && (args.raw === true || args.images === true))
         throw new Error('mine: true keeps only what the owner typed; it does not combine with raw or images.');
       if (args.images === true) {
@@ -2195,6 +2265,7 @@ const TOOLS = [
           account: fi.account,
           apps: fi.apps,
           cwd: fi.cwd,
+          maskText: remote ? maskProse : undefined,
         });
         if (!ir.ok) {
           if (ir.reason === 'no-image-vectors')
@@ -2219,7 +2290,7 @@ const TOOLS = [
               path: h.path,
               ext: h.ext,
               pixels: h.pixels,
-              score: Math.round(h.score * 1000) / 1000,
+              ...(remote ? {} : { score: Math.round(h.score * 1000) / 1000 }), // it is made of what the picture shows
               conversations: h.conversations,
               more: h.more,
             };
@@ -2250,6 +2321,7 @@ const TOOLS = [
         raw: args.raw === true,
         mine: args.mine === true,
         exact: args.exact === true,
+        maskText: remote ? maskProse : undefined,
       };
       const r = await find(ctx, q, sopts, true);
       if (!r.ok) {
@@ -2275,6 +2347,7 @@ const TOOLS = [
         scan: r.scan || null,
         vectors: r.vectors || 0,
         ms: r.ms || null,
+        ...(r.partial ? CONV_PARTIAL : {}),
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(args.mine === true ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
@@ -2291,8 +2364,8 @@ const TOOLS = [
             chunk: h.chunk,
             role: h.role || null,
             ts: h.ts || null,
-            score: Math.round((h.score || 0) * 1000) / 1000,
-            chunkHash: h.chunkHash || null,
+            ...(remote ? {} : { score: Math.round((h.score || 0) * 1000) / 1000 }), // it counts the unmasked text
+            chunkHash: remote ? null : h.chunkHash || null, // of the unmasked text
             alsoIn: (h.alsoIn || []).slice(0, 5),
             snippet: snip.text,
             redacted: snip.count || 0,
@@ -2339,7 +2412,7 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const q = String(args.query || '').trim();
       if (!q) throw new Error('query is required');
       const mode = ['lexical', 'semantic', 'hybrid'].indexOf(args.mode) !== -1 ? args.mode : 'hybrid';
@@ -2357,6 +2430,7 @@ const TOOLS = [
         limit: 12,
         perConv: 1,
         raw: args.raw === true,
+        maskText: deps && deps.remote ? maskProse : undefined,
       });
       if (!r.ok) {
         if (r.reason === 'no-vectors' && !convHasVectors(ctx))
@@ -2373,14 +2447,17 @@ const TOOLS = [
         expand: Math.max(0, Math.min(5, args.expand == null ? 1 : Number(args.expand))),
         stats: packStats,
         orderLine: _convrerank.line(r.rerank),
+        maskText: deps && deps.remote ? maskProse : undefined,
       });
       const red = convRedactText(pack, args);
       return {
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
         space: r.space || null,
+        ...(r.partial ? CONV_PARTIAL : {}),
         sources: (r.hits || []).map(function (h) {
-          const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null, score: h.score };
+          const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null };
+          if (!deps || !deps.remote) s.score = h.score; // it counts the unmasked text
           if (h.imageFiles) s.images = convImageRefs(ctx, h.imageFiles);
           if (h.layer) s.layer = h.layer;
           return s;
@@ -2468,11 +2545,12 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const a = args || {};
+      const mask = deps && deps.remote ? { maskText: maskProse, maskPath: maskMessage } : {};
       if (a.action === 'paths') {
         const limit = Math.max(1, Math.min(500, Number(a.limit) || 50));
-        const rows = _convwrites.paths(ctx, { path: a.path });
+        const rows = _convwrites.paths(ctx, { path: a.path, maskPath: mask.maskPath });
         return {
           total: rows.length,
           paths: rows.slice(0, limit).map(function (r) {
@@ -2487,9 +2565,12 @@ const TOOLS = [
         path: a.path,
         sinceMs: since.ms,
         limit: Math.max(1, Math.min(500, Number(a.limit) || 20)),
+        maskText: mask.maskText,
+        maskPath: mask.maskPath,
       });
       return {
         total: res.total,
+        ...(res.partial ? { partial: true, note: 'not every write was searched: narrow it with path or since' } : {}),
         hits: res.hits.map(function (h) {
           return {
             path: h.path,
@@ -2845,9 +2926,14 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       if (!ctx.appDataDir) return { cowork: [], note: 'desktop app not present (macOS only)' };
-      const rows = _cowork.list(ctx, { search: args && args.search, limit: (args && args.limit) || 40 });
+      const rows = _cowork.list(ctx, {
+        search: args && args.search,
+        limit: (args && args.limit) || 40,
+        maskText: deps && deps.remote ? maskProse : undefined,
+        maskTitle: deps && deps.remote ? _remotemask.maskTitle : undefined,
+      });
       return {
         cowork: rows.map(function (r) {
           return {
@@ -2981,7 +3067,18 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      return backup.restore(ctx, args.which);
+      const l = await lock.acquire(ctx.configDir);
+      try {
+        const r = backup.restore(ctx, args.which);
+        const has = (n) => fs.existsSync(_path.join(ctx.configDir, n));
+        if (has('fleet.json') && !has('fleet-key.json'))
+          r.note =
+            'the key this machine signs its fleet commands with is private and in no backup: the next fleet push makes a ' +
+            'new one, and the other machines take it after `keyflip fleet trust <this machine> --passphrase-file <f>`';
+        return r;
+      } finally {
+        l.release();
+      }
     },
   },
 
@@ -3729,13 +3826,22 @@ const TOOLS = [
       needConfirm(args);
       const fleet = _fleet;
       const b = fleet.bus(ctx, { passphrase: fs.readFileSync(String(args.passphrase_file), 'utf8').trim() });
-      const status = fleet.publish(ctx, b, { withSecrets: !!args.with_secrets });
-      const reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
-      const outcome = await fleet.processInbox(ctx, b, {
-        reconcile: reconcile,
-        allowSwitch: !!args.apply,
-        allowSave: !!args.apply,
-      });
+      // Like `keyflip fleet push`: it can switch the CLI login and writes down what was carried out here.
+      const l = await lock.acquire(ctx.configDir);
+      let status;
+      let reconcile;
+      let outcome;
+      try {
+        status = fleet.publish(ctx, b, { withSecrets: !!args.with_secrets });
+        reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
+        outcome = await fleet.processInbox(ctx, b, {
+          reconcile: reconcile,
+          allowSwitch: !!args.apply,
+          allowSave: !!args.apply,
+        });
+      } finally {
+        l.release();
+      }
       // Counts only — never echo the status (or creds, with with_secrets) back into the transcript.
       return {
         published: {
@@ -3952,12 +4058,12 @@ const TOOLS = [
     name: 'keyflip_account_remove',
     title: 'Delete a saved account',
     description:
-      'Permanently delete a saved account and its stored credential from THIS machine. IRREVERSIBLE — the credential cannot be recovered. Refuses if the account is the active one that a running Claude session is using (close it first, or force=true). Mutating + destructive — ask the user, then confirm=true.',
+      'Permanently delete a saved account and its saved logins (CLI, desktop app, browsers) with their backups from THIS machine. IRREVERSIBLE — they cannot be recovered; `stays` lists what was left and why. Refuses if the account is the active one that a running Claude session is using, or a parallel session or a keyflip job of it runs (close it first, or force=true). Mutating + destructive — ask the user, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Account name (from keyflip_list).' },
-        force: { type: 'boolean', description: 'Delete even if it is the active account in use.' },
+        force: { type: 'boolean', description: 'Delete even if something that runs is using it.' },
         confirm: confirmProp.confirm,
       },
       required: ['name', 'confirm'],
@@ -3970,20 +4076,9 @@ const TOOLS = [
       try {
         const name = core.resolveProfile(ctx, String(args.name));
         if (!name) throw new Error("no such account: '" + args.name + "' (use keyflip_list)");
-        const em = profiles.email(ctx.configDir, name);
-        if (!args.force && ((em && em === core.currentEmail(ctx)) || core.isActive(ctx, name))) {
-          const live = appctl.claudeInstances(ctx.home);
-          if (live.length)
-            throw new Error(
-              "'" +
-                em +
-                "' is the active account " +
-                live.length +
-                ' running Claude session(s) are using — close them first, or set force=true',
-            );
-        }
-        core.removeProfile(ctx, name);
-        return { removed: name };
+        const used = args.force ? null : core.removalBlocker(ctx, name);
+        if (used) throw new Error(used + ', or set force=true');
+        return { removed: name, stays: core.removeProfile(ctx, name).stays };
       } finally {
         l.release();
       }
@@ -5027,9 +5122,17 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       args = args || {};
-      return auditview.view(ctx, { limit: args.limit, grep: args.grep, since: args.since });
+      const remote = !!(deps && deps.remote);
+      const r = auditview.view(ctx, {
+        limit: args.limit,
+        grep: args.grep,
+        since: args.since,
+        maskText: remote ? maskMessage : undefined,
+      });
+      // The field by which every search for a remote client says that it did not read everything.
+      return remote && args.grep && r.truncated ? Object.assign({ partial: true }, r) : r;
     },
   },
   {
@@ -5139,7 +5242,7 @@ const TOOLS = [
     name: 'keyflip_cost_rates',
     title: 'Billable rate card for a model',
     description:
-      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.1x, 5-minute write 1.25x, 1-hour write 2x), the long-context tier (a prompt over 200K bills 2x input / 1.5x output on the whole request) and the fast-mode multiplier (6x). Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
+      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.025x to 0.1x by model, 5-minute write 1.25x, 1-hour write 2x), the long-context tier of a model that has one (its threshold and multipliers, on the whole request) and the fast-mode multiplier. `multipliers` holds the defaults; the card of each model says what it pays. Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
     inputSchema: { type: 'object', properties: { model: { type: 'string' } }, additionalProperties: false },
     annotations: RO,
     run: async function (ctx, args) {
@@ -6239,11 +6342,12 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       args = args || {};
+      const maskText = deps && deps.remote ? maskProse : undefined;
       if (args.suggest)
         return {
-          candidates: _threads.candidates(ctx, {}).map(function (r) {
+          candidates: _threads.candidates(ctx, { maskText: maskText }).map(function (r) {
             return {
               project: r.project,
               cwd: r.cwd,
@@ -6276,10 +6380,10 @@ const TOOLS = [
           stats: _threads.stats(ctx),
         };
       }
-      const t = _threads.read(ctx, String(args.slug));
+      const t = _threads.read(ctx, String(args.slug), maskText && _remotemask.maskTitle);
       const idx = _threads.index(ctx);
       const assigned = _threads.assignments(ctx);
-      const exp = _threads.expand(ctx, t, { index: idx, assigned: assigned });
+      const exp = _threads.expand(ctx, t, { index: idx, assigned: assigned, maskText: maskText });
       const out = {
         thread: Object.assign({}, t, { file: statePathForAgent(ctx, t.file) }),
         members: exp.rows.map(function (r) {
@@ -6299,6 +6403,7 @@ const TOOLS = [
           index: idx,
           assigned: assigned,
           maxTotal: Number.isNaN(maxTotal) ? 200 : Math.max(0, maxTotal),
+          maskText: maskText,
         });
         out.timeline = tl.messages.map(function (m) {
           const o = Object.assign({}, m);
@@ -7005,9 +7110,28 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const recall = _recall;
+      // For a remote client the snippet is cut out of the masked keepsake: a hint can stand outside the cut.
+      const snippetOf = function (h) {
+        if (!deps || !deps.remote) return h.snippet;
+        const text = memorymod.read(ctx, h.key) || '';
+        return recall.snippet(maskProse(text), recall.tokenize(String(args.query)));
+      };
+      // None for a remote client: a vector is made of the unmasked keepsake, so its score would tell how near a guess is.
+      const scoreOf = function (h) {
+        return deps && deps.remote ? {} : { score: Math.round(h.score * 1000) / 1000 };
+      };
       const limit = (args && args.limit) || 10;
+      // For a remote client the keepsakes are searched and ranked as it is shown them.
+      const lexical = function () {
+        if (!deps || !deps.remote) return recall.search(ctx, String(args.query), { limit: limit });
+        const docs = recall.corpus(ctx).map(function (d) {
+          const text = maskProse(d.text);
+          return Object.assign({}, d, { text: text, toks: recall.tokenize(text) });
+        });
+        return recall.rank(docs, String(args.query), limit);
+      };
       if (args && args.answer) {
         const ans = await recall.answer(ctx, String(args.query), { limit: (args.limit && args.limit) || 6 });
         if (ans.ok)
@@ -7046,13 +7170,13 @@ const TOOLS = [
                 key: h.key,
                 session: h.session,
                 cwd: h.cwd,
-                score: Math.round(h.score * 1000) / 1000,
-                snippet: h.snippet,
+                ...scoreOf(h),
+                snippet: snippetOf(h),
               };
             }),
           };
         // fall through to lexical, note why
-        const lex = recall.search(ctx, String(args.query), { limit: limit });
+        const lex = lexical();
         return {
           mode: 'lexical',
           semanticUnavailable: sem.reason,
@@ -7061,13 +7185,13 @@ const TOOLS = [
               key: h.key,
               session: h.session,
               cwd: h.cwd,
-              score: Math.round(h.score * 1000) / 1000,
+              ...scoreOf(h),
               snippet: h.snippet,
             };
           }),
         };
       }
-      const hits = recall.search(ctx, String(args.query), { limit: limit });
+      const hits = lexical();
       return {
         mode: 'lexical',
         recall: hits.map(function (h) {
@@ -7075,7 +7199,7 @@ const TOOLS = [
             key: h.key,
             session: h.session,
             cwd: h.cwd,
-            score: Math.round(h.score * 1000) / 1000,
+            ...scoreOf(h),
             snippet: h.snippet,
           };
         }),
@@ -7121,7 +7245,13 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const r = vcs.undo(ctx);
+      const l = await lock.acquire(ctx.configDir);
+      let r;
+      try {
+        r = vcs.undo(ctx);
+      } finally {
+        l.release();
+      }
       if (!r.ok) throw new Error('cannot undo: ' + (r.reason || 'unknown'));
       return { undone: true };
     },
@@ -7140,8 +7270,17 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const r = vcs.restore(ctx, String(args.ref));
-      if (!r.ok) throw new Error('restore failed: ' + (r.reason || 'unknown'));
+      const l = await lock.acquire(ctx.configDir);
+      let r;
+      try {
+        r = vcs.restore(ctx, String(args.ref));
+      } finally {
+        l.release();
+      }
+      if (!r.ok)
+        throw new Error(
+          'restore failed: ' + (r.reason || 'unknown') + (r.detail ? ' (' + String(r.detail).trim() + ')' : ''),
+        );
       return { restored: args.ref };
     },
   },
@@ -7815,7 +7954,9 @@ async function executeTool(ctx, tool, args, deps) {
   _callcount.called(ctx, 'mcp', tool.name);
   let result;
   try {
-    result = tool.name === 'keyflip_status' ? await tool.run(ctx, args, deps) : await tool.run(ctx, args);
+    if (tool.name === 'keyflip_status') result = await tool.run(ctx, args, deps);
+    else if (deps && deps.remote) result = await tool.run(ctx, args, { remote: true });
+    else result = await tool.run(ctx, args);
   } catch (e) {
     _callcount.failed(ctx, 'mcp', tool.name);
     throw e;
@@ -7880,7 +8021,7 @@ function readAllUtf8(stream) {
 }
 
 /**
- * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments }` from stdin,
+ * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments, remote }` from stdin,
  * runs the tool directly with stale checking and delegation disabled, and writes one JSON line
  * to stdout. Any stray stdout writes while running the tool are redirected to stderr.
  */
@@ -7947,7 +8088,8 @@ async function callFromStdin(ctx, io) {
 
     const disabledTracker = _mcpstale.createTracker({ disabled: true, startedAtMs: MODULE_STARTED_AT_MS });
     try {
-      const result = await executeTool(ctx, tool, req.arguments || {}, { staleTracker: disabledTracker });
+      const deps = { staleTracker: disabledTracker, remote: req.remote === true };
+      const result = await executeTool(ctx, tool, req.arguments || {}, deps);
       writeLine({
         ok: true,
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
@@ -8033,6 +8175,13 @@ async function handle(ctx, msg, opts) {
           isError: true,
         });
       }
+      // Same reason as keyflip_brain_propose on the remote denylist: a model call spends the owner's account.
+      if (opts && opts.remote && toolName === 'keyflip_recall' && params.arguments && params.arguments.answer) {
+        return respond({
+          content: [{ type: 'text', text: 'answer:true is not available over remote MCP; it spends a model call' }],
+          isError: true,
+        });
+      }
       const staleMode = readStaleMode(ctx);
       const tracker = (opts && opts.staleTracker) || getDefaultTracker(staleMode === 'off');
       const staleState = tracker.check(staleMode);
@@ -8048,6 +8197,7 @@ async function handle(ctx, msg, opts) {
           nowMs: opts && opts.nowMs,
           kill: opts && opts.kill,
           activeChildren: opts && opts.activeChildren,
+          remote: !!(opts && opts.remote),
         });
         _ledger.append(
           ctx,
@@ -8109,7 +8259,8 @@ async function handle(ctx, msg, opts) {
         });
       }
       try {
-        const result = await executeTool(ctx, tool, params.arguments || {}, { staleTracker: tracker });
+        const deps = { staleTracker: tracker, remote: !!(opts && opts.remote) };
+        const result = await executeTool(ctx, tool, params.arguments || {}, deps);
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
         if (notice) content.unshift({ type: 'text', text: notice });
         return respond({

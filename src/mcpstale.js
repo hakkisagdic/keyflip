@@ -206,7 +206,7 @@ function parseChildResult(stdout) {
 
 /**
  * Delegate one MCP tool call to a short-lived `keyflip mcp call` child process running the current
- * code on disk. Tool name and arguments travel only via stdin JSON (never argv).
+ * code on disk. Tool name and arguments travel only via stdin JSON (never argv). `opts.remote`: the call came over HTTP.
  */
 function delegateCall(toolName, args, opts) {
   opts = opts || {};
@@ -320,7 +320,8 @@ function delegateCall(toolName, args, opts) {
         /* ignore EPIPE if child exited early */
       });
       try {
-        child.stdin.write(JSON.stringify({ tool: toolName, arguments: args || {} }) + '\n');
+        const remote = opts.remote ? { remote: true } : {};
+        child.stdin.write(JSON.stringify(Object.assign({ tool: toolName, arguments: args || {} }, remote)) + '\n');
         child.stdin.end();
       } catch {
         /* close/error handler will settle */

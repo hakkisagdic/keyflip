@@ -88,7 +88,7 @@ async function modelEndpoint(ctx, deps) {
         name +
         "' — add one with a keysmith key scoped to the agent alias: keyflip provider add " +
         name +
-        ' --base-url http://127.0.0.1:8787 --key-stdin (or set agent.provider)',
+        ' --base-url http://127.0.0.1:8787 --key-file - (or set agent.provider)',
     };
   let key = null;
   try {
@@ -122,6 +122,7 @@ async function askModel(ctx, text, deps) {
       text: ledger.scrub(String(r.text).split('\n')[0], null, 300),
       model: r.model,
       via: r.via || null,
+      provider: r.provider || null,
     };
   } catch (e) {
     return { ok: false, reason: errText(e) };
@@ -341,7 +342,7 @@ async function tick(ctx, deps) {
     const a = deps.ask ? await deps.ask(ctx, summaryText(p)) : await askModel(ctx, summaryText(p), deps);
     out.advice =
       a && a.ok
-        ? { ok: true, text: a.text, model: a.model || null, via: a.via || null }
+        ? { ok: true, text: a.text, model: a.model || null, via: a.via || null, provider: a.provider || null }
         : { ok: false, reason: (a && a.reason) || 'no answer' };
     out.steps.model = a && a.ok ? 'ok' : 'unreachable: ' + ((a && a.reason) || 'no answer');
   } else out.steps.model = useModel ? 'skipped: no pace' : 'off';
@@ -379,6 +380,10 @@ async function tick(ctx, deps) {
       (out.next && out.next.account ? 'next job: ' + out.next.account : 'no account free') +
       (out.tools && out.tools.length ? '; tools: ' + out.tools.map((m) => m.tool + ' ' + m.state).join(', ') : '') +
       (out.desktop ? '; desktop: ' + out.desktop.action + (out.desktop.to ? ' to ' + out.desktop.to : '') : '') +
+      // whose key the model ran on: "ok" alone does not say which account paid
+      (out.advice && out.advice.ok
+        ? '; model: ' + [out.advice.provider || out.advice.via, out.advice.model].filter(Boolean).join(' ')
+        : '') +
       (failed.length ? '; ' + failed.map((k) => k + ' ' + out.steps[k]).join('; ') : ''),
   });
   return out;

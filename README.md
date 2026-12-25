@@ -282,7 +282,7 @@ keyflip fleet keys            # audit every machine's signing-key fingerprint (o
 keyflip fleet trust <machine> # re-pin a machine's signing key AFTER a legitimate re-key (see "Fleet — origin authentication" below)
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # union every account's + clone's chat index so each shows ALL conversations
                                                  #   --dry-run prints the plan only (works while the app is open)
-keyflip remove <name|number>  # delete a saved account (confirms; --force to skip)
+keyflip remove <name|number>  # delete a saved account: its logins and their backups (confirms; --force to skip)
 keyflip logout [--browser] [--desktop]   # sign OUT of the live session(s) — saved accounts are kept
 keyflip history | undo | restore <ref>   # git-versioned config: inspect / undo / roll back any change (secrets never committed)
 keyflip doctor --history      # is a secret still readable from an OLD commit? (scan every blob; reports kind, never content)
@@ -1123,6 +1123,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
 - **`conv context` is the RAG entry point.** It returns one portable, char-budgeted block (default
   12,000 chars) with stable headings, source ids, cwds and dates, and `--expand N` pulls in neighbouring
   chunks so a decision is not cut mid-thread. Nothing is uploaded; retrieval runs on your disk.
+- **Slack days can be searched next to the agent chats.** `keyflip config set conv.slackDir <folder>` names a
+  folder with `<channel>/YYYY-MM-DD.json` (Slack's own export) or `.jsonl` (one message per line, from an
+  archive script). Every channel and day becomes one conversation of the app `slack`. Name yourself in
+  `conv.slackMe`: only those messages count as yours (`--mine`), all others carry their author's name.
+  keyflip reads the folder and never talks to Slack; the setting is empty, and the source off, by default.
 - **The index keeps itself current.** `keyflip conv index --schedule [--interval N]` puts the index on a
   timer (a launchd agent on macOS, a crontab line on Linux) so `conv search` finds the chat you just had
   instead of a stale one — it runs on an **interval**, not at a nightly hour, because a daily index would
@@ -1208,10 +1213,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   re-parsed as usual. A model change re-embeds it from the stored text. The only way to remove one is
   `keyflip conv forget <id> --confirm` (CLI only; without `--confirm` it prints what it would remove and
   changes nothing; the source file is never touched). It takes the images, tool output and recorded file
-  writes (`conv writes`) of that conversation too, to the Trash; if it is interrupted, the next `conv index`
-  finishes it. Only the transcript you named is forgotten, not another one with the same session id: it stays
-  forgotten when its file is later renamed, moved on the same disk or archived with `sessions archive`, but a copy (also
-  the one `sessions rebind` makes) counts as another conversation and is indexed until you forget it too.
+  writes (`conv writes`) of that conversation too, to the Trash, and puts the copies `conv pull` made of it aside in
+  `<config dir>/cloud-chats/forgotten/`: no later pull makes them again, `--undo` puts them back, and what you delete
+  there is gone for good. If it is interrupted, the next `conv index` finishes it. Only the transcript you named is
+  forgotten, not another one with the same session id: it stays forgotten when its file is later renamed, moved on the
+  same disk or archived with `sessions archive`, but a copy (also the one `sessions rebind` makes) counts as another
+  conversation and is indexed until you forget it too.
   `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
 
@@ -1547,16 +1554,18 @@ meta JSON, so no new state file appears.
 
 `keyflip proxy stats` reports, per account: requests, fresh input/output tokens,
 cache reads/writes, and an estimated **list-price** cost. The engine bills the
-way the invoice does — cache reads at 0.1× the input rate, 5-minute cache writes
-at 1.25×, 1-hour writes at 2×, a request whose prompt passes **200K tokens** at
-2× input / 1.5× output on the whole request (cached tokens count toward the
-threshold and are uprated too), and fast mode at a flat 6×. Cost is priced **per
-request** as the proxy records it, so a long-context or fast request is not
+way the invoice does — cache reads at 0.1× the input rate (0.05× on Opus and
+Sonnet 5.5 and 5.6, 0.025× on Fable 5.1 and 5.2), 5-minute cache writes at 1.25×,
+1-hour writes at 2×, and fast mode at 2× on the 5.x models (6× on the 4.x ones).
+Models from 4.6 on cost the same across their whole context. The long-context
+tiers that do exist — Haiku 5.5 over **100K tokens**, Sonnet 4.5 over 200K —
+bill the whole request (cached tokens count toward the threshold and are uprated
+too). Cost is priced **per request** as the proxy records it, so a long-context or fast request is not
 averaged away; `keyflip cost by-project` costs each transcript line the same way.
 
 ```bash
-keyflip cost rates                  # billable table: in/out, cache tiers, 200K premium, fast mode
-keyflip cost rates claude-opus-4-8  # one model; an unknown id shows the flagged fallback card
+keyflip cost rates                  # billable table: in/out, cache tiers, long context, fast mode
+keyflip cost rates claude-opus-5-6  # one model; an unknown id shows the flagged fallback card
 keyflip proxy stats [--json]        # cache tokens + estimated spend per account
 ```
 
@@ -1662,7 +1671,7 @@ account with headroom or engages the capped `keysmith` API failover as an atomic
   gateway env (`stillCarrying`). MCP exposes `keyflip_failover` (`status|on|off`, including `surface`
   and `exhausted`) and read-only `keyflip_failover_verify`.
 - **Failover config keys (`keyflip config set failover.<key> <val>`):** `cliTarget` (`launcher`|`settings`),
-  `modelIds` (`claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5`), `probeModels` (`sonnet`),
+  `modelIds` (`claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5`), `probeModels` (`sonnet`),
   `probeTimeoutSeconds` (`90`), `probeEnabled` (`true`), `mcpConfig` (`''`), `desktopLeakGuard` (`true`),
   `keysmithUsageLog` (`~/.local/share/keysmith/usage.jsonl`).
 
@@ -1798,7 +1807,7 @@ static bearer tokens. The server binds `127.0.0.1` only; you put an HTTPS tunnel
 
 ```bash
 keyflip mcp passwd                                   # login password, read without echo (min 12 chars)
-keyflip mcp --http --port 8797 --public-url https://<your-host>
+keyflip mcp --http --port 8797 --public-url https://<your-host> --trust-proxy   # --trust-proxy: behind Tailscale Funnel
 # tunnel/proxy: https://<your-host>/  ->  http://127.0.0.1:8797/
 # connector URL: https://<your-host>/mcp
 keyflip mcp token new --name laptop                  # static bearer token for a CLI client (shown once)
@@ -1806,8 +1815,8 @@ keyflip mcp token list
 keyflip mcp token revoke <id>
 ```
 
-By default (`--tools readonly`) only read-only tools are exposed, minus a denylist of read-only tools that
-touch credentials, read caller-named files or spend a key. A mutating tool is reachable only when you name
+By default (`--tools readonly`) only read-only tools that were reviewed for remote use are exposed, not the ones that
+touch credentials, read caller-named files or spend a key. Secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
 it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
 one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to
@@ -1858,7 +1867,7 @@ keyflip ledger calls --days 30          # how often each command and MCP tool wa
 ```
 
 - `--owner` is `<tool>:<session-or-name>`, tool one of claude, claude-desktop,
-  kiro, agy, qoder, cursor, codex, chatgpt, script or other. The command returns
+  kiro, agy, qoder, cursor, codex, copilot, chatgpt, script or other. The command returns
   the job id at once; the job table lives in `runner/jobs/` under the keyflip
   config directory and survives a restart of the runner (live jobs are
   re-adopted).
@@ -2077,6 +2086,8 @@ alone: desktop moves stay with it, behind the switch gate. `keyflip daemon statu
 
 The agent's model is its own, never a subscription login: keysmith first (`agent.provider`,
 `agent.model`), then a local Ollama (`agent.ollamaModel`), then a Claude API key (`agent.apiProvider`).
+Its own decisions in a desktop switch (`agent.decisionModel`) run on the account in
+`agent.decisionProvider`, and `keyflip ledger` names the profile that paid.
 With no model reachable, renewals, readings and pacing still run; the advice and the daily summary's
 wording wait. Its task skills (`skills/agent/`: collect quotas, renew logins, desktop move, daily
 summary) are `SKILL.md` folders; a tool outside a skill's `allowed-tools` is denied, and no tool can
@@ -2209,7 +2220,8 @@ your saved capture is perfectly fine, and it _looks_ like logins stopped working
 change on keyflip's side. `keyflip doctor` dates the installed bundle and says so
 ("the app was UPDATED <date> (vX)…) instead of implying a broken capture. `keyflip add
 --dry-run` shows what a capture _would_ save and whether the app's jar currently holds a
-usable session, without writing anything.
+usable session, without writing anything. On a Mac it opens no Keychain window; add
+`--read-keychain` to have it read which account the app is on.
 
 > Experimental: it rewrites the app's `config.json` login while the app is closed.
 > If a saved token has fully expired the app may ask you to log in again; just
@@ -2219,7 +2231,7 @@ usable session, without writing anything.
 >
 > - **Interactive** (menu, or `keyflip <name>` in a terminal): if Claude is open you're **asked before it's closed** — answer _no_ to cancel.
 > - `--restart`: close & reopen Claude without asking (macOS).
-> - `--force-after[=<seconds>]`: like `--restart`, for an agent whose turn hangs. The switch waits this long (60 by default) for the sessions that are working, then asks whether to cut them. Yes, or no answer within a minute: they are interrupted, ended if that does not help, and recorded for the resume on the new account. No: the switch waits until they are done. Without a terminal a notification comes instead of the question, and `keyflip agent wait` says no.
+> - `--force-after[=<seconds>]`: like `--restart`, for an agent whose turn hangs. The switch waits this long (60 by default) for the sessions that are working, then asks whether to cut them. Yes, or no answer within a minute: they are interrupted, ended if that does not help, and recorded for the resume on the new account. No: the switch waits until they are done. Without a terminal a notification comes instead of the question, and `keyflip agent wait` says no; if nobody could see either, nothing is cut.
 > - `--force`: switch without closing Claude — restart it yourself afterward. If the **desktop app** is running on another account it can rewrite the shared login and undo the swap; `--force` warns you and suggests `--restart`.
 > - `--dry-run`: prints the plan (which surfaces would be written, what blocks it, whether that account can still authenticate) and writes nothing — safe with Claude open.
 > - Every switch then **reads itself back**: it re-checks the account it just moved to (token expiry, the app's session cookie, the CLI identity on disk) and tells you `usable now` / `usable, decaying` / `NOT usable` instead of trusting a clean exit. `--no-verify` skips it; `--rollback-on-fail` additionally puts the previous account back when the read-back says the switch didn't land — opt-in, because a rollback re-writes credential stores and `keyflip undo` cannot help (it only reverts keyflip's metadata repo).

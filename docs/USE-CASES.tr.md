@@ -363,7 +363,7 @@ keyflip proxy status                   # açık mı? hangi portta? hesap başın
 keyflip proxy stats                    # istek, token, cache okuma/yazma, ~liste fiyatı harcaması
 keyflip proxy stop                     # durdur ve settings.json bağını çöz
 keyflip tier                           # her hesabın planı + bir modelin ona yönlendirilip yönlendirilemeyeceği
-keyflip cost rates [model]             # ücret kartı: cache kademeleri, 200K primi, hızlı mod
+keyflip cost rates [model]             # ücret kartı: cache kademeleri, uzun bağlam, hızlı mod
 keyflip cost prices [--refresh]        # hangi fiyat tablosu kullanılıyor; herkese açık listeden tazele
 ```
 - Açıkken her isteği aktif hesaba yönlendirir ve istemci bir bayt görmeden **429/5xx'te
@@ -385,9 +385,8 @@ keyflip proxy explain --model claude-opus-4 --tokens 200000   # nereye gider, ne
   reddederse proxy hiçbir şey göndermeden 503 döner. `keyflip tier <hesap> <plan|auto>`
   override'ı sabitler/siler; `proxy.tierFilter=false` filtreyi kapatır.
 - **Harcama istek bazında fiyatlanır.** `proxy stats` cache okuma/yazmasını ve tahmini
-  liste fiyatı maliyetini ekler (cache okuma 0.1×, 5 dk yazım 1.25×, 1 sa yazım 2×, 200K'yı
-  geçen prompt tümüyle 2× giriş / 1.5× çıkış, hızlı mod 6×); `keyflip cost rates` kartı
-  yazar. Tarihli bir anlık görüntüden tahmin — fatura değil.
+  liste fiyatı maliyetini ekler: cevaplayan modelin cache okuma ve yazma, uzun bağlam ve
+  hızlı mod oranlarıyla; `keyflip cost rates` kartı yazar. Tarihli bir anlık görüntüden tahmin — fatura değil.
 - **Fiyat tablosu kendini tazeler.** `keyflip cost prices --refresh` herkese açık fiyat
   listesini çeker, Claude satırlarını ayırır, doğrular ve önbelleğe alır; sonraki tüm
   tahminler yeni fiyatlarla hesaplanırken paketlenmiş anlık görüntü taban olarak kalır.

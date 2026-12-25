@@ -237,7 +237,7 @@ function build(facts, opts) {
   if (sf.only && sf.app && !sf.cli) {
     push(plan.skips, 'the CLI login — left out by --only');
     if (!facts.appCaptured) return refuse("no saved desktop-app login for '" + facts.target + "'");
-    if (facts.appActiveProfile === facts.target && !unread) {
+    if (facts.appActiveProfile === facts.target && !unread && !facts.appHalfSwitched) {
       plan.mode = 'already-active';
       push(plan.skips, 'the desktop app is already on this account');
       browserLines();
@@ -260,7 +260,7 @@ function build(facts, opts) {
   // --- already-active / app-only branch --------------------------------------------------------
   if (facts.email && facts.email === facts.activeCliEmail) {
     const appNow = facts.appActiveProfile; // null = can't tell, '' = app on an unsaved account
-    if (appNow === null || appNow === facts.target || !facts.appCaptured) {
+    if (appNow === null || (appNow === facts.target && !facts.appHalfSwitched) || !facts.appCaptured) {
       plan.mode = 'already-active';
       push(plan.skips, 'the CLI is already on this account');
       if (unread && facts.appCaptured)
@@ -277,7 +277,9 @@ function build(facts, opts) {
     plan.writes.push("the Claude desktop app's login → " + facts.target);
     plan.writes.push('consolidated chat pointers');
     browserLines();
-    if (appNow)
+    if (appNow === facts.target)
+      push(plan.warns, 'the last switch of the desktop app did not finish, so its login is switched again.');
+    else if (appNow)
       push(
         plan.warns,
         'the CLI already reads as this account; only the desktop app is on ' +

@@ -55,7 +55,15 @@ const SECRET_FILE_EXTS = ['cred', 'cookies', 'key', 'token', 'pem', 'sql', 'pre-
 // Secret-shaped files, by exact basename. `auth.json` is the credential file of Codex/OpenAI and
 // opencode (surface.js already declares it `secret: true`), so it must never be versioned either.
 // `virtual-keys.json` holds hashes only, but it is what the proxy checks keys against (like `mcp-remote`).
-const SECRET_FILE_NAMES = ['.credentials.json', 'mcp-registry.json', 'auth.json', 'virtual-keys.json'];
+// `fleet-key.json` holds the private key this machine signs its fleet commands with (fleet.js): a new one is refused by
+// every machine that knows the old one.
+const SECRET_FILE_NAMES = [
+  '.credentials.json',
+  'mcp-registry.json',
+  'auth.json',
+  'virtual-keys.json',
+  'fleet-key.json',
+];
 
 // The desktop app's dated copies in backups/ (appauth.js): `cookies-<ISO stamp>[.n]`, `config-<ISO stamp>[.n].json`.
 const DESKTOP_BACKUP = /^(?:cookies|config)-\d{4}-\d{2}-\d{2}t[\d-]+z(?:\.\d+)?(?:\.json)?$/;

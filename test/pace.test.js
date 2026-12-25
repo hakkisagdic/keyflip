@@ -363,6 +363,11 @@ test('agent: the loop still renews and reads when the model cannot be reached', 
   const ev = ledger.query(ctx, { kind: 'agent.tick' });
   assert.strictEqual(ev.length, 1);
   assert.strictEqual(ev[0].result, 'partial');
+  // an answer: the ledger line names the profile whose key paid (FAB-3189)
+  const paid = { ok: true, text: 'x', model: 'small', via: 'claude-api', provider: 'second-api' };
+  await sup.tick(ctx, Object.assign({}, deps, { ask: async () => paid }));
+  assert.match(ledger.query(ctx, { kind: 'agent.tick' }).pop().reason, /; model: second-api small/);
+  renewed = 1;
   // the real model path with nothing configured: a reason, and still no throw
   const t2 = await sup.tick(ctx, Object.assign({}, deps, { ask: undefined }));
   assert.strictEqual(renewed, 2);

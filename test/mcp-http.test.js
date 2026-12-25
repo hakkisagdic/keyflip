@@ -228,7 +228,7 @@ test('mcp-http: full OAuth 2.1 flow with PKCE, then MCP over the session; refres
     assert.match(page.text, /type="password"/);
     assert.strictEqual(page.headers['x-frame-options'], 'DENY');
 
-    // redirect_uri must match exactly: a mismatch is shown, never redirected.
+    // redirect_uri must match the registered one: a mismatch is shown, never redirected.
     const q2 = new URLSearchParams(q);
     q2.set('redirect_uri', REDIRECT + 'x');
     const mism = await req(srv, 'GET', '/authorize?' + q2.toString());
@@ -238,8 +238,9 @@ test('mcp-http: full OAuth 2.1 flow with PKCE, then MCP over the session; refres
     const q3 = new URLSearchParams(q);
     q3.delete('code_challenge');
     const nopk = await req(srv, 'GET', '/authorize?' + q3.toString());
-    assert.strictEqual(nopk.status, 302);
-    assert.strictEqual(new URL(nopk.headers.location).searchParams.get('error'), 'invalid_request');
+    assert.strictEqual(nopk.status, 400);
+    assert.match(nopk.text, /invalid_request/);
+    assert.ok(!nopk.headers.location, 'no redirect before the password');
 
     const a = await req(srv, 'POST', '/authorize', { form: authorizeForm(clientId, pk, PASSWORD) });
     assert.strictEqual(a.status, 302);
@@ -962,14 +963,14 @@ test('mcp-http: PKCE plain and a wrong-length verifier are refused', async funct
     const form = authorizeForm(clientId, pk, PASSWORD);
     form.code_challenge_method = 'plain';
     const plain = await req(srv, 'POST', '/authorize', { form: form });
-    assert.strictEqual(plain.status, 302);
-    const loc = new URL(plain.headers.location);
-    assert.strictEqual(loc.searchParams.get('error'), 'invalid_request');
-    assert.ok(!loc.searchParams.get('code'));
+    assert.strictEqual(plain.status, 400);
+    assert.match(plain.text, /invalid_request/);
+    assert.ok(!plain.headers.location);
     const short = authorizeForm(clientId, pk, PASSWORD);
     short.code_challenge = pk.challenge.slice(0, 42);
     const sh = await req(srv, 'POST', '/authorize', { form: short });
-    assert.strictEqual(new URL(sh.headers.location).searchParams.get('error'), 'invalid_request');
+    assert.strictEqual(sh.status, 400);
+    assert.match(sh.text, /invalid_request/);
 
     for (const verifier of [pk.verifier.slice(0, 42), pk.verifier + 'a'.repeat(86), pk.challenge, '']) {
       const code = await getCode(srv, clientId, pk);
@@ -1225,13 +1226,10 @@ test('mcp-http: an exact denylisted tool name is exposed with a warning, and a p
   const synthetic = ['toString', 'constructor', '__proto__', 'hasOwnProperty'].map(function (n) {
     return { name: n, annotations: { readOnlyHint: true } };
   });
-  assert.deepStrictEqual(Array.from(_mcpexpose.resolve(synthetic, 'readonly').names).sort(), [
-    '__proto__',
-    'constructor',
-    'hasOwnProperty',
-    'toString',
-  ]);
-  assert.strictEqual(_mcpexpose.resolve(synthetic, 'all').names.size, 4);
+  synthetic.forEach(function (t) {
+    assert.strictEqual(_mcpexpose.isDenied(t.name), false, t.name);
+    assert.strictEqual(_mcpexpose.isUnreviewed(t), true, t.name);
+  });
 });
 
 test('mcp-http: the CLI prints the denylist warning to stderr for http and stdio', function () {
@@ -1703,7 +1701,14 @@ test('mcp-http: --public-url takes http only for loopback, and no other scheme',
 });
 
 test('mcpauth: a stored password with unusable scrypt numbers counts as no password', async function () {
-  for (const bad of [{ N: 0 }, { N: 3 }, { N: 1 }, { N: '131072' }, { r: -1 }, { p: 1.5 }, { p: null }]) {
+  // The last four are whole numbers that scrypt itself takes, or throws on, instead of answering.
+  const numbers = [{ N: 0 }, { N: 3 }, { N: 1 }, { N: '131072' }, { r: -1 }, { p: 1.5 }, { p: null }].concat([
+    { N: 2 ** 52 },
+    { N: 2 ** 30 },
+    { r: 2 ** 40 },
+    { p: 2 ** 30 },
+  ]);
+  for (const bad of numbers) {
     const ctx = mkctx();
     _mcpauth.setPassword(ctx, PASSWORD);
     const a = JSON.parse(fs.readFileSync(_mcpauth.authPath(ctx), 'utf8'));
@@ -1989,9 +1994,11 @@ function rawStatus(port, headerLines) {
 
 test('mcp-http: an empty Host or Origin gets 403, whatever the caller of start() allowed', async function () {
   const configs = [{}, { publicUrl: 'https://kf.example.test' }];
-  [[''], [' '], ['a.example.test', ''], [null], [undefined], [':443']].forEach(function (bad) {
-    configs.push({ allowHosts: bad }, { allowOrigins: bad });
-  });
+  [[''], [' '], ['a.example.test', ''], [null], [undefined], [':443'], ['https://'], ['HTTPS://']].forEach(
+    function (bad) {
+      configs.push({ allowHosts: bad }, { allowOrigins: bad });
+    },
+  );
   configs.push({ allowOrigins: ['/'] }, { publicUrl: '' });
   for (const [i, config] of configs.entries()) {
     const label = JSON.stringify(config);

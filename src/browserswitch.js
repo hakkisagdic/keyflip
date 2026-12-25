@@ -166,7 +166,6 @@ function orgOwner(configDir, org) {
 // The login a restore into this browser is about to replace is kept first: under its account when exactly one saved
 // account has its organization, else as an unconfirmed copy. With the browser closed.
 // -> { saved: account } | { aside: folder } | { lost: reason } (it could not be kept: do not replace it) | {} (none)
-const ASIDE = '.replaced'; // no account can have this name
 function keepLeavingLogin(ctx, ck, name, b, br, run) {
   if (ck && !signedIn(ck)) return {};
   const owners = !ck
@@ -190,7 +189,7 @@ function keepLeavingLogin(ctx, ck, name, b, br, run) {
   // Cookies that could not be read (no Keychain consent) still hold a login when they carry its row.
   if (!_capturekeep.hasSessionCookie(sql)) return ck ? { lost: 'its cookies could not be copied' } : {};
   try {
-    const dir = _capturekeep.backupBrowserLogin(ctx, ASIDE, b.id, sql);
+    const dir = _capturekeep.backupBrowserLogin(ctx, _capturekeep.ASIDE, b.id, sql);
     if (dir) return { aside: dir };
   } catch {
     /* said below */

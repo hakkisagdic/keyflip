@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import * as conversations from '../src/conversations.js';
 import * as convindex from '../src/convindex.js';
 import * as droid from '../src/droid.js';
+import * as warp from '../src/warp.js';
 import * as warpcopy from '../src/warpcopy.js';
 import { makeCtx } from './helpers.js';
 import { SQLITE_SKIP } from './sqlite.js';
@@ -108,52 +109,56 @@ test('droid: no install yields nothing; a file without a header still reads', ()
   assert.equal(droid.parse(lines([say('user', 'başlıksız')])).messages[0].text, 'başlıksız');
 });
 
-test('warp: decodes tasks, falls back to prompts, and leaves the database as it was', { skip: SQLITE_SKIP }, async () => {
-  const h = home();
-  const db = seedWarp(h);
-  const hash = () => crypto.createHash('sha256').update(fs.readFileSync(db)).digest('hex');
-  const before = hash();
-  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
-  await warpcopy.pull(ctx);
-  const srcs = conversations.discover(ctx, { apps: ['warp'] });
-  assert.deepEqual(srcs.map((s) => s.idHint).sort(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'c-old']);
-  assert.deepEqual(srcs.storeIssues, []);
-  const load = (id) =>
-    conversations.load(
-      ctx,
-      srcs.find((s) => s.idHint === id),
+test(
+  'warp: decodes tasks, falls back to prompts, and leaves the database as it was',
+  { skip: SQLITE_SKIP },
+  async () => {
+    const h = home();
+    const db = seedWarp(h);
+    const hash = () => crypto.createHash('sha256').update(fs.readFileSync(db)).digest('hex');
+    const before = hash();
+    const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+    await warpcopy.pull(ctx);
+    const srcs = conversations.discover(ctx, { apps: ['warp'] });
+    assert.deepEqual(srcs.map((s) => s.idHint).sort(), ['c-bad', 'c-full', 'c-half', 'c-kid', 'c-old']);
+    assert.deepEqual(srcs.storeIssues, []);
+    const load = (id) =>
+      conversations.load(
+        ctx,
+        srcs.find((s) => s.idHint === id),
+      );
+    const full = load('c-full');
+    assert.equal(full.id, 'warp:c-full');
+    assert.equal(full.title, 'Slack kaynağını ekle');
+    assert.equal(full.cwd, '/home/dev/demo');
+    assert.equal(full.updatedAt, '2026-12-24T13:05:10.123Z');
+    assert.equal(full.messages[0].ts, '2026-12-24T13:05:00.000Z');
+    // No reasoning, and nothing of the child task.
+    assert.deepEqual(
+      full.messages.map((m) => [m.role, m.text, m.tools]),
+      [
+        ['user', 'Slack kaynağını da ekleyelim', []],
+        ['assistant', '', ['run_shell_command']],
+        ['assistant', 'Ekledim, test kaldı.', []],
+      ],
     );
-  const full = load('c-full');
-  assert.equal(full.id, 'warp:c-full');
-  assert.equal(full.title, 'Slack kaynağını ekle');
-  assert.equal(full.cwd, '/home/dev/demo');
-  assert.equal(full.updatedAt, '2026-12-24T13:05:10.123Z');
-  assert.equal(full.messages[0].ts, '2026-12-24T13:05:00.000Z');
-  // No reasoning, and nothing of the child task.
-  assert.deepEqual(
-    full.messages.map((m) => [m.role, m.text, m.tools]),
-    [
-      ['user', 'Slack kaynağını da ekleyelim', []],
-      ['assistant', '', ['run_shell_command']],
-      ['assistant', 'Ekledim, test kaldı.', []],
-    ],
-  );
-  assert.deepEqual(
-    load('c-old').messages.map((m) => m.text),
-    ['birinci', "ikinci: it's fine"],
-  );
-  assert.equal(load('c-old').surface, 'desktop');
-  assert.equal(load('c-kid').parentId, 'warp:c-full');
-  assert.equal(load('c-bad').messages[0].text, 'bozuk görev');
-  // The root task is damaged: the sub-agent's words do not take its place, and a chat with nothing else is reported.
-  assert.deepEqual(
-    load('c-half').messages.map((m) => m.text),
-    ['kök okunamadı'],
-  );
-  assert.match(srcs.storeWarnings[0].error, /^1 Warp conversation/);
-  assert.equal(hash(), before);
-  assert.deepEqual(fs.readdirSync(path.dirname(db)), ['warp.sqlite']);
-});
+    assert.deepEqual(
+      load('c-old').messages.map((m) => m.text),
+      ['birinci', "ikinci: it's fine"],
+    );
+    assert.equal(load('c-old').surface, 'desktop');
+    assert.equal(load('c-kid').parentId, 'warp:c-full');
+    assert.equal(load('c-bad').messages[0].text, 'bozuk görev');
+    // The root task is damaged: the sub-agent's words do not take its place, and a chat with nothing else is reported.
+    assert.deepEqual(
+      load('c-half').messages.map((m) => m.text),
+      ['kök okunamadı'],
+    );
+    assert.match(srcs.storeWarnings[0].error, /^1 Warp conversation/);
+    assert.equal(hash(), before);
+    assert.deepEqual(fs.readdirSync(path.dirname(db)), ['warp.sqlite']);
+  },
+);
 
 test('warp: a database of another shape is reported, not hidden', { skip: SQLITE_SKIP }, () => {
   const h = home();
@@ -247,20 +252,207 @@ test('conv feed: typed prompts and the last answer, masked, without program runs
   assert.equal(runFeed(h, ['--subagents', '--scripted', '--since', '365d']).rows.length, 5);
 });
 
-test('warp: a cloud copy steps back when this machine has the conversation', { skip: SQLITE_SKIP }, async () => {
+test(
+  'warp: a cloud copy is listed for the local chat only when it says all that is here',
+  { skip: SQLITE_SKIP },
+  () => {
+    const h = home();
+    const db = seedWarp(h, LINUX_DIR);
+    sql(
+      db,
+      'UPDATE agent_conversations SET conversation_data=\'{"server_conversation_token":"srv-full"}\' WHERE conversation_id=\'c-full\';',
+    );
+    const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+    const user = (t) => ({ role: 'user', text: t });
+    const answer = { role: 'assistant', text: 'cevap' };
+    const copy = (id, messages, partial) =>
+      write(
+        h,
+        'cfg/cloud-chats/warp/' + id + '.jsonl',
+        lines([{ cloudChat: 1, app: 'warp', id: id, partial: !!partial }, ...messages]),
+      );
+    const shown = () =>
+      conversations
+        .discover(ctx, { apps: ['warp'] })
+        .map((s) => s.sessionId)
+        .sort();
+    const others = ['c-bad', 'c-full', 'c-half', 'c-kid'];
+    copy('srv-full', [user('başka'), answer]);
+    copy('srv-only', [user('yalnız bulutta')]);
+    const old = [user('birinci'), answer, user("ikinci:  it's fine"), answer];
+    copy('srv-old', old);
+    // c-full has both sides here; c-old has the prompts only, and its copy the answers too.
+    assert.deepEqual(shown(), others.concat('srv-old', 'srv-only'));
+    copy('srv-old', old, true);
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    // A prompt was typed here after the copy was made; the same words said once do not stand for twice.
+    copy('srv-old', old.slice(0, 2));
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    copy('srv-old', [old[2], old[0]]);
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+
+    // A sub-agent's task that cannot be read does not make the older copy the better one.
+    sql(db, "INSERT INTO agent_tasks VALUES(9,'c-full','child-9',X'2AFF01','2026-12-24 13:05:10');");
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    const words = conversations.load(ctx, {
+      kind: 'warp-chat',
+      path: db,
+      subId: 'c-full',
+      sessionId: 'c-full',
+    }).messages;
+    copy('srv-full', words.slice(0, 1));
+    assert.deepEqual(shown(), others.concat('c-old', 'srv-only'));
+    copy(
+      'srv-full',
+      words.concat(answer).map((m) => ({ role: m.role, text: m.text })),
+    );
+    assert.deepEqual(shown(), ['c-bad', 'c-half', 'c-kid', 'c-old', 'srv-full', 'srv-only']);
+  },
+);
+
+test('warp: a forgotten chat does not come back as its cloud copy', { skip: SQLITE_SKIP }, async () => {
+  const h = home();
+  seedWarp(h, LINUX_DIR);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  await convindex.build(ctx, { embed: false });
+  convindex.forget(ctx, 'warp:c-old', { confirm: true });
+  write(
+    h,
+    'cfg/cloud-chats/warp/srv-old.jsonl',
+    lines([
+      { cloudChat: 1, app: 'warp', id: 'srv-old', partial: false },
+      { role: 'user', text: 'birinci' },
+      { role: 'user', text: "ikinci: it's fine" },
+      { role: 'assistant', text: 'cevap' },
+    ]),
+  );
+  assert.ok(conversations.discover(ctx, { apps: ['warp'] }).some((s) => s.sessionId === 'srv-old'));
+  const gone = (ids) => assert.ok(ids.length && !ids.some((id) => /old/.test(id)), ids.join());
+  gone(runFeed(h, ['--app', 'warp']).rows.map((r) => r.id));
+  gone(convindex.catalog(ctx, { apps: ['warp'], refresh: true }).conversations.map((c) => c.id));
+  await convindex.build(ctx, { embed: false });
+  gone(convindex.catalog(ctx, { apps: ['warp'] }).conversations.map((c) => c.id));
+});
+
+test('warp: a chat forgotten as its cloud copy does not come back as the one here', { skip: SQLITE_SKIP }, async () => {
+  const h = home();
+  const db = seedWarp(h, LINUX_DIR);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  write(
+    h,
+    'cfg/cloud-chats/warp/srv-old.jsonl',
+    lines([
+      { cloudChat: 1, app: 'warp', id: 'srv-old', partial: false },
+      { role: 'user', text: 'birinci' },
+      { role: 'user', text: "ikinci: it's fine" },
+      { role: 'assistant', text: 'cevap' },
+    ]),
+  );
+  await convindex.build(ctx, { embed: false });
+  convindex.forget(ctx, 'warp:srv-old', { confirm: true });
+  // A new prompt here, which the copy does not hold, so the chat here is the one that is listed again.
+  sql(db, "UPDATE ai_queries SET input=replace(input,'birinci','bambaşka') WHERE conversation_id='c-old';");
+  assert.ok(conversations.discover(ctx, { apps: ['warp'] }).some((s) => s.sessionId === 'c-old'));
+  await convindex.build(ctx, { embed: false });
+  const ids = convindex.catalog(ctx, { apps: ['warp'] }).conversations.map((c) => c.id);
+  assert.ok(ids.includes('warp:c-full') && !ids.some((id) => /old/.test(id)), ids.join());
+  assert.ok(!runFeed(h, ['--app', 'warp']).rows.some((r) => /old/.test(r.id)));
+});
+
+test('droid: a forgotten session does not come back from the other place', async () => {
+  const copy = (h) =>
+    write(
+      h,
+      'cfg/cloud-chats/droid/d-main.jsonl',
+      lines([
+        { cloudChat: 1, app: 'droid', id: 'd-main', partial: false },
+        { role: 'user', text: 'Fatura ekranına süzgeç ekle' },
+      ]),
+    );
+  const forgetThen = async (first, then) => {
+    const h = home();
+    const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+    first(h);
+    await convindex.build(ctx, { embed: false });
+    convindex.forget(ctx, 'droid:d-main', { confirm: true });
+    then(h);
+    assert.ok(conversations.discover(ctx, { apps: ['droid'] }).some((s) => s.sessionId === 'd-main'));
+    await convindex.build(ctx, { embed: false });
+    const ids = convindex.catalog(ctx, { apps: ['droid'] }).conversations.map((c) => c.id);
+    assert.ok(!ids.some((id) => /d-main/.test(id)), ids.join());
+    assert.deepEqual(runFeed(h, ['--app', 'droid']).rows, []);
+  };
+  await forgetThen(copy, seedDroid);
+  await forgetThen(seedDroid, (h) => {
+    fs.rmSync(path.join(h, '.factory'), { recursive: true });
+    copy(h);
+  });
+});
+
+test('warp: a chat here that cannot be read hides no cloud copy of another', { skip: SQLITE_SKIP }, async () => {
   const h = home();
   seedWarp(h);
-  const copy = (id) =>
-    write(h, 'cfg/cloud-chats/warp/' + id + '.jsonl', lines([{ cloudChat: 1, app: 'warp', id: id }, { role: 'user' }]));
-  copy('srv-old');
-  copy('srv-only');
   const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
   await warpcopy.pull(ctx);
-  const srcs = conversations.discover(ctx, { apps: ['warp'] });
-  assert.deepEqual(
-    srcs.filter((s) => s.kind === 'cloud-chat').map((s) => s.sessionId),
-    ['srv-only'],
+  ['srv-old', 'srv-only'].forEach((id) =>
+    write(
+      h,
+      'cfg/cloud-chats/warp/' + id + '.jsonl',
+      lines([
+        { cloudChat: 1, app: 'warp', id: id, partial: false },
+        { role: 'user', text: 'birinci' },
+        { role: 'user', text: "ikinci: it's fine" },
+      ]),
+    ),
   );
+  const ids = () => conversations.discover(ctx, { apps: ['warp'] }).map((s) => s.sessionId);
+  assert.ok(ids().includes('srv-old') && ids().includes('srv-only'));
+  const file = warp.chatFile(warp.containerStores(ctx)[0].chats, 'c-old');
+  fs.appendFileSync(file, '{"role":');
+  // Nobody knows what the one here says, so the copy does not take its place.
+  assert.ok(ids().includes('c-old') && !ids().includes('srv-old'), ids().join());
+  assert.ok(ids().includes('srv-only'), ids().join());
+});
+
+test('warp: the index follows a chat to its copy and holds it once', { skip: SQLITE_SKIP }, async () => {
+  const h = home();
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  const rows = () =>
+    convindex
+      .catalog(ctx, { apps: ['warp'] })
+      .conversations.map((c) => c.id)
+      .sort();
+  seedWarp(h, LINUX_DIR);
+  await convindex.build(ctx, { embed: false });
+  assert.ok(rows().includes('warp:c-old'));
+  // The cloud copy stands in for the prompts here, so the old row goes with them.
+  const copy = path.join(h, 'cfg/cloud-chats/warp/srv-old.jsonl');
+  write(
+    h,
+    'cfg/cloud-chats/warp/srv-old.jsonl',
+    lines([
+      { cloudChat: 1, app: 'warp', id: 'srv-old', partial: false },
+      { role: 'user', text: 'birinci' },
+      { role: 'user', text: "ikinci: it's fine" },
+      { role: 'assistant', text: 'cevap' },
+    ]),
+  );
+  await convindex.build(ctx, { embed: false });
+  assert.deepEqual(
+    rows().filter((id) => /old/.test(id)),
+    ['warp:srv-old'],
+  );
+  assert.ok(fs.existsSync(copy));
+
+  // The same chat, unchanged, is now read from keyflip's copy of the Mac's file.
+  fs.rmSync(copy);
+  fs.rmSync(path.join(h, LINUX_DIR), { recursive: true });
+  seedWarp(h);
+  await warpcopy.pull(ctx);
+  const report = await convindex.build(ctx, { embed: false });
+  const row = convindex.catalog(ctx, { apps: ['warp'] }).conversations.find((c) => c.id === 'warp:c-full');
+  assert.match(row.path, /warp-local/);
+  assert.equal(report.coverage ? report.coverage.notReached : 0, 0);
 });
 
 test('conv feed: a forgotten conversation stays out', async () => {

@@ -487,6 +487,13 @@ function gatewayRouting(settingsPath) {
 function syncBack(ctx, name, opts) {
   const dir = dirOf(ctx, name);
   if (!fs.existsSync(dir)) return { account: name, result: 'no-dir' };
+  if (!profiles.exists(ctx.configDir, name)) {
+    // Removed meanwhile (the rule of session.syncBack): nothing brings its login back, and the one a job wrote since
+    // then goes too.
+    const stays = forgetDir(ctx, dir, opts, true);
+    stays.forEach((s) => _log.log('jobs: ' + name + ' is removed, but ' + s.path + ' stays: ' + s.why));
+    return { account: name, result: stays.length ? 'removed-stays' : 'removed' };
+  }
   // A one-year-token account holds no renewable login in its directory: nothing to save back.
   if (loginKind(ctx, name) === 'long-lived') return { account: name, result: 'long-lived' };
   const same = sameAccount(ctx, name, identityOf(dir));
@@ -511,10 +518,13 @@ function syncBack(ctx, name, opts) {
   }
 }
 
-function dirNames(ctx) {
+// opts.removed: also the directories of removed accounts that hold a login again.
+function dirNames(ctx, opts) {
   try {
     return fs.readdirSync(accountsRoot(ctx)).filter(function (n) {
-      return profiles.isValidName(n) && profiles.exists(ctx.configDir, n);
+      if (!profiles.isValidName(n)) return false;
+      if (profiles.exists(ctx.configDir, n)) return true;
+      return !!(opts && opts.removed) && fs.existsSync(path.join(dirOf(ctx, n), '.credentials.json'));
     });
   } catch {
     return [];
@@ -524,7 +534,7 @@ function dirNames(ctx) {
 // Directory -> saved login, for every account directory. Run BEFORE any renewal of the saved logins,
 // so a renewal never spends a refresh token a job has already rotated.
 function syncBackAll(ctx, opts) {
-  return dirNames(ctx).map(function (n) {
+  return dirNames(ctx, { removed: true }).map(function (n) {
     return syncBack(ctx, n, opts);
   });
 }
@@ -546,31 +556,43 @@ function syncForwardAll(ctx, opts) {
 function syncAll(ctx, opts) {
   const back = syncBackAll(ctx, opts);
   const fwd = syncForwardAll(ctx, opts);
-  return back.map(function (b, i) {
-    return { account: b.account, back: b.result, forward: fwd[i] ? fwd[i].result : null };
+  return back.map(function (b) {
+    const f = fwd.find((x) => x.account === b.account); // a removed account has none
+    return { account: b.account, back: b.result, forward: f ? f.result : null };
   });
 }
 
-// The account is removed: its directory keeps no login (the credential file and the identity go, and its Keychain
-// copy with explicit Keychain consent; conversation files a job wrote stay). Where the Keychain copy may remain,
-// the directory is marked for prepare().
+// The account is removed: its job directory and the directory of its parallel session (`keyflip run`) keep no login (the
+// credential file and the identity go, and the Keychain copy with explicit Keychain consent; conversation files stay).
+// Where the Keychain copy may remain, the job directory is marked for prepare().
+// -> what stays: [{ path, why }]
 function forget(ctx, name, opts) {
   let dir;
   try {
     dir = dirOf(ctx, name);
   } catch {
-    return false;
+    return [];
   }
-  if (!fs.existsSync(dir)) return false;
+  return forgetDir(ctx, dir, opts, true).concat(forgetDir(ctx, session.sessionDir(ctx, name), opts, false));
+}
+function forgetDir(ctx, dir, opts, mark) {
+  if (!fs.existsSync(dir)) return [];
+  const stays = [];
+  const file = path.join(dir, '.credentials.json');
   try {
-    fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
-  } catch {
-    /* ignore */
+    fs.rmSync(file, { force: true });
+  } catch (e) {
+    stays.push({ path: file, why: 'could not be removed (' + ((e && e.code) || 'error') + ')' });
   }
   const removed = hasKeychainConsent(ctx, opts) && removeKeychainCopy(ctx, dir, opts);
+  if (!removed && !noKeychainCopy(ctx, dir, opts))
+    stays.push({
+      path: dir,
+      why: "its login may still be in the Keychain, as '" + _login.isoKeychainService(dir) + "' (Keychain Access)",
+    });
   try {
     // Before the identity goes: if the mark cannot be written, the identity still tells whose directory it was.
-    if (!removed) atomicWrite(path.join(dir, FORGOTTEN), '', 0o600);
+    if (mark && !removed) atomicWrite(path.join(dir, FORGOTTEN), '', 0o600);
     const cfgPath = path.join(dir, '.claude.json');
     const cfg = claudeCfg.readConfig(cfgPath);
     if (cfg) {
@@ -581,7 +603,7 @@ function forget(ctx, name, opts) {
   } catch {
     /* ignore */
   }
-  return true;
+  return stays;
 }
 
 export {

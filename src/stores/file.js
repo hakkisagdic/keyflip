@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { atomicWrite } from '../fsutil.js';
 import { registerSecret } from '../redact.js';
+import { isMissing } from '../readfault.js';
 
 class FileStore {
   constructor(opts) {
@@ -50,11 +51,13 @@ class FileStore {
   setProfile(name, blob) {
     this._write(this._profPath(name), blob);
   }
+  // -> false when the file could not be removed.
   delProfile(name) {
     try {
       fs.unlinkSync(this._profPath(name));
+      return true;
     } catch (e) {
-      /* ignore */
+      return isMissing(e);
     }
   }
 }

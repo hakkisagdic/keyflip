@@ -465,6 +465,93 @@ test('K9: conv verify is green on a fully indexed home and names a conversation 
   assert.strictEqual(kiro.totals.discovered, 0);
 });
 
+test('conv verify is red and names the store when one could not be read, whole or in part', function () {
+  const h = home();
+  index(h);
+  assert.strictEqual(verify(h).status, 0);
+  // opencode's database is damaged, and Codex' folder is there but cannot be opened (a link to itself: no permission
+  // bits, so that it also holds for root).
+  const db = path.join(h, '.local', 'share', 'opencode', 'opencode.db');
+  fs.mkdirSync(path.dirname(db), { recursive: true });
+  fs.writeFileSync(db, 'not a sqlite database at all');
+  const codex = path.join(h, '.codex', 'sessions');
+  fs.mkdirSync(path.dirname(codex), { recursive: true });
+  fs.symlinkSync(codex, codex);
+  const red = verify(h);
+  assert.strictEqual(red.status, 1, red.stdout);
+  const v = json(red).verify;
+  assert.strictEqual(v.ok, false);
+  assert.strictEqual(v.totals.gaps, 0, 'no conversation is blamed');
+  assert.deepStrictEqual(
+    v.stores.map((s) => [s.app, s.path]),
+    [
+      ['codex', codex],
+      ['opencode', db],
+    ],
+  );
+  assert.match(v.stores[0].error, /could not be read \(ELOOP\)/);
+  const human = run(h, ['conv', 'verify']);
+  assert.strictEqual(human.status, 1);
+  assert.ok(human.stdout.includes(codex) && human.stdout.includes(db), human.stdout);
+  assert.doesNotMatch(human.stdout, /source is in the index/);
+  // Another app's store is no matter of `--app claude`.
+  const claude = verify(h, ['--app', 'claude']);
+  assert.strictEqual(claude.status, 0, claude.stdout);
+  assert.deepStrictEqual(json(claude).verify.stores, []);
+  // A store read in part (here: a copy of Warp's chats without its newest writes) is not whole either.
+  fs.rmSync(db);
+  fs.rmSync(codex);
+  const copy = path.join(h, '.config', 'keyflip', 'cloud-chats', 'warp-local');
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(path.join(copy, 'stable.json'), JSON.stringify({ warpCopy: 1, chats: [], logUnread: true }));
+  const part = verify(h);
+  assert.strictEqual(part.status, 1, part.stdout);
+  const stores = json(part).verify.stores;
+  assert.deepStrictEqual(
+    stores.map((s) => [s.app, s.part]),
+    [['warp', true]],
+  );
+});
+
+test('conv verify names a chat folder of VS Code that could not be read', function () {
+  const h = home();
+  index(h);
+  const chats = path.join(h, '.config', 'Code', 'User', 'workspaceStorage', 'ws1', 'chatSessions');
+  fs.mkdirSync(path.dirname(chats), { recursive: true });
+  assert.strictEqual(verify(h).status, 0, 'a workspace without chats is no fault');
+  fs.symlinkSync(chats, chats); // a link to itself cannot be opened, also not by root
+  const red = verify(h);
+  assert.strictEqual(red.status, 1, red.stdout);
+  const v = json(red).verify;
+  assert.strictEqual(v.totals.gaps, 0);
+  assert.deepStrictEqual(
+    v.stores.map((s) => [s.app, s.path]),
+    [['vscode-chat', chats]],
+  );
+  assert.strictEqual(verify(h, ['--app', 'claude']).status, 0);
+});
+
+test('conv verify names a project folder of Claude Code that could not be read', function (t) {
+  if (process.platform === 'win32' || process.getuid() === 0) return t.skip('needs a folder this user cannot open');
+  const h = home();
+  index(h);
+  const locked = path.join(h, '.claude', 'projects', '-work-locked');
+  fs.mkdirSync(locked);
+  assert.strictEqual(verify(h).status, 0);
+  fs.chmodSync(locked, 0);
+  try {
+    const red = verify(h);
+    assert.strictEqual(red.status, 1, red.stdout);
+    assert.deepStrictEqual(
+      json(red).verify.stores.map((s) => [s.app, s.path]),
+      [['claude', locked]],
+    );
+    assert.strictEqual(verify(h, ['--app', 'codex']).status, 0);
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
+});
+
 test('K9: verify finds a missing stored image, a missing raw item and a missing chunk file', function () {
   const h = home();
   index(h);

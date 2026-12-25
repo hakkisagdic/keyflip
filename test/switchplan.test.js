@@ -32,6 +32,13 @@ function facts(overrides) {
   );
 }
 
+test('an app whose last switch did not finish is planned again', function () {
+  const half = facts({ activeCliEmail: 'me@gmail.com', appActiveProfile: 'gmail', appHalfSwitched: true });
+  assert.strictEqual(plan.build(half, {}).mode, 'app-only');
+  assert.match(plan.build(half, {}).warns.join(' '), /did not finish/);
+  assert.strictEqual(plan.build(Object.assign({}, half, { appHalfSwitched: false }), {}).mode, 'browser-only');
+});
+
 test('a normal switch plans every surface it can move', function () {
   const p = plan.build(facts(), {});
   assert.strictEqual(p.mode, 'plain');

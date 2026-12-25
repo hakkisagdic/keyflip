@@ -8,8 +8,8 @@
 - **Cost intelligence** — `keyflip cost status` (utilization + $ where token totals are known — never
   inferred from a %), `keyflip cost predict <acct>` (time-to-limit), `keyflip cost by-project` (per-repo
   token/cost, priced per transcript line too), `keyflip cost rates [model]` (the billable card: cache read
-  0.1x / 5m write 1.25x / 1h write 2x, the 200K long-context premium 2x in / 1.5x out on the whole
-  request, fast mode 6x), `keyflip cost prices [--refresh|--clear|--pin <sha256>]` (which price table
+  0.025x to 0.1x by model / 5m write 1.25x / 1h write 2x, a long-context tier only where the model has
+  one, fast mode 2x on 5.x and 6x on 4.x), `keyflip cost prices [--refresh|--clear|--pin <sha256>]` (which price table
   the estimates use; `--refresh` is the ONLY command that touches the network). (MCP: `keyflip_cost_status`
   / `_cost_predict` / `_cost_by_project` / `_cost_rates` / `_cost_prices`, all read-only;
   `keyflip_cost_prices_refresh` needs `confirm`.)

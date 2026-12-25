@@ -40,7 +40,7 @@ keyflip notify send --title "Quota alert" --body "Switched to alice" [--open URL
 
 ## Exit Codes & Fallback Policy
 
-There is **no fallback to `osascript`**. If the app is missing (`app-missing`), running off macOS (`not-macos`), or notification permission is not granted (`not-allowed`), no banner is shown and one sanitized line is appended to `~/.config/keyflip/notify.log` (`0600`, without title/body/secrets):
+There is **no fallback to `osascript`**. If the app is missing (`app-missing`), running off macOS (`not-macos`), notification permission is not granted (`not-allowed`), or an argument is refused (`invalid-group`, `invalid-open-url`, `invalid-title`, `invalid-body`), no banner is shown and one sanitized line is appended to `~/.config/keyflip/notify.log` (`0600`, without title/body/secrets):
 
 | Exit code | Meaning |
 | --- | --- |

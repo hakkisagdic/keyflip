@@ -31,6 +31,7 @@ import * as _embed from './embed.js';
 import { makeEmbedLink, FastPathDue } from './embedlink.js';
 import * as _secretscan from './secretscan.js';
 import { maskOutbound } from './outboundmask.js';
+import { cutShown, maskTitle, partOf } from './remotemask.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
@@ -785,6 +786,16 @@ function dropSearchSummary(sourceFile) {
 
 // One line for a person about a file dropSourcesVectorsAllSpaces() could not clean.
 function leftOnDiskText(left, whose) {
+  if (left.what === 'copy')
+    return (
+      "keyflip's own copy of " +
+      whose +
+      ' is still there: ' +
+      left.file +
+      ' (' +
+      left.reason +
+      '); no answer shows it, and if it is not yours to keep, remove it yourself'
+    );
   if (left.what === 'index file') {
     return (
       'a file of ' +
@@ -1370,7 +1381,7 @@ function chunkBody(m, maskFn) {
   if (!body || m.machine !== true) {
     return { text: body, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
   }
-  const head = body.length > MACHINE_CAP ? body.slice(0, MACHINE_CAP).trimEnd() + ' …' : body;
+  const head = body.length > MACHINE_CAP ? cutShown(body, MACHINE_CAP).trimEnd() + ' …' : body;
   return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
 }
 
@@ -3057,11 +3068,16 @@ function isForgotten(id, keys) {
 }
 
 // The only way to remove an indexed conversation on purpose: it writes conv-index/forgotten.json
-// first, drops the conversation from both index layers, and never touches the source file.
+// first, drops the conversation from both index layers, puts what `conv pull` copied of it aside, and never touches the source.
 // Without `confirm` it changes nothing and returns the plan. `--undo` un-hides it; a later build
 // brings it back from the still-present source.
 function forget(ctx, ref, opts) {
   return _convforget.forget(ctx, ref, opts || {}, forgetCore());
+}
+
+// What `conv pull` asks before it copies a chat (see forgottenChats in convforget.js).
+function forgottenChats(ctx) {
+  return _convforget.forgottenChats(ctx, forgetCore());
 }
 
 // ---- run guard -------------------------------------------------------------------------------
@@ -4887,6 +4903,7 @@ async function buildRun(ctx, opts, box) {
     changed: 0,
     removed: 0,
     skipped: 0,
+    unreadable: 0,
     empty: 0,
     live: 0,
     rechunk: 0,
@@ -4944,6 +4961,7 @@ async function buildRun(ctx, opts, box) {
   // an unreadable history and an empty one must not print the same line.
   (sources.storeIssues || []).forEach((issue) => {
     report.skipped++;
+    if (issue.noMessage) report.unreadable++;
     report.errors.push(issue);
   });
   (sources.storeWarnings || []).forEach((w) => report.warnings.push(w));
@@ -5224,6 +5242,12 @@ async function buildRun(ctx, opts, box) {
       let outcome = 'done';
       let marked = false;
       try {
+        // The index has this Slack day from its .jsonl, which is still there but gives no message now (a store issue
+        // says so). The .json may hold less, so it does not replace the indexed day.
+        if (src.passedOver && byKey[path.resolve(src.passedOver)]) {
+          unreadableKeys.add(srcKey);
+          continue;
+        }
         // Fast path BEFORE parsing: an unchanged file keeps its id and hash by definition, so a
         // no-op build is a stat() per source instead of re-reading every transcript. A row from
         // an older id scheme is re-parsed once, so the id is re-derived under the current one.
@@ -5395,8 +5419,11 @@ async function buildRun(ctx, opts, box) {
           next[id] = Object.assign(
             {},
             had,
+            // The same chat can be read from another place than before, like keyflip's copy of Warp's.
+            { path: src.path },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
+            src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             imageFields(conv),
           );
@@ -5431,6 +5458,7 @@ async function buildRun(ctx, opts, box) {
             },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
+            src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             imageFields(conv),
           );
@@ -5497,6 +5525,7 @@ async function buildRun(ctx, opts, box) {
             },
             conv.parentId ? { parentId: conv.parentId } : {},
             src.subId ? { subId: src.subId } : {},
+            src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             imageFields(conv),
           );
@@ -5540,6 +5569,7 @@ async function buildRun(ctx, opts, box) {
         if (oldVec) entry.oldVec = oldVec;
         if (conv.parentId) entry.parentId = conv.parentId;
         if (src.subId) entry.subId = src.subId;
+        if (src.cloudId) entry.cloudId = src.cloudId;
         if (conv.capped) entry.capped = true;
         // Which account worked on it — stated if the user said so, inferred from the switch
         // timeline otherwise (and labelled as an inference).
@@ -5570,6 +5600,7 @@ async function buildRun(ctx, opts, box) {
           continue;
         }
         report.skipped++;
+        report.unreadable++;
         unreadableKeys.add(srcKey);
         pushCapped(
           report.errors,
@@ -5641,11 +5672,19 @@ async function buildRun(ctx, opts, box) {
   // Full discovery means anything absent is gone. Filtered builds must not delete the rest.
   // An empty app list is NO filter (the CLI passes []), so it must still count as a full build:
   // otherwise a deleted conversation keeps its row, chunk file and vector forever.
+  // A folder that could not be read says nothing about the files in it.
+  const unread = (sources.storeIssues || []).filter((i) => i.unread).map((i) => path.resolve(i.path) + path.sep);
   const full = !scanStop && !(opts.apps && opts.apps.length) && !opts.limitSources && !sources.truncated;
   const nowIsoForGone = () => (ctx.now && ctx.now()) || new Date().toISOString();
   if (full) {
     foundForgotten.forEach((src, id) => _convforget.nameForgotten(ctx, id, src, forgetCore()));
     const claimedKeys = new Set(claimed.values());
+    // Chats whose words are now read, all of them, from a copy that is in the index under its own id.
+    const standsIn = new Set();
+    sources.forEach((src) => {
+      if (src.insteadOf && claimedKeys.has(conversations.sourceKey(src)))
+        src.insteadOf.forEach((o) => standsIn.add(o.id));
+    });
     Object.keys(meta.sources).forEach((id) => {
       if (!next[id]) {
         const s = meta.sources[id];
@@ -5664,8 +5703,18 @@ async function buildRun(ctx, opts, box) {
         // deletes chat files on purpose and reads the history from the index. Superseded rows
         // (id scheme bump, collision re-claim) and rows with no chunks on disk are still removed.
         const goneOnly = !!s && !!sk && !claimedKeys.has(sk) && !discoveredKeys.has(sk);
-        if (goneOnly && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
+        // A Slack day can be missing from the discovery while its file is there: empty, or passed over for the day's
+        // other file. It is not gone.
+        if (goneOnly && s.app === 'slack' && fs.existsSync(s.path) && fs.existsSync(chunkPath(ctx, id))) {
+          next[id] = s;
+          return;
+        }
+        if (goneOnly && !standsIn.has(id) && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
           next[id] = s.sourceGoneAt ? s : Object.assign({}, s, { sourceGoneAt: nowIsoForGone() });
+          return;
+        }
+        if (goneOnly && unread.some((dir) => sk.startsWith(dir)) && fs.existsSync(chunkPath(ctx, id))) {
+          next[id] = s;
           return;
         }
         if (supersededOrGone) {
@@ -9415,7 +9464,7 @@ function activeSources(ctx, meta, opts) {
     if (opts.sinceMs && Date.parse(s.updatedAt || '') < opts.sinceMs) return;
     if (
       opts.cwd &&
-      String(s.cwd || '')
+      String(opts.maskText ? opts.maskText(s.cwd || '') : s.cwd || '')
         .toLowerCase()
         .indexOf(String(opts.cwd).toLowerCase()) === -1
     )
@@ -9448,6 +9497,7 @@ function needles(qterms, rawQuery) {
   return Object.keys(set);
 }
 
+// opts.maskText of a search: a wider mask for a remote client, before the text is cut (a hint can stand outside the cut).
 function makeSnippet(text, terms) {
   // fold() keeps the length, so a position in `low` is a position in `text`.
   const low = _bm25.fold(text);
@@ -9462,6 +9512,12 @@ function makeSnippet(text, terms) {
   return (
     (start > 0 ? '…' : '') + String(text).slice(start, end).replace(/\s+/g, ' ').trim() + (end < low.length ? '…' : '')
   );
+}
+
+// The title of a hit, masked. For a remote client its end is masked before another mask makes the title shorter.
+function shownTitle(src, opts) {
+  const masked = _convmask.maskConvOutput(src.title || '');
+  return opts.maskText ? { text: maskTitle(src.title || ''), count: masked.count } : masked;
 }
 
 // Same text, another conversation: the duplicate is dropped from the page, so keep a pointer
@@ -9511,7 +9567,7 @@ function rescoreMine(ctx, scored, scoreOf) {
       const count = new Map();
       toks.forEach((t) => count.set(tokenHash(t), (count.get(tokenHash(t)) || 0) + 1));
       const tf = h.tf.map((pair) => [pair[0], count.get(tokenHash(pair[0])) || 0]).filter((pair) => pair[1]);
-      if (tf.length) out.push({ id: id, chunk: h.chunk, score: scoreOf(tf, toks.length) });
+      if (tf.length) out.push({ id: id, chunk: h.chunk, score: scoreOf(tf, toks.length), tf: tf });
     });
   }
   out.sort((a, b) => b.score - a.score);
@@ -9523,6 +9579,119 @@ function hitText(chunks, i, opts, ownCache, id) {
   if (!opts.mine) return chunks[i].text;
   if (!ownCache.has(id)) ownCache.set(id, _convmine.ownerTexts(chunks, CHUNK_OVERLAP));
   return ownCache.get(id)[i];
+}
+
+// How many pieces of a long turn on each side are masked together with the one that is shown (some 10 000 characters).
+const SHOWN_SPAN = 8;
+// How many chunks a lexical search for a remote client masks beyond one page (see rescoreShown).
+const MAX_UNSHOWN = 200;
+
+// For a remote client (opts.maskText): the part [from, to) of chunk `i`, masked. A long turn is stored as overlapping pieces,
+// and one can hold half a value, or a value without the word that names it. So the pieces around it are put together,
+// masked as one text, and the part is taken out of that.
+function shownPart(chunks, i, from, to, maskText) {
+  const textOf = (k) => String(chunks[k].text || '');
+  const seamAt = (k) => {
+    if (k < 1 || k >= chunks.length) return null;
+    const s = _convmine.seam(textOf(k - 1), textOf(k), CHUNK_OVERLAP);
+    if (s) return s;
+    return chunks[k].ih && chunks[k].ih === chunks[k - 1].ih ? { body: 0, exact: false } : null;
+  };
+  const own = textOf(i);
+  const here = seamAt(i);
+  const body = here ? here.body : 0;
+  let out = '';
+  if (from < body) {
+    // The copy of the question is a cut text too: it is taken out of the first piece of the turn.
+    let first = i;
+    while (seamAt(first)) first--;
+    const end = own.startsWith(' …\n\n', body - 4) ? body - 4 : body - 2;
+    const until = Math.min(to, end);
+    if (from < until)
+      out = textOf(first).startsWith(own.slice(0, end))
+        ? partOf(textOf(first), maskText(textOf(first)), from, until)
+        : maskText(own.slice(from, until));
+    out += own.slice(Math.max(from, end), Math.min(to, body));
+    if (to <= body) return out;
+  }
+  let a = i;
+  for (let s = here; s && s.exact && i - a < SHOWN_SPAN; s = seamAt(a)) a--;
+  let full = textOf(a);
+  let at = body; // where the own text of chunk `i` starts in `full`
+  for (let k = a + 1; k <= i + SHOWN_SPAN; k++) {
+    const s = seamAt(k);
+    if (!s || !s.exact) break;
+    if (k === i) at = full.length - CHUNK_OVERLAP;
+    full += textOf(k).slice(s.body + CHUNK_OVERLAP);
+  }
+  let part = partOf(full, maskText(full), at + Math.max(from, body) - body, at + to - body);
+  // Where a piece cannot be put together with its neighbour, the word at the cut is left out.
+  const cutStart = here ? !here.exact : chunks[i].k === 'overflow' && !chunks[i].p;
+  if (cutStart && from <= body) part = part.replace(/^\s*\S+/, '…');
+  const next = seamAt(i + 1);
+  if (next && !next.exact && to === own.length) part = part.replace(/(?<!\S)\S+\s*$/, '…');
+  return out + part;
+}
+
+// hitText() for a remote client.
+function shownText(chunks, i, opts) {
+  if (!opts.mine) return shownPart(chunks, i, 0, String(chunks[i].text || '').length, opts.maskText);
+  const part = (k, from, to) => (k === i ? shownPart(chunks, k, from, to, opts.maskText) : '');
+  return _convmine.ownerTexts(chunks, CHUNK_OVERLAP, part)[i];
+}
+
+// The [term, count] pairs that `text` holds, and its length in words.
+function termsIn(text, tf) {
+  const toks = _bm25.tokenize(text);
+  const count = new Map();
+  toks.forEach((t) => count.set(t, (count.get(t) || 0) + 1));
+  return { tf: tf.map((pair) => [pair[0], count.get(pair[0]) || 0]).filter((pair) => pair[1]), len: toks.length };
+}
+
+// The index holds the unmasked words. For a remote client the best chunks are scored again on the text it is shown, so a
+// hit, its score and its place come only from words it can see; a chunk without any drops out. A mask takes words away, so
+// a chunk hardly gains by it: the reading ends when a full page scores at least as well as the next chunk did unmasked.
+// -> { scored, partial }; `partial`: MAX_UNSHOWN ended the reading before that. How common a word is (`df`) still counts
+// the unmasked text, so the order can tell that a guessed word is there (docs/REMOTE-MCP.md says so).
+function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
+  const out = [];
+  let left = page + MAX_UNSHOWN;
+  let partial = false;
+  // How many of the chunks read so far keep their place before `score`: at most `cap` of a conversation, no text twice.
+  const ahead = (score, id) => {
+    const used = Object.create(null);
+    const texts = new Set();
+    let n = 0;
+    for (const o of out) {
+      if (o.score < score || (id && o.id !== id) || (o.hash && texts.has(o.hash))) continue;
+      if ((used[o.id] || 0) >= cap) continue;
+      used[o.id] = (used[o.id] || 0) + 1;
+      texts.add(o.hash);
+      n++;
+    }
+    return n;
+  };
+  const full = new Set(); // conversations that have their `cap`: every later chunk scores less
+  for (const h of scored) {
+    if (out.length >= page && ahead(h.score) >= page) break;
+    if (full.has(h.id)) continue;
+    if (ahead(h.score, h.id) >= cap) {
+      full.add(h.id);
+      continue;
+    }
+    if (!left) {
+      partial = true;
+      break;
+    }
+    const chunks = chunksOf(h.id);
+    if (!chunks[h.chunk]) continue;
+    left--;
+    const text = shownText(chunks, h.chunk, opts);
+    const seen = termsIn(text, h.tf);
+    if (!seen.tf.length) continue;
+    out.push({ id: h.id, chunk: h.chunk, score: scoreOf(seen.tf, seen.len), text: text, hash: chunks[h.chunk].h });
+  }
+  return { scored: out.sort((a, b) => b.score - a.score), partial: partial };
 }
 
 // ---- typo tolerance ------------------------------------------------------------------------
@@ -9710,11 +9879,13 @@ function lexical(ctx, query, opts) {
   // Pass 2, only when the exact search is weak: a long term nobody wrote (a typo), or fewer
   // matching chunks than a page. Terms within a small edit distance of the query term, taken
   // from the index vocabulary, are scanned as extra terms that count for less than the real one.
+  // Not for a remote client: the counts and the vocabulary are those of the unmasked text, so what a near spelling brings
+  // would tell about a word that is masked.
   const df1 = Object.create(null);
   docs.forEach((d) => d.tf.forEach((pair) => (df1[pair[0]] = (df1[pair[0]] || 0) + 1)));
   const longTerms = Array.from(new Set(qterms)).filter((t) => t.length >= FUZZY_MIN_LEN && t.length <= FUZZY_MAX_LEN);
   const missing = longTerms.filter((t) => !df1[t]);
-  const targets = missing.length ? missing : docs.length < page ? longTerms : [];
+  const targets = opts.maskText ? [] : missing.length ? missing : docs.length < page ? longTerms : [];
   const weight = Object.create(null);
   let fuzzy = null;
   if (targets.length) {
@@ -9788,6 +9959,20 @@ function lexical(ctx, query, opts) {
   // belong to a conversation that is already on the page.
   const cap = opts.perConv == null ? 1 : Math.max(1, opts.perConv);
   const chunkCache = new Map();
+  const chunksOf = (id) => {
+    let chunks = chunkCache.get(id);
+    if (!chunks) {
+      chunks = readChunks(chunkPath(ctx, id));
+      chunkCache.set(id, chunks);
+    }
+    return chunks;
+  };
+  let partial = false; // a remote client is told when not every match was read
+  if (opts.maskText) {
+    const read = rescoreShown(scored, chunksOf, scoreOf, opts, page, cap);
+    scored = read.scored;
+    partial = read.partial || mineUnread > 0;
+  }
   const ownCache = new Map();
   const hits = [];
   const seen = Object.create(null);
@@ -9802,11 +9987,7 @@ function lexical(ctx, query, opts) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
     if (used >= cap) continue;
-    let chunks = chunkCache.get(h.id);
-    if (!chunks) {
-      chunks = readChunks(chunkPath(ctx, h.id));
-      chunkCache.set(h.id, chunks);
-    }
+    const chunks = chunksOf(h.id);
     const c = chunks[h.chunk];
     if (!c) continue;
     const shown = hitText(chunks, h.chunk, opts, ownCache, h.id);
@@ -9820,7 +10001,7 @@ function lexical(ctx, query, opts) {
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
     const maskedBody = _convmask.maskConvOutput(shown);
-    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const maskedTitle = shownTitle(src, opts);
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
     if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
@@ -9839,7 +10020,7 @@ function lexical(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(maskedBody.text, need),
+      snippet: makeSnippet(opts.maskText ? h.text : maskedBody.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
@@ -9852,6 +10033,7 @@ function lexical(ctx, query, opts) {
   const result = { ok: true, hits: hits, scanned: totalDocs, collapsed: collapsed, masked: totalMasked };
   if (fuzzy) result.fuzzy = fuzzy;
   if (mineUnread) result.mineUnread = mineUnread;
+  if (partial) result.partial = true;
   return result;
 }
 
@@ -10441,10 +10623,12 @@ async function semantic(ctx, query, opts) {
   let scan = 'full';
   let rowsMs = 0;
   let missing = false; // more than 1% of the listed vectors cannot be read
+  let left = false; // the prefilter handed on only a part of the vectors
   if (bits) {
     const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
     const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
     bitsMs += tick();
+    left = cands.length < validVectors;
     let unreadSources = 0;
     let fallback = false;
     if (cands.length) {
@@ -10510,6 +10694,7 @@ async function semantic(ctx, query, opts) {
     observedDim = full.observedDim;
     scanned = full.scanned;
     scan = 'full';
+    left = false;
     rowsMs += tick();
   }
   // The space was chosen from the lists. When the vectors they name are not on disk, look at the files and choose again.
@@ -10554,7 +10739,7 @@ async function semantic(ctx, query, opts) {
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
     const maskedBody = _convmask.maskConvOutput(shown);
-    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const maskedTitle = shownTitle(src, opts);
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
     if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
@@ -10573,7 +10758,7 @@ async function semantic(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(maskedBody.text, needlesForQuery),
+      snippet: makeSnippet(opts.maskText ? shownText(chunks, h.i, opts) : maskedBody.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
@@ -10584,10 +10769,14 @@ async function semantic(ctx, query, opts) {
     hits.push(hit);
   }
   const textMs = tick();
+  // Only the nearest chunks were read. With `mine`, or when a few long conversations hold them all, they can leave the page
+  // short although more would match. `_page`: how many hits the caller shows of a wider list.
+  const partial = hits.length < (opts._page || page) && (left || scored.length >= want);
   return {
     ok: true,
     mode: 'semantic',
     hits: hits,
+    ...(partial ? { partial: true } : {}),
     collapsed: collapsed,
     masked: totalMasked,
     coverage: { sources: covered, total: keys.length },
@@ -10718,8 +10907,8 @@ async function searchLayers(ctx, query, opts, mode) {
   if (mode !== 'lexical') reads.chosen = resolveSearchSpace(ctx, opts); // the main layer's choice holds for the raw one
   const wide = Object.assign({}, opts, {
     raw: false,
-    account: null,
     limit: Math.max(page, 50),
+    _page: opts._page || page,
   });
   const main = await searchMode(ctx, query, Object.assign({}, wide, { _layer: 'main' }), mode);
   const rctx = rawCtx(ctx);
@@ -10758,6 +10947,7 @@ async function searchLayers(ctx, query, opts, mode) {
     raw: { scanned: raw.scanned || 0, hits: (raw.hits || []).length, reason: raw.reason || null },
   });
   if (!out.space && raw.space) out.space = raw.space;
+  if (raw.partial) out.partial = true;
   if (!main.ok) out.mainReason = main.reason;
   return out;
 }
@@ -10767,7 +10957,7 @@ async function searchLayers(ctx, query, opts, mode) {
 // reads chunk text, never image bytes.
 async function searchImages(ctx, query, opts, mode) {
   const limit = opts.limit || 10;
-  const wide = Object.assign({}, opts, { hasImage: false, limit: Math.max(limit * 10, 100) });
+  const wide = Object.assign({}, opts, { hasImage: false, limit: Math.max(limit * 10, 100), _page: null });
   const r = await search(ctx, query, wide);
   if (!r || !r.ok || !r.hits) return r;
   const cache = new Map();
@@ -10780,10 +10970,11 @@ async function searchImages(ctx, query, opts, mode) {
     kept.push(Object.assign({}, h, { images: ls }));
     if (kept.length >= limit) break;
   }
-  return _convmask.maskSearchResult(
-    Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode }),
-    opts._maskMap,
-  );
+  const out = Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode });
+  // The labels are looked for after the wide page was filled, so behind a full one there can be more.
+  if (kept.length >= (opts._page || limit)) delete out.partial;
+  else if (r.hits.length >= wide.limit) out.partial = true;
+  return _convmask.maskSearchResult(out, opts._maskMap);
 }
 
 async function searchMode(ctx, query, opts, mode) {
@@ -10791,7 +10982,8 @@ async function searchMode(ctx, query, opts, mode) {
   if (mode === 'semantic') return semantic(ctx, query, opts);
   if (mode === 'hybrid') {
     // Independent retrievers: run them together so a hybrid is not the sum of both latencies.
-    const wide = Object.assign({}, opts, { limit: Math.max(opts.limit || 10, 50) });
+    const page = opts.limit || 10;
+    const wide = Object.assign({}, opts, { limit: Math.max(page, 50), _page: opts._page || page });
     const both = await Promise.all([lexical(ctx, query, wide), semantic(ctx, query, wide)]);
     const lex = both[0];
     const sem = both[1];
@@ -10799,7 +10991,6 @@ async function searchMode(ctx, query, opts, mode) {
       // `lex` ran wide (max(limit,50)) so that fusion would have enough candidates to survive
       // diversify. With no semantic list there is nothing to fuse, so cut back to the page the
       // caller asked for — otherwise `--limit 3` silently printed 50 results.
-      const page = opts.limit || 10;
       const hits = lex.hits.slice(0, page);
       // Each kept hit already carries the twins folded into it, so counting them here stays
       // honest about this page (twins folded into hits beyond the cut are not claimed).
@@ -10830,6 +11021,7 @@ async function searchMode(ctx, query, opts, mode) {
     if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     if (lex.mineUnread) out.mineUnread = lex.mineUnread;
+    if (lex.partial || sem.partial) out.partial = true;
     return out;
   }
   return { ok: false, reason: 'bad-mode', hits: [] };
@@ -10858,10 +11050,10 @@ function expandHit(ctx, hit, opts) {
   for (let i = from; i <= to; i++) {
     const mr = _convmask.maskConvOutput(chunks[i].text);
     maskedCount += mr.count;
-    parts.push(mr.text);
+    parts.push(opts && opts.maskText ? shownText(chunks, i, { maskText: opts.maskText }) : mr.text);
   }
   const src = meta.sources[hit.id];
-  const titleRes = _convmask.maskConvOutput(src.title || '');
+  const titleRes = shownTitle(src, opts || {});
   maskedCount += titleRes.count;
   if (opts && opts.stats) opts.stats.masked = (opts.stats.masked || 0) + maskedCount;
   const out = {
@@ -10898,7 +11090,7 @@ function contextPack(ctx, query, hits, opts) {
   let n = 0;
   const reads = searchReads(null); // one copy of the index list for all hits
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads });
+    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads, maskText: opts.maskText });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');
@@ -10909,7 +11101,7 @@ function contextPack(ctx, query, hits, opts) {
       'source: `' + s.id + '` · updated: ' + (s.updatedAt || '?') + (s.cwd ? ' · cwd: ' + s.cwd : ''),
       '',
     ].join('\n');
-    let body = ex.text;
+    let body = opts.maskText ? opts.maskText(ex.text) : ex.text; // before the cut below, see makeSnippet
     const room = budget - used - head.length;
     // Count the source only once it is actually included: `n` drives the "no chunks" line.
     if (room < 200) break;
@@ -12226,6 +12418,7 @@ export {
   forgottenPath,
   readForgotten,
   forgottenKeysOf,
+  forgottenChats,
   leftOnDiskText,
   build,
   rescrub,

@@ -37,10 +37,23 @@ import * as _config from './config.js';
 import * as _notify from './notify.js';
 import * as _lockfile from './lockfile.js';
 import * as _mcprun from './mcprun.js';
+import * as _toolusage from './toolusage.js';
 import { pidAlive } from './pid.js';
 import { isMissing, unreadable } from './readfault.js';
 
-const TOOLS = ['claude', 'claude-desktop', 'kiro', 'agy', 'qoder', 'cursor', 'codex', 'chatgpt', 'script', 'other'];
+const TOOLS = [
+  'claude',
+  'claude-desktop',
+  'kiro',
+  'agy',
+  'qoder',
+  'cursor',
+  'codex',
+  'copilot',
+  'chatgpt',
+  'script',
+  'other',
+];
 const AGENT_BINARIES = [
   'claude',
   'kiro',
@@ -51,12 +64,14 @@ const AGENT_BINARIES = [
   'cursor-agent',
   'qoder',
   'opencode',
+  'copilot',
 ];
 const DEFAULT_MAX_RUN_HOURS = {
   agy: 6,
   kiro: 6,
   qoder: 6,
   codex: 6,
+  copilot: 6,
   cursor: 6,
   claude: 12,
   'claude-desktop': 12,
@@ -2347,6 +2362,17 @@ function resolveMaxRunMs(ctx, tool, maxHoursOpt) {
 
 // ---- caller side ------------------------------------------------------------------------------------
 
+const COPILOT_NO_SIGN_IN =
+  'GitHub Copilot is not signed in here, so the job was not started. Sign in once with `copilot login`, or with ' +
+  '`gh auth login` (Copilot uses that sign-in too), or start this command with COPILOT_GITHUB_TOKEN, GH_TOKEN or ' +
+  'GITHUB_TOKEN set (a classic ghp_ token does not work)';
+
+// `copilot -p …`: a run nobody watches, which can only fail when there is no sign-in.
+function isCopilotPrompt(cmd) {
+  if (path.basename(cmd[0]) !== 'copilot') return false;
+  return cmd.some((a) => a === '-p' || a === '--prompt' || a.indexOf('--prompt=') === 0);
+}
+
 /**
  * Hand a command to the runner. Returns the job record (state running, or queued when the runner has
  * not picked it up within waitMs). Throws when the runner is certainly not serving; an unknown runner
@@ -2384,6 +2410,15 @@ async function submit(ctx, spec, opts) {
     if (!fs.statSync(cwd).isDirectory()) throw new Error('x');
   } catch {
     throw new Error('--cwd is not a directory: ' + cwd);
+  }
+  if (isCopilotPrompt(cmd)) {
+    const deps = Object.assign({ env: spec.env || process.env }, opts.deps);
+    if (!_toolusage.copilotSignIn(ctx, deps)) {
+      const err = new Error(COPILOT_NO_SIGN_IN);
+      // @ts-ignore
+      err.code = 'COPILOT_SIGNED_OUT';
+      throw err;
+    }
   }
   const nowMs = opts.nowMs !== undefined ? opts.nowMs : nowMsOf(opts.deps);
   const callerPid = typeof spec.callerPid === 'number' ? spec.callerPid : process.pid;

@@ -1139,6 +1139,19 @@ test('the account filter uses the stored account', async function () {
   assert.strictEqual(yahooPage.accountFiltered, 'yahoo');
 });
 
+test('search hasImage: says partial when the wide page was full and too few of its hits hold an image', async function () {
+  const ctx = ctxFor();
+  const chat = (id, text) => writeClaude(ctx, id, [{ type: 'user', message: { role: 'user', content: text } }]);
+  for (let i = 0; i < 101; i++) chat('plain-' + i, 'zebra zebra zebra number ' + i);
+  chat('picture', 'zebra [image: image/png, 8x6] ' + 'word '.repeat(100));
+  await convindex.build(ctx, {});
+  const search = (limit) => convindex.search(ctx, 'zebra', { mode: 'lexical', hasImage: true, limit: limit });
+  const cut = await search(1); // looks at the best 100
+  assert.deepStrictEqual([cut.hits.length, cut.partial], [0, true]);
+  const all = await search(11); // at 110
+  assert.deepStrictEqual([all.hits.map((h) => h.id), 'partial' in all], [['claude:local:picture'], false]);
+});
+
 test('when the embedding model changes, vectors regenerate incrementally newest-first across dimension changes', async function () {
   const ctx = ctxFor();
   writeClaude(ctx, 'old-chat', [

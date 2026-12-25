@@ -44,6 +44,7 @@ const TITLE_MAX = 200;
 const BODY_MAX = 600;
 const OPEN_URL_MAX = 2048;
 const GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const GROUP_HELP = 'invalid --group value: use letters, digits and . _ : / - (128 at most), a letter or a digit first';
 const DESKTOP_TIMEOUT_MS = 5000;
 const DESKTOP_FIRST_RUN_TIMEOUT_MS = 120000;
 const BUILD_APP_SCRIPT = fileURLToPath(new URL('../scripts/build-keyflip-app.sh', import.meta.url));
@@ -394,28 +395,33 @@ function recordDesktopPermissionKnown(ctx, resolved, status) {
 async function sendDesktop(ctx, params, opts) {
   params = params && typeof params === 'object' ? params : {};
   opts = opts || {};
+  // A refused call goes to the log too: a script that ignores the exit code would otherwise lose every banner unseen.
+  const refuse = function (reason, message) {
+    appendNotifyLog(ctx, { status: reason, exitCode: 2, detail: message });
+    return { ok: false, code: 2, reason: reason, message: message };
+  };
 
   if (typeof params.title !== 'string') {
-    return { ok: false, code: 2, reason: 'invalid-title', message: 'notification --title is required' };
+    return refuse('invalid-title', 'notification --title is required');
   }
   const title = cutText(params.title, TITLE_MAX);
   if (!title.trim()) {
-    return { ok: false, code: 2, reason: 'invalid-title', message: 'notification --title is required' };
+    return refuse('invalid-title', 'notification --title is required');
   }
 
   if (typeof params.body !== 'string') {
-    return { ok: false, code: 2, reason: 'invalid-body', message: 'notification --body is required' };
+    return refuse('invalid-body', 'notification --body is required');
   }
   const body = cutText(params.body, BODY_MAX);
   if (!body.trim()) {
-    return { ok: false, code: 2, reason: 'invalid-body', message: 'notification --body is required' };
+    return refuse('invalid-body', 'notification --body is required');
   }
 
   let openUrl = null;
   if (params.open !== undefined) {
     const v = validateOpenUrl(params.open);
     if (!v.ok) {
-      return { ok: false, code: 2, reason: 'invalid-open-url', message: v.reason };
+      return refuse('invalid-open-url', v.reason);
     }
     openUrl = v.url;
   }
@@ -424,7 +430,7 @@ async function sendDesktop(ctx, params, opts) {
   if (params.group !== undefined) {
     group = validateGroup(params.group);
     if (!group) {
-      return { ok: false, code: 2, reason: 'invalid-group', message: 'invalid --group value' };
+      return refuse('invalid-group', GROUP_HELP);
     }
   }
 

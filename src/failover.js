@@ -1679,7 +1679,7 @@ async function verify(ctx, opts) {
   // 3. modelIds
   const cliTarget = cfg(ctx, 'failover.cliTarget', 'launcher');
   const requiredModels = String(
-    cfg(ctx, 'failover.modelIds', 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5') || '',
+    cfg(ctx, 'failover.modelIds', 'claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5') || '',
   )
     .split(',')
     .map(function (s) {

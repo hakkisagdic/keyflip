@@ -344,6 +344,22 @@ function launchdLoaded(label, runner) {
   return String((r && r.stdout) || '').indexOf(label) !== -1;
 }
 
+// What launchd last saw of each job: { <label>: { pid, lastExit } }, from one `launchctl list`, whose rows are
+// "<pid|-> <last exit|-signal|-> <label>". lastExit is null when launchd shows none. {} when it did not answer.
+function launchdExits(runner) {
+  const r = runner('launchctl', ['list']);
+  const out = {};
+  if (!r || r.code !== 0) return out;
+  String(r.stdout || '')
+    .split('\n')
+    .forEach(function (line) {
+      const m = /^\s*(\d+|-)\s+(-?\d+|-)\s+(\S.*?)\s*$/.exec(line);
+      if (!m) return;
+      out[m[3]] = { pid: m[1] === '-' ? null : Number(m[1]), lastExit: m[2] === '-' ? null : Number(m[2]) };
+    });
+  return out;
+}
+
 // When the job last produced anything. launchd appends the job's stdout/stderr to its log file, so a
 // log older than twice the cadence means the job is not running even though the plist says it should.
 function lastRunAt(logPathStr) {
@@ -469,9 +485,12 @@ function hhmm(rec, job) {
 // last speak" is answered in one place.
 function inventory(ctx, opts) {
   opts = opts || {};
+  let exits = null; // launchd's own rows, read once and only when a loaded job needs them
   return Object.keys(JOBS).map(function (name) {
     const job = JOBS[name];
     const st = status(ctx, Object.assign({ job: name }, opts));
+    if (st.kind === 'launchd' && st.loaded && !exits) exits = launchdExits(opts.run || (ctx && ctx.run) || run);
+    const seen = (st.loaded && exits && exits[job.label]) || null;
     const rec = st.recorded;
     // The promise date: the receipt when there is one, else the plist's own mtime — an install older
     // than receipts still has a file that says when it was made.
@@ -492,6 +511,10 @@ function inventory(ctx, opts) {
       installed: st.installed,
       loaded: st.loaded,
       lastRun: st.lastRun,
+      // How its last finished run ended (0 = fine, a negative number = a signal), or null when nobody says. A job
+      // that dies at start still writes its error to the log, so `lastRun` alone calls it healthy. The always-on
+      // daemon is healthy while it runs: launchd keeps the exit of the process before it until the next logout.
+      lastExit: seen && !(seen.pid && modeOf(job) === 'continuous') ? seen.lastExit : null,
       // The interval the job was agreed to, in minutes — null for anything with no cadence.
       everyMinutes: job.interval ? (rec && rec.interval ? rec.interval : job.interval) : null,
       cadenceMs: cadenceMsOf(job, rec),
@@ -674,6 +697,7 @@ export {
   hhmm,
   inventory,
   launchdLoaded,
+  launchdExits,
   lastRunAt,
   dreamCommand,
   refreshCommand,

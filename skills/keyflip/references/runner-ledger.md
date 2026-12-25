@@ -35,9 +35,13 @@ keyflip run stop <id>                     # SIGTERM to the job's own group, SIGK
 ```
 
 `--owner` is `<tool>:<session-or-name>`; tool is one of claude, claude-desktop, kiro, agy, qoder,
-cursor, codex, chatgpt, script or other. The command returns the job id at once. Jobs are recorded
+cursor, codex, copilot, chatgpt, script or other. The command returns the job id at once. Jobs are recorded
 under the keyflip config directory (`runner/jobs/<id>.json`) and survive a restart of the runner.
 `stop` signals only the process group recorded at start, never anything found by name.
+
+`keyflip run --owner copilot:<name> -- copilot -p "…"` spends GitHub Copilot's monthly premium requests with the
+sign-in that is already there (`copilot login`, `gh auth login`, or a token variable); without one the job is refused
+and nothing is queued. `keyflip pools` shows what is left of the month.
 
 ## Critical sections
 
