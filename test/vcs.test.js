@@ -116,6 +116,58 @@ test('undo reverts the last change; restore returns to a past ref', function (t)
   assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
 });
 
+// An older keyflip's .gitignore named fewer private folders and files: what it versioned is still in its commits.
+test('undo and restore bring back neither an older .gitignore nor a private file it did not name', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  ['restore', 'restore first', 'undo'].forEach(function (how) {
+    const ctx = makeCtx();
+    const at = (n) => path.join(ctx.configDir, n);
+    const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' }).trim();
+    const secrets = ['cloud-chats/a.json', 'app/work.json', 'deep/app/x.json', 'auth.json', 'deep/work.cred'];
+    const write = (n, text) => {
+      fs.mkdirSync(path.dirname(at(n)), { recursive: true });
+      fs.writeFileSync(at(n), text);
+    };
+    write('.gitignore', 'creds/\n');
+    write('v.json', 'ONE');
+    secrets.forEach((n) => write(n, 'OLD'));
+    git('init', '-q');
+    git('add', '-A');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'old keyflip');
+    const first = git('rev-parse', '--short', 'HEAD');
+
+    write('v.json', 'TWO');
+    secrets.forEach((n) => write(n, 'NEW'));
+    // `restore first`: the first command of the new keyflip, with the old list still in place.
+    if (how !== 'restore first') {
+      vcs.autoCommit(ctx, 'set two');
+      assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json'], how);
+    }
+
+    assert.strictEqual((how === 'undo' ? vcs.undo(ctx) : vcs.restore(ctx, first)).ok, true, how);
+    assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE', how);
+    assert.strictEqual(fs.readFileSync(at('.gitignore'), 'utf8'), vcs.GITIGNORE, how);
+    secrets.forEach((n) => assert.strictEqual(fs.readFileSync(at(n), 'utf8'), 'NEW', how + ': ' + n));
+    assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json'], how);
+    write('creds/new.cred', 'NEW');
+    vcs.commit(ctx, 'next');
+    assert.deepStrictEqual(tracked(ctx.configDir), ['.gitignore', 'v.json'], how + ', next entry');
+  });
+});
+
+test('restore to an entry that holds only the list of private files changes nothing; a wrong ref is said', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  vcs.ensureRepo(ctx);
+  const first = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+  vcs.autoCommit(ctx, 'set one');
+
+  assert.deepStrictEqual(vcs.restore(ctx, first), { ok: true });
+  assert.strictEqual(fs.readFileSync(path.join(ctx.configDir, 'v.json'), 'utf8'), 'ONE');
+  assert.strictEqual(vcs.restore(ctx, 'nothere').reason, 'bad-ref');
+});
+
 // FAB-4800: going back in the history moves no login, so the account a person chose for the desktop app stays chosen.
 test('undo and restore keep the chosen account and the applied fleet commands, also when versioned before', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
@@ -166,6 +218,73 @@ test('undo and restore keep the chosen account and the applied fleet commands, a
   const u = vcs.undo(c.ctx);
   assert.strictEqual(u.ok, true, u.detail);
   assert.deepStrictEqual(both(c), ['TWO', 'third']);
+});
+
+// keyflip.log gets lines without an entry in the history; git refused to revert as soon as it had one more.
+test('undo works with new lines in the log and the ledger, and neither undo nor restore loses a line', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  const records = ['logs/keyflip.log', 'ledger/2026-01.jsonl', '.update-check.json'];
+  const all = [];
+  const line = function (text) {
+    all.push(text);
+    records.forEach((n) => fs.appendFileSync(at(n), text + '\n'));
+  };
+  const change = function (label) {
+    line('during ' + label);
+    fs.writeFileSync(at('v.json'), label);
+    if (label === 'TWO') fs.writeFileSync(at('new.json'), 'made by TWO');
+    vcs.autoCommit(ctx, label);
+    line('after ' + label);
+  };
+  const check = function (what, label) {
+    assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), label, what);
+    assert.strictEqual(fs.existsSync(at('new.json')), label === 'TWO', what);
+    records.forEach((n) => assert.strictEqual(fs.readFileSync(at(n), 'utf8'), all.join('\n') + '\n', what + ': ' + n));
+  };
+  fs.mkdirSync(at('logs'));
+  fs.mkdirSync(at('ledger'));
+  fs.writeFileSync(at('v.json'), 'ONE');
+  line('first');
+  vcs.ensureRepo(ctx);
+  const first = vcs.log(ctx, 1)[0].ref;
+  change('TWO');
+  const undo = function (what, label) {
+    const u = vcs.undo(ctx);
+    assert.strictEqual(u.ok, true, what + ': ' + u.reason + ' ' + u.detail);
+    check(what, label);
+    assert.strictEqual(vcs.autoCommit(ctx, 'left over'), false, what + ': everything is in its entry');
+    line('after the ' + what);
+  };
+  undo('undo', 'ONE');
+  undo('undo of the undo', 'TWO');
+  assert.match(vcs.log(ctx, 1)[0].subject, /^Revert "Revert "keyflip: TWO""$/);
+  assert.strictEqual(vcs.restore(ctx, first).ok, true);
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE');
+  records.forEach((n) => assert.strictEqual(fs.readFileSync(at(n), 'utf8'), all.join('\n') + '\n', 'restore: ' + n));
+});
+
+test('undo does not touch a file that was changed since the last entry, and says so', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  for (const n of ['a.json', 'v.json']) fs.writeFileSync(at(n), 'ONE');
+  vcs.ensureRepo(ctx);
+  for (const n of ['a.json', 'v.json']) fs.writeFileSync(at(n), 'TWO');
+  vcs.autoCommit(ctx, 'two');
+  const ref = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(at('v.json'), 'not in the history');
+  const u = vcs.undo(ctx);
+  assert.strictEqual(u.ok, false);
+  assert.match(u.reason, /nothing was taken back: a file was changed since the last entry .*v\.json/);
+  assert.strictEqual(vcs.log(ctx, 1)[0].ref, ref);
+  assert.strictEqual(fs.readFileSync(at('a.json'), 'utf8'), 'TWO');
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'not in the history');
+  assert.deepStrictEqual(
+    fs.readdirSync(at('.git')).filter((n) => n.startsWith('keyflip')),
+    [],
+  );
 });
 
 test('disable writes a .noversion marker; isEnabled then false', function (t) {

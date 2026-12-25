@@ -53,14 +53,33 @@ function logLines(ctx, since, opts) {
 // one when a window reaches the login page. A single refused request is no such line, and neither is a cookie that is
 // replaced by a newer one, or the page that asks a signed-in person to confirm who they are (stepUp).
 function refusedInLog(ctx, since, opts) {
-  return logLines(ctx, since, opts).some(function (line) {
-    const m = /\[signin\] (?:cookie sessionKey removed\b(.*)|window \d+ at the login page\b(.*))/.exec(line);
-    if (!m) return false;
-    return m[1] !== undefined ? !/\bcause overwrite\b/.test(m[1]) : !/\bstepUp: yes\b/.test(m[2]);
-  });
+  return lastRefusal(ctx, since, opts) !== null;
+}
+// When the last of these lines was written (epoch ms), or null.
+function lastRefusal(ctx, since, opts) {
+  const line = logLines(ctx, since, opts).filter(isRefusal).pop();
+  return line === undefined ? null : sessionage.stampMs(line) || since;
+}
+function isRefusal(line) {
+  const m = /\[signin\] (?:cookie sessionKey removed\b(.*)|window \d+ at the login page\b(.*))/.exec(line);
+  if (!m) return false;
+  return m[1] !== undefined ? !/\bcause overwrite\b/.test(m[1]) : !/\bstepUp: yes\b/.test(m[2]);
+}
+
+// Did a person sign in to `target` in the app after its last refusal, and is the app still on it? Then it is where the
+// switch wanted it. Only seen when the look comes late, as after a crash: watch() ends at a refusal at once.
+function signedInAgain(ctx, since, target, opts) {
+  const refused = lastRefusal(ctx, since, opts);
+  const own = accountOf(ctx, target).accountUuid;
+  if (refused === null || !own) return false;
+  const last = accountLines(ctx, since, opts)
+    .filter((l) => l.org === undefined && l.at > refused)
+    .pop();
+  return !!last && last.id === own.toLowerCase();
 }
 
 // Watch the app after it was opened. true = it kept its sign-in, false = refused, null = nothing to check.
+// opts.target: the account it was opened for. A sign-in a person made there since the refusal counts as kept.
 async function watch(ctx, opts) {
   opts = opts || {};
   if (!ctx.appDataDir) return null;
@@ -76,12 +95,13 @@ async function watch(ctx, opts) {
     };
   const steps = typeof opts.polls === 'number' ? opts.polls : process.env.KEYFLIP_TEST_CLAUDE ? 1 : WATCH_STEPS;
   const stepMs = typeof opts.stepMs === 'number' ? opts.stepMs : STEP_MS;
+  const again = () => !!(opts.since && opts.target) && signedInAgain(ctx, opts.since, opts.target, opts);
   let last = null;
   for (let i = 0; i < steps; i++) {
     await sleep(process.env.KEYFLIP_TEST_CLAUDE && opts.stepMs === undefined ? 1 : stepMs);
     last = probe();
-    if (last === false) return false; // the app dropped the cookie
-    if (opts.since && refusedInLog(ctx, opts.since, opts)) return false;
+    // The app dropped the cookie, or says that it was refused.
+    if (last === false || (opts.since && refusedInLog(ctx, opts.since, opts))) return again();
   }
   return last === true;
 }
@@ -335,11 +355,14 @@ function readRefused(ctx) {
     return {};
   }
 }
-// ok: what watch() said about the sign-in the app was opened with.
-function noteVerdict(ctx, name, ok) {
+// ok: what watch() said about the sign-in the app was opened with, at `since` (when known). A refusal is one of the copy
+// that was saved then, also when a person signed in again after it; a copy saved since holds another sign-in.
+function noteVerdict(ctx, name, ok, since) {
   if (ok !== true && ok !== false) return;
+  if (ok && since && refusedInLog(ctx, since)) ok = false;
   const all = readRefused(ctx);
   const t = ok ? null : savedTimes(ctx, name);
+  if (t && since && t.signedInAt > since) return;
   if (!t && !Object.hasOwn(all, name)) return;
   if (t) all[name] = { signedInAt: t.signedInAt, at: new Date().toISOString() };
   else if (ok) delete all[name];

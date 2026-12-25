@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import * as secretpaths from './secretpaths.js';
 import * as backuprotate from './backuprotate.js';
+import * as fleet from './fleet.js';
 import { isMissing, unreadable } from './readfault.js';
 
 const DEFAULT_KEEP = 3;
@@ -27,9 +28,10 @@ const SKIP = secretpaths.SECRET_DIRS.concat([
 // *.pem/*.sql, .credentials.json, mcp-registry.json, stray *credentials.json) or a volatile
 // cache/lock, wherever it sits.
 // Runtime state of the autoswitch service (a pending Desktop restart, an engaged failover) is
-// volatile too: restoring a stale one would replay a restart or re-engage a paid API.
+// volatile too: restoring a stale one would replay a restart or re-engage a paid API. So is the account a person
+// chose for the desktop app (desktophold.js): a restore moves no login, so that choice must not go back either.
 const VOLATILE_FILE =
-  /^\.lock|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
+  /^\.lock|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^desktop-manual\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
 function skipFile(name) {
   return VOLATILE_FILE.test(name) || secretpaths.isSecretFile(name);
 }
@@ -64,7 +66,8 @@ function copyOver(src, dest) {
   }
 }
 
-function copyInto(srcDir, destDir, skipDirs) {
+// skip: names left out at the top level, besides what is never copied.
+function copyInto(srcDir, destDir, skip) {
   let entries = [];
   try {
     entries = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -73,8 +76,9 @@ function copyInto(srcDir, destDir, skipDirs) {
   }
   let n = 0;
   entries.forEach(function (ent) {
+    if (skip && skip.indexOf(ent.name) !== -1) return;
     if (ent.isDirectory()) {
-      if (SKIP.indexOf(ent.name) !== -1 || (skipDirs && skipDirs.indexOf(ent.name) !== -1)) return;
+      if (SKIP.indexOf(ent.name) !== -1) return;
       n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name));
     } else if (ent.isFile()) {
       if (skipFile(ent.name)) return;
@@ -168,11 +172,15 @@ function restore(ctx, nameOrIndex) {
   const before = dirSize(target.path);
   create(ctx, { suffix: 'pre-restore', keep: Infinity }); // safety net that never prunes the target
   if (!fs.existsSync(target.path)) throw new Error('the backup being restored disappeared — aborting');
+  // The list of the fleet commands carried out here only grows: with the older copy in its place, or without the ids in
+  // it, a command would run a second time.
+  const applied = fleet.addApplied(ctx, path.join(target.path, fleet.APPLIED_FILE)) ? 1 : 0;
   // copy the backup's files back over configDir (additive; never touches creds)
   // The change history (.git) already holds every version since; the backup's older copy comes back only
   // where there is none.
   const hasHistory = fs.existsSync(path.join(ctx.configDir, '.git'));
-  const restored = copyInto(target.path, ctx.configDir, hasHistory ? ['.git'] : []);
+  const restored =
+    applied + copyInto(target.path, ctx.configDir, [fleet.APPLIED_FILE].concat(hasHistory ? ['.git'] : []));
   if (before > 0 && restored === 0) throw new Error('restore copied 0 files (backup unreadable) — nothing changed');
   return { name: target.name, files: restored };
 }
