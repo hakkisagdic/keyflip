@@ -469,7 +469,7 @@ SCHEMA['conv.extraOpencodeDbs'] = {
 SCHEMA['conv.slackDir'] = {
   type: 'string',
   default: '',
-  help: 'Folder with Slack days to index as conversations of the app "slack": <folder>/<channel>/YYYY-MM-DD.json (Slack\'s own export) or .jsonl (one message per line). Absolute path; empty = off. keyflip only reads it.',
+  help: 'Folder with Slack days to index as conversations of the app "slack": <folder>/<channel>/YYYY-MM-DD.json (Slack\'s own export) or .jsonl (one message per line). Absolute path; empty = off. keyflip only reads it. After a change of names in its users.json run `keyflip conv index --force`.',
 };
 SCHEMA['conv.slackMe'] = {
   type: 'string',

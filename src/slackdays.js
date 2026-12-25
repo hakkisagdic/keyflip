@@ -36,9 +36,17 @@ function namesOf(v) {
   );
 }
 
-// { days: [{ path, channel, day }], issues: [{ path, error, unread? }] }. A day in both formats is read from the .jsonl.
-// Links are not followed, as in the other sources. `unread`: a folder that could not be read, so a day missing from the
-// list may still be there.
+function isEmpty(file) {
+  try {
+    return fs.statSync(file).size === 0;
+  } catch {
+    return true;
+  }
+}
+
+// { days: [{ path, channel, day }], issues: [{ path, error, unread? }] }. A day in both formats is read from the .jsonl,
+// unless that one is empty. Links are not followed, as in the other sources. `unread`: a folder that could not be read,
+// so a day missing from the list may still be there.
 function discover(ctx) {
   const root = rootOf(ctx);
   if (!root) return { days: [], issues: [] };
@@ -68,18 +76,22 @@ function discover(ctx) {
     const byDay = new Map();
     files.forEach((f) => {
       const m = f.isFile() ? DAY_RE.exec(f.name) : null;
-      if (m && (m[2] === 'jsonl' || !byDay.has(m[1]))) byDay.set(m[1], path.join(dir, f.name));
+      if (!m) return;
+      const file = path.join(dir, f.name);
+      const other = byDay.get(m[1]);
+      if (!other || (m[2] === 'jsonl' ? !isEmpty(file) : isEmpty(other))) byDay.set(m[1], file);
     });
     byDay.forEach((file, day) => days.push({ path: file, channel: c.name, day: day }));
   });
   return { days: days, issues: issues };
 }
 
-// users.json of an export: id -> the name shown in Slack.
+// users.json of an export: id -> the name shown in Slack. Only a regular file is opened, never a link.
 function readUsers(file) {
   const out = new Map();
   try {
-    if (fs.statSync(file).size > USERS_MAX_BYTES) return out;
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > USERS_MAX_BYTES) return out;
     const list = JSON.parse(fs.readFileSync(file, 'utf8'));
     (Array.isArray(list) ? list : []).forEach((u) => {
       const p = (u && u.profile) || {};
@@ -109,11 +121,12 @@ function plain(text, users) {
     .replace(/&amp;/g, '&');
 }
 
+// { rows, broken }: `broken` counts the lines that are no JSON.
 function rowsOf(input, file) {
   if (/\.json$/i.test(file)) {
     const list = JSON.parse(input);
     if (!Array.isArray(list)) throw new Error('not a Slack export day: ' + path.basename(file) + ' holds no list');
-    return list;
+    return { rows: list, broken: 0 };
   }
   const out = [];
   let broken = 0;
@@ -125,17 +138,23 @@ function rowsOf(input, file) {
       broken++; // a line still being written
     }
   });
-  // Not "a day without messages": that would take the conversation out of the index.
-  if (broken && !out.length) throw new Error('no line of ' + path.basename(file) + ' could be read');
-  return out;
+  return { rows: out, broken: broken };
 }
 
-// The day's messages in time order, in the shape conversations.js normalises.
-function parse(ctx, input, file) {
+// `<author>: <text>` of a message that is not yours. The index tells who spoke by a `User: ` or `Assistant: ` after a
+// blank line (convmine.js), so a part of the message that opens like that follows without the blank line.
+function quoted(author, text) {
+  return (author + ': ' + text).replace(/(?:\r?\n){2,}(?=(?:User|Assistant): )/g, '\n');
+}
+
+// The day's messages in time order, in the shape conversations.js normalises. `warnings` gets a note when lines could
+// not be read.
+function parse(ctx, input, file, warnings) {
   const me = namesOf(config.get(ctx, 'conv.slackMe'));
   const users = readUsers(path.join(path.dirname(path.dirname(file)), 'users.json'));
   const messages = [];
-  rowsOf(input, file).forEach((m) => {
+  const { rows, broken } = rowsOf(input, file);
+  rows.forEach((m) => {
     if (!m || typeof m !== 'object' || (m.subtype && !TALK.has(m.subtype))) return;
     const text = plain(str(m.text, m.metin), users).trim();
     const ts = Number(m.ts);
@@ -148,10 +167,13 @@ function parse(ctx, input, file) {
     const said = thread && thread !== m.ts ? ' (reply)' : '';
     messages.push({
       role: mine ? 'user' : 'assistant',
-      text: mine ? text : (author || 'unknown') + said + ': ' + text,
+      text: mine ? text : quoted((author || 'unknown') + said, text),
       ts: ts,
     });
   });
+  // Not "a day without messages": that would take the conversation out of the index.
+  if (broken && !messages.length) throw new Error('no line of ' + path.basename(file) + ' could be read as a message');
+  if (broken && warnings) warnings.push({ path: file, error: 'skipped ' + broken + ' line(s) that could not be read' });
   return messages.sort((a, b) => a.ts - b.ts);
 }
 

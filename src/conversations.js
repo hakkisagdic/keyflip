@@ -1320,8 +1320,8 @@ function parseTraycer(input, src, opts) {
   return withFallbackTitle(conv, fileUuid);
 }
 
-function parseSlackDay(ctx, input, src) {
-  const messages = normalizeMessages(slackdays.parse(ctx, input, src.path));
+function parseSlackDay(ctx, input, src, warnings) {
+  const messages = normalizeMessages(slackdays.parse(ctx, input, src.path, warnings));
   return makeConv({
     id: 'slack:' + src.idHint,
     app: 'slack',
@@ -2266,7 +2266,7 @@ function load(ctx, src, opts) {
   else if (src.kind === 'vscode-chat') conv = parseVscodeChat(input, src, opts);
   else if (src.kind === 'cowork-audit') conv = parseCoworkAudit(input, src, opts);
   else if (src.kind === 'traycer-chat') conv = parseTraycer(input, src, opts);
-  else if (src.kind === 'slack-day') conv = parseSlackDay(ctx, input, src);
+  else if (src.kind === 'slack-day') conv = parseSlackDay(ctx, input, src, warnings);
   else if (src.kind === 'droid-session') conv = parseDroidSession(input, src, opts);
   else if (src.kind === 'cloud-chat') conv = parseCloudChat(input, src, opts);
   else conv = parseForeignSource(input, src, opts);

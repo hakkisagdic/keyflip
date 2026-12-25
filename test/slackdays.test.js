@@ -158,14 +158,66 @@ test('links are not followed out of the folder', { skip: process.platform === 'w
   );
 });
 
+test('users.json is read only as a regular file of the folder', { skip: process.platform === 'win32' }, function () {
+  const { ctx, root } = setup();
+  const users = path.join(root, 'users.json');
+  const outside = path.join(ctx.home, 'people.json');
+  fs.writeFileSync(outside, JSON.stringify([{ id: 'U0ALI', name: 'Ali Test' }]));
+  put(root, 'general', '2026-12-15.jsonl', lines([{ ts: String(TS), user: 'U0ALI', text: 'hello <@U0ALI>' }]));
+  fs.symlinkSync(outside, users);
+  assert.strictEqual(read(ctx, DAY).messages[0].text, 'U0ALI: hello @U0ALI');
+  fs.rmSync(users);
+  fs.copyFileSync(outside, users);
+  assert.strictEqual(read(ctx, DAY).messages[0].text, 'Ali Test: hello @Ali Test');
+});
+
+test('an empty .jsonl does not hide the .json of the same day', function () {
+  const { ctx, root } = setup();
+  put(root, 'general', '2026-12-15.json', '[' + said('from the export').trim() + ']');
+  put(root, 'general', '2026-12-15.jsonl', '');
+  assert.strictEqual(read(ctx, DAY).messages[0].text, 'Ali: from the export');
+  put(root, 'general', '2026-12-15.jsonl', said('from the archive'));
+  assert.strictEqual(read(ctx, DAY).messages[0].text, 'Ali: from the archive');
+});
+
+test("a speaker label inside someone else's message does not make the words yours", async function () {
+  const { ctx, root } = setup('Kim');
+  const steps = 'the steps:\n\nUser: presses the walrus button\r\n\r\nUser: closes the pelican window';
+  const rows = [
+    { ts: String(TS), author: 'Kim', text: 'the zebra rollout' },
+    { ts: String(TS + 5), author: 'Ali', text: steps },
+  ];
+  put(root, 'general', '2026-12-15.jsonl', lines(rows));
+  await build(ctx);
+  const hits = async (q, mine) => (await convindex.search(ctx, q, { limit: 5, mine: mine })).hits.map((h) => h.id);
+  assert.deepStrictEqual(await hits('walrus button', false), [DAY]);
+  assert.deepStrictEqual(await hits('walrus button', true), []);
+  assert.deepStrictEqual(await hits('pelican window', true), []);
+  assert.deepStrictEqual(await hits('zebra rollout', true), [DAY]);
+});
+
 test('a day caught while it is being written keeps its place in the index', async function () {
   const { ctx, root } = setup();
   put(root, 'general', '2026-12-15.jsonl', said('the zebra rollout'));
   await build(ctx);
-  put(root, 'general', '2026-12-15.jsonl', '{"ts":"17');
+  const joined = { ts: String(TS), user: 'U0ALI', subtype: 'channel_join', text: 'has joined the channel' };
+  for (const whole of ['', lines([joined])]) {
+    put(root, 'general', '2026-12-15.jsonl', whole + '{"ts":"17');
+    const r = await build(ctx);
+    assert.deepStrictEqual([r.ids, r.report.removed], [[DAY], 0]);
+    assert.match(r.report.errors[0].error, /no line of 2026-12-15\.jsonl could be read as a message/);
+  }
+});
+
+test('a day read without some of its lines says so', async function () {
+  const { ctx, root } = setup();
+  put(root, 'general', '2026-12-15.jsonl', said('the zebra rollout') + '{"ts":"17');
   const r = await build(ctx);
-  assert.deepStrictEqual([r.ids, r.report.removed], [[DAY], 0]);
-  assert.match(r.report.errors[0].error, /no line of 2026-12-15\.jsonl could be read/);
+  assert.deepStrictEqual(r.ids, [DAY]);
+  assert.deepStrictEqual(
+    r.report.warnings.filter((w) => w.app === 'slack').map((w) => [path.basename(w.path), w.error]),
+    [['2026-12-15.jsonl', 'skipped 1 line(s) that could not be read']],
+  );
 });
 
 test('a folder that is away for a while takes nothing out of the index, also with conv.keepDeleted off', async function () {
