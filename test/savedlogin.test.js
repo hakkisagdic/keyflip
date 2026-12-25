@@ -1,0 +1,317 @@
+// The one way to write, replace or remove a saved login (src/savedlogin.js).
+import './setup.js';
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import * as savedlogin from '../src/savedlogin.js';
+
+const POSIX = process.platform !== 'win32';
+
+function world() {
+  const configDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'kf-saved-')), 'cfg');
+  let n = 0;
+  const ctx = { configDir, now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, n++)).toISOString() };
+  const at = (name) => path.join(configDir, 'surfaces', 'tool', 'alpha', name);
+  const login = {
+    account: 'alpha',
+    kind: 'tool',
+    parts: { 'token.json': at('token.json'), 'reg.json': at('reg.json') },
+  };
+  const ext = {
+    account: 'alpha',
+    kind: 'ext',
+    parts: { store: path.join(configDir, 'browser-sessions', 'alpha.ext') },
+  };
+  return { ctx, login, ext, at };
+}
+const two = (who) => ({ 'token.json': 'token of ' + who, 'reg.json': 'registration of ' + who });
+const mine = { owner: 'account', holds: true };
+const person = { owner: 'person', holds: true };
+const textOf = (p) => {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch {
+    return null;
+  }
+};
+const saved = (login) => Object.values(login.parts).map(textOf);
+const kept = (w, login) => savedlogin.list(w.ctx, login.account, login.kind);
+// A finished folder beside the place, as a module makes it.
+function folder(w, who) {
+  const dir = path.join(w.ctx.configDir, 'browser-sessions', 'alpha.ext.tmp-' + process.pid);
+  fs.mkdirSync(path.join(dir, 'Local', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'Local', '000003.log'), 'state of ' + who);
+  fs.writeFileSync(path.join(dir, 'Local', 'nested', 'CURRENT'), who);
+  fs.writeFileSync(path.join(dir, 'Local', 'LOCK'), '');
+  return { store: { folder: dir } };
+}
+const logOf = (dir) => textOf(path.join(dir, 'Local', '000003.log'));
+
+// Files that nobody may read, whoever runs the tests.
+function denying(denied, fn) {
+  const names = ['readFileSync', 'readdirSync'];
+  const real = names.map((n) => fs[n]);
+  names.forEach(function (n, i) {
+    fs[n] = function (p, ...rest) {
+      if ((String(p) + path.sep).startsWith(denied + path.sep))
+        throw Object.assign(new Error('no'), { code: 'EACCES' });
+      return real[i](p, ...rest);
+    };
+  });
+  try {
+    return fn();
+  } finally {
+    names.forEach((n, i) => (fs[n] = real[i]));
+  }
+}
+// The nth call of fs[name] on such a path fails.
+function failing(name, on, code, fn) {
+  const real = fs[name];
+  let hit = 0;
+  fs[name] = function (...a) {
+    if (on.test(String(name === 'renameSync' ? a[1] : a[0])) && ++hit) throw Object.assign(new Error(code), { code });
+    return real.apply(this, a);
+  };
+  try {
+    return fn();
+  } finally {
+    fs[name] = real;
+    assert.ok(hit, 'the failure was met');
+  }
+}
+
+test('save(): a first login is written, private; the same one again writes nothing and keeps nothing', function () {
+  const w = world();
+  assert.deepStrictEqual(savedlogin.save(w.ctx, w.login, two('alpha'), mine), { ok: true, wrote: true, kept: null });
+  assert.deepStrictEqual(saved(w.login), Object.values(two('alpha')));
+  if (POSIX) assert.strictEqual(fs.statSync(w.at('token.json')).mode & 0o777, 0o600);
+  assert.deepStrictEqual(savedlogin.save(w.ctx, w.login, two('alpha'), mine), { ok: true, wrote: false, kept: null });
+  assert.deepStrictEqual(kept(w, w.login), []);
+});
+
+test('save(): not the account’s, or no sign-in in it: nothing is written, and the answer says why', function () {
+  for (const before of [null, 'alpha']) {
+    const w = world();
+    if (before) savedlogin.save(w.ctx, w.login, two(before), mine);
+    const was = saved(w.login);
+    const no = [
+      [two('x'), { owner: null, holds: true, why: 'its e-mail is that of a and b' }, 'unclear', /its e-mail is that/],
+      [two('x'), { owner: 'jar', holds: true }, 'unclear', /not clear whose/],
+      [two('x'), { owner: 'person', holds: false, why: 'it is signed out' }, 'empty', /it is signed out/],
+      [{ 'token.json': '', 'reg.json': ' \n' }, person, 'empty', /no sign-in/],
+      [{ 'token.json': null, 'reg.json': null }, person, 'empty', /no sign-in/],
+    ];
+    no.forEach(function ([next, how, reason, says]) {
+      const r = savedlogin.save(w.ctx, w.login, next, how);
+      assert.strictEqual(r.reason, reason);
+      assert.match(r.detail, says);
+      assert.match(r.detail, /login saved as alpha stays/);
+    });
+    assert.deepStrictEqual(saved(w.login), was);
+    assert.deepStrictEqual(kept(w, w.login), []);
+  }
+  const w = world();
+  assert.throws(
+    () => savedlogin.save(w.ctx, w.login, two('x'), /** @type {any} */ ({ owner: 'person' })),
+    /how\.holds/,
+  );
+  assert.throws(() => savedlogin.save(w.ctx, w.login, { 'token.json': 'x' }, person), /a part is missing/);
+});
+
+test('save(): every login that another one takes the place of is kept for good, also by a person’s word', function () {
+  const w = world();
+  for (let i = 0; i < 12; i++) assert.ok(savedlogin.save(w.ctx, w.login, two('login ' + i), i % 2 ? mine : person).ok);
+  assert.deepStrictEqual(
+    kept(w, w.login).map((k) => textOf(path.join(k.dir, 'token.json'))),
+    Array.from({ length: 11 }, (_, i) => 'token of login ' + i),
+  );
+  const last = savedlogin.save(w.ctx, w.login, two('again'), person);
+  assert.strictEqual(textOf(path.join(String(last.kept), 'reg.json')), 'registration of login 11');
+  if (POSIX) assert.strictEqual(fs.statSync(String(last.kept)).mode & 0o777, 0o700);
+  // Going back and forth between two makes no more copies than there are logins.
+  const n = kept(w, w.login).length;
+  for (let i = 0; i < 6; i++) savedlogin.save(w.ctx, w.login, two(i % 2 ? 'again' : 'login 3'), person);
+  assert.strictEqual(kept(w, w.login).length, n + 1);
+});
+
+test('save(): of a login that is renewed over and over the last few stay, and none of the others goes for it', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('a stranger'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  for (let i = 1; i <= 9; i++) savedlogin.save(w.ctx, w.login, two('alpha ' + i), { ...mine, same: true });
+  const texts = kept(w, w.login).map((k) => textOf(path.join(k.dir, 'token.json')));
+  assert.deepStrictEqual(
+    texts,
+    ['a stranger', 'alpha 6', 'alpha 7', 'alpha 8'].map((x) => 'token of ' + x),
+  );
+  // One of those, replaced as itself now, is no longer one that may go.
+  savedlogin.save(w.ctx, w.login, two('alpha 6'), person);
+  savedlogin.save(w.ctx, w.login, two('b'), person);
+  for (let i = 1; i <= 9; i++) savedlogin.save(w.ctx, w.login, two('b ' + i), { ...mine, same: true });
+  assert.ok(kept(w, w.login).some((k) => textOf(path.join(k.dir, 'token.json')) === 'token of alpha 6'));
+});
+
+test('save(): a folder goes the same way, whole', function () {
+  const w = world();
+  const place = w.ext.parts.store;
+  assert.strictEqual(savedlogin.save(w.ctx, w.ext, folder(w, 'alpha'), mine).wrote, true);
+  assert.strictEqual(logOf(place), 'state of alpha');
+  assert.strictEqual(savedlogin.save(w.ctx, w.ext, folder(w, 'alpha'), mine).wrote, false);
+  const r = savedlogin.save(w.ctx, w.ext, folder(w, 'beta'), person);
+  assert.strictEqual(logOf(place), 'state of beta');
+  assert.strictEqual(logOf(path.join(String(r.kept), 'store')), 'state of alpha');
+  assert.strictEqual(textOf(path.join(String(r.kept), 'store', 'Local', 'nested', 'CURRENT')), 'alpha');
+  assert.ok(!fs.existsSync(place + '.old'));
+});
+
+test('save(): whatever state the old files are in and whichever step fails, no login that was there is lost', function () {
+  const states = {
+    whole: () => {},
+    'one part gone': (w) => fs.rmSync(w.at('reg.json')),
+    'half a token': (w) => fs.writeFileSync(w.at('token.json'), 'tok'),
+    'one part empty': (w) => fs.writeFileSync(w.at('reg.json'), ''),
+  };
+  const fails = {
+    none: (_, fn) => fn(),
+    'token not to be read': (w, fn) => denying(w.at('token.json'), fn),
+    'registration not to be read': (w, fn) =>
+      textOf(w.at('reg.json')) === null ? fn() : denying(w.at('reg.json'), fn),
+    'kept copies not to be listed': (w, fn) => denying(savedlogin.keptDir(w.ctx, 'alpha', 'tool'), fn),
+    'no room for a copy': (_, fn) => failing('writeFileSync', /unfinished-/, 'ENOSPC', fn),
+    'the copy gets no name': (_, fn) => failing('renameSync', /kept-logins.*Z$/, 'EIO', fn),
+    'no room for the new one': (_, fn) => failing('writeFileSync', /reg\.json\.tmp-/, 'ENOSPC', fn),
+  };
+  for (const [s, make] of Object.entries(states))
+    for (const [f, run] of Object.entries(fails))
+      for (const how of [person, mine, { ...mine, same: true }]) {
+        const w = world();
+        savedlogin.save(w.ctx, w.login, two('first'), person);
+        savedlogin.save(w.ctx, w.login, two('alpha'), person); // so that there are kept copies already
+        make(w);
+        const had = saved(w.login).filter(Boolean);
+        const r = run(w, () => savedlogin.save(w.ctx, w.login, two('new'), how));
+        const what = [s, f, JSON.stringify(how)].join(', ');
+        const now = saved(w.login);
+        const all = now.concat(
+          ...kept(w, w.login).map((k) => ['token.json', 'reg.json'].map((n) => textOf(path.join(k.dir, n)))),
+        );
+        had.concat(Object.values(two('first'))).forEach((t) => assert.ok(all.includes(t), what + ': ' + t));
+        assert.strictEqual(r.ok, f === 'none' || (f.startsWith('registration') && s === 'one part gone'), what);
+        if (r.ok) assert.deepStrictEqual(now, Object.values(two('new')), what);
+        else {
+          assert.deepStrictEqual(now.filter(Boolean), had, what + ': as it was');
+          assert.ok(['unreadable', 'not-kept', 'not-written'].includes(r.reason), what + r.reason);
+          assert.match(r.detail, /alpha stays, and the new one was not saved: /);
+        }
+        assert.deepStrictEqual(
+          fs.readdirSync(path.dirname(w.at('x'))).filter((n) => /tmp|old/.test(n)),
+          [],
+          what,
+        );
+      }
+});
+
+test('save(): a folder that cannot be moved in, or was cut on the way, leaves the old one in place', function () {
+  const w = world();
+  const place = w.ext.parts.store;
+  savedlogin.save(w.ctx, w.ext, folder(w, 'alpha'), mine);
+  const r = failing('renameSync', /alpha\.ext$/, 'EPERM', function () {
+    // only the new one: the way back is a rename to the same name
+    const real = fs.renameSync;
+    fs.renameSync = (a, b) => (/\.old$/.test(a) ? fs.cpSync(a, b, { recursive: true }) : real(a, b));
+    try {
+      return savedlogin.save(w.ctx, w.ext, folder(w, 'beta'), person);
+    } finally {
+      fs.renameSync = real;
+    }
+  });
+  assert.strictEqual(r.reason, 'not-written');
+  assert.strictEqual(logOf(place), 'state of alpha');
+  // Cut between the two renames: the next run finds it, and keeps it.
+  fs.rmSync(place + '.old', { recursive: true, force: true });
+  fs.renameSync(place, place + '.old');
+  assert.strictEqual(
+    logOf(path.join(String(savedlogin.save(w.ctx, w.ext, folder(w, 'gamma'), person).kept), 'store')),
+    'state of alpha',
+  );
+  // Both names there, from a version that kept no copies.
+  fs.cpSync(place, place + '.old', { recursive: true });
+  fs.writeFileSync(path.join(place + '.old', 'Local', '000003.log'), 'state of delta');
+  assert.ok(savedlogin.save(w.ctx, w.ext, folder(w, 'epsilon'), person).ok);
+  assert.ok(kept(w, w.ext).some((k) => logOf(path.join(k.dir, 'store')) === 'state of delta'));
+});
+
+test('a kept copy counts only when it reads back as the login that is there', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  // A disk that takes a part of it and says nothing.
+  const real = fs.writeFileSync;
+  fs.writeFileSync = (p, data, ...rest) =>
+    real(p, /unfinished-/.test(String(p)) ? String(data).slice(0, 3) : data, ...rest);
+  let r;
+  try {
+    r = savedlogin.save(w.ctx, w.login, two('beta'), person);
+  } finally {
+    fs.writeFileSync = real;
+  }
+  assert.strictEqual(r.reason, 'not-kept');
+  assert.deepStrictEqual(saved(w.login), Object.values(two('alpha')));
+  // One that was damaged since is no copy to rely on: the login is copied again.
+  const first = savedlogin.save(w.ctx, w.login, two('beta'), person).kept;
+  fs.writeFileSync(path.join(String(first), 'token.json'), 'to');
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  const again = savedlogin.save(w.ctx, w.login, two('beta'), person).kept;
+  assert.notStrictEqual(again, first);
+  assert.strictEqual(textOf(path.join(String(again), 'token.json')), 'token of alpha');
+});
+
+test('keep(): a login that is about to be written over in a program is copied, or the answer is no', function () {
+  const w = world();
+  const r = savedlogin.keep(w.ctx, null, 'app', { 'app.json': 'tokens', cookies: Buffer.from('cookies') });
+  assert.ok(r.ok && String(r.kept).includes(path.join('kept-logins', '.unknown', 'app')));
+  assert.strictEqual(textOf(path.join(String(r.kept), 'cookies')), 'cookies');
+  assert.strictEqual(savedlogin.keep(w.ctx, null, 'app', { 'app.json': 'tokens', cookies: 'cookies' }).kept, r.kept);
+  assert.deepStrictEqual(savedlogin.keep(w.ctx, null, 'app', { 'app.json': '', cookies: null }), {
+    ok: true,
+    kept: null,
+  });
+  const no = failing('writeFileSync', /unfinished-/, 'ENOSPC', () =>
+    savedlogin.keep(w.ctx, null, 'app', { cookies: 'x' }),
+  );
+  assert.deepStrictEqual([no.ok, no.reason], [false, 'not-kept']);
+});
+
+test('remove(): by a person the login goes, and what may be the only copy of another stays and is named', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('a stranger'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true });
+  const r = savedlogin.remove(w.ctx, w.login, { person: true });
+  assert.deepStrictEqual(saved(w.login), [null, null]);
+  assert.strictEqual(r.stays.length, 1);
+  assert.strictEqual(textOf(path.join(r.stays[0].path, 'token.json')), 'token of a stranger');
+  assert.strictEqual(kept(w, w.login).length, 1);
+  // Without a person's word it is moved, not deleted; and not at all when it cannot be read.
+  savedlogin.save(w.ctx, w.login, two('alpha 2'), person);
+  const no = denying(w.at('token.json'), () => savedlogin.remove(w.ctx, w.login, { person: false }));
+  assert.strictEqual(no.reason, 'unreadable');
+  assert.strictEqual(textOf(w.at('token.json')), 'token of alpha 2');
+  const moved = savedlogin.remove(w.ctx, w.login, { person: false });
+  assert.strictEqual(textOf(path.join(String(moved.kept), 'token.json')), 'token of alpha 2');
+  assert.deepStrictEqual(saved(w.login), [null, null]);
+});
+
+test('list(): a copy that says nothing about itself counts as one that may be the only one; an unfinished one is none', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true });
+  fs.writeFileSync(path.join(kept(w, w.login)[0].dir, savedlogin.NOTE), '{"ren');
+  const base = savedlogin.keptDir(w.ctx, 'alpha', 'tool');
+  fs.mkdirSync(path.join(base, '.unfinished-999999999-ab'));
+  for (let i = 2; i < 9; i++) savedlogin.save(w.ctx, w.login, two('alpha ' + i), { ...mine, same: true });
+  assert.ok(!fs.existsSync(path.join(base, '.unfinished-999999999-ab')));
+  assert.strictEqual(kept(w, w.login).length, 1 + savedlogin.KEEP_RENEWED);
+  assert.strictEqual(savedlogin.remove(w.ctx, w.login, { person: true }).stays.length, 1);
+});
