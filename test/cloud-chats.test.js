@@ -8,7 +8,7 @@ import cp from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import * as cloudchats from '../src/cloudchats.js';
 import * as conversations from '../src/conversations.js';
 import * as convfeed from '../src/convfeed.js';
@@ -132,13 +132,16 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
   const s = stub(warpRoutes());
   const r = await cloudchats.pull(ctx, 'warp', s.net, { sinceMs: SINCE, limit: 500 });
   assert.deepStrictEqual(r, {
+    invalid: 1,
     listed: 3,
     unchanged: 0,
     saved: 2,
     partial: 1,
+    unread: 0,
     kept: 0,
     empty: 0,
-    failed: 1,
+    failed: 0,
+    damaged: [],
     more: false,
     stopped: null,
     left: 0,
@@ -234,7 +237,16 @@ test('a cloud copy steps back when this machine has the same Droid session', asy
   assert.deepStrictEqual(kinds(head + said), ['droid-session']);
   // A local file without a conversation in it does not hide the whole copy.
   assert.deepStrictEqual(kinds(''), ['cloud-chat']);
-  assert.ok(kinds(head).includes('cloud-chat'));
+  assert.deepStrictEqual(kinds(head), ['cloud-chat']);
+  const injected = '{"type":"message","message":{"role":"user","visibility":"llm_only","content":"ctx"}}\n';
+  assert.deepStrictEqual(kinds(head + injected), ['cloud-chat']);
+  // Its first words come after a line of more than a megabyte, or are on one.
+  const image = { type: 'image', source: { data: 'A'.repeat(3 << 20) } };
+  const long = (role, ...blocks) =>
+    JSON.stringify({ type: 'message', message: { role: role, visibility: undefined, content: blocks } }) + '\n';
+  assert.deepStrictEqual(kinds(head + long('user', image) + said), ['droid-session']);
+  assert.deepStrictEqual(kinds(head + long('user', image, { type: 'text', text: 'şu ekran' })), ['droid-session']);
+  assert.deepStrictEqual(kinds(head + long('user', image)), ['cloud-chat']);
 });
 
 test('conv pull: a whole copy is never replaced by a partial one', async () => {
@@ -309,6 +321,222 @@ test('conv pull: gives up after failures in a row, at a refused key and when its
   assert.ok(late.partial > 0 && seen.every((t) => t === 60));
 });
 
+test('conv pull: chats that keep failing do not keep the others from their turn', async () => {
+  const ids = Array.from({ length: 12 }, (_, i) => 'd-' + i);
+  const good = { messages: [msg('user', 'söz', 1)], pagination: { hasMore: false } };
+  const routes = (updatedAt) => {
+    const out = {
+      [SESSIONS]: { sessions: ids.map((id) => session(id, { updatedAt: updatedAt })), pagination: { hasMore: false } },
+    };
+    ids.forEach(
+      (id, i) => (out[SESSIONS + '/' + id + '/messages'] = i < 8 ? () => new Response('', { status: 403 }) : good),
+    );
+    return out;
+  };
+  const ctx = makeCtx();
+  const pull = (limit, updatedAt) =>
+    cloudchats.pull(ctx, 'droid', stub(routes(updatedAt || NOW - 5)).net, { sinceMs: SINCE, limit: limit });
+  const first = await pull(500);
+  assert.deepStrictEqual([first.stopped, first.saved], ['HTTP 403', 0]);
+  let saved = 0;
+  for (let i = 0; i < 2; i++) saved += (await pull(500)).saved;
+  assert.strictEqual(saved, 4);
+
+  // With a limit the ones that failed wait too, and a chat that changed is new again.
+  const few = await pull(2);
+  assert.deepStrictEqual([few.failed, few.unchanged, few.more], [2, 4, true]);
+  const changed = await pull(500, NOW - 1);
+  assert.deepStrictEqual([changed.stopped, changed.saved], ['HTTP 403', 0]);
+
+  // The same for runs that have only their prompt.
+  const runs = (n) => Array.from({ length: n }, (_, i) => run({ run_id: 'r-' + (n - i), prompt: 'p' }));
+  const warpCtx = makeCtx();
+  const warp = (n) =>
+    cloudchats.pull(warpCtx, 'warp', stub({ [RUNS]: { runs: runs(n), page_info: {} } }).net, { limit: 2 });
+  await warp(4);
+  await warp(4);
+  assert.deepStrictEqual(fs.readdirSync(cloudchats.dirOf(warpCtx, 'warp')).filter((f) => /^r-/.test(f)).length, 4);
+});
+
+test('conv pull: the copy made before a run had a conversation goes when the conversation comes', async () => {
+  const ctx = makeCtx();
+  const list = (extra) => ({
+    runs: [run(Object.assign({ run_id: 'r-1', prompt: 'Raporu düzelt' }, extra))],
+    page_info: {},
+  });
+  await cloudchats.pull(ctx, 'warp', stub({ [RUNS]: list() }).net, { limit: 5 });
+  const names = () => conversations.discover(ctx, { apps: ['warp'] }).map((s) => s.sessionId);
+  assert.deepStrictEqual(names(), ['r-1']);
+  const later = list({ conversation_id: 'c-1', updated_at: '2026-12-21T00:00:00Z' });
+  const talk = warpRoutes()[RUNS + '/r-1/conversation'];
+  await cloudchats.pull(ctx, 'warp', stub({ [RUNS]: later, [RUNS + '/r-1/conversation']: talk }).net, { limit: 5 });
+  assert.deepStrictEqual(names(), ['c-1']);
+});
+
+test('conv pull: a copy made early stays while the later one does not say all of it', async () => {
+  const at = (day) => '2026-12-' + day + 'T00:00:00Z';
+  const talk = warpRoutes()[RUNS + '/r-1/conversation'];
+  const pull = (ctx, runs, answer) =>
+    cloudchats.pull(
+      ctx,
+      'warp',
+      stub({ [RUNS]: { runs: runs.map(run), page_info: {} }, [RUNS + '/r-1/conversation']: answer }).net,
+      { limit: 9 },
+    );
+  const said = (ctx) =>
+    conversations
+      .discover(ctx, { apps: ['warp'] })
+      .flatMap((s) => conversations.load(ctx, s, {}).messages.map((m) => m.text))
+      .sort();
+
+  // The prompt of the first run is in no other copy.
+  let ctx = makeCtx();
+  await pull(ctx, [{ run_id: 'r-old', prompt: 'A' }]);
+  const both = ['r-new', 'r-old'].map((id) => ({
+    run_id: id,
+    conversation_id: 'c-1',
+    prompt: id === 'r-new' ? 'B' : 'A',
+  }));
+  await pull(ctx, both);
+  assert.deepStrictEqual(said(ctx), ['A', 'B']);
+
+  // The whole conversation came under the run's id, and under its own id only an error.
+  ctx = makeCtx();
+  await pull(ctx, [{ run_id: 'r-1', prompt: 'Raporu düzelt' }], talk);
+  const whole = said(ctx);
+  assert.ok(whole.includes('Düzelttim, testler kaldı.'));
+  const named = [{ run_id: 'r-1', conversation_id: 'c-1', prompt: 'Raporu düzelt', updated_at: at(21) }];
+  const r = await pull(ctx, named, () => new Response('', { status: 503 }));
+  assert.deepStrictEqual([r.kept, r.partial], [1, 0]);
+  assert.deepStrictEqual(said(ctx), whole);
+  assert.strictEqual((await pull(ctx, named, talk)).saved, 1);
+  assert.deepStrictEqual(fs.readdirSync(cloudchats.dirOf(ctx, 'warp')), ['c-1.jsonl']);
+
+  // A conversation goes on in a new run while no transcript comes: the first prompt stays.
+  ctx = makeCtx();
+  await pull(ctx, [{ run_id: 'r-1', conversation_id: 'c-1', prompt: 'A' }]);
+  await pull(ctx, [{ run_id: 'r-2', conversation_id: 'c-1', prompt: 'B', updated_at: at(22) }]);
+  await pull(ctx, [{ run_id: 'r-2', conversation_id: 'c-1', prompt: 'B', updated_at: at(22) }]);
+  assert.deepStrictEqual(said(ctx), ['A', 'B']);
+});
+
+test('conv pull: an answer that says less than the copy takes nothing out of it', async () => {
+  const say = (role, t) => ({ role: role, content: text(t) });
+  const talk = (...messages) => ({ steps: [{ id: 's', messages: messages }] });
+  const four = [say('user', 'A bir'), say('assistant', 'a1'), say('user', 'B iki'), say('assistant', 'b1')];
+  const toolOnly = { role: 'assistant', content: [{ type: 'action', name: 'grep' }] };
+  // [what the first pull gets, what the second one gets, the words of the copy after it]
+  const cases = [
+    [null, talk(say('user', 'B iki'), say('assistant', 'b1')), ['istem r-1', 'B iki', 'b1']],
+    [talk(...four), talk(say('user', 'C üç')), ['A bir', 'a1', 'B iki', 'b1', 'C üç']],
+    [talk(...four), talk(toolOnly), ['A bir', 'a1', 'B iki', 'b1']],
+    [talk(...four), talk(four[2], four[3], say('user', 'C üç')), ['A bir', 'a1', 'B iki', 'b1', 'C üç']],
+    [talk(...four), talk(four[0], four[1], say('user', 'yeni'), four[3]), ['A bir', 'a1', 'B iki', 'yeni', 'b1']],
+    [talk(...four), talk(...four, say('user', 'C üç')), ['A bir', 'a1', 'B iki', 'b1', 'C üç']],
+    // Letters inside another word are not the same words.
+    [talk(say('user', 'ok')), talk(say('user', 'Tokyo notu')), ['ok', 'Tokyo notu']],
+  ];
+  for (const [first, second, words] of cases) {
+    const ctx = makeCtx();
+    const pull = (n, answer) =>
+      cloudchats.pull(
+        ctx,
+        'warp',
+        stub({
+          [RUNS]: {
+            runs: [
+              run({
+                run_id: 'r-' + n,
+                conversation_id: 'c-1',
+                prompt: 'istem r-' + n,
+                updated_at: '2026-12-2' + n + 'T00:00:00Z',
+              }),
+            ],
+            page_info: {},
+          },
+          [RUNS + '/r-' + n + '/conversation']: answer,
+        }).net,
+        { limit: 5 },
+      );
+    await pull(1, first);
+    assert.strictEqual((await pull(2, second)).saved, 1);
+    const [src] = conversations.discover(ctx, { apps: ['warp'] });
+    assert.deepStrictEqual(
+      conversations
+        .load(ctx, src, {})
+        .messages.map((m) => m.text)
+        .filter(Boolean),
+      words,
+    );
+    assert.strictEqual((await pull(2, second)).unchanged, 1);
+  }
+});
+
+test('conv pull: those that got nothing take turns, and an empty chat waits too', async () => {
+  const ids = ['d-0', 'd-1', 'd-2', 'd-3'];
+  const refused = () => new Response('', { status: 403 });
+  const empty = { messages: [], pagination: { hasMore: false } };
+  const good = { messages: [msg('user', 'söz', 1)], pagination: { hasMore: false } };
+  for (const nothing of [refused, empty]) {
+    const ctx = makeCtx();
+    const pull = (last) => {
+      const routes = { [SESSIONS]: { sessions: ids.map((id) => session(id)), pagination: { hasMore: false } } };
+      ids.forEach((id) => (routes[SESSIONS + '/' + id + '/messages'] = id === 'd-3' ? last : nothing));
+      return cloudchats.pull(ctx, 'droid', stub(routes).net, { limit: 2 });
+    };
+    await pull(refused);
+    await pull(refused); // each was asked once
+    await pull(good);
+    assert.strictEqual((await pull(good)).saved, 1);
+  }
+});
+
+test('conv pull ends with an error code when a chat could not be read', () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-pull-code-'));
+  const preload = path.join(h, 'stub.mjs');
+  // No request leaves: `fetch` of the command answers from here.
+  fs.writeFileSync(
+    preload,
+    `const lists = {
+      '/api/v1/agent/runs': { runs: [{ run_id: 'r-1', prompt: 'p', source: 'WEB_APP', updated_at: '2026-12-20T09:30:00Z' }], page_info: {} },
+      '/api/v0/sessions': { sessions: [{ sessionId: 'd-1', updatedAt: 1 }], pagination: { hasMore: false } },
+    };
+    globalThis.fetch = async (href) => {
+      const list = lists[new URL(href).pathname];
+      return new Response(JSON.stringify(list || {}), { status: list ? 200 : Number(process.env.STUB_STATUS) });
+    };`,
+  );
+  const pull = (app, status, json, config) => {
+    const env = Object.assign({}, process.env, {
+      HOME: h,
+      USERPROFILE: h,
+      KEYFLIP_CONFIG_DIR: config || fs.mkdtempSync(path.join(h, 'cfg-')),
+      WARP_API_KEY: KEY,
+      FACTORY_API_KEY: KEY,
+      STUB_STATUS: String(status),
+    });
+    const args = ['--import', pathToFileURL(preload).href, BIN, 'conv', 'pull', '--app', app].concat(json || '--json');
+    const r = cp.spawnSync(process.execPath, args, { env: env, encoding: 'utf8' });
+    return [r.status, json ? r.stdout : JSON.parse(r.stdout).pull[app]];
+  };
+  const [droidCode, droid] = pull('droid', 403);
+  assert.deepStrictEqual([droidCode, droid.failed], [1, 1]);
+  // The prompt was kept, but the conversation could not be read.
+  const [warpCode, warp] = pull('warp', 403);
+  assert.deepStrictEqual([warpCode, warp.partial, warp.unread], [1, 1, 1]);
+  // A run that has no conversation is no error.
+  assert.deepStrictEqual(pull('warp', 404)[0], 0);
+  // The person is told which copy is damaged and what to do with it.
+  const cfg = fs.mkdtempSync(path.join(h, 'cfg-'));
+  const file = path.join(cfg, 'cloud-chats', 'warp', 'r-1.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'damaged');
+  const [code, out] = pull('warp', 503, ['--limit', '5'], cfg);
+  assert.strictEqual(code, 1, out);
+  assert.ok(out.includes('1 could not be read') && out.includes(file) && out.includes('move such a file away'), out);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'damaged');
+});
+
 test('conv pull: an empty item in an answer is counted and passed over', async () => {
   const warp = warpRoutes();
   const runs = warp[RUNS];
@@ -317,12 +545,12 @@ test('conv pull: an empty item in an answer is counted and passed over', async (
     return Object.assign(a, { runs: [null].concat(a.runs) });
   };
   const w = await cloudchats.pull(makeCtx(), 'warp', stub(warp).net, { sinceMs: SINCE, limit: 500 });
-  assert.deepStrictEqual([w.saved, w.partial, w.failed], [2, 1, 3]);
+  assert.deepStrictEqual([w.saved, w.partial, w.invalid, w.failed], [2, 1, 3, 0]);
   const droid = droidRoutes();
   droid[SESSIONS] = { sessions: [null, session('d-1'), { sessionId: null }], pagination: { hasMore: false } };
   droid[SESSIONS + '/d-1/messages'].messages.unshift(null);
   const d = await cloudchats.pull(makeCtx(), 'droid', stub(droid).net, { sinceMs: SINCE, limit: 500 });
-  assert.deepStrictEqual([d.saved, d.failed], [1, 2]);
+  assert.deepStrictEqual([d.saved, d.invalid, d.failed], [1, 2, 0]);
 });
 
 test('conv pull: waits on 429, stops at a refused key, and quotes neither the key nor the answer', async () => {
@@ -361,4 +589,224 @@ test('conv pull without a key says which one is missing and sends nothing', () =
   });
   assert.notStrictEqual(wrong.status, 0);
   assert.match(wrong.stdout + wrong.stderr, /no cloud chats for 'cursor'/);
+});
+
+// ---- a copy that cannot be read is not a missing one ----
+
+// One Warp chat, c-1, asked for through run `r-<n>`, changed at each pull.
+function chatPull(ctx, n, answer, extra) {
+  const one = run(
+    Object.assign(
+      { run_id: 'r-' + n, conversation_id: 'c-1', prompt: 'istem ' + n, updated_at: '2026-12-2' + n + 'T00:00:00Z' },
+      extra,
+    ),
+  );
+  const routes = { [RUNS]: { runs: [one], page_info: {} }, [RUNS + '/r-' + n + '/conversation']: answer };
+  return cloudchats.pull(ctx, 'warp', stub(routes).net, { limit: 5 });
+}
+const said = (...pairs) => ({
+  steps: [{ id: 's', messages: pairs.map(([role, t]) => ({ role: role, content: text(t) })) }],
+});
+const FULL = said(['user', 'A bir'], ['assistant', 'a1'], ['user', 'B iki'], ['assistant', 'b1']);
+const copyOf = (ctx, id) => path.join(cloudchats.dirOf(ctx, 'warp'), id + '.jsonl');
+const wordsOf = (file) => cloudchats.parse(fs.readFileSync(file, 'utf8')).messages.map((m) => m.text || m.tools.join());
+
+test('conv pull: a copy that cannot be read is left as it is, whatever the vendor answers', async () => {
+  const damage = {
+    'first line': (s) => 'x' + s,
+    'no first line': (s) => s.slice(s.indexOf('\n') + 1),
+    'a line in the middle': (s) => s.replace('{"role":"assistant","text":"a1"', '{"role":"assistant","te'),
+    'cut off': (s) => s.slice(0, -9),
+    'a line that is no message': (s) => s + '7\n',
+    empty: () => '',
+    zeros: (s) => '\0'.repeat(s.length),
+  };
+  const answers = {
+    shorter: said(['user', 'A bir']),
+    longer: said(['user', 'A bir'], ['assistant', 'a1'], ['user', 'B iki'], ['assistant', 'b1'], ['user', 'C']),
+    none: null,
+    refused: () => new Response('', { status: 403 }),
+    down: () => new Response('', { status: 503 }),
+  };
+  for (const how of Object.keys(damage)) {
+    for (const what of Object.keys(answers)) {
+      const ctx = makeCtx();
+      await chatPull(ctx, 1, FULL);
+      const file = copyOf(ctx, 'c-1');
+      const broken = damage[how](fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, broken);
+      const r = await chatPull(ctx, 2, answers[what]);
+      const note = how + ' / ' + what;
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), broken, note);
+      assert.deepStrictEqual([r.failed, r.saved, r.partial, r.kept, r.damaged], [1, 0, 0, 0, [file]], note);
+    }
+  }
+});
+
+test('conv pull: a copy that may not be opened is left as it is', async (t) => {
+  // Root opens every file, so the refusal is put in where the file is opened.
+  for (const code of ['EACCES', 'EPERM', 'EIO', 'EMFILE']) {
+    for (const answer of [said(['user', 'A bir']), () => new Response('', { status: 503 })]) {
+      const ctx = makeCtx();
+      await chatPull(ctx, 1, FULL);
+      const file = copyOf(ctx, 'c-1');
+      const before = fs.readFileSync(file, 'utf8');
+      const refuse = (real) =>
+        function (p, ...rest) {
+          if (String(p) === file) throw Object.assign(new Error(code), { code: code });
+          return real.call(fs, p, ...rest);
+        };
+      const mocks = ['openSync', 'readFileSync'].map((name) => t.mock.method(fs, name, refuse(fs[name])));
+      const r = await chatPull(ctx, 2, answer);
+      mocks.forEach((m) => m.mock.restore());
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), before, code);
+      assert.deepStrictEqual([r.failed, r.saved, r.partial, r.damaged], [1, 0, 0, [file]], code);
+    }
+  }
+});
+
+test('conv pull: a damaged copy under the id of the run stays, and no prompt takes its place', async () => {
+  const early = { conversation_id: undefined };
+  for (const spoil of [(s) => 'x' + s, (s) => s.replace('"text":"a1"', '"text":"a')]) {
+    for (const answer of [FULL, said(['user', 'A bir']), () => new Response('', { status: 503 })]) {
+      const ctx = makeCtx();
+      await chatPull(ctx, 1, FULL, early);
+      const file = copyOf(ctx, 'r-1');
+      const broken = spoil(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, broken);
+      const r = await chatPull(ctx, 1, answer, { updated_at: '2026-12-22T00:00:00Z' });
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), broken);
+      if (typeof answer !== 'function') assert.strictEqual(r.saved, 1);
+      else {
+        assert.deepStrictEqual([r.failed, r.partial, r.damaged], [1, 0, [file]]);
+        assert.ok(!fs.existsSync(copyOf(ctx, 'c-1')));
+      }
+    }
+  }
+});
+
+test('conv pull: whatever two answers say, the copy holds every message of both, in order', async () => {
+  // A small generator with a seed, so that a failure comes back.
+  let seed = 7;
+  const pick = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const tool = (name) => ({ role: 'assistant', content: [{ type: 'action', name: name }] });
+  const kinds = [
+    () => ({ role: 'user', content: text(['Tamam', 'Tamam değil, hata var', 'evet', 'A bir'][pick(4)]) }),
+    () => ({ role: 'assistant', content: text(['Tamam', 'a1', 'b1'][pick(3)]) }),
+    () => tool(['grep', 'edit'][pick(2)]),
+  ];
+  const talk = () => Array.from({ length: 1 + pick(6) }, () => kinds[pick(3)]());
+  const key = (m) =>
+    m.content
+      ? m.role + '|' + m.content.map((b) => b.text || '').join('') + '|' + m.content.map((b) => b.name || '').join('')
+      : m.role + '|' + m.text + '|' + m.tools.join();
+  const within = (some, all) => {
+    let at = 0;
+    return some.every((m) => {
+      while (at < all.length && key(all[at]) !== key(m)) at++;
+      return at++ < all.length;
+    });
+  };
+  for (let i = 0; i < 300; i++) {
+    const ctx = makeCtx();
+    const read = () => cloudchats.parse(fs.readFileSync(copyOf(ctx, 'c-1'), 'utf8')).messages;
+    const [one, two] = [talk(), talk()];
+    await chatPull(ctx, 1, { steps: [{ id: 's', messages: one }] });
+    await chatPull(ctx, 2, { steps: [{ id: 's', messages: two }] });
+    const both = read();
+    const note = JSON.stringify([one.map(key), two.map(key), both.map(key)]);
+    assert.ok(within(one, both) && within(two, both), note);
+    // What they share stands there once.
+    if (within(two, one)) assert.strictEqual(both.length, one.length, note);
+    if (within(one, two)) assert.strictEqual(both.length, two.length, note);
+    // The same answer again adds nothing.
+    await chatPull(ctx, 3, { steps: [{ id: 's', messages: two }] });
+    assert.deepStrictEqual(read().map(key), both.map(key), note);
+  }
+});
+
+test('conv pull: two answers that share little are put together once, short or very long', async () => {
+  const u = (t) => ['user', t];
+  for (const [one, two, both] of [
+    ['evet B C D', 'B C D evet', 'evet B C D evet'],
+    ['B C D evet', 'evet B C D', 'evet B C D evet'],
+    ['B C D son', 'X Y B C D', 'X Y B C D son'],
+  ]) {
+    const ctx = makeCtx();
+    await chatPull(ctx, 1, said(...one.split(' ').map(u)));
+    await chatPull(ctx, 2, said(...two.split(' ').map(u)));
+    assert.strictEqual(wordsOf(copyOf(ctx, 'c-1')).join(' '), both);
+  }
+
+  const many = (letter) => said(...Array.from({ length: 4100 }, (_, i) => u(letter + i)));
+  const long = makeCtx();
+  await chatPull(long, 1, many('a'));
+  for (const n of [2, 3]) {
+    await chatPull(long, n, many('b'));
+    const words = wordsOf(copyOf(long, 'c-1'));
+    assert.deepStrictEqual([words.length, words[0], words[8199]], [8200, 'a0', 'b4099']);
+  }
+});
+
+test('conv pull: a message without words is held once, however often the chat changes', async () => {
+  const ctx = makeCtx();
+  const tool = { role: 'assistant', content: [{ type: 'action', name: 'grep' }] };
+  const talk = (...more) => ({
+    steps: [{ id: 's', messages: [{ role: 'user', content: text('U') }, tool, ...more] }],
+  });
+  const a = { role: 'assistant', content: text('A') };
+  await chatPull(ctx, 1, null);
+  await chatPull(ctx, 2, talk(a));
+  await chatPull(ctx, 3, talk(a, { role: 'user', content: text('U2') }));
+  await chatPull(ctx, 4, talk(a, { role: 'user', content: text('U2') }, { role: 'user', content: text('U3') }));
+  assert.deepStrictEqual(wordsOf(copyOf(ctx, 'c-1')), ['istem 1', 'U', 'grep', 'A', 'U2', 'U3']);
+});
+
+test('conv pull: two at a time do not write over each other', async () => {
+  const ctx = makeCtx();
+  await chatPull(ctx, 1, said(['user', 'A']));
+  await Promise.all([
+    chatPull(ctx, 2, said(['user', 'A'], ['user', 'B'])),
+    chatPull(ctx, 2, said(['user', 'A'], ['user', 'C'])),
+  ]);
+  // The second one waited, and found the chat as new as its list says.
+  assert.strictEqual(wordsOf(copyOf(ctx, 'c-1')).length, 2);
+  await Promise.all([
+    chatPull(ctx, 3, said(['user', 'A'], ['user', 'D'])),
+    chatPull(ctx, 4, said(['user', 'A'], ['user', 'E'])),
+  ]);
+  const words = wordsOf(copyOf(ctx, 'c-1'));
+  assert.ok(words.includes('D') && words.includes('E'), words.join());
+  assert.deepStrictEqual(
+    fs.readdirSync(ctx.configDir).filter((n) => /^\.lock/.test(n)),
+    [],
+  );
+});
+
+test('conv pull: a list that breaks off half way still gives the chats before that', async () => {
+  const routes = warpRoutes();
+  const first = routes[RUNS];
+  routes[RUNS] = (url) => (url.searchParams.get('cursor') ? new Response('', { status: 500 }) : first(url));
+  const ctx = makeCtx();
+  const r = await cloudchats.pull(ctx, 'warp', stub(routes).net, { limit: 5 });
+  assert.deepStrictEqual([r.saved, r.partial, r.stopped], [1, 1, 'the list ends early: HTTP 500']);
+  assert.deepStrictEqual(wordsOf(copyOf(ctx, 'c-1')), ['Raporu düzelt', 'Düzelttim, testler kaldı.']);
+});
+
+test('a cloud copy that cannot be read is said by the scan, and one damaged chat hides no other', () => {
+  const ctx = makeCtx();
+  const dir = cloudchats.dirOf(ctx, 'droid');
+  fs.mkdirSync(dir, { recursive: true });
+  const head = (id) => JSON.stringify({ cloudChat: 1, app: 'droid', id: id, partial: false }) + '\n';
+  fs.writeFileSync(path.join(dir, 'd-ok.jsonl'), head('d-ok') + '{"role":"user","text":"söz"}\n');
+  fs.writeFileSync(path.join(dir, 'd-bad.jsonl'), 'damaged');
+  const found = conversations.discover(ctx, { apps: ['droid'] });
+  assert.deepStrictEqual(
+    found.map((s) => s.sessionId),
+    ['d-ok'],
+  );
+  assert.deepStrictEqual(
+    found.storeIssues.map((i) => [i.app, path.basename(i.path)]),
+    [['droid', 'd-bad.jsonl']],
+  );
 });

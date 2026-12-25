@@ -1336,6 +1336,7 @@ function parseDroidSession(input, src, opts) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  if (src.cloudId) conv.source.cloudId = src.cloudId;
   return withFallbackTitle(conv, sid);
 }
 
@@ -1358,6 +1359,7 @@ function parseWarpChat(src, opts) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  if (src.cloudId) conv.source.cloudId = src.cloudId;
   return withFallbackTitle(conv, sid);
 }
 
@@ -1380,6 +1382,7 @@ function parseCloudChat(input, src, opts) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  if (src.insteadOf) conv.source.insteadOf = src.insteadOf;
   return withFallbackTitle(conv, sid);
 }
 
@@ -1908,6 +1911,7 @@ function droidSources(ctx) {
       sessionId: s.sessionId,
       title: s.title,
       cwd: s.cwd,
+      cloudId: s.sessionId,
     });
     if (!src) return;
     if (s.parentId) src.parentId = 'droid:' + safeId(s.parentId);
@@ -1934,6 +1938,7 @@ function warpSources(ctx) {
       subId: s.sessionId,
       title: s.title,
       cwd: s.cwd,
+      cloudId: s.serverId,
       mtimeMs: s.mtimeMs,
       size: s.size,
       chatFile: s.chatFile,
@@ -1964,11 +1969,13 @@ function cloudSources(ctx, app) {
       sessionId: s.sessionId,
       title: s.title,
       program: s.program,
+      insteadOf: s.insteadOf,
     });
     if (!src) return;
     if (s.parentId) src.parentId = app + ':' + safeId(s.parentId);
     out.push(src);
   });
+  out.issues = found.skipped.map((s) => ({ path: s.file, app: app, error: s.reason }));
   return out;
 }
 
@@ -2060,6 +2067,11 @@ function discover(ctx, opts) {
   const asks = (app) => !want || want.has(app) || want.has(app + '-subagent') || want.has(app + ' (subagent)');
   const droidFamily = asks('droid') ? droidSources(ctx) : [];
   const warpFamily = asks('warp') ? warpSources(ctx) : [];
+  const cloudFamilies = ['droid', 'warp'].filter(asks).map((app) => cloudSources(ctx, app));
+  const cloudFamily = cloudFamilies.flat();
+  // A copy is among them only when it holds all the words that are here of the same chat, so it stands in for that.
+  const copied = new Set(cloudFamily.map((s) => s.app + ':' + s.sessionId));
+  const notCopied = (s) => !s.cloudId || !copied.has(s.app + ':' + s.cloudId);
   const all = []
     .concat(claudeSources(ctx))
     .concat(claudeSubFamily)
@@ -2070,10 +2082,9 @@ function discover(ctx, opts) {
     .concat(vscodeFamily)
     .concat(coworkFamily)
     .concat(traycerFamily)
-    .concat(droidFamily)
-    .concat(warpFamily)
-    .concat(asks('droid') ? cloudSources(ctx, 'droid') : [])
-    .concat(asks('warp') ? cloudSources(ctx, 'warp') : [])
+    .concat(droidFamily.filter(notCopied))
+    .concat(warpFamily.filter(notCopied))
+    .concat(cloudFamily)
     .concat(qoderSubFamily)
     .concat(
       !want || want.has('claude') || want.has('claude-subagent') || want.has('claude (subagent)')
@@ -2159,6 +2170,7 @@ function discover(ctx, opts) {
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
   issues.push.apply(issues, warpFamily.issues || []);
+  cloudFamilies.forEach((family) => issues.push.apply(issues, family.issues || []));
   storeWarnings.push.apply(storeWarnings, warpFamily.storeWarnings || []);
   out.storeIssues = issues;
   out.storeWarnings = storeWarnings;
