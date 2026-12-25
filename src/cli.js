@@ -14107,9 +14107,14 @@ async function cmdConv(ctx, rest) {
           scan: r.scan || null,
           vectors: r.vectors || 0,
           ms: r.ms || null,
+          ...(r.partial ? { partial: true } : {}),
           ...(r.rerank ? { rerank: r.rerank } : {}),
         });
       }
+      if (r.partial)
+        process.stderr.write(
+          'not every match was read, so more can be there: narrow with --app/--since/--cwd/--account.\n',
+        );
       process.stdout.write(pack.slice(-1) === '\n' ? pack : pack + '\n');
       return;
     }

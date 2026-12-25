@@ -144,7 +144,11 @@ Where a text was stored cut, the beginning of a key is masked by its prefix (`gh
 Nothing tells whether a title was cut, so the end of every title is read this way: a last word that only begins like a key
 (`ACL`), or the port at the end of a URL, is masked too, and a search in titles does not find it.
 
-**What masking promises.** Masking keeps a remote reader from reading a private value. It does not keep someone who
+**What masking promises.** Masked are keys, tokens, passwords and e-mail addresses. Phone numbers, names, postal addresses
+and ID numbers are not. The slug of a thread is shown as it is, because you address the thread with it; a new one made from a
+title is made from the masked title.
+
+Masking keeps a remote reader from reading a masked value. It does not keep someone who
 already knows or guesses a whole value from confirming it. A guess can be confirmed in these ways:
 
 - The word search of `keyflip_conv_search` and `keyflip_conv_context` (`lexical`, and its part of `hybrid`). It shows a hit
