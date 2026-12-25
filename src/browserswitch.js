@@ -350,7 +350,7 @@ function moveExtension(ctx, name, b, br, run, saved) {
     };
   let r;
   try {
-    r = br.switchExtension(ctx.configDir, name, b, { run: run });
+    r = br.switchExtension(ctx.configDir, name, b, { run: run, unkept: !saved || !(saved.saved || saved.aside) });
   } catch (e) {
     r = { extension: 'failed', detail: (e && e.code) || 'error' };
   }

@@ -272,6 +272,33 @@ test('a browser session without sessionKey never replaces a saved one', function
   assert.match(browser.loadSession(configDir, 'acct', b), /sessionKey/);
 });
 
+test('a saved browser session that cannot be read just now is not written over', function () {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kf-brw-'));
+  const configDir = path.join(home, 'cfg');
+  const cookies = path.join(home, 'Cookies');
+  fs.writeFileSync(cookies, 'x');
+  const b = { id: 'chrome', name: 'Chrome', cookies: cookies };
+  const good = "INSERT INTO cookies VALUES('.claude.ai','sessionKey',X'00');";
+  let rows = good;
+  const fake = { run: () => ({ code: 0, stdout: rows, stderr: '' }) };
+  assert.strictEqual(browser.saveSession(configDir, 'acct', b, fake), true);
+  const real = fs.readFileSync;
+  for (const next of ["INSERT INTO cookies VALUES('.claude.ai','cf_clearance',X'00');", good.replace('00', '01')]) {
+    rows = next;
+    fs.readFileSync = function (p, ...rest) {
+      if (String(p).startsWith(configDir) && /\.sql$/.test(String(p)))
+        throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      return real.call(fs, p, ...rest);
+    };
+    try {
+      assert.strictEqual(browser.saveSession(configDir, 'acct', b, fake), false);
+    } finally {
+      fs.readFileSync = real;
+    }
+    assert.strictEqual(browser.loadSession(configDir, 'acct', b), good);
+  }
+});
+
 // ---- 3. health: 72 h, long-lived, unknowns ----------------------------------------------------------
 
 test('health marks an OAuth login that ends in 2 days as "needs human in 72 h"', async function () {

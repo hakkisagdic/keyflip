@@ -70,6 +70,14 @@ const opsOf = (text) =>
     .filter(Boolean)
     .map((x) => /^(\w+Uuid)\x26(.*)$/s.exec(x) || ['', 'state', x])
     .map((m) => [m[1], m[2]])
+    .flatMap(([k, v]) =>
+      k === 'accountUuid'
+        ? [
+            [k, v],
+            ['refreshToken', JSON.stringify(v.slice(39).trim())],
+          ]
+        : [[k, v]],
+    )
     .concat(/^(?:alpha|beta)\b/.test(text) ? [['org', ORG[/^\w+/.exec(text)[0]]]] : []);
 const texts = new Map(); // log file -> the text that it was made of
 const tables = new Map();
@@ -1286,6 +1294,138 @@ test('align(): a sign-out that only deletes, and an id under another key, are re
     assert.deepStrictEqual([r.extension, r.unsaved, !!r.aside], ['restored', true, true], why);
     assert.ok(fs.readFileSync(copy).equals(was), why);
   }
+});
+
+test('align(): what a sign-out leaves behind is not the sign-in, however often it is saved', async function () {
+  const good = [
+    ['accountUuid', JSON.stringify(uuid('1'))],
+    ['accessToken', '"FAKE-AT"'],
+    ['refreshToken', '"FAKE-RT"'],
+    ['sessionTabs', '{"tabs":[1,2]}'],
+    ['oauthState', '"FAKE-state"'],
+  ];
+  const nested = (o) => [['auth', JSON.stringify({ account: uuid('1'), tokens: o })]];
+  const gone = [
+    ['accessToken', null],
+    ['refreshToken', null],
+  ];
+  const left = {
+    'the tokens are deleted, the id and a session stay': [good, gone, 'signed-out'],
+    'the tokens are empty': [good, gone.map(([k]) => [k, '""']), 'signed-out'],
+    'the tokens are null': [good, gone.map(([k]) => [k, 'null']), 'signed-out'],
+    'the refresh token alone is deleted': [good, gone.slice(1), 'unclear'],
+    'the tokens in a record are empty': [nested({ access: 'FAKE-AT' }), nested({ access: '' }), 'signed-out'],
+    'the record has no tokens': [nested({ access: 'FAKE-AT' }), nested({}), 'signed-out'],
+  };
+  for (const [why, [first, then, reason]] of Object.entries(left)) {
+    const w = known({ copy: row('1', 'before') });
+    const dir = path.join(w.profile, LOCAL);
+    const copy = path.join(beside(w, 'alpha', ''), LOCAL, '000003.log');
+    fs.rmSync(dir, { recursive: true });
+    writeDb(dir, first);
+    assert.ok(browser.snapshotExtension(w.ctx.configDir, 'alpha', w.b, { run: w.run }).ok, why);
+    const was = fs.readFileSync(copy);
+    // `keyflip alpha`, four times: more often than copies of one sign-in are kept.
+    for (let i = 0; i < 4; i++) {
+      writeDb(dir, first.concat(then, [['lastSeen', String(i)]]));
+      assert.strictEqual(autoSave(w, 'alpha').reason, reason, why);
+      assert.ok(fs.readFileSync(copy).equals(was), why);
+    }
+    assert.strictEqual(browser.extensionStays(w.ctx.configDir, 'alpha', w.b), false, why);
+    // What only passes by when somebody signs in is no part of it.
+    writeDb(
+      dir,
+      first.concat([
+        ['oauthState', null],
+        ['lastSeen', '9'],
+      ]),
+    );
+    if (first === good) assert.strictEqual(autoSave(w, 'alpha').ok, true, why);
+  }
+});
+
+test('align(): saved again and again with nothing new, no older copy is pushed out', async function () {
+  const w = known({ copy: row('1', 'first') });
+  put(w, LOCAL, row('1', 'second'));
+  assert.ok(autoSave(w, 'alpha').ok);
+  const before = keptDirs(w, 'alpha');
+  assert.strictEqual(before.length, 1);
+  for (let i = 0; i < 6; i++) {
+    await align(w, i % 2 ? 'alpha' : 'gamma');
+    assert.strictEqual(autoSave(w, i % 2 ? 'alpha' : 'gamma').ok, true);
+  }
+  assert.deepStrictEqual(keptDirs(w, 'alpha'), before);
+  assert.deepStrictEqual(keptDirs(w, 'gamma'), []);
+});
+
+test('snapshotExtension(): an id that others can share does not make a copy one that may be cleared away', function () {
+  const w = known({ copy: 'org-alpha first' });
+  // The record of alpha says no more than that.
+  const record = { name: 'alpha', oauthAccount: { organizationUuid: 'org-alpha' } };
+  fs.writeFileSync(path.join(w.ctx.configDir, 'alpha.json'), JSON.stringify(record));
+  for (let i = 0; i < 6; i++) {
+    put(w, LOCAL, 'org-alpha renewed ' + i);
+    assert.strictEqual(autoSave(w, 'alpha').ok, true);
+  }
+  assert.strictEqual(keptDirs(w, 'alpha').length, 6);
+});
+
+// One read that fails once, at any place of the switch: the next one answers. Nothing is replaced that is nowhere else.
+test('align(): a single failed read never costs a sign-in its only copy', async function () {
+  const good = row('1', 'good');
+  const live = {
+    'somebody keyflip does not know': row('9', 'stranger'),
+    'alpha, renewed': good + row('1', 'renewed'),
+    'nobody can say who': 'no id',
+  };
+  const reads = ['readFileSync', 'readdirSync', 'lstatSync', 'statSync', 'existsSync'];
+  const real = {};
+  reads.forEach((m) => (real[m] = fs[m]));
+  let tried = 0;
+  for (const target of ['gamma', 'alpha', 'beta'])
+    for (const [who, text] of Object.entries(live))
+      for (const jar of ['alpha', null])
+        for (let at = 1, hit = true; hit; at++) {
+          const w = known({ copy: good });
+          put(w, LOCAL, text);
+          w.jar = jar;
+          let n = 0;
+          let what = '';
+          hit = false;
+          reads.forEach(function (m) {
+            fs[m] = function (p, ...rest) {
+              const mine = [w.profile, path.join(w.ctx.configDir, 'browser-sessions'), w.ctx.configDir + path.sep];
+              if (mine.some((d) => String(p).startsWith(d)) && ++n === at) {
+                hit = true;
+                what = [target, who, jar, at, m, String(p).replace(w.ctx.home, '')].join(', ');
+                if (m === 'existsSync') return false;
+                throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+              }
+              return real[m].call(fs, p, ...rest);
+            };
+          });
+          let r;
+          try {
+            r = await align(w, target);
+          } finally {
+            reads.forEach((m) => (fs[m] = real[m]));
+          }
+          tried++;
+          const places = [w.profile, w.ctx.configDir].flatMap((d) =>
+            fs
+              .readdirSync(d, { recursive: true })
+              .filter((f) => path.basename(String(f)) === '000003.log')
+              .map((f) => texts.get(fs.readFileSync(path.join(d, String(f)), 'latin1'))),
+          );
+          for (const t of [text, good, row('3', 'g')]) {
+            if (t === good && text.startsWith(good)) continue; // renewed: only the newest counts
+            assert.ok(places.includes(t), 'lost: ' + t + ' - ' + what + ' ' + JSON.stringify(r.extensions));
+          }
+          assert.ok([good, live['alpha, renewed']].includes(saved(w, 'alpha')), what);
+          assert.strictEqual(saved(w, 'gamma'), row('3', 'g'), what);
+          fs.rmSync(w.ctx.home, { recursive: true, force: true });
+        }
+  assert.ok(tried > 300, String(tried));
 });
 
 test('snapshotExtension(): a copy that a person made and that does not name alpha is never cleared away', function () {
