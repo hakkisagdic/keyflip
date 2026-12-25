@@ -233,6 +233,57 @@ function browserFile(ctx, account, browserId) {
   return path.join(ctx.configDir, 'browser-sessions', account + '__' + browserId + '.sql');
 }
 
+// `account` is removed: its desktop capture (with what a cut save left of it) and its dated backups go. A backup marked
+// as not confirmed may be the only copy of another account's login, so it stays.
+// -> what stays: [{ path, why }]
+function forgetAccount(ctx, account) {
+  const stays = [];
+  const failed = (p, verb, e) => {
+    if (!isMissing(e)) stays.push({ path: p, why: 'could not be ' + verb + ' (' + ((e && e.code) || 'error') + ')' });
+  };
+  const remove = function (p) {
+    try {
+      fs.rmSync(p, { recursive: true, force: true });
+    } catch (e) {
+      failed(p, 'removed', e);
+    }
+  };
+  const app = path.join(ctx.configDir, 'app');
+  try {
+    fs.readdirSync(app).forEach(function (n) {
+      if (n.indexOf(account + '.') !== 0) return;
+      if (/^(?:json|cookies)(?:\.new-\d+|\.tmp-\d+-\d+)?$/.test(n.slice(account.length + 1))) remove(path.join(app, n));
+    });
+  } catch (e) {
+    failed(app, 'read', e);
+  }
+  SURFACES.forEach(function (s) {
+    const base = surfaceDir(ctx, account, s);
+    try {
+      fs.readdirSync(base).forEach(function (stamp) {
+        const dir = path.join(base, stamp);
+        const files = filesOfSet(dir);
+        if (!files) stays.push({ path: dir, why: 'could not be read' });
+        else if (files.indexOf(UNCONFIRMED) === -1 || isEmptySet(files)) remove(dir);
+        else stays.push({ path: dir, why: "a login that may be another account's" });
+      });
+    } catch (e) {
+      failed(base, 'read', e);
+    }
+  });
+  // Only folders that are empty now.
+  SURFACES.map((s) => surfaceDir(ctx, account, s))
+    .concat(path.join(rootDir(ctx), safeSegment(account)))
+    .forEach(function (d) {
+      try {
+        fs.rmdirSync(d);
+      } catch {
+        /* not there, or something stays in it */
+      }
+    });
+  return stays;
+}
+
 // Back up the current desktop capture of `account` (both halves), if there is one.
 function backupApp(ctx, account) {
   const f = appFiles(ctx, account);
@@ -409,6 +460,7 @@ export {
   backupBrowserLogin,
   backupCli,
   saveCli,
+  forgetAccount,
   list,
   pick,
   prune,

@@ -24081,6 +24081,10 @@ async function dispatch(ctx, cmd, rest) {
               );
             }
           }
+          if (_identity.parallelSession(ctx, n) && rest.indexOf('--force') === -1)
+            return fail(
+              "a parallel session of '" + n + "' is running (keyflip run " + n + ') — close it first, or pass --force.',
+            );
           // Deleting a credential is IRREVERSIBLE — confirm unless forced. Non-interactive without a
           // flag fails closed rather than silently destroying an account.
           const forced = rest.indexOf('--force') !== -1 || rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
@@ -24098,16 +24102,19 @@ async function dispatch(ctx, cmd, rest) {
                 'Delete account ' +
                   style.bold(n) +
                   (em ? ' (' + em + ')' : '') +
-                  '? Its saved credential is removed for good. [y/N] ',
+                  '? Its saved logins (CLI, desktop app, browsers) and their backups are removed for good. [y/N] ',
               ))
             ) {
               print('Cancelled.');
               return;
             }
           }
-          core.removeProfile(ctx, n);
+          const gone = core.removeProfile(ctx, n);
           logmod.log('removed profile ' + n);
           print('🗑  removed: ' + n);
+          if (gone.stays.length) print(style.warn('·') + ' still on this machine:');
+          gone.stays.forEach((s) => print('    ' + s.path + style.dim('  (' + s.why + ')')));
+          jsonOut({ removed: n, stays: gone.stays });
         });
       case 'provider':
         return cmdProvider(ctx, rest);

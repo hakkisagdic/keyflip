@@ -2439,7 +2439,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip\'s copy of the Warp terminal\'s chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      "What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip's copy of the Warp terminal's chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -3952,7 +3952,7 @@ const TOOLS = [
     name: 'keyflip_account_remove',
     title: 'Delete a saved account',
     description:
-      'Permanently delete a saved account and its stored credential from THIS machine. IRREVERSIBLE — the credential cannot be recovered. Refuses if the account is the active one that a running Claude session is using (close it first, or force=true). Mutating + destructive — ask the user, then confirm=true.',
+      'Permanently delete a saved account and its saved logins (CLI, desktop app, browsers) with their backups from THIS machine. IRREVERSIBLE — they cannot be recovered; `stays` lists what was left and why. Refuses if the account is the active one that a running Claude session is using, or a parallel session of it runs (close it first, or force=true). Mutating + destructive — ask the user, then confirm=true.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3982,8 +3982,9 @@ const TOOLS = [
                 ' running Claude session(s) are using — close them first, or set force=true',
             );
         }
-        core.removeProfile(ctx, name);
-        return { removed: name };
+        if (!args.force && _identity.parallelSession(ctx, name))
+          throw new Error("a parallel session of '" + name + "' is running — close it first, or set force=true");
+        return { removed: name, stays: core.removeProfile(ctx, name).stays };
       } finally {
         l.release();
       }

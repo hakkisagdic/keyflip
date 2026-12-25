@@ -105,7 +105,7 @@ const CATALOG = [
     group: 'accounts',
     safe: false,
     usage: 'keyflip remove <name|number> [--force]',
-    desc: 'Delete a saved account (its credential is removed for good).',
+    desc: 'Delete a saved account: its saved logins (CLI, desktop app, browsers) and their backups are removed for good.',
   },
   {
     name: 'browser',

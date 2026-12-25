@@ -1,6 +1,8 @@
 // @ts-check
 // Account-switching logic. Pure with respect to `ctx` (see context.js): every
 // side effect goes through ctx.store / ctx paths, so tests inject fakes.
+import fs from 'fs';
+import path from 'path';
 import * as claude from './claude.js';
 import * as profiles from './profiles.js';
 import * as _stores from './stores/index.js';
@@ -11,6 +13,8 @@ import * as _livesince from './livesince.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _accountdir from './accountdir.js';
+import * as _browser from './browser.js';
+import * as _sync from './sync.js';
 import * as _dupcred from './dupcred.js';
 
 /**
@@ -514,10 +518,11 @@ function resolveProfile(ctx, arg) {
 }
 
 /**
- * Remove a profile (credentials and metadata), recording a non-secret tombstone
- * so historical attribution and re-add label/tier recovery work seamlessly.
+ * Remove a profile: its metadata and every login keyflip saved for it (CLI, desktop app, browsers) with their
+ * backups. A non-secret tombstone is recorded so historical attribution and re-add label/tier recovery work.
  * @param {import('./context.js').KeyflipContext} ctx - Application context.
  * @param {string} name - Profile name to remove.
+ * @returns {{ stays: Array<{ path: string, why: string }> }} what is still on this machine and holds, or may hold, its login.
  */
 function removeProfile(ctx, name) {
   const meta = profiles.read(ctx.configDir, name);
@@ -531,12 +536,29 @@ function removeProfile(ctx, name) {
     /* none stored / keychain locked — the profile itself is already gone */
   }
   profiles.remove(ctx.configDir, name);
+  return {
+    stays: [].concat(
+      _capturekeep.forgetAccount(ctx, name),
+      _browser.forgetAccount(ctx.configDir, name),
+      _sync.forgetAccount(ctx, name, meta && meta.email),
+      _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run }),
+      desktopCopies(ctx),
+    ),
+  };
+}
+
+// The copies a desktop switch makes of the app's own files carry no account name, so nobody can tell whose they are.
+function desktopCopies(ctx) {
+  const dir = path.join(ctx.configDir, 'backups');
+  let n = 0;
   try {
-    // its job directory keeps no login of the removed account
-    _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run });
-  } catch (e) {
-    /* best effort: the saved login itself is already gone */
+    n = fs.readdirSync(dir).filter((f) => /^(?:cookies|config)-\d{4}-/.test(f)).length;
+  } catch {
+    /* none */
   }
+  return n
+    ? [{ path: dir, why: n + ' desktop app backup(s) that do not say whose login they hold; new ones replace them' }]
+    : [];
 }
 
 export {

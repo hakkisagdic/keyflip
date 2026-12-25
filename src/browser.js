@@ -829,6 +829,39 @@ function saveLeavingExtension(configDir, jarAccount, target, b, opts) {
   return { saved: null, aside: r.ok ? extensionSnapshotPath(configDir, ASIDE, b.id) : null, reason: r.reason };
 }
 
+// `name` is removed: its saved cookies and extension sign-ins go, for every browser, with what a cut save left of them.
+// An account name may hold `__` too, a browser id never does: the last `__` is where the name ends. A mark that names
+// the account becomes "not known" instead of going away: the extension may still be signed in to it, and without a mark
+// the next save would file that sign-in under the cookies' account.
+// -> what stays: [{ path, why }]
+function forgetAccount(configDir, name) {
+  const dir = path.join(configDir, 'browser-sessions');
+  const stays = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    if (e.code !== 'ENOENT') stays.push({ path: dir, why: 'could not be read (' + e.code + ')' });
+  }
+  names.forEach(function (n) {
+    const p = path.join(dir, n);
+    try {
+      const m = /^(.+)__[A-Za-z0-9-]+\.(?:sql|meta\.json|ext(?:\.old|\.tmp-\d+)?)$/.exec(n);
+      if (m && m[1] === name) return fs.rmSync(p, { recursive: true, force: true });
+      if (!n.endsWith('.ext-owner.json')) return;
+      const b = { id: n.slice(0, -'.ext-owner.json'.length) };
+      const mark = readOwnerMark(configDir, b) || {};
+      const cut = mark.restoring;
+      if (mark.account === name) setExtensionOwner(configDir, b, null);
+      else if (cut && cut.from && cut.from.account === name)
+        setExtensionOwner(configDir, b, null, Object.assign({}, cut, { from: { known: true, account: null } }));
+    } catch (e) {
+      stays.push({ path: p, why: 'could not be removed (' + ((e && e.code) || 'error') + ')' });
+    }
+  });
+  return stays;
+}
+
 // The extension half of putting a browser on `name`, with the browser closed. Returns the word the
 // caller reports: restored | no-snapshot | failed, or null when this profile has no such extension.
 function switchExtension(configDir, name, b, opts) {
@@ -882,6 +915,7 @@ export {
   extensionOwner,
   snapshotExtension,
   restoreExtension,
+  forgetAccount,
   saveLeavingExtension,
   switchExtension,
 };

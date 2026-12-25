@@ -551,26 +551,37 @@ function syncAll(ctx, opts) {
   });
 }
 
-// The account is removed: its directory keeps no login (the credential file and the identity go, and its Keychain
-// copy with explicit Keychain consent; conversation files a job wrote stay). Where the Keychain copy may remain,
-// the directory is marked for prepare().
+// The account is removed: its job directory and the directory of its parallel session (`keyflip run`) keep no login (the
+// credential file and the identity go, and the Keychain copy with explicit Keychain consent; conversation files stay).
+// Where the Keychain copy may remain, the job directory is marked for prepare().
+// -> what stays: [{ path, why }]
 function forget(ctx, name, opts) {
   let dir;
   try {
     dir = dirOf(ctx, name);
   } catch {
-    return false;
+    return [];
   }
-  if (!fs.existsSync(dir)) return false;
+  return forgetDir(ctx, dir, opts, true).concat(forgetDir(ctx, session.sessionDir(ctx, name), opts, false));
+}
+function forgetDir(ctx, dir, opts, mark) {
+  if (!fs.existsSync(dir)) return [];
+  const stays = [];
+  const file = path.join(dir, '.credentials.json');
   try {
-    fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
-  } catch {
-    /* ignore */
+    fs.rmSync(file, { force: true });
+  } catch (e) {
+    stays.push({ path: file, why: 'could not be removed (' + ((e && e.code) || 'error') + ')' });
   }
   const removed = hasKeychainConsent(ctx, opts) && removeKeychainCopy(ctx, dir, opts);
+  if (!removed && !noKeychainCopy(ctx, dir, opts))
+    stays.push({
+      path: dir,
+      why: "its login may still be in the Keychain, as '" + _login.isoKeychainService(dir) + "' (Keychain Access)",
+    });
   try {
     // Before the identity goes: if the mark cannot be written, the identity still tells whose directory it was.
-    if (!removed) atomicWrite(path.join(dir, FORGOTTEN), '', 0o600);
+    if (mark && !removed) atomicWrite(path.join(dir, FORGOTTEN), '', 0o600);
     const cfgPath = path.join(dir, '.claude.json');
     const cfg = claudeCfg.readConfig(cfgPath);
     if (cfg) {
@@ -581,7 +592,7 @@ function forget(ctx, name, opts) {
   } catch {
     /* ignore */
   }
-  return true;
+  return stays;
 }
 
 export {

@@ -252,6 +252,35 @@ function apply(ctx, pulled, opts) {
   return transfer.applyImport(ctx, pulled._bundle, { force: !!(opts && opts.force) });
 }
 
+// `name` is removed: its login goes out of the copies apply() made; the other accounts in them stay.
+// `email`: the address it was saved for. An entry of that name with another address is another account's.
+// -> what stays: [{ path, why }]
+function forgetAccount(ctx, name, email) {
+  const dir = path.join(ctx.configDir, 'pre-sync-backups');
+  const stays = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    if (e.code !== 'ENOENT') stays.push({ path: dir, why: 'could not be read (' + e.code + ')' });
+  }
+  const mine = (a) =>
+    !!a && a.name === name && (!a.email || !email || a.email.toLowerCase() === String(email).toLowerCase());
+  names.forEach(function (n) {
+    const p = path.join(dir, n);
+    try {
+      const copy = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const rest = copy.accounts.filter((a) => !mine(a));
+      if (!rest.length) fs.rmSync(p, { force: true });
+      else if (rest.length < copy.accounts.length)
+        atomicWrite(p, JSON.stringify(Object.assign({}, copy, { accounts: rest }), null, 2), 0o600);
+    } catch {
+      stays.push({ path: p, why: 'could not be read, it may hold this login' });
+    }
+  });
+  return stays;
+}
+
 // Streaming push: build the bundle to a temp file, encrypt it in chunks, then stream-PUT.
 // Returns the same shape as the legacy push() but without the memory cap.
 async function pushStream(ctx, o) {
@@ -310,6 +339,7 @@ export {
   push,
   pull,
   apply,
+  forgetAccount,
   davPut,
   davGet,
   davDelete,

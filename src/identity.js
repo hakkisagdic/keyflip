@@ -545,6 +545,35 @@ function wrongOwnerOf(ctx, name) {
   return null;
 }
 
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+// Is a parallel session of `name` (`keyflip run <name>`) running now?
+function parallelSession(ctx, name, alive) {
+  const dir = path.join(ctx.configDir, 'sessions', name, 'sessions');
+  let files = [];
+  try {
+    files = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  return files.some(function (f) {
+    if (!/^[0-9]+\.json$/.test(f)) return false;
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      return !!(j && j.pid && (alive || pidAlive)(j.pid));
+    } catch {
+      return false;
+    }
+  });
+}
+
 // Accounts whose stored refresh token something is USING right now, so rotating it would log that
 // thing out: the live login (by token AND by label — both, when they disagree), any saved profile
 // holding the live token, and accounts with a running parallel session (`keyflip run`, which
@@ -552,16 +581,7 @@ function wrongOwnerOf(ctx, name) {
 // -> { names: [...], why: { name: reason } }
 function inUseAccounts(ctx, opts) {
   opts = opts || {};
-  const alive =
-    opts.pidAlive ||
-    function (pid) {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (e) {
-        return !!(e && e.code === 'EPERM');
-      }
-    };
+  const alive = opts.pidAlive || pidAlive;
   const why = Object.create(null);
   let id = null;
   try {
@@ -594,22 +614,7 @@ function inUseAccounts(ctx, opts) {
   }
   dirs.forEach(function (n) {
     if (why[n] || !profiles.exists(ctx.configDir, n)) return;
-    let files = [];
-    try {
-      files = fs.readdirSync(path.join(base, n, 'sessions'));
-    } catch (e) {
-      return;
-    }
-    const running = files.some(function (f) {
-      if (!/^[0-9]+\.json$/.test(f)) return false;
-      try {
-        const j = JSON.parse(fs.readFileSync(path.join(base, n, 'sessions', f), 'utf8'));
-        return !!(j && j.pid && alive(j.pid));
-      } catch (e) {
-        return false;
-      }
-    });
-    if (running) why[n] = 'a parallel session (keyflip run) is using it';
+    if (parallelSession(ctx, n, alive)) why[n] = 'a parallel session (keyflip run) is using it';
   });
   // Runner jobs on an account (`keyflip run --account`): Claude may renew that login inside the job's
   // directory, so keyflip must not renew the saved copy under it.
@@ -650,6 +655,7 @@ function inUseAccounts(ctx, opts) {
 export {
   wrongOwnerOf,
   inUseAccounts,
+  parallelSession,
   repairIfMismatched,
   repairForced,
   loginCapturesOf,

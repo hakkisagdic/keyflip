@@ -305,6 +305,7 @@ function launchCommand(ctx, name, opts) {
 // After the session exits: if Claude rotated the token in-session, persist the
 // fresh credentials back into the stored profile so it never goes stale.
 function syncBack(ctx, name) {
+  if (!profiles.exists(ctx.configDir, name)) return false; // removed meanwhile: nothing brings its login back
   const p = path.join(sessionDir(ctx, name), '.credentials.json');
   let blob;
   try {
