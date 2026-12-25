@@ -12821,6 +12821,11 @@ async function cmdConvPull(ctx, args, f) {
       // The copies are not up to date, and a caller should know.
       if (report[app].stopped || report[app].kept || report[app].failed || report[app].unread) bad++;
     } catch (e) {
+      if (lock.isBusy(e)) {
+        bad++;
+        report[app] = { error: e.message };
+        continue;
+      }
       if (!(e instanceof _cloudchats.CloudError)) throw e;
       bad++;
       report[app] = { error: 'the list of chats could not be read: ' + e.message };
@@ -12853,7 +12858,9 @@ async function cmdConvPull(ctx, args, f) {
         (r.more ? ' · more are waiting: run it again' : '') +
         (r.stopped
           ? '\n  ' + style.warn('stopped: ' + r.stopped) + ', ' + r.left + ' not asked for; run it again'
-          : ''),
+          : '') +
+        r.damaged.map((file) => '\n  ' + style.warn('left as it is, this copy cannot be read: ' + file)).join('') +
+        (r.damaged.length ? '\n  move such a file away and run it again to copy the chat anew' : ''),
     );
   });
 }

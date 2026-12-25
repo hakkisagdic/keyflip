@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import * as conversations from '../src/conversations.js';
 import * as convindex from '../src/convindex.js';
 import * as droid from '../src/droid.js';
+import * as warp from '../src/warp.js';
 import * as warpcopy from '../src/warpcopy.js';
 import { makeCtx } from './helpers.js';
 import { SQLITE_SKIP } from './sqlite.js';
@@ -331,6 +332,86 @@ test('warp: a forgotten chat does not come back as its cloud copy', { skip: SQLI
   gone(convindex.catalog(ctx, { apps: ['warp'], refresh: true }).conversations.map((c) => c.id));
   await convindex.build(ctx, { embed: false });
   gone(convindex.catalog(ctx, { apps: ['warp'] }).conversations.map((c) => c.id));
+});
+
+test('warp: a chat forgotten as its cloud copy does not come back as the one here', { skip: SQLITE_SKIP }, async () => {
+  const h = home();
+  const db = seedWarp(h, LINUX_DIR);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  write(
+    h,
+    'cfg/cloud-chats/warp/srv-old.jsonl',
+    lines([
+      { cloudChat: 1, app: 'warp', id: 'srv-old', partial: false },
+      { role: 'user', text: 'birinci' },
+      { role: 'user', text: "ikinci: it's fine" },
+      { role: 'assistant', text: 'cevap' },
+    ]),
+  );
+  await convindex.build(ctx, { embed: false });
+  convindex.forget(ctx, 'warp:srv-old', { confirm: true });
+  // A new prompt here, which the copy does not hold, so the chat here is the one that is listed again.
+  sql(db, "UPDATE ai_queries SET input=replace(input,'birinci','bambaşka') WHERE conversation_id='c-old';");
+  assert.ok(conversations.discover(ctx, { apps: ['warp'] }).some((s) => s.sessionId === 'c-old'));
+  await convindex.build(ctx, { embed: false });
+  const ids = convindex.catalog(ctx, { apps: ['warp'] }).conversations.map((c) => c.id);
+  assert.ok(ids.includes('warp:c-full') && !ids.some((id) => /old/.test(id)), ids.join());
+  assert.ok(!runFeed(h, ['--app', 'warp']).rows.some((r) => /old/.test(r.id)));
+});
+
+test('droid: a forgotten session does not come back from the other place', async () => {
+  const copy = (h) =>
+    write(
+      h,
+      'cfg/cloud-chats/droid/d-main.jsonl',
+      lines([
+        { cloudChat: 1, app: 'droid', id: 'd-main', partial: false },
+        { role: 'user', text: 'Fatura ekranına süzgeç ekle' },
+      ]),
+    );
+  const forgetThen = async (first, then) => {
+    const h = home();
+    const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+    first(h);
+    await convindex.build(ctx, { embed: false });
+    convindex.forget(ctx, 'droid:d-main', { confirm: true });
+    then(h);
+    assert.ok(conversations.discover(ctx, { apps: ['droid'] }).some((s) => s.sessionId === 'd-main'));
+    await convindex.build(ctx, { embed: false });
+    const ids = convindex.catalog(ctx, { apps: ['droid'] }).conversations.map((c) => c.id);
+    assert.ok(!ids.some((id) => /d-main/.test(id)), ids.join());
+    assert.deepEqual(runFeed(h, ['--app', 'droid']).rows, []);
+  };
+  await forgetThen(copy, seedDroid);
+  await forgetThen(seedDroid, (h) => {
+    fs.rmSync(path.join(h, '.factory'), { recursive: true });
+    copy(h);
+  });
+});
+
+test('warp: a chat here that cannot be read hides no cloud copy of another', { skip: SQLITE_SKIP }, async () => {
+  const h = home();
+  seedWarp(h);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  await warpcopy.pull(ctx);
+  ['srv-old', 'srv-only'].forEach((id) =>
+    write(
+      h,
+      'cfg/cloud-chats/warp/' + id + '.jsonl',
+      lines([
+        { cloudChat: 1, app: 'warp', id: id, partial: false },
+        { role: 'user', text: 'birinci' },
+        { role: 'user', text: "ikinci: it's fine" },
+      ]),
+    ),
+  );
+  const ids = () => conversations.discover(ctx, { apps: ['warp'] }).map((s) => s.sessionId);
+  assert.ok(ids().includes('srv-old') && ids().includes('srv-only'));
+  const file = warp.chatFile(warp.containerStores(ctx)[0].chats, 'c-old');
+  fs.appendFileSync(file, '{"role":');
+  // Nobody knows what the one here says, so the copy does not take its place.
+  assert.ok(ids().includes('c-old') && !ids().includes('srv-old'), ids().join());
+  assert.ok(ids().includes('srv-only'), ids().join());
 });
 
 test('warp: the index follows a chat to its copy and holds it once', { skip: SQLITE_SKIP }, async () => {

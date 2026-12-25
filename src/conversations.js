@@ -1336,6 +1336,7 @@ function parseDroidSession(input, src, opts) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  if (src.cloudId) conv.source.cloudId = src.cloudId;
   return withFallbackTitle(conv, sid);
 }
 
@@ -1358,6 +1359,7 @@ function parseWarpChat(src, opts) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  if (src.cloudId) conv.source.cloudId = src.cloudId;
   return withFallbackTitle(conv, sid);
 }
 
@@ -1973,6 +1975,7 @@ function cloudSources(ctx, app) {
     if (s.parentId) src.parentId = app + ':' + safeId(s.parentId);
     out.push(src);
   });
+  out.issues = found.skipped.map((s) => ({ path: s.file, app: app, error: s.reason }));
   return out;
 }
 
@@ -2064,9 +2067,8 @@ function discover(ctx, opts) {
   const asks = (app) => !want || want.has(app) || want.has(app + '-subagent') || want.has(app + ' (subagent)');
   const droidFamily = asks('droid') ? droidSources(ctx) : [];
   const warpFamily = asks('warp') ? warpSources(ctx) : [];
-  const cloudFamily = (asks('droid') ? cloudSources(ctx, 'droid') : []).concat(
-    asks('warp') ? cloudSources(ctx, 'warp') : [],
-  );
+  const cloudFamilies = ['droid', 'warp'].filter(asks).map((app) => cloudSources(ctx, app));
+  const cloudFamily = cloudFamilies.flat();
   // A copy is among them only when it holds all the words that are here of the same chat, so it stands in for that.
   const copied = new Set(cloudFamily.map((s) => s.app + ':' + s.sessionId));
   const notCopied = (s) => !s.cloudId || !copied.has(s.app + ':' + s.cloudId);
@@ -2168,6 +2170,7 @@ function discover(ctx, opts) {
     storeWarnings.push.apply(storeWarnings, opencodeFamily.storeWarnings || []);
   }
   issues.push.apply(issues, warpFamily.issues || []);
+  cloudFamilies.forEach((family) => issues.push.apply(issues, family.issues || []));
   storeWarnings.push.apply(storeWarnings, warpFamily.storeWarnings || []);
   out.storeIssues = issues;
   out.storeWarnings = storeWarnings;

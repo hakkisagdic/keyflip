@@ -7,6 +7,7 @@ import * as _backuprotate from './backuprotate.js';
 import * as _images from './convimages.js';
 import * as _imagevec from './convimagevec.js';
 import * as _lockfile from './lockfile.js';
+import * as cloudchats from './cloudchats.js';
 import * as conversations from './conversations.js';
 import * as warp from './warp.js';
 import { pidAlive } from './pid.js';
@@ -166,6 +167,14 @@ export function forgottenSources(ctx, keys) {
       // The copy of a cloud chat that is listed in place of the one on this machine is the same conversation.
       const others = src.insteadOf || (src.source && src.source.insteadOf) || [];
       if (others.some((o) => has(o) || keys.has(idKey(o.id)))) return true;
+      if (cloudchats.APPS.includes(src.app) && ctx && ctx.configDir) {
+        const copies = cloudchats.dirOf(ctx, src.app);
+        // And the one here is the copy that was forgotten, also when that no longer stands in its place.
+        const cloudId = src.cloudId || (src.source && src.source.cloudId);
+        if (cloudId && has({ path: path.join(copies, cloudId + '.jsonl') })) return true;
+        // The vendor gives an id to one session only, so a copy with a forgotten id is that one, wherever it was read.
+        if (path.dirname(src.path || src.source.path) === copies && keys.has(idKey(id))) return true;
+      }
       if (has(src) || placesOf(ctx, src).some((place) => keys.has(idKey(secondId(id, place))))) return true;
       if (!keys.has(idKey(id))) return false;
       const entry = keys.get(idKey(id));

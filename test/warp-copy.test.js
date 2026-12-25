@@ -238,6 +238,25 @@ test('a chat that comes out in part only does not replace the whole one of befor
   assert.deepStrictEqual(ids(ctx), FIVE, 'and it is there once');
 });
 
+test('a chat that comes out in part only does not replace a file that cannot be read either', SKIP, async () => {
+  const { ctx, db } = setup();
+  await warpcopy.pull(ctx);
+  const file = warp.chatFile(warp.containerStores(ctx)[0].chats, 'c-full');
+  const broken = 'x' + fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, broken);
+  warpWrites(
+    db,
+    "UPDATE agent_tasks SET task=X'2AFF01' WHERE conversation_id='c-full';" +
+      "UPDATE ai_queries SET conversation_id='c-full' WHERE exchange_id='e2';",
+  );
+  await warpcopy.pull(ctx);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), broken);
+  assert.deepStrictEqual(
+    sources(ctx).storeIssues.map((i) => i.path),
+    [file],
+  );
+});
+
 test('one conversation that cannot be read is left out and counted, the others are copied', SKIP, async () => {
   const { ctx, db } = setup();
   warpWrites(db, chatSql('c-torn', 'q'.repeat(20000)));

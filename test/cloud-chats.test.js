@@ -141,6 +141,7 @@ test('conv pull: Warp runs become conversations; a run without a transcript keep
     kept: 0,
     empty: 0,
     failed: 0,
+    damaged: [],
     more: false,
     stopped: null,
     left: 0,
@@ -505,18 +506,18 @@ test('conv pull ends with an error code when a chat could not be read', () => {
       return new Response(JSON.stringify(list || {}), { status: list ? 200 : Number(process.env.STUB_STATUS) });
     };`,
   );
-  const pull = (app, status) => {
+  const pull = (app, status, json, config) => {
     const env = Object.assign({}, process.env, {
       HOME: h,
       USERPROFILE: h,
-      KEYFLIP_CONFIG_DIR: fs.mkdtempSync(path.join(h, 'cfg-')),
+      KEYFLIP_CONFIG_DIR: config || fs.mkdtempSync(path.join(h, 'cfg-')),
       WARP_API_KEY: KEY,
       FACTORY_API_KEY: KEY,
       STUB_STATUS: String(status),
     });
-    const args = ['--import', pathToFileURL(preload).href, BIN, 'conv', 'pull', '--app', app, '--json'];
+    const args = ['--import', pathToFileURL(preload).href, BIN, 'conv', 'pull', '--app', app].concat(json || '--json');
     const r = cp.spawnSync(process.execPath, args, { env: env, encoding: 'utf8' });
-    return [r.status, JSON.parse(r.stdout).pull[app]];
+    return [r.status, json ? r.stdout : JSON.parse(r.stdout).pull[app]];
   };
   const [droidCode, droid] = pull('droid', 403);
   assert.deepStrictEqual([droidCode, droid.failed], [1, 1]);
@@ -525,6 +526,15 @@ test('conv pull ends with an error code when a chat could not be read', () => {
   assert.deepStrictEqual([warpCode, warp.partial, warp.unread], [1, 1, 1]);
   // A run that has no conversation is no error.
   assert.deepStrictEqual(pull('warp', 404)[0], 0);
+  // The person is told which copy is damaged and what to do with it.
+  const cfg = fs.mkdtempSync(path.join(h, 'cfg-'));
+  const file = path.join(cfg, 'cloud-chats', 'warp', 'r-1.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'damaged');
+  const [code, out] = pull('warp', 503, ['--limit', '5'], cfg);
+  assert.strictEqual(code, 1, out);
+  assert.ok(out.includes('1 could not be read') && out.includes(file) && out.includes('move such a file away'), out);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'damaged');
 });
 
 test('conv pull: an empty item in an answer is counted and passed over', async () => {
@@ -579,4 +589,224 @@ test('conv pull without a key says which one is missing and sends nothing', () =
   });
   assert.notStrictEqual(wrong.status, 0);
   assert.match(wrong.stdout + wrong.stderr, /no cloud chats for 'cursor'/);
+});
+
+// ---- a copy that cannot be read is not a missing one ----
+
+// One Warp chat, c-1, asked for through run `r-<n>`, changed at each pull.
+function chatPull(ctx, n, answer, extra) {
+  const one = run(
+    Object.assign(
+      { run_id: 'r-' + n, conversation_id: 'c-1', prompt: 'istem ' + n, updated_at: '2026-12-2' + n + 'T00:00:00Z' },
+      extra,
+    ),
+  );
+  const routes = { [RUNS]: { runs: [one], page_info: {} }, [RUNS + '/r-' + n + '/conversation']: answer };
+  return cloudchats.pull(ctx, 'warp', stub(routes).net, { limit: 5 });
+}
+const said = (...pairs) => ({
+  steps: [{ id: 's', messages: pairs.map(([role, t]) => ({ role: role, content: text(t) })) }],
+});
+const FULL = said(['user', 'A bir'], ['assistant', 'a1'], ['user', 'B iki'], ['assistant', 'b1']);
+const copyOf = (ctx, id) => path.join(cloudchats.dirOf(ctx, 'warp'), id + '.jsonl');
+const wordsOf = (file) => cloudchats.parse(fs.readFileSync(file, 'utf8')).messages.map((m) => m.text || m.tools.join());
+
+test('conv pull: a copy that cannot be read is left as it is, whatever the vendor answers', async () => {
+  const damage = {
+    'first line': (s) => 'x' + s,
+    'no first line': (s) => s.slice(s.indexOf('\n') + 1),
+    'a line in the middle': (s) => s.replace('{"role":"assistant","text":"a1"', '{"role":"assistant","te'),
+    'cut off': (s) => s.slice(0, -9),
+    'a line that is no message': (s) => s + '7\n',
+    empty: () => '',
+    zeros: (s) => '\0'.repeat(s.length),
+  };
+  const answers = {
+    shorter: said(['user', 'A bir']),
+    longer: said(['user', 'A bir'], ['assistant', 'a1'], ['user', 'B iki'], ['assistant', 'b1'], ['user', 'C']),
+    none: null,
+    refused: () => new Response('', { status: 403 }),
+    down: () => new Response('', { status: 503 }),
+  };
+  for (const how of Object.keys(damage)) {
+    for (const what of Object.keys(answers)) {
+      const ctx = makeCtx();
+      await chatPull(ctx, 1, FULL);
+      const file = copyOf(ctx, 'c-1');
+      const broken = damage[how](fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, broken);
+      const r = await chatPull(ctx, 2, answers[what]);
+      const note = how + ' / ' + what;
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), broken, note);
+      assert.deepStrictEqual([r.failed, r.saved, r.partial, r.kept, r.damaged], [1, 0, 0, 0, [file]], note);
+    }
+  }
+});
+
+test('conv pull: a copy that may not be opened is left as it is', async (t) => {
+  // Root opens every file, so the refusal is put in where the file is opened.
+  for (const code of ['EACCES', 'EPERM', 'EIO', 'EMFILE']) {
+    for (const answer of [said(['user', 'A bir']), () => new Response('', { status: 503 })]) {
+      const ctx = makeCtx();
+      await chatPull(ctx, 1, FULL);
+      const file = copyOf(ctx, 'c-1');
+      const before = fs.readFileSync(file, 'utf8');
+      const refuse = (real) =>
+        function (p, ...rest) {
+          if (String(p) === file) throw Object.assign(new Error(code), { code: code });
+          return real.call(fs, p, ...rest);
+        };
+      const mocks = ['openSync', 'readFileSync'].map((name) => t.mock.method(fs, name, refuse(fs[name])));
+      const r = await chatPull(ctx, 2, answer);
+      mocks.forEach((m) => m.mock.restore());
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), before, code);
+      assert.deepStrictEqual([r.failed, r.saved, r.partial, r.damaged], [1, 0, 0, [file]], code);
+    }
+  }
+});
+
+test('conv pull: a damaged copy under the id of the run stays, and no prompt takes its place', async () => {
+  const early = { conversation_id: undefined };
+  for (const spoil of [(s) => 'x' + s, (s) => s.replace('"text":"a1"', '"text":"a')]) {
+    for (const answer of [FULL, said(['user', 'A bir']), () => new Response('', { status: 503 })]) {
+      const ctx = makeCtx();
+      await chatPull(ctx, 1, FULL, early);
+      const file = copyOf(ctx, 'r-1');
+      const broken = spoil(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, broken);
+      const r = await chatPull(ctx, 1, answer, { updated_at: '2026-12-22T00:00:00Z' });
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), broken);
+      if (typeof answer !== 'function') assert.strictEqual(r.saved, 1);
+      else {
+        assert.deepStrictEqual([r.failed, r.partial, r.damaged], [1, 0, [file]]);
+        assert.ok(!fs.existsSync(copyOf(ctx, 'c-1')));
+      }
+    }
+  }
+});
+
+test('conv pull: whatever two answers say, the copy holds every message of both, in order', async () => {
+  // A small generator with a seed, so that a failure comes back.
+  let seed = 7;
+  const pick = (n) => (seed = (seed * 48271) % 2147483647) % n;
+  const tool = (name) => ({ role: 'assistant', content: [{ type: 'action', name: name }] });
+  const kinds = [
+    () => ({ role: 'user', content: text(['Tamam', 'Tamam değil, hata var', 'evet', 'A bir'][pick(4)]) }),
+    () => ({ role: 'assistant', content: text(['Tamam', 'a1', 'b1'][pick(3)]) }),
+    () => tool(['grep', 'edit'][pick(2)]),
+  ];
+  const talk = () => Array.from({ length: 1 + pick(6) }, () => kinds[pick(3)]());
+  const key = (m) =>
+    m.content
+      ? m.role + '|' + m.content.map((b) => b.text || '').join('') + '|' + m.content.map((b) => b.name || '').join('')
+      : m.role + '|' + m.text + '|' + m.tools.join();
+  const within = (some, all) => {
+    let at = 0;
+    return some.every((m) => {
+      while (at < all.length && key(all[at]) !== key(m)) at++;
+      return at++ < all.length;
+    });
+  };
+  for (let i = 0; i < 300; i++) {
+    const ctx = makeCtx();
+    const read = () => cloudchats.parse(fs.readFileSync(copyOf(ctx, 'c-1'), 'utf8')).messages;
+    const [one, two] = [talk(), talk()];
+    await chatPull(ctx, 1, { steps: [{ id: 's', messages: one }] });
+    await chatPull(ctx, 2, { steps: [{ id: 's', messages: two }] });
+    const both = read();
+    const note = JSON.stringify([one.map(key), two.map(key), both.map(key)]);
+    assert.ok(within(one, both) && within(two, both), note);
+    // What they share stands there once.
+    if (within(two, one)) assert.strictEqual(both.length, one.length, note);
+    if (within(one, two)) assert.strictEqual(both.length, two.length, note);
+    // The same answer again adds nothing.
+    await chatPull(ctx, 3, { steps: [{ id: 's', messages: two }] });
+    assert.deepStrictEqual(read().map(key), both.map(key), note);
+  }
+});
+
+test('conv pull: two answers that share little are put together once, short or very long', async () => {
+  const u = (t) => ['user', t];
+  for (const [one, two, both] of [
+    ['evet B C D', 'B C D evet', 'evet B C D evet'],
+    ['B C D evet', 'evet B C D', 'evet B C D evet'],
+    ['B C D son', 'X Y B C D', 'X Y B C D son'],
+  ]) {
+    const ctx = makeCtx();
+    await chatPull(ctx, 1, said(...one.split(' ').map(u)));
+    await chatPull(ctx, 2, said(...two.split(' ').map(u)));
+    assert.strictEqual(wordsOf(copyOf(ctx, 'c-1')).join(' '), both);
+  }
+
+  const many = (letter) => said(...Array.from({ length: 4100 }, (_, i) => u(letter + i)));
+  const long = makeCtx();
+  await chatPull(long, 1, many('a'));
+  for (const n of [2, 3]) {
+    await chatPull(long, n, many('b'));
+    const words = wordsOf(copyOf(long, 'c-1'));
+    assert.deepStrictEqual([words.length, words[0], words[8199]], [8200, 'a0', 'b4099']);
+  }
+});
+
+test('conv pull: a message without words is held once, however often the chat changes', async () => {
+  const ctx = makeCtx();
+  const tool = { role: 'assistant', content: [{ type: 'action', name: 'grep' }] };
+  const talk = (...more) => ({
+    steps: [{ id: 's', messages: [{ role: 'user', content: text('U') }, tool, ...more] }],
+  });
+  const a = { role: 'assistant', content: text('A') };
+  await chatPull(ctx, 1, null);
+  await chatPull(ctx, 2, talk(a));
+  await chatPull(ctx, 3, talk(a, { role: 'user', content: text('U2') }));
+  await chatPull(ctx, 4, talk(a, { role: 'user', content: text('U2') }, { role: 'user', content: text('U3') }));
+  assert.deepStrictEqual(wordsOf(copyOf(ctx, 'c-1')), ['istem 1', 'U', 'grep', 'A', 'U2', 'U3']);
+});
+
+test('conv pull: two at a time do not write over each other', async () => {
+  const ctx = makeCtx();
+  await chatPull(ctx, 1, said(['user', 'A']));
+  await Promise.all([
+    chatPull(ctx, 2, said(['user', 'A'], ['user', 'B'])),
+    chatPull(ctx, 2, said(['user', 'A'], ['user', 'C'])),
+  ]);
+  // The second one waited, and found the chat as new as its list says.
+  assert.strictEqual(wordsOf(copyOf(ctx, 'c-1')).length, 2);
+  await Promise.all([
+    chatPull(ctx, 3, said(['user', 'A'], ['user', 'D'])),
+    chatPull(ctx, 4, said(['user', 'A'], ['user', 'E'])),
+  ]);
+  const words = wordsOf(copyOf(ctx, 'c-1'));
+  assert.ok(words.includes('D') && words.includes('E'), words.join());
+  assert.deepStrictEqual(
+    fs.readdirSync(ctx.configDir).filter((n) => /^\.lock/.test(n)),
+    [],
+  );
+});
+
+test('conv pull: a list that breaks off half way still gives the chats before that', async () => {
+  const routes = warpRoutes();
+  const first = routes[RUNS];
+  routes[RUNS] = (url) => (url.searchParams.get('cursor') ? new Response('', { status: 500 }) : first(url));
+  const ctx = makeCtx();
+  const r = await cloudchats.pull(ctx, 'warp', stub(routes).net, { limit: 5 });
+  assert.deepStrictEqual([r.saved, r.partial, r.stopped], [1, 1, 'the list ends early: HTTP 500']);
+  assert.deepStrictEqual(wordsOf(copyOf(ctx, 'c-1')), ['Raporu düzelt', 'Düzelttim, testler kaldı.']);
+});
+
+test('a cloud copy that cannot be read is said by the scan, and one damaged chat hides no other', () => {
+  const ctx = makeCtx();
+  const dir = cloudchats.dirOf(ctx, 'droid');
+  fs.mkdirSync(dir, { recursive: true });
+  const head = (id) => JSON.stringify({ cloudChat: 1, app: 'droid', id: id, partial: false }) + '\n';
+  fs.writeFileSync(path.join(dir, 'd-ok.jsonl'), head('d-ok') + '{"role":"user","text":"söz"}\n');
+  fs.writeFileSync(path.join(dir, 'd-bad.jsonl'), 'damaged');
+  const found = conversations.discover(ctx, { apps: ['droid'] });
+  assert.deepStrictEqual(
+    found.map((s) => s.sessionId),
+    ['d-ok'],
+  );
+  assert.deepStrictEqual(
+    found.storeIssues.map((i) => [i.app, path.basename(i.path)]),
+    [['droid', 'd-bad.jsonl']],
+  );
 });
