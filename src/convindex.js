@@ -31,6 +31,7 @@ import * as _embed from './embed.js';
 import { makeEmbedLink, FastPathDue } from './embedlink.js';
 import * as _secretscan from './secretscan.js';
 import { maskOutbound } from './outboundmask.js';
+import { cutShown, maskTitle, partOf } from './remotemask.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
@@ -1370,7 +1371,7 @@ function chunkBody(m, maskFn) {
   if (!body || m.machine !== true) {
     return { text: body, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
   }
-  const head = body.length > MACHINE_CAP ? body.slice(0, MACHINE_CAP).trimEnd() + ' …' : body;
+  const head = body.length > MACHINE_CAP ? cutShown(body, MACHINE_CAP).trimEnd() + ' …' : body;
   return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
 }
 
@@ -9520,7 +9521,7 @@ function rescoreMine(ctx, scored, scoreOf) {
       const count = new Map();
       toks.forEach((t) => count.set(tokenHash(t), (count.get(tokenHash(t)) || 0) + 1));
       const tf = h.tf.map((pair) => [pair[0], count.get(tokenHash(pair[0])) || 0]).filter((pair) => pair[1]);
-      if (tf.length) out.push({ id: id, chunk: h.chunk, score: scoreOf(tf, toks.length) });
+      if (tf.length) out.push({ id: id, chunk: h.chunk, score: scoreOf(tf, toks.length), tf: tf });
     });
   }
   out.sort((a, b) => b.score - a.score);
@@ -9532,6 +9533,112 @@ function hitText(chunks, i, opts, ownCache, id) {
   if (!opts.mine) return chunks[i].text;
   if (!ownCache.has(id)) ownCache.set(id, _convmine.ownerTexts(chunks, CHUNK_OVERLAP));
   return ownCache.get(id)[i];
+}
+
+// How many pieces of a long turn on each side are masked together with the one that is shown (some 10 000 characters).
+const SHOWN_SPAN = 8;
+// How many chunks a lexical search for a remote client masks beyond one page (see rescoreShown).
+const MAX_UNSHOWN = 200;
+
+// For a remote client (opts.maskText): the part [from, to) of chunk `i`, masked. A long turn is stored as overlapping pieces,
+// and one can hold half a value, or a value without the word that names it. So the pieces around it are put together,
+// masked as one text, and the part is taken out of that.
+function shownPart(chunks, i, from, to, maskText) {
+  const textOf = (k) => String(chunks[k].text || '');
+  const seamAt = (k) => {
+    if (k < 1 || k >= chunks.length) return null;
+    const s = _convmine.seam(textOf(k - 1), textOf(k), CHUNK_OVERLAP);
+    if (s) return s;
+    return chunks[k].ih && chunks[k].ih === chunks[k - 1].ih ? { body: 0, exact: false } : null;
+  };
+  const own = textOf(i);
+  const here = seamAt(i);
+  const body = here ? here.body : 0;
+  let out = '';
+  if (from < body) {
+    // The copy of the question is a cut text too: it is taken out of the first piece of the turn.
+    let first = i;
+    while (seamAt(first)) first--;
+    const end = own.startsWith(' …\n\n', body - 4) ? body - 4 : body - 2;
+    const until = Math.min(to, end);
+    if (from < until)
+      out = textOf(first).startsWith(own.slice(0, end))
+        ? partOf(textOf(first), maskText(textOf(first)), from, until)
+        : maskText(own.slice(from, until));
+    out += own.slice(Math.max(from, end), Math.min(to, body));
+    if (to <= body) return out;
+  }
+  let a = i;
+  for (let s = here; s && s.exact && i - a < SHOWN_SPAN; s = seamAt(a)) a--;
+  let full = textOf(a);
+  let at = body; // where the own text of chunk `i` starts in `full`
+  for (let k = a + 1; k <= i + SHOWN_SPAN; k++) {
+    const s = seamAt(k);
+    if (!s || !s.exact) break;
+    if (k === i) at = full.length - CHUNK_OVERLAP;
+    full += textOf(k).slice(s.body + CHUNK_OVERLAP);
+  }
+  let part = partOf(full, maskText(full), at + Math.max(from, body) - body, at + to - body);
+  // Where a piece cannot be put together with its neighbour, the word at the cut is left out.
+  const cutStart = here ? !here.exact : chunks[i].k === 'overflow' && !chunks[i].p;
+  if (cutStart && from <= body) part = part.replace(/^\s*\S+/, '…');
+  const next = seamAt(i + 1);
+  if (next && !next.exact && to === own.length) part = part.replace(/(?<!\S)\S+\s*$/, '…');
+  return out + part;
+}
+
+// hitText() for a remote client.
+function shownText(chunks, i, opts) {
+  if (!opts.mine) return shownPart(chunks, i, 0, String(chunks[i].text || '').length, opts.maskText);
+  const part = (k, from, to) => (k === i ? shownPart(chunks, k, from, to, opts.maskText) : '');
+  return _convmine.ownerTexts(chunks, CHUNK_OVERLAP, part)[i];
+}
+
+// The [term, count] pairs that `text` holds, and its length in words.
+function termsIn(text, tf) {
+  const toks = _bm25.tokenize(text);
+  const count = new Map();
+  toks.forEach((t) => count.set(t, (count.get(t) || 0) + 1));
+  return { tf: tf.map((pair) => [pair[0], count.get(pair[0]) || 0]).filter((pair) => pair[1]), len: toks.length };
+}
+
+// The index holds the unmasked words. For a remote client the best chunks are scored again on the text it is shown, so a
+// hit, its score and its place come only from words it can see; a chunk without any drops out. A mask takes words away, so
+// a chunk hardly gains by it: the reading ends when a full page scores at least as well as the next chunk did unmasked.
+function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
+  const out = [];
+  let left = page + MAX_UNSHOWN;
+  // How many of the chunks read so far keep their place before `score`: at most `cap` of a conversation, no text twice.
+  const ahead = (score, id) => {
+    const used = Object.create(null);
+    const texts = new Set();
+    let n = 0;
+    for (const o of out) {
+      if (o.score < score || (id && o.id !== id) || (o.hash && texts.has(o.hash))) continue;
+      if ((used[o.id] || 0) >= cap) continue;
+      used[o.id] = (used[o.id] || 0) + 1;
+      texts.add(o.hash);
+      n++;
+    }
+    return n;
+  };
+  const full = new Set(); // conversations that have their `cap`: every later chunk scores less
+  for (const h of scored) {
+    if (!left || (out.length >= page && ahead(h.score) >= page)) break;
+    if (full.has(h.id)) continue;
+    if (ahead(h.score, h.id) >= cap) {
+      full.add(h.id);
+      continue;
+    }
+    const chunks = chunksOf(h.id);
+    if (!chunks[h.chunk]) continue;
+    left--;
+    const text = shownText(chunks, h.chunk, opts);
+    const seen = termsIn(text, h.tf);
+    if (!seen.tf.length) continue;
+    out.push({ id: h.id, chunk: h.chunk, score: scoreOf(seen.tf, seen.len), text: text, hash: chunks[h.chunk].h });
+  }
+  return out.sort((a, b) => b.score - a.score);
 }
 
 // ---- typo tolerance ------------------------------------------------------------------------
@@ -9797,6 +9904,15 @@ function lexical(ctx, query, opts) {
   // belong to a conversation that is already on the page.
   const cap = opts.perConv == null ? 1 : Math.max(1, opts.perConv);
   const chunkCache = new Map();
+  const chunksOf = (id) => {
+    let chunks = chunkCache.get(id);
+    if (!chunks) {
+      chunks = readChunks(chunkPath(ctx, id));
+      chunkCache.set(id, chunks);
+    }
+    return chunks;
+  };
+  if (opts.maskText) scored = rescoreShown(scored, chunksOf, scoreOf, opts, page, cap);
   const ownCache = new Map();
   const hits = [];
   const seen = Object.create(null);
@@ -9811,11 +9927,7 @@ function lexical(ctx, query, opts) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
     if (used >= cap) continue;
-    let chunks = chunkCache.get(h.id);
-    if (!chunks) {
-      chunks = readChunks(chunkPath(ctx, h.id));
-      chunkCache.set(h.id, chunks);
-    }
+    const chunks = chunksOf(h.id);
     const c = chunks[h.chunk];
     if (!c) continue;
     const shown = hitText(chunks, h.chunk, opts, ownCache, h.id);
@@ -9848,7 +9960,7 @@ function lexical(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(opts.maskText ? opts.maskText(maskedBody.text) : maskedBody.text, need),
+      snippet: makeSnippet(opts.maskText ? h.text : maskedBody.text, need),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
@@ -10582,7 +10694,7 @@ async function semantic(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(opts.maskText ? opts.maskText(maskedBody.text) : maskedBody.text, needlesForQuery),
+      snippet: makeSnippet(opts.maskText ? shownText(chunks, h.i, opts) : maskedBody.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
@@ -10867,7 +10979,7 @@ function expandHit(ctx, hit, opts) {
   for (let i = from; i <= to; i++) {
     const mr = _convmask.maskConvOutput(chunks[i].text);
     maskedCount += mr.count;
-    parts.push(mr.text);
+    parts.push(opts && opts.maskText ? shownText(chunks, i, { maskText: opts.maskText }) : mr.text);
   }
   const src = meta.sources[hit.id];
   const titleRes = _convmask.maskConvOutput(src.title || '');
@@ -10907,14 +11019,14 @@ function contextPack(ctx, query, hits, opts) {
   let n = 0;
   const reads = searchReads(null); // one copy of the index list for all hits
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads });
+    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads, maskText: opts.maskText });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');
     // A raw-layer block says what it is: machine output or the agent's own notes, not something a person said.
     const rawLabel = ex.layer === 'raw' ? ' (raw: ' + (ex.kind || 'item') + (ex.tool ? ' ' + ex.tool : '') + ')' : '';
     const head = [
-      '## ' + (n + 1) + '. [' + appLabel + '] ' + s.title + rawLabel,
+      '## ' + (n + 1) + '. [' + appLabel + '] ' + (opts.maskText ? maskTitle(s.title) : s.title) + rawLabel,
       'source: `' + s.id + '` · updated: ' + (s.updatedAt || '?') + (s.cwd ? ' · cwd: ' + s.cwd : ''),
       '',
     ].join('\n');

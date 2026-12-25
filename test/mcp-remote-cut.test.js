@@ -1,0 +1,291 @@
+// Remote MCP answers (FAB-5767): a text is masked before it is cut or split, and a search finds only what its answer
+// shows. The stdio server answers as before. Every secret here is made up and carries FAKE in its value.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { makeCtx } from './helpers.js';
+import * as logmod from '../src/log.js';
+import * as threads from '../src/threads.js';
+import * as sessionmap from '../src/sessionmap.js';
+import * as writeindex from '../src/writeindex.js';
+import * as _mcp from '../src/mcp.js';
+import * as _mcphttp from '../src/mcphttp.js';
+import * as _mcpexpose from '../src/mcpexpose.js';
+import * as _mcpstale from '../src/mcpstale.js';
+import { seam } from '../src/convmine.js';
+import { cutText } from '../src/transcript.js';
+import { cutShown, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
+
+// The mask knows the first value by the `@` behind it, and the second one by a word far in front of it.
+const LOGIN = 'https://user:FAKEkirazagaci@host.example/';
+const FAR =
+  'The password of the staging database, which we changed on Monday after the long migration in the office, is ';
+const words = (n) => 'word '.repeat(Math.ceil(n / 5)).slice(-n); // n characters, a space at the end
+const range = (from, to, step) => Array.from({ length: Math.ceil((to - from) / step) }, (_, i) => from + i * step);
+const sidOf = (i) => '11111111-2222-4333-8444-5555555555' + String(i).padStart(2, '0');
+
+function mkctx(t, extra) {
+  const ctx = makeCtx(extra);
+  t.after(function () {
+    logmod.init(null, false);
+    fs.rmSync(ctx.home, { recursive: true, force: true });
+  });
+  return ctx;
+}
+
+// One tools/call as the HTTP server makes it (`remote`), or as the stdio server does.
+async function call(ctx, name, args, remote) {
+  const msg = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: name, arguments: args } };
+  const opts = { remote: remote, staleTracker: _mcpstale.createTracker({ disabled: true }) };
+  const r = await _mcp.handleEnvelope(ctx, msg, opts);
+  const result = (remote ? _mcphttp.redactResponse(r) : r).result;
+  assert.ok(!result.isError, name + ': ' + JSON.stringify(result).slice(0, 300));
+  return result.structuredContent;
+}
+
+function writeLines(ctx, sid, rows) {
+  const file = path.join(ctx.home, '.claude', 'projects', '-work-proj', sid + '.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const line = (row, i) =>
+    JSON.stringify({
+      type: row[0],
+      sessionId: sid,
+      timestamp: '2026-01-01T10:00:0' + i + '.000Z',
+      cwd: '/work/proj',
+      message: { role: row[0], content: row[1] },
+    });
+  fs.writeFileSync(file, rows.map(line).join('\n') + '\n');
+}
+
+// Chat number `i`: one question and a short answer.
+function writeChat(ctx, i, text) {
+  writeLines(ctx, sidOf(i), [
+    ['user', text],
+    ['assistant', 'ok'],
+  ]);
+}
+
+const buildIndex = (ctx) => _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+
+test('cutShown(): a cut hides no value from the mask, and changes nothing else', function () {
+  const login = words(60) + LOGIN + ' tail tail';
+  const mail = words(20) + 'mail owner@fakemail.example now';
+  for (const text of [login, mail, FAR + 'FAKEmango2 now']) {
+    for (let max = 20; max < text.length; max++) {
+      const shown = maskRemote(cutShown(text, max), true);
+      assert.ok(!/FAKE[km]|owner/.test(shown), max + ': ' + shown);
+      assert.ok(cutShown(text, max).length <= max);
+      assert.strictEqual(cutText(text, max), cutShown(text, max), 'a message that is too long is cut the same way');
+    }
+    assert.strictEqual(cutShown(text, text.length - 2), text.slice(0, -2), 'the whole value stays as it was written');
+    assert.strictEqual(cutShown(text, text.length), text);
+  }
+  assert.strictEqual(cutShown('one\n two  three four', 14, true), 'one two thre');
+});
+
+test('partOf(): the masked part that belongs to a part of the text', function () {
+  const full = 'alpha FAKEkiraz beta FAKEmango gamma';
+  const masked = 'alpha [REDACTED:secret] beta [REDACTED:secret] gamma';
+  const part = (a, b) => partOf(full, masked, a, b);
+  assert.strictEqual(part(0, full.length), masked);
+  assert.strictEqual(part(full.indexOf('beta'), full.indexOf('beta') + 4), 'beta');
+  assert.strictEqual(part(full.indexOf('gamma'), full.length), 'gamma');
+  for (let a = 0; a < full.length; a++)
+    for (let b = a + 1; b <= full.length; b++) assert.ok(masked.includes(part(a, b)), a + '-' + b);
+});
+
+test('maskTitle(): a title that was stored cut in the middle of a value', function () {
+  assert.strictEqual(maskTitle('Fix the login page'), 'Fix the login page');
+  assert.ok(!maskTitle(words(80) + LOGIN.slice(0, 20)).includes('FAKEk'));
+  assert.ok(!maskTitle(words(80) + 'write to owner.fake@mail').includes('owner'));
+});
+
+test('seam(): how a piece of a long turn goes on from the one before it', function () {
+  const turn = 'User: ' + Array.from({ length: 700 }, (_, i) => 'w' + i).join(' ');
+  const head = turn.slice(0, 220).trimEnd() + ' …\n\n';
+  const first = turn.slice(0, 1400);
+  assert.deepStrictEqual(seam(first, head + turn.slice(1220, 2620), 180), { body: head.length, exact: true });
+  assert.deepStrictEqual(seam(first, turn.slice(1220, 2620), 180), { body: 0, exact: true });
+  const changed = head + '[MASKED] ' + turn.slice(1300, 2620);
+  assert.deepStrictEqual(seam(first, changed, 180), { body: head.length, exact: false });
+  assert.strictEqual(seam(first, 'User: another question', 180), null);
+});
+
+test('remote MCP tools: titles, previews and labels are masked before they are cut', async function (t) {
+  const ctx = mkctx(t);
+  const pads = range(60, 99, 3); // the cut at 100 characters goes through the value at many places
+  pads.forEach((pad, i) => writeChat(ctx, i, words(pad) + LOGIN + ' now'));
+  await buildIndex(ctx);
+  pads.forEach((_, i) => sessionmap.set(ctx, sidOf(i), i % 2 ? 'fakework' : 'fakehome'));
+
+  const noLeak = (what, answer) =>
+    assert.ok(!JSON.stringify(answer).includes('FAKEk'), what + ' shows part of a value');
+  const titles = async function (what) {
+    const all = await call(ctx, 'keyflip_conv_list', { limit: 100 }, true);
+    assert.strictEqual(all.total, pads.length);
+    noLeak(what + ' conv_list', all);
+    assert.strictEqual((await call(ctx, 'keyflip_conv_list', { search: 'fakek' }, true)).total, 0, what);
+    const query = { query: 'word', mode: 'lexical' };
+    const found = await call(ctx, 'keyflip_conv_search', { ...query, limit: 100 }, true);
+    assert.strictEqual(found.hits.length, pads.length);
+    noLeak(what + ' conv_search', found);
+    noLeak(what + ' conv_context', await call(ctx, 'keyflip_conv_context', query, true));
+  };
+  await titles('a new index:');
+
+  const suggested = await call(ctx, 'keyflip_threads', { suggest: true }, true);
+  assert.strictEqual(suggested.candidates[0].sessions.length, pads.length);
+  noLeak('suggest', suggested);
+  threads.create(ctx, { slug: 'one', title: 'one' });
+  pads.forEach((_, i) => threads.addMember(ctx, 'one', { kind: 'session', id: sidOf(i) }));
+  const thread = await call(ctx, 'keyflip_threads', { slug: 'one', timeline: true }, true);
+  assert.strictEqual(thread.members.length, pads.length);
+  assert.ok(thread.members.every((m) => m.preview.includes('word ') && m.label.includes('word ')));
+  noLeak('thread', thread);
+  const local = await call(ctx, 'keyflip_threads', { slug: 'one' });
+  assert.ok(JSON.stringify(local.members).includes('user:FAKEk'), 'stdio shows the preview as before');
+
+  // An index that an older version built holds the titles as they were cut then.
+  const file = path.join(ctx.configDir, 'conv-index', 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.values(meta.sources).forEach(function (s) {
+    const i = Number(s.id.slice(-2));
+    s.title = (words(pads[i]) + LOGIN + ' now').slice(0, 100);
+  });
+  fs.writeFileSync(file, JSON.stringify(meta));
+  assert.ok((await call(ctx, 'keyflip_conv_list', { search: 'fakek' })).total > 0, 'the old titles are in place');
+  await titles('an old index:');
+});
+
+test('remote MCP tools: the pieces of a long turn are masked together', async function (t) {
+  const ctx = mkctx(t);
+  // A piece has 1400 characters and the next one starts 1220 after it. In the first chats the end of the first piece goes
+  // through the value; in the others the second piece starts between the value and the word that names it.
+  const cut = range(1340, 1384, 4).map((pad) => words(pad) + 'clone ' + LOGIN + ' now ' + words(1500));
+  const far = range(1110, 1204, 8).map((pad) => words(pad) + FAR + 'FAKEmango2 and the zebra knows ' + words(1500));
+  cut.concat(far).forEach((text, i) => writeChat(ctx, i, text));
+  await buildIndex(ctx);
+  const cases = [
+    ['clone', cut.length, /user:FAKEk/],
+    ['zebra', far.length, /FAKEmango2/],
+  ];
+  for (const [query, chats, value] of cases) {
+    for (const mine of [false, true]) {
+      const args = { query: query, mode: 'lexical', per_conv: 20, limit: 100, mine: mine };
+      assert.match(JSON.stringify((await call(ctx, 'keyflip_conv_search', args)).hits), value, 'stdio, ' + query);
+      const hits = (await call(ctx, 'keyflip_conv_search', args, true)).hits;
+      assert.strictEqual(new Set(hits.map((h) => h.id)).size, chats, query + ', mine: ' + mine);
+      for (const h of hits) {
+        assert.ok(h.snippet.includes(query), h.snippet);
+        assert.ok(!/FAKE[km]/.test(h.snippet), h.snippet);
+      }
+    }
+    for (const expand of [0, 1]) {
+      const args = { query: query, mode: 'lexical', budget: 200000, expand: expand };
+      const pack = (await call(ctx, 'keyflip_conv_context', args, true)).context;
+      assert.ok(pack.includes(query));
+      assert.ok(!/FAKE[km]/.test(pack), query + ', expand ' + expand);
+    }
+  }
+});
+
+test('remote MCP tools: keyflip_conv_show masks a message before it makes a format of it', async function (t) {
+  const ctx = mkctx(t);
+  writeChat(ctx, 1, 'zebra notes\npassword = "FAKEkiraz agaci mango" and the rest\nthe last line');
+  await buildIndex(ctx);
+  for (const format of ['html', 'md', 'json']) {
+    const r = await call(ctx, 'keyflip_conv_show', { id: sidOf(1), format: format }, true);
+    assert.ok(r.content.includes('zebra notes') && r.content.includes('last line'), format);
+    assert.ok(!/FAKEkiraz|agaci|mango/.test(r.content), format + ': ' + r.content.slice(-400));
+  }
+});
+
+test('remote MCP tools: the word search gives a hit, its score and its place only for words it shows', async function (t) {
+  const ctx = mkctx(t);
+  writeChat(ctx, 1, 'release notes and a longer text, password: FAKEkiraz');
+  writeChat(ctx, 2, 'release release plan');
+  await buildIndex(ctx);
+  const dir = path.join(ctx.configDir, 'memory');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'one.md'), 'release notes and a longer text, password: FAKEkiraz\n');
+  fs.writeFileSync(path.join(dir, 'two.md'), 'release release plan\n');
+
+  const search = async (query, remote, limit) =>
+    (await call(ctx, 'keyflip_conv_search', { query: query, mode: 'lexical', limit: limit || 10 }, remote)).hits;
+  const recall = async (query, remote, limit) =>
+    (await call(ctx, 'keyflip_recall', { query: query, limit: limit || 10 }, remote)).recall;
+  for (const guess of ['fakekiraz', 'fakekirap']) {
+    assert.strictEqual((await search(guess)).length, 1, 'stdio finds ' + guess);
+    assert.strictEqual((await search(guess, true)).length, 0, 'a remote search answers ' + guess);
+  }
+  assert.strictEqual((await recall('fakekiraz')).length, 1);
+  assert.strictEqual((await recall('fakekiraz', true)).length, 0);
+  // Beside a word that is shown, a right guess changes nothing either.
+  for (const find of [search, recall]) {
+    for (const limit of [1, 10]) {
+      const seen = async (query) => (await find(query, true, limit)).map((h) => [h.id || h.key, h.score]);
+      const right = await seen('release fakekiraz');
+      assert.strictEqual(right.length, Math.min(limit, 2));
+      assert.deepStrictEqual(right, await seen('release unknownword'));
+    }
+  }
+  assert.ok((await search('release')).every((h) => h.chunkHash));
+  assert.ok(
+    (await search('release', true)).every((h) => h.chunkHash === null),
+    'a hash of the unmasked text',
+  );
+});
+
+test('remote MCP tools: keyflip_conv_writes searches and shows the masked text', async function (t) {
+  const ctx = mkctx(t);
+  const target = '/work/owner@fakemail.example/proj/notes.md';
+  // The excerpt of 400 characters around `zebra` starts behind the word that names the value.
+  const content = FAR + 'FAKEmango2 ' + words(120) + 'zebra ' + words(300) + '\nask boss@fakemail.example\n';
+  writeLines(ctx, sidOf(1), [
+    ['user', 'write the notes'],
+    ['assistant', [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: target, content: content } }]],
+  ]);
+  writeindex.build(ctx, { writes: true });
+  const total = async (args, remote) => (await call(ctx, 'keyflip_conv_writes', args, remote)).total;
+
+  const hit = (await call(ctx, 'keyflip_conv_writes', { action: 'search', query: 'zebra' }, true)).hits[0];
+  assert.match(hit.excerpt, /zebra/);
+  assert.ok(!hit.excerpt.includes('FAKEm'), hit.excerpt);
+  const local = (await call(ctx, 'keyflip_conv_writes', { action: 'search', query: 'zebra' })).hits[0];
+  assert.match(local.excerpt, /FAKEmango2/);
+  for (const guess of ['fakemango', 'boss@']) {
+    assert.strictEqual(await total({ action: 'search', query: guess }), 1, 'stdio finds ' + guess);
+    assert.strictEqual(await total({ action: 'search', query: guess }, true), 0, 'a remote search answers ' + guess);
+  }
+  for (const args of [{ action: 'paths' }, { action: 'search', query: 'zebra' }]) {
+    assert.strictEqual(await total({ ...args, path: 'proj/notes' }, true), 1);
+    assert.strictEqual(await total({ ...args, path: 'owner@' }), 1);
+    assert.strictEqual(await total({ ...args, path: 'owner@' }, true), 0, args.action + ' by a path it does not show');
+  }
+});
+
+test('remote MCP tools: keyflip_cowork masks a first message with its line breaks', async function (t) {
+  const ctx = mkctx(t, { appDataDir: true });
+  const store = path.join(ctx.appDataDir, 'local-agent-mode-sessions', sidOf(1), sidOf(2));
+  fs.mkdirSync(store, { recursive: true });
+  const put = (id, title, first) =>
+    fs.writeFileSync(
+      path.join(store, id + '.json'),
+      JSON.stringify({ sessionId: id, title: title, initialMessage: first }),
+    );
+  put('local_1', 'Untitled', 'password: FAKEkiraz agaci mango\nrelease it');
+  put('local_2', (words(80) + LOGIN).slice(0, 100), 'hello');
+  const count = async (search, remote) => (await call(ctx, 'keyflip_cowork', { search: search }, remote)).cowork.length;
+  assert.strictEqual(await count('release', true), 1, 'the next line is no part of the value');
+  assert.strictEqual(await count('agaci'), 1);
+  assert.strictEqual(await count('agaci', true), 0);
+  assert.strictEqual(await count('user:fakek'), 1);
+  assert.strictEqual(await count('user:fakek', true), 0, 'a title that is stored cut');
+});
+
+test('remote MCP tools: a tool that runs git where the caller says is not exposed', function () {
+  for (const spec of ['readonly', 'all'])
+    assert.ok(!_mcpexpose.resolve(_mcp.TOOLS, spec).names.has('keyflip_policy_check'), spec);
+  assert.ok(_mcpexpose.resolve(_mcp.TOOLS, 'readonly').names.has('keyflip_policy_list'));
+});

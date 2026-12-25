@@ -32,14 +32,14 @@ custom connector) can reach it through a tunnel or reverse proxy you put in fron
 
 keyflip is its own single-user OAuth 2.1 authorization server:
 
-| Endpoint | Standard |
-| --- | --- |
-| `/.well-known/oauth-protected-resource` | RFC 9728 (also with `/mcp` at the end) |
-| `/.well-known/oauth-authorization-server` | RFC 8414 |
-| `/register` | RFC 7591 dynamic client registration (public clients only) |
-| `/authorize` | password page; PKCE `S256` required; `redirect_uri` must match the registered one |
-| `/token` | `authorization_code` and `refresh_token`; access tokens live 1 hour, refresh tokens rotate |
-| `/revoke` | RFC 7009 |
+| Endpoint                                  | Standard                                                                                   |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `/.well-known/oauth-protected-resource`   | RFC 9728 (also with `/mcp` at the end)                                                     |
+| `/.well-known/oauth-authorization-server` | RFC 8414                                                                                   |
+| `/register`                               | RFC 7591 dynamic client registration (public clients only)                                 |
+| `/authorize`                              | password page; PKCE `S256` required; `redirect_uri` must match the registered one          |
+| `/token`                                  | `authorization_code` and `refresh_token`; access tokens live 1 hour, refresh tokens rotate |
+| `/revoke`                                 | RFC 7009                                                                                   |
 
 - Redirect URIs must be `https`, or `http` to a loopback host. The one in the sign-in request must be a registered one,
   character for character; only for `http` to a loopback host may the port differ (RFC 8252 7.3), because Claude Code
@@ -48,7 +48,8 @@ keyflip is its own single-user OAuth 2.1 authorization server:
   sign-in request is answered with an error page. The page names the host you go back to after sign-in. Type the password
   only when you started the sign-in yourself and that host is your client's (`claude.ai` for a Claude connector).
 - At most 50 clients are kept. Past that a client with no live login is dropped, the oldest one of the source that
-  registered the most, so a stranger's registrations push out their own and not the one you are signing in with.
+  registered the most, so one stranger's registrations push out their own and not the one you are signing in with. Many
+  sources at once (50 different addresses, or IPv6 /64s) can still push it out; then start the sign-in again.
 - Authorization codes are one-use and live 60 seconds.
 - A refresh token is spent on use. Presenting a spent one again revokes every token of that login.
 - Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
@@ -136,11 +137,16 @@ returns is masked before it leaves: known secret shapes everywhere, values of fi
 text (conversations, prompts, notes, log and error lines) and command lines also what follows a password's or token's name
 and what looks like a key. E-mail
 addresses are cut to `o…@example.com`; use the account's name to refer to it. A text is masked before it is cut
-(`max_chars`, `budget`, snippets), and `grep` of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`,
+(`max_chars`, `budget`, titles, previews, snippets, the pieces of a long turn) and before a format is made of it, and `grep`
+of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`, `query` and `path` of `keyflip_conv_writes`,
 `cwd` of the conversation tools, and a title given to `keyflip_conv_show` or `keyflip_threads` look at the masked text, so they do not answer guesses about
-a secret. With `grep` the newest 256 KB of the action log are read; `truncated` says when there is more. The content search
-(`keyflip_conv_search`, `keyflip_conv_context`, `keyflip_recall`) uses an index of the unmasked words: a signed-in client
-sees no secret there, but whether a whole word it already knows occurs.
+a secret. With `grep` the newest 256 KB of the action log are read; `truncated` says when there is more. `keyflip_conv_writes`
+masks at most some 5,000,000 characters per search and says `partial` when it stopped there.
+
+The word search of `keyflip_conv_search`, `keyflip_conv_context` and `keyflip_recall` gives a hit, its score and its place
+only for words that stand in the masked text, near spellings included. A semantic or hybrid search and `rerank` compare
+meanings, and their vectors are made of the text in the index: they show no secret, but the order and the score of their
+hits can depend on words that are masked in the answer.
 
 An answer holds at most 500,000 characters, a batch in all about as much. A longer one is cut and says so in
 `answerTruncated`, or at the end of its text: ask for less with a lower limit, a filter or one item.
@@ -167,47 +173,48 @@ the rest is one line with their number (`mcp-http login failed: 312 more since .
 
 ### Denylist: read-only tools that `readonly` does not expose
 
-| Tool | Why |
-| --- | --- |
-| `keyflip_kiro_apikey_list` | enumerates API-key references (Keychain service names, presence, length) |
-| `keyflip_kiro_apikey_test` | uses a stored API key and spawns kiro-cli with it |
-| `keyflip_verify` | reads every stored token, cookie and refresh token back (credential surface) |
-| `keyflip_health` | login state of every credential surface (OAuth, cookies, API keys, SSO) |
-| `keyflip_chatgpt` | reads the Codex/ChatGPT auth.json token claims (credential surface) |
-| `keyflip_chatgpt_backups` | lists credential-file snapshots and the names to restore them |
-| `keyflip_commandcode` | reads the Command Code auth.json (credential surface) |
-| `keyflip_cli_surface` | reads seven CLIs credential files (credential surface) |
-| `keyflip_launch_cmd` | reveals the isolated credential directories of each profile |
-| `keyflip_provider_models` | sends a stored provider API key to the network |
-| `keyflip_test_provider` | sends a stored provider API key to the network and spends a request |
-| `keyflip_speedtest` | probes provider endpoints from this machine on behalf of the caller |
-| `keyflip_sessions` | returns transcript previews and search snippets without secret masking |
-| `keyflip_sessions_export` | returns a full transcript without secret masking (keyflip_conv_show masks) |
-| `keyflip_foreign_export` | reads an arbitrary file path named by the caller |
-| `keyflip_chat` | reads claude.ai with the stored browser session cookie |
-| `keyflip_browser_status` | reads browser login cookies |
-| `keyflip_fleet_status` | reads a caller-named passphrase file |
-| `keyflip_fleet_keys` | fleet signing-key trust state; reads a caller-named passphrase file |
-| `keyflip_fleet_discover` | listens on the local network (LAN reconnaissance from outside) |
-| `keyflip_swarm_results` | reads a caller-named passphrase file |
-| `keyflip_team_members` | credential pool; reads a caller-named passphrase file |
-| `keyflip_share` | builds an import link that can carry a provider API key |
-| `keyflip_sync_test` | reads a caller-named password file and sends it to a caller-named URL |
-| `keyflip_notify_status` | webhook URLs are bearer secrets |
-| `keyflip_llm` | with probe, sends an env-var key to a caller-supplied base_url |
-| `keyflip_brain_propose` | spends a paid LLM key on behalf of the caller |
-| `keyflip_history_audit` | maps where secrets sit in the state history |
-| `keyflip_memory_audit` | maps which keepsakes hold secrets |
-| `keyflip_memory_check_dir` | reads an arbitrary directory named by the caller |
-| `keyflip_secrets_policy` | the secret-finding policy (where secrets are expected) |
-| `keyflip_vault_status` | external secret vault backend |
-| `keyflip_surfaces` | detects every credential surface on the machine |
-| `keyflip_chains` | maps every stored credential per account and how they depend |
-| `keyflip_context_read` | reads the .keyflip/ project memory of any directory named by the caller |
-| `keyflip_rules_show` | reads the AI rule files (CLAUDE.md, AGENTS.md, ...) of any directory named by the caller |
-| `keyflip_checkpoint_list` | reads the git state and checkpoints of any directory named by the caller |
-| `keyflip_checkpoint_latest` | reads the git state and latest checkpoint of any directory named by the caller |
-| `keyflip_ctxsync_status` | reads the context-sync policy of any directory named by the caller |
-| `keyflip_conv_image` | returns a picture from a conversation, and no masker can read what it shows |
-| `keyflip_conv_why` | reads the git history of any directory named by the caller |
-| `keyflip_handoff` | reads .keyflip/ of any directory named by the caller and returns it as one prompt |
+| Tool                        | Why                                                                                      |
+| --------------------------- | ---------------------------------------------------------------------------------------- |
+| `keyflip_kiro_apikey_list`  | enumerates API-key references (Keychain service names, presence, length)                 |
+| `keyflip_kiro_apikey_test`  | uses a stored API key and spawns kiro-cli with it                                        |
+| `keyflip_verify`            | reads every stored token, cookie and refresh token back (credential surface)             |
+| `keyflip_health`            | login state of every credential surface (OAuth, cookies, API keys, SSO)                  |
+| `keyflip_chatgpt`           | reads the Codex/ChatGPT auth.json token claims (credential surface)                      |
+| `keyflip_chatgpt_backups`   | lists credential-file snapshots and the names to restore them                            |
+| `keyflip_commandcode`       | reads the Command Code auth.json (credential surface)                                    |
+| `keyflip_cli_surface`       | reads seven CLIs credential files (credential surface)                                   |
+| `keyflip_launch_cmd`        | reveals the isolated credential directories of each profile                              |
+| `keyflip_provider_models`   | sends a stored provider API key to the network                                           |
+| `keyflip_test_provider`     | sends a stored provider API key to the network and spends a request                      |
+| `keyflip_speedtest`         | probes provider endpoints from this machine on behalf of the caller                      |
+| `keyflip_sessions`          | returns transcript previews and search snippets without secret masking                   |
+| `keyflip_sessions_export`   | returns a full transcript without secret masking (keyflip_conv_show masks)               |
+| `keyflip_foreign_export`    | reads an arbitrary file path named by the caller                                         |
+| `keyflip_chat`              | reads claude.ai with the stored browser session cookie                                   |
+| `keyflip_browser_status`    | reads browser login cookies                                                              |
+| `keyflip_fleet_status`      | reads a caller-named passphrase file                                                     |
+| `keyflip_fleet_keys`        | fleet signing-key trust state; reads a caller-named passphrase file                      |
+| `keyflip_fleet_discover`    | listens on the local network (LAN reconnaissance from outside)                           |
+| `keyflip_swarm_results`     | reads a caller-named passphrase file                                                     |
+| `keyflip_team_members`      | credential pool; reads a caller-named passphrase file                                    |
+| `keyflip_share`             | builds an import link that can carry a provider API key                                  |
+| `keyflip_sync_test`         | reads a caller-named password file and sends it to a caller-named URL                    |
+| `keyflip_notify_status`     | webhook URLs are bearer secrets                                                          |
+| `keyflip_llm`               | with probe, sends an env-var key to a caller-supplied base_url                           |
+| `keyflip_brain_propose`     | spends a paid LLM key on behalf of the caller                                            |
+| `keyflip_history_audit`     | maps where secrets sit in the state history                                              |
+| `keyflip_memory_audit`      | maps which keepsakes hold secrets                                                        |
+| `keyflip_memory_check_dir`  | reads an arbitrary directory named by the caller                                         |
+| `keyflip_secrets_policy`    | the secret-finding policy (where secrets are expected)                                   |
+| `keyflip_vault_status`      | external secret vault backend                                                            |
+| `keyflip_surfaces`          | detects every credential surface on the machine                                          |
+| `keyflip_chains`            | maps every stored credential per account and how they depend                             |
+| `keyflip_context_read`      | reads the .keyflip/ project memory of any directory named by the caller                  |
+| `keyflip_rules_show`        | reads the AI rule files (CLAUDE.md, AGENTS.md, ...) of any directory named by the caller |
+| `keyflip_checkpoint_list`   | reads the git state and checkpoints of any directory named by the caller                 |
+| `keyflip_checkpoint_latest` | reads the git state and latest checkpoint of any directory named by the caller           |
+| `keyflip_ctxsync_status`    | reads the context-sync policy of any directory named by the caller                       |
+| `keyflip_conv_image`        | returns a picture from a conversation, and no masker can read what it shows              |
+| `keyflip_conv_why`          | reads the git history of any directory named by the caller                               |
+| `keyflip_handoff`           | reads .keyflip/ of any directory named by the caller and returns it as one prompt        |
+| `keyflip_policy_check`      | runs git in any directory named by the caller                                            |

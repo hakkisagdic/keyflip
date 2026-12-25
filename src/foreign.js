@@ -184,7 +184,7 @@ function eachLine(input, fn) {
 function extractTextBlocks(content, maxChars) {
   if (typeof content === 'string') {
     const t = content.trim();
-    return t.length > maxChars ? t.slice(0, maxChars) : t;
+    return t.length > maxChars ? _transcript.cutText(t, maxChars) : t;
   }
   if (!Array.isArray(content)) return '';
   let out = '';
@@ -193,14 +193,14 @@ function extractTextBlocks(content, maxChars) {
     if (!b || b.type !== 'text' || typeof b.text !== 'string' || !b.text.trim()) continue;
     const piece = (out ? '\n' : '') + b.text.trim();
     const room = maxChars - out.length;
-    out += piece.length > room ? piece.slice(0, room) : piece;
+    out += piece.length > room ? _transcript.cutText(piece, room) : piece;
   }
   return out.trim();
 }
 function pushBoundedTurn(state, role, text, tools, ts) {
   if (state.messages.length >= MAX_MESSAGES || state.textBytes >= MAX_TEXT_BYTES) return false;
   const cleanTools = dedupe(tools);
-  const t = text.length > MAX_MESSAGE_CHARS ? text.slice(0, MAX_MESSAGE_CHARS) : text;
+  const t = text.length > MAX_MESSAGE_CHARS ? _transcript.cutText(text, MAX_MESSAGE_CHARS) : text;
   if (!t && !cleanTools.length) return false;
   const addBytes = Buffer.byteLength(t, 'utf8');
   if (state.textBytes + addBytes > MAX_TEXT_BYTES && state.messages.length > 0) {
@@ -286,9 +286,7 @@ function parseAider(text) {
   let cur = null;
   const pushMsg = function (role, rawText, tools) {
     if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return;
-    const t = String(rawText || '')
-      .trim()
-      .slice(0, MAX_MESSAGE_CHARS);
+    const t = _transcript.cutText(String(rawText || '').trim(), MAX_MESSAGE_CHARS);
     if (!t && !(tools && tools.length)) return;
     const addBytes = Buffer.byteLength(t, 'utf8');
     if (textBytes + addBytes > MAX_TEXT_BYTES && messages.length > 0) {
@@ -328,7 +326,7 @@ function parseAider(text) {
     if (cur.text.length < MAX_MESSAGE_CHARS) {
       const piece = (cur.text ? '\n' : '') + line;
       const room = MAX_MESSAGE_CHARS - cur.text.length;
-      cur.text += piece.length > room ? piece.slice(0, room) : piece;
+      cur.text += piece.length > room ? _transcript.cutText(piece, room) : piece;
     }
   });
   flush();
@@ -382,7 +380,7 @@ function parseCommandCode(text) {
         if (!b || b.type !== type || typeof b.text !== 'string' || !b.text.trim()) continue;
         const piece = (out ? '\n' : '') + b.text.trim();
         const room = MAX_MESSAGE_CHARS - out.length;
-        out += piece.length > room ? piece.slice(0, room) : piece;
+        out += piece.length > room ? _transcript.cutText(piece, room) : piece;
       }
       return out.trim();
     };
@@ -651,7 +649,7 @@ function extractMessages(doc) {
     .slice(0, MAX_MESSAGES)
     .map(function (x) {
       const raw = typeof x.message === 'string' ? x.message : textOf(x);
-      const text = raw.length > MAX_MESSAGE_CHARS ? raw.slice(0, MAX_MESSAGE_CHARS) : raw;
+      const text = raw.length > MAX_MESSAGE_CHARS ? _transcript.cutText(raw, MAX_MESSAGE_CHARS) : raw;
       return { role: roleOf(x), text: text, tools: [], ts: (x && (x.timestamp || x.time)) || null };
     })
     .filter(function (m) {

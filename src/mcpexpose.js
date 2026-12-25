@@ -58,6 +58,7 @@ const DENYLIST = Object.freeze({
   keyflip_conv_image: 'returns a picture from a conversation, and no masker can read what it shows',
   keyflip_conv_why: 'reads the git history of any directory named by the caller',
   keyflip_handoff: 'reads .keyflip/ of any directory named by the caller and returns it as one prompt',
+  keyflip_policy_check: 'runs git in any directory named by the caller',
 });
 
 // The read-only tools someone has looked at for remote use: nothing they return is a credential, an unmasked
@@ -124,7 +125,6 @@ const REVIEWED = new Set([
   'keyflip_retention',
   'keyflip_jobs',
   'keyflip_policy_list',
-  'keyflip_policy_check',
   'keyflip_license_status',
   'keyflip_pools',
   'keyflip_pools_pick',

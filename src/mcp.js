@@ -370,6 +370,34 @@ const maskProse = function (s) {
 const maskMessage = function (s) {
   return _remotemask.maskRemote(s);
 };
+// A conversation for a remote client, for an answer of at most `cap` characters. Each message is masked as it was written: a
+// format escapes the quotes that show where a value ends. Messages that stand behind the cut anyway are left out.
+function convForRemote(conv, cap) {
+  const messages = [];
+  const marks = function (s) {
+    return (s.match(/\[REDACTED(?::[^\]\n]{0,40})?\]|«keyflip_redacted»/g) || []).length;
+  };
+  let used = 0;
+  let masked = 0;
+  for (const m of conv.messages || []) {
+    if (used > cap) break;
+    const text = String(m.text || '');
+    const shown = maskProse(text);
+    masked += Math.max(0, marks(shown) - marks(text));
+    used += shown.length;
+    messages.push(Object.assign({}, m, { text: shown }));
+  }
+  return {
+    // without `hash`, which is made of the unmasked text
+    conv: Object.assign({}, conv, {
+      title: _remotemask.maskTitle(conv.title || ''),
+      messages: messages,
+      hash: undefined,
+    }),
+    masked: masked,
+    cut: messages.length < (conv.messages || []).length,
+  };
+}
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
 function convByRef(ctx, ref, stats, remote) {
   const cat = _convindex.catalog(ctx, {});
@@ -378,7 +406,7 @@ function convByRef(ctx, ref, stats, remote) {
   if (remote && !(m.match && m.match.id === ref))
     m = _conversations.matchRef(
       cat.conversations.map(function (r) {
-        return Object.assign({}, r, { title: maskProse(r.title || '') });
+        return Object.assign({}, r, { title: _remotemask.maskTitle(r.title || '') });
       }),
       ref,
     );
@@ -2079,7 +2107,7 @@ const TOOLS = [
         };
         cat.conversations = cat.conversations.filter(function (r) {
           return (
-            (!f.q || holds(maskProse(r.title || ''), f.q)) &&
+            (!f.q || holds(_remotemask.maskTitle(r.title || ''), f.q)) &&
             (!f.cwd || holds(_remotemask.maskRemote(r.cwd || ''), f.cwd))
           );
         });
@@ -2122,20 +2150,21 @@ const TOOLS = [
       const loaded = convByRef(ctx, String(args.id), loadStats, remote);
       const mc = _convmask.maskConversation(loaded);
       const conv = mc.conv;
-      const maskedTotal = loadStats.masked + mc.count;
+      const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
+      const away = remote ? convForRemote(conv, cap) : null;
+      const maskedTotal = loadStats.masked + mc.count + (away ? away.masked : 0);
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
-      const r = _convexport.render(conv, {
+      const r = _convexport.render(away ? away.conv : conv, {
         format: format,
         redact: args.redact !== false,
         imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
         imageStore: _images.storeDir(ctx.configDir),
       });
-      const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
       let truncated = r.content.length > cap;
       let content = truncated ? r.content.slice(0, cap) : r.content;
-      if (remote) {
+      if (away) {
         const start = _remotemask.maskStart(r.content, cap, true);
-        truncated = start.cut;
+        truncated = start.cut || away.cut;
         content = start.text;
       }
       // Which account worked on it — the user's word, or the switch timeline. The agent must be
@@ -2331,7 +2360,7 @@ const TOOLS = [
             role: h.role || null,
             ts: h.ts || null,
             score: Math.round((h.score || 0) * 1000) / 1000,
-            chunkHash: h.chunkHash || null,
+            chunkHash: remote ? null : h.chunkHash || null, // of the unmasked text
             alsoIn: (h.alsoIn || []).slice(0, 5),
             snippet: snip.text,
             redacted: snip.count || 0,
@@ -2509,11 +2538,12 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       const a = args || {};
+      const mask = deps && deps.remote ? { maskText: maskProse, maskPath: maskMessage } : {};
       if (a.action === 'paths') {
         const limit = Math.max(1, Math.min(500, Number(a.limit) || 50));
-        const rows = _convwrites.paths(ctx, { path: a.path });
+        const rows = _convwrites.paths(ctx, { path: a.path, maskPath: mask.maskPath });
         return {
           total: rows.length,
           paths: rows.slice(0, limit).map(function (r) {
@@ -2528,9 +2558,12 @@ const TOOLS = [
         path: a.path,
         sinceMs: since.ms,
         limit: Math.max(1, Math.min(500, Number(a.limit) || 20)),
+        maskText: mask.maskText,
+        maskPath: mask.maskPath,
       });
       return {
         total: res.total,
+        ...(res.partial ? { partial: true, note: 'not every write was searched: narrow it with path or since' } : {}),
         hits: res.hits.map(function (h) {
           return {
             path: h.path,
@@ -2892,6 +2925,7 @@ const TOOLS = [
         search: args && args.search,
         limit: (args && args.limit) || 40,
         maskText: deps && deps.remote ? maskProse : undefined,
+        maskTitle: deps && deps.remote ? _remotemask.maskTitle : undefined,
       });
       return {
         cowork: rows.map(function (r) {
@@ -6305,9 +6339,10 @@ const TOOLS = [
     annotations: RO,
     run: async function (ctx, args, deps) {
       args = args || {};
+      const maskText = deps && deps.remote ? maskProse : undefined;
       if (args.suggest)
         return {
-          candidates: _threads.candidates(ctx, {}).map(function (r) {
+          candidates: _threads.candidates(ctx, { maskText: maskText }).map(function (r) {
             return {
               project: r.project,
               cwd: r.cwd,
@@ -6340,10 +6375,10 @@ const TOOLS = [
           stats: _threads.stats(ctx),
         };
       }
-      const t = _threads.read(ctx, String(args.slug), deps && deps.remote ? maskProse : undefined);
+      const t = _threads.read(ctx, String(args.slug), maskText && _remotemask.maskTitle);
       const idx = _threads.index(ctx);
       const assigned = _threads.assignments(ctx);
-      const exp = _threads.expand(ctx, t, { index: idx, assigned: assigned });
+      const exp = _threads.expand(ctx, t, { index: idx, assigned: assigned, maskText: maskText });
       const out = {
         thread: Object.assign({}, t, { file: statePathForAgent(ctx, t.file) }),
         members: exp.rows.map(function (r) {
@@ -6363,6 +6398,7 @@ const TOOLS = [
           index: idx,
           assigned: assigned,
           maxTotal: Number.isNaN(maxTotal) ? 200 : Math.max(0, maxTotal),
+          maskText: maskText,
         });
         out.timeline = tl.messages.map(function (m) {
           const o = Object.assign({}, m);
@@ -7076,6 +7112,15 @@ const TOOLS = [
         return recall.snippet(maskProse(text), recall.tokenize(String(args.query)));
       };
       const limit = (args && args.limit) || 10;
+      // For a remote client the keepsakes are searched and ranked as it is shown them.
+      const lexical = function () {
+        if (!deps || !deps.remote) return recall.search(ctx, String(args.query), { limit: limit });
+        const docs = recall.corpus(ctx).map(function (d) {
+          const text = maskProse(d.text);
+          return Object.assign({}, d, { text: text, toks: recall.tokenize(text) });
+        });
+        return recall.rank(docs, String(args.query), limit);
+      };
       if (args && args.answer) {
         const ans = await recall.answer(ctx, String(args.query), { limit: (args.limit && args.limit) || 6 });
         if (ans.ok)
@@ -7120,7 +7165,7 @@ const TOOLS = [
             }),
           };
         // fall through to lexical, note why
-        const lex = recall.search(ctx, String(args.query), { limit: limit });
+        const lex = lexical();
         return {
           mode: 'lexical',
           semanticUnavailable: sem.reason,
@@ -7130,12 +7175,12 @@ const TOOLS = [
               session: h.session,
               cwd: h.cwd,
               score: Math.round(h.score * 1000) / 1000,
-              snippet: snippetOf(h),
+              snippet: h.snippet,
             };
           }),
         };
       }
-      const hits = recall.search(ctx, String(args.query), { limit: limit });
+      const hits = lexical();
       return {
         mode: 'lexical',
         recall: hits.map(function (h) {
@@ -7144,7 +7189,7 @@ const TOOLS = [
             session: h.session,
             cwd: h.cwd,
             score: Math.round(h.score * 1000) / 1000,
-            snippet: snippetOf(h),
+            snippet: h.snippet,
           };
         }),
       };

@@ -9,6 +9,8 @@ import * as secretscan from './secretscan.js';
 import * as convindex from './convindex.js';
 
 const MAX_EXCERPT = 400;
+// Characters one search masks for a remote client (some 2 s); nobody else is served meanwhile.
+const MAX_MASKED = 5000000;
 const ELLIPSIS = '…';
 const NOT_REPLAYABLE = {
   sed: '`sed -i` edit',
@@ -136,7 +138,9 @@ function eventRow(ev) {
  * Search the masked event bodies and one-line summaries of the write store.
  * @param {object} ctx
  * @param {string} query
- * @param {{path?: string, sinceMs?: number|null, limit?: number}} [opts]
+ * @param {{path?: string, sinceMs?: number|null, limit?: number, maskText?: (s: string) => string, maskPath?: (s: string) => string}} [opts]
+ *   maskText, maskPath: what `query` and `path` look at instead of the text itself, and what the excerpt is cut out of (a
+ *   remote client must not search what it is not shown). The result then says `partial` when MAX_MASKED ended the search.
  */
 function search(ctx, query, opts) {
   opts = opts || {};
@@ -148,8 +152,27 @@ function search(ctx, query, opts) {
   const sinceMs = opts.sinceMs == null ? null : Number(opts.sinceMs);
   const limit = Math.max(1, Math.min(500, Number(opts.limit) || 20));
   const blobCache = new Map();
+  const maskedCache = new Map();
   const hits = [];
   let scanned = 0;
+  let maskable = MAX_MASKED;
+
+  // Where `text` holds the query: { text, index, len }, or null. Masking is slow, so only a text that holds it is masked;
+  // then the query has to stand in what is left.
+  function matchIn(text, hash) {
+    let shown = text;
+    let m = re.exec(text);
+    if (m && opts.maskText) {
+      shown = maskedCache.get(hash);
+      if (shown === undefined) {
+        maskable -= text.length;
+        shown = opts.maskText(text);
+        if (hash && maskedCache.size < 256) maskedCache.set(hash, shown);
+      }
+      m = re.exec(shown);
+    }
+    return m ? { text: shown, index: m.index, len: m[0].length } : null;
+  }
 
   function blobText(hash) {
     if (blobCache.has(hash)) return blobCache.get(hash);
@@ -161,8 +184,10 @@ function search(ctx, query, opts) {
   }
 
   for (const row of writeindex.listPaths(ctx)) {
-    if (pathFrag && row.path.toLowerCase().indexOf(pathFrag) === -1) continue;
+    if (maskable <= 0) break;
+    if (pathFrag && !holdsPath(row.path, pathFrag, opts.maskPath)) continue;
     for (const ev of writeindex.readEvents(ctx, row.path)) {
+      if (maskable <= 0) break;
       if (sinceMs != null) {
         const t = toMs(ev.ts);
         if (t == null || t < sinceMs) continue;
@@ -172,16 +197,15 @@ function search(ctx, query, opts) {
       for (const b of blobHashes(ev)) {
         const text = blobText(b.hash);
         if (text == null) continue;
-        const m = re.exec(text);
+        const m = matchIn(text, b.hash);
         if (m) {
-          found = { field: b.field, text: text, index: m.index, len: m[0].length };
+          found = Object.assign({ field: b.field }, m);
           break;
         }
       }
       if (!found) {
-        const sum = maskForOutput(summarize(ev)).text;
-        const m = re.exec(sum);
-        if (m) found = { field: 'summary', text: sum, index: m.index, len: m[0].length };
+        const m = matchIn(maskForOutput(summarize(ev)).text);
+        if (m) found = Object.assign({ field: 'summary' }, m);
       }
       if (!found) continue;
       hits.push({
@@ -202,17 +226,25 @@ function search(ctx, query, opts) {
     const tb = b.ts || '';
     return ta < tb ? 1 : ta > tb ? -1 : 0;
   });
-  return { total: hits.length, scanned: scanned, hits: hits.slice(0, limit) };
+  const out = { total: hits.length, scanned: scanned, hits: hits.slice(0, limit) };
+  if (maskable <= 0) out.partial = true;
+  return out;
 }
 
 // ---- paths ----------------------------------------------------------------------------------
 
+// Does a path hold this fragment (lower case)? With `maskPath`, the path as it is shown.
+function holdsPath(p, frag, maskPath) {
+  return (maskPath ? maskPath(p) : p).toLowerCase().indexOf(frag) !== -1;
+}
+
+// opts: { path, maskPath } as in search().
 function paths(ctx, opts) {
   opts = opts || {};
   if (!storeExists(ctx)) throw new Error(NO_STORE);
   const frag = opts.path ? String(opts.path).toLowerCase() : null;
   const rows = writeindex.listPaths(ctx).filter(function (r) {
-    return !frag || r.path.toLowerCase().indexOf(frag) !== -1;
+    return !frag || holdsPath(r.path, frag, opts.maskPath);
   });
   return rows;
 }

@@ -513,7 +513,7 @@ function accountOf(ctx, member, assigned) {
 // Enrich every member with what is true on this machine right now — file, folder, size, last write,
 // account — plus a REASON when the pointer resolves to nothing (an id from another machine, a deleted
 // session, a chat that lives server-side). Showing a missing member as missing is the point: a silent
-// gap would read as "the work never happened there".
+// gap would read as "the work never happened there". opts.maskText: see sessions.summarize().
 function expand(ctx, thread, opts) {
   opts = opts || {};
   const idx = opts.index || index(ctx);
@@ -559,7 +559,7 @@ function expand(ctx, thread, opts) {
     }
     // The transcript's own cwd is the only trustworthy folder: the project DIR name folds every
     // non-alphanumeric to '-', so decoding it is lossy (see sessions.list).
-    const s = sessions.summarize(loc.file) || {};
+    const s = sessions.summarize(loc.file, opts.maskText) || {};
     const cwd = s.cwd || sessions.decodeProjectDir(loc.project);
     return {
       kind: 'session',
@@ -699,7 +699,7 @@ function timeline(ctx, thread, opts) {
   const maxBytes = opts.maxBytes || mergeMaxBytes(ctx);
   const maxMessages = opts.maxMessages || DEFAULT_MAX_MESSAGES;
   const idx = opts.index || index(ctx);
-  const exp = expand(ctx, thread, { index: idx });
+  const exp = expand(ctx, thread, { index: idx, maskText: opts.maskText });
   const all = [];
   const unavailable = [];
   let capped = 0;
@@ -1030,7 +1030,7 @@ function candidates(ctx, opts) {
   opts = opts || {};
   let rows = [];
   try {
-    rows = sessions.list(ctx, { limit: opts.limit || 400 });
+    rows = sessions.list(ctx, { limit: opts.limit || 400, maskText: opts.maskText });
   } catch (e) {
     return [];
   }

@@ -5,6 +5,7 @@
 // metadata (hash, type, size); the base64 payload never enters a parsed message.
 import * as _images from './convimages.js';
 import * as _raw from './convraw.js';
+import { cutShown } from './remotemask.js';
 
 const DEFAULT_MAX_MESSAGE_CHARS = 200000;
 const DEFAULT_MAX_MESSAGES = 20000;
@@ -29,8 +30,9 @@ function makeState(opts) {
 }
 
 // The first `max` characters as a string of their own: a plain slice() keeps the whole text it was cut from in memory.
+// A secret that the cut goes through is masked: half of one matches no rule later.
 function cutText(s, max) {
-  return JSON.parse(JSON.stringify(s.slice(0, max)));
+  return JSON.parse(JSON.stringify(cutShown(s, max)));
 }
 
 function tsOf(j) {

@@ -35,8 +35,10 @@ function readIndex(file, maskText) {
     return null;
   }
   if (!j || !j.sessionId) return null;
-  let first = typeof j.initialMessage === 'string' ? j.initialMessage.replace(/\s+/g, ' ').trim() : null;
-  if (first && maskText) first = maskText(first.slice(0, 5000));
+  let first = typeof j.initialMessage === 'string' ? j.initialMessage : null;
+  // With its line breaks: `password:` hides the rest of its line.
+  if (first && maskText) first = maskText(first.trimStart().slice(0, 5000));
+  if (first !== null) first = first.replace(/\s+/g, ' ').trim();
   return {
     sessionId: j.sessionId,
     cliSessionId: j.cliSessionId || null,
@@ -53,8 +55,8 @@ function readIndex(file, maskText) {
 }
 
 // List Cowork sessions across ALL accounts, newest activity first.
-// opts: { search, account, includeArchived, limit, maskText }. maskText(text): what `search` looks at instead of the text
-// itself (a remote client must not search what it is not shown).
+// opts: { search, account, includeArchived, limit, maskText, maskTitle }. maskText(text), maskTitle(title): what `search`
+// looks at instead of the text itself (a remote client must not search what it is not shown).
 function list(ctx, opts) {
   opts = opts || {};
   const root = coworkDir(ctx);
@@ -121,7 +123,8 @@ function list(ctx, opts) {
       return (opts.maskText && s && !masked ? opts.maskText(s) : s || '').toLowerCase().indexOf(t) !== -1;
     };
     out = out.filter(function (r) {
-      return holds(r.title) || holds(r.initialMessage, true) || holds(r.cwd) || holds(r.account);
+      const title = opts.maskTitle ? opts.maskTitle(r.title || '') : r.title;
+      return holds(title, !!opts.maskTitle) || holds(r.initialMessage, true) || holds(r.cwd) || holds(r.account);
     });
   }
   if (opts.account)

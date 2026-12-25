@@ -32,6 +32,19 @@ const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippe
 const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
 // One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
 const NAMED_WORD = /=|:\/\/[^/\s]*@/;
+// Fields that are stored cut, and the length from which their last word can be half of one. Titles and labels are cut at
+// 100 to 200 characters, a little less once their line breaks are folded.
+const CUT_FIELD = { title: 80, label: 80, preview: 80, notes: 4000 };
+// Half of a URL's user and password, and half of an e-mail address, before the sign of a cut: `…`, or the line that the
+// write store (src/writeindex.js) puts where it cut a file. What gave them away stood behind the cut.
+const HALF_URL = /(:\/\/[^\s/@"'`<>]{0,200}:)[^\s@"'`<>…]{1,400}(?=\s?(?:…|«keyflip_truncated))/g;
+const HALF_EMAIL = /(?<![\w.+-])([\w.+-])[\w.+-]{0,200}(@[\w.-]{0,200})(?=\s?(?:…|«keyflip_truncated))/g;
+// The first word behind that line can be the other half.
+const HALF_START = /(«keyflip_truncated \d+ bytes»\n)[^\s[«]\S*/g;
+// How far around a cut cutShown() looks. The rules for free text find the sign of a value within a few hundred characters.
+const CUT_MARGIN = 2000;
+// What a mask leaves in place of a value (`o…@example.com` for an address).
+const MARK = /\[REDACTED(?::[^\]\n]{0,40})?\]|«keyflip_redacted»|\[…\]|…/g;
 
 // owner@example.com -> o…@example.com: accounts stay apart in the answer, the address does not leave the machine.
 function maskEmails(s) {
@@ -57,7 +70,71 @@ function maskRemote(s, prose, before) {
   // rules for text that leaves the machine as well.
   if (free || before || NAMED_WORD.test(out))
     out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
-  return maskEmails(out);
+  return maskHalves(maskEmails(out));
+}
+
+// Values that were cut in half before they came here.
+function maskHalves(s) {
+  if (s.indexOf('…') === -1 && s.indexOf('«keyflip_truncated') === -1) return s;
+  return s
+    .replace(HALF_URL, '$1' + _secretscan.SECRET_MARKER)
+    .replace(HALF_EMAIL, '$1…$2')
+    .replace(HALF_START, '$1' + _secretscan.SECRET_MARKER);
+}
+
+// The masked text `out` of a field that may be stored cut (CUT_FIELD): its last word can be half a value too.
+function maskCutEnd(key, s, out) {
+  if (!Object.hasOwn(CUT_FIELD, key) || s.length < CUT_FIELD[key]) return out;
+  return maskHalves(out + '…').slice(0, -1);
+}
+
+// A title as it is shown. A search in titles looks at this.
+function maskTitle(s) {
+  return maskCutEnd('title', s, maskRemote(s, true));
+}
+
+// The first `max` characters of `s`, for a text that is stored cut. Where the cut would take away what gives a value away
+// (it goes through the value, or its `@` stands behind the cut), the text before the cut is stored masked instead.
+// `fold`: as one line.
+function cutShown(s, max, fold) {
+  const line = function (t) {
+    return fold ? t.replace(/\s+/g, ' ') : t;
+  };
+  const plain = line(s.slice(0, max));
+  if (plain === s) return s;
+  const from = Math.max(0, max - CUT_MARGIN);
+  const all = line(maskRemote(s.slice(from, max + CUT_MARGIN), true));
+  if (all.startsWith(maskRemote(line(s.slice(from, max)), true))) return plain;
+  return line(s.slice(0, from)) + all.slice(0, max - from);
+}
+
+// The part of `masked` that shows full[from, to), where `masked` is `full` masked. A mask leaves everything but the values,
+// in order, so what stands between two marks is found again in `full`. Only `masked` is ever returned: a place found too
+// early shows another part of it, never a value.
+function partOf(full, masked, from, to) {
+  let start = -1;
+  let end = masked.length;
+  let at = 0; // where to look on in `full`
+  let last = 0; // the end of the piece found before, in `masked`
+  for (let next = 0; ;) {
+    MARK.lastIndex = next;
+    const m = MARK.exec(masked);
+    const stop = m ? m.index : masked.length;
+    const found = stop > next ? full.indexOf(masked.slice(next, stop), at) : -1;
+    if (found !== -1) {
+      const until = found + stop - next;
+      if (start === -1 && until > from) start = found <= from ? next + from - found : last;
+      if (until >= to) {
+        end = found < to ? next + to - found : next;
+        break;
+      }
+      at = until;
+      last = stop;
+    }
+    if (!m) break;
+    next = stop + m[0].length;
+  }
+  return masked.slice(start === -1 ? last : start, end);
 }
 
 // The start of a text, masked, at most `max` characters of it. -> { text, cut }
@@ -82,7 +159,7 @@ function redactResult(v, depth, key, room, before) {
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
     const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before);
     room.left -= r.text.length;
-    if (!r.cut) return r.text;
+    if (!r.cut) return key === undefined ? r.text : maskCutEnd(key, v, r.text);
     room.cut = true;
     return r.text + CUT;
   }
@@ -174,4 +251,4 @@ function redactResponse(r, total) {
   return out;
 }
 
-export { maskRemote, maskStart, redactResponse, MAX_ANSWER, CUT };
+export { maskRemote, maskTitle, maskStart, cutShown, partOf, redactResponse, MAX_ANSWER, CUT };
