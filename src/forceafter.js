@@ -275,7 +275,7 @@ const YES = /^(y|yes|e|evet)$/i;
 const NO = /^(n|no|h|hay[ıi]r)$/i;
 const TAKE_BACK = 'to take the no back: keyflip agent abort';
 const KEPT = 'a Claude session is still working, and you said no to cutting it (' + TAKE_BACK + ')';
-const UNASKED = 'nobody could be told that working agents would be cut, so nothing is cut (see: keyflip notify)';
+const UNASKED = 'nobody could be told that working agents would be cut, so they are not cut (see: keyflip notify)';
 
 // ---- the question on disk ----------------------------------------------------------------------
 // <id>.json: { id, target, by: 'terminal' | 'notice', starter: 'hand' | 'service', asker: pid, at, shown,
@@ -553,6 +553,8 @@ async function look(ctx, force, sw, sessions, now) {
       return yes ? 'cut' : 'wait';
     }
   } else if (now - sw.startedAt < force.afterMs) return 'wait';
+  // It reached nobody a moment ago: tried again after as long as an answer may take, not at every look.
+  if (force.unaskedAt !== undefined && now - force.unaskedAt < force.answerMs) return 'unasked';
   // Asked for the first time, or over again for a turn that the question did not name.
   const next = {
     id: sw.id,
@@ -577,6 +579,7 @@ async function look(ctx, force, sw, sessions, now) {
   }
   if (!shown) {
     dropQuestion(ctx, sw.id);
+    force.unaskedAt = now;
     _log.log('switch: the question about the working agents could not be shown: ' + why);
     return 'unasked';
   }
@@ -612,10 +615,13 @@ async function cut(ctx, force, sw, read) {
 
 // The switch of all surfaces has no flow of its own: wait here until the agents are done or may be cut.
 // deps: sessions() -> the working ones, sleep, now, onWait(why)
+// -> 'unasked': nobody could be asked, also not at a second try. The switch has to stop: the agents may not be cut, and
+// nobody is there to see that it waits.
 async function hold(ctx, force, sw, deps) {
   const nap = deps.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const now = deps.now || Date.now;
   let said = null;
+  let unasked = null; // since when
   for (;;) {
     const sessions = deps.sessions();
     if (!sessions.length) {
@@ -624,6 +630,9 @@ async function hold(ctx, force, sw, deps) {
     }
     const what = await look(ctx, force, sw, sessions, now());
     if (what === 'cut') return;
+    if (what !== 'unasked') unasked = null;
+    else if (unasked === null) unasked = now();
+    else if (now() - unasked >= force.answerMs) return what;
     if (what !== said && deps.onWait)
       deps.onWait(
         what === 'keep'

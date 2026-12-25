@@ -1466,8 +1466,10 @@ async function cmdSwitch(ctx, rest, held) {
               : null,
           notify: async function (message) {
             print('  ↳ ' + message);
-            await _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
-            return { sent: true }; // it stands in the output of the command that asked for the cut
+            const r = await _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
+            // The line above is seen on a terminal; in a log or in a pipe nobody may read it in time.
+            const seen = (JSON_MODE ? process.stderr : process.stdout).isTTY;
+            return { sent: !!seen || !!(r && r.sent) };
           },
         });
   // A switch moves EVERY surface by default (CLI login, desktop-app login, browser claude.ai
@@ -1757,9 +1759,8 @@ async function cmdSwitch(ctx, rest, held) {
       return;
     }
     const why = out.reason || out.state;
-    const unchanged = out.cutSessions
-      ? ' No login was changed, but ' + out.cutSessions + ' working session(s) had been cut.'
-      : ' Nothing was changed.';
+    const wereCut = out.cutSessions ? out.cutSessions + ' working session(s) had been cut.' : '';
+    const unchanged = wereCut ? ' No login was changed, but ' + wereCut : ' Nothing was changed.';
     if (out.state === 'deferred')
       return fail(
         'The desktop switch is still waiting (' +
@@ -1789,7 +1790,7 @@ async function cmdSwitch(ctx, rest, held) {
         out.state +
         (out.reason ? ': ' + why : '') +
         ').' +
-        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? unchanged : ''),
+        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? unchanged : wereCut && ' ' + wereCut),
     );
   }
 
@@ -1960,10 +1961,11 @@ async function cmdSwitch(ctx, rest, held) {
     const askedAt = ctx.askedAt;
     ctx.afterLock = async function () {
       try {
-        await _forceafter.hold(ctx, agents, sw, {
+        const end = await _forceafter.hold(ctx, agents, sw, {
           sessions: () => _desktoprestart.workingSessions(ctx),
           onWait: (why) => print('  ↳ ' + why),
         });
+        if (end === 'unasked') return fail('the switch was stopped, ' + unchanged() + ': ' + _forceafter.UNASKED);
         await withLock(ctx, function () {
           ctx.askedAt = askedAt;
           return cmdSwitch(ctx, args, { appKey: appKey, sw: sw, owners: owners, cut: cutAgents });

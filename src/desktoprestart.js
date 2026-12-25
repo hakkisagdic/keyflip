@@ -1672,14 +1672,14 @@ async function processPendingAgent(ctx, deps) {
   const baseGate = deps.gate === false ? null : deps.gate && typeof deps.gate === 'object' ? deps.gate : _switchgate;
   let appliedFakeTarget = null;
   // The setting is for switches that nobody started on a command line. One of those keeps the time given there (or
-  // none) when its terminal is gone and this pass goes on with it.
-  const handFlow = !!(flow && flow.force && flow.force.hand);
+  // none) when its terminal is gone and this pass goes on with it, or begins it: the request says so then.
+  const hand = flow ? !!(flow.force && flow.force.hand) && flow.force : (acctAction && acctAction.hand) || null;
   const forceSeconds = deps.hand
     ? null
-    : !handFlow
+    : !hand
       ? forceAfterOf(ctx)
-      : typeof flow.force.afterMs === 'number'
-        ? flow.force.afterMs / 1000
+      : typeof hand.afterMs === 'number'
+        ? hand.afterMs / 1000
         : null;
   const force =
     deps.force ||
@@ -1692,7 +1692,7 @@ async function processPendingAgent(ctx, deps) {
         }));
   const flowOpts = {
     lockWaitMs: 0, // a tick waits for nobody: the next one tries again
-    hand: deps.hand === true,
+    hand: deps.hand === true || (!flow && !!hand),
     target: target,
     trigger: trigger || undefined,
     minSwitchIntervalHours: deps.minSwitchIntervalHours,
@@ -2307,6 +2307,7 @@ async function switchViaAgent(ctx, target, deps) {
     email: email,
     reason: 'manual',
     source: DESKTOP_MANUAL_SOURCE,
+    hand: { afterMs: deps.force ? deps.force.afterMs : null }, // for the service, when this command ends without a flow
   });
   // A choice made from here on stops the flow; one made before it, but after this command was given, stops it here.
   const other = _guard.newerChoice(ctx, { target: target, asked: deps.asked });

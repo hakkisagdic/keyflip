@@ -482,6 +482,30 @@ test('the setting is not for a switch by hand without the flag, whoever goes on 
   assert.deepStrictEqual(service.log, ['quit 10']);
 });
 
+test('a switch by hand whose command ended before it had a flow keeps its time as well', async function (t) {
+  for (const after of [undefined, 10]) {
+    const ctx = machine(t);
+    config.set(ctx, 'desktop.forceAfterSeconds', '60');
+    // A clone of Claude runs, so the command ends at once and the request stays.
+    const out = await desktoprestart.switchViaAgent(ctx, 'work', {
+      isRunning: () => true,
+      runningInstances: () => [4242],
+      detect: () => null,
+      hasDesktopLogin: () => true,
+      force: after && fa.create(ctx, { seconds: after * 60, notify: told }),
+    });
+    assert.match(out.reason, /a keyflip Claude instance is running/);
+    assert.strictEqual(journal.listOpen(ctx).length, 0);
+    const service = switching(ctx, {});
+    assert.strictEqual((await service.run(9.5)).state, 'deferred');
+    assert.deepStrictEqual(service.log, [], 'the setting of 60 seconds is not for this one');
+    assert.strictEqual(journal.listOpen(ctx)[0].force.owner, null, 'no process waits for it');
+    assert.strictEqual((await service.run(20)).state, 'restarted');
+    if (after) assert.match(service.log[0], /still working: report/);
+    assert.match(service.log[after ? 1 : 0], after ? /^quit 11/ : /^quit 10/);
+  }
+});
+
 test('a notification that reached nobody is no question: nothing is cut', async function (t) {
   const ctx = machine(t);
   config.set(ctx, 'desktop.forceAfterSeconds', '60');

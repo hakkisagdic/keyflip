@@ -13,6 +13,7 @@ import * as desktophold from '../src/desktophold.js';
 import * as desktoprestart from '../src/desktoprestart.js';
 import * as fa from '../src/forceafter.js';
 import * as lock from '../src/lock.js';
+import * as notify from '../src/notify.js';
 import * as profiles from '../src/profiles.js';
 import * as runner from '../src/runner.js';
 
@@ -39,6 +40,8 @@ function machine(t) {
     process.exitCode = 0;
   });
   ctx.fetch = null;
+  // The tests have no terminal: without a channel that takes the notice nobody would be asked, and nothing cut.
+  notify.setConfig(ctx, { command: [process.execPath, '-e', ''] });
   ctx.forceAnswerMs = 30;
   for (const n of ['home', 'work']) {
     profiles.write(ctx.configDir, {
@@ -94,6 +97,17 @@ function command(t, ctx, args) {
   const restore = () => put.forEach((f) => f());
   t.after(restore);
   return { text: () => out.join(''), done: cli.main(args, ctx).finally(restore) };
+}
+// Which of the standard streams are a terminal.
+function terminals(t, is) {
+  for (const name of Object.keys(is)) {
+    const was = Object.getOwnPropertyDescriptor(process[name], 'isTTY');
+    Object.defineProperty(process[name], 'isTTY', { value: is[name], configurable: true });
+    t.after(function () {
+      if (was) Object.defineProperty(process[name], 'isTTY', was);
+      else delete process[name].isTTY;
+    });
+  }
 }
 // said(): what the command printed so far, for the report of a failure.
 async function until(what, pred, said) {
@@ -233,19 +247,42 @@ test('stderr is no terminal: the question comes as a notice and not where nobody
   const ctx = machine(t);
   const a = await session(t, ctx, 'report');
   a.set('busy');
-  const was = [process.stdin, process.stderr].map((s) => [s, Object.getOwnPropertyDescriptor(s, 'isTTY')]);
-  Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
-  Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
-  t.after(() =>
-    was.forEach(function ([s, d]) {
-      if (d) Object.defineProperty(s, 'isTTY', d);
-      else delete s.isTTY;
-    }),
-  );
+  terminals(t, { stdin: true, stdout: false, stderr: false });
   const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
   await c.done;
   assert.match(c.text(), /To wait until it is done: keyflip agent wait/);
   assert.doesNotMatch(c.text(), /Cut it and switch\?/);
+});
+
+test('output that nobody sees and no notification: nothing is cut, and the command ends', posix, async function (t) {
+  const ctx = machine(t);
+  notify.setConfig(ctx, { command: null });
+  shortNaps(t, 1000);
+  const a = await session(t, ctx, 'report');
+  a.set('busy');
+  ctx.forceAnswerMs = 1500;
+  terminals(t, { stdin: true, stdout: false, stderr: false }); // keyflip work --force-after >log 2>&1
+  const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
+  await c.done;
+  assert.ok(alive(a.process), c.text());
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(c.text(), /the switch was stopped, nothing was changed: nobody could be told/);
+  assert.doesNotMatch(c.text(), /Quitting Claude/);
+  assert.strictEqual(c.text().match(/To wait until it is done/g).length, 2, 'tried once more, not all the time');
+  assert.strictEqual(userOf(ctx), 'u-home');
+  assert.deepStrictEqual(fs.readdirSync(path.join(ctx.configDir, 'agent', 'cut')), []);
+});
+
+test('no notification, but the notice stands on a terminal: the minute counts', posix, async function (t) {
+  const ctx = machine(t);
+  notify.setConfig(ctx, { command: null });
+  const a = await session(t, ctx, 'report');
+  a.set('busy');
+  terminals(t, { stdin: false, stdout: true, stderr: false });
+  const c = command(t, ctx, ['work', '--force-after=0', '--no-verify']);
+  await c.done;
+  assert.ok(!alive(a.process), c.text());
+  assert.strictEqual(userOf(ctx), 'u-work');
 });
 
 // ---- the wait, the lock and the guard together (FAB-4800) ----
@@ -326,10 +363,9 @@ for (const answer of ['another account', 'a no'])
     assert.strictEqual(userOf(ctx), 'u-home');
   });
 
-test('--only app: no lock is held while the question is up, and a choice made then ends it', posix, async function (t) {
-  const ctx = machine(t);
-  shortNaps(t, 2000);
-  ctx.run = () => ({ code: 1, stdout: '', stderr: '' });
+// Saved logins of the app, and the one it has now. -> the text of the latter
+function appLogins(ctx) {
+  ctx.run = (bin) => ({ code: bin === process.execPath ? 0 : 1, stdout: '', stderr: '' });
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
   fs.mkdirSync(ctx.appDataDir, { recursive: true });
   for (const n of ['home', 'work']) {
@@ -339,6 +375,13 @@ test('--only app: no lock is held while the question is up, and a choice made th
   // The app is signed out: a login that cannot be told from a saved one would stop the switch before any question.
   const live = JSON.stringify({ 'oauth:tokenCacheV2': 'app-login-home' });
   fs.writeFileSync(appauth.configPath(ctx), live);
+  return live;
+}
+
+test('--only app: no lock is held while the question is up, and a choice made then ends it', posix, async function (t) {
+  const ctx = machine(t);
+  shortNaps(t, 2000);
+  const live = appLogins(ctx);
   const a = await session(t, ctx, 'report');
   a.set('busy');
   ctx.forceAnswerMs = 1500;
@@ -354,6 +397,22 @@ test('--only app: no lock is held while the question is up, and a choice made th
   assert.ok(alive(a.process), c.text());
   assert.strictEqual(fs.readFileSync(appauth.configPath(ctx), 'utf8'), live);
   assert.strictEqual(desktoprestart.readPending(ctx), null);
+});
+
+test('--only app: a switch that fails after the cut says that sessions were cut', posix, async function (t) {
+  const ctx = machine(t);
+  shortNaps(t, 2000);
+  appLogins(ctx);
+  const a = await session(t, ctx, 'report');
+  a.set('busy');
+  ctx.forceAnswerMs = 1000;
+  const c = command(t, ctx, ['work', '--only', 'app', '--force-after=0']);
+  await until('the question', () => question(ctx), c.text);
+  fs.rmSync(appauth.profilePath(ctx, 'work')); // the login cannot be put in place any more
+  await c.done;
+  assert.ok(!alive(a.process), c.text());
+  assert.strictEqual(process.exitCode, 1);
+  assert.match(c.text(), /The desktop app was not switched \(apply-failed: .*1 working session\(s\) had been cut\./);
 });
 
 test('--force and --force-after exclude each other', async function (t) {

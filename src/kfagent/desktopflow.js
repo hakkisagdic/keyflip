@@ -352,12 +352,13 @@ async function runSteps(ctx, opts, hold) {
       : cfg(ctx, 'desktop.minSwitchIntervalHours', 12);
 
   // A switch from a command line keeps the time given there, whoever goes on with it; with --force-after the process
-  // that waits there is the only one that asks and cuts, as long as it lives.
+  // that waits there is the only one that asks and cuts, as long as it lives. The service only begins it for one: its
+  // next round is another process.
   const handForce = () => ({
     hand: true,
     afterMs: opts.force ? opts.force.afterMs : null,
     startedAt: now(),
-    owner: opts.force ? { pid: process.pid, at: Date.now() } : null,
+    owner: opts.force && opts.force.starter !== 'service' ? { pid: process.pid, at: Date.now() } : null,
   });
 
   let rec = _journal.listOpen(ctx)[0] || null;
