@@ -51,11 +51,78 @@ test('priceFor resolves known models exactly', function () {
   });
   assert.deepStrictEqual(cost.priceFor('claude-sonnet-5'), {
     id: 'claude-sonnet-5',
-    inputPerMTok: 3,
-    outputPerMTok: 15,
+    inputPerMTok: 2,
+    outputPerMTok: 10,
     fallback: false,
   });
   assert.strictEqual(cost.priceFor('claude-haiku-4-5').inputPerMTok, 1);
+});
+
+test('the 5.5 and 5.6 models have prices of their own, never the fallback card', function () {
+  // id -> input, output, cache read ($/MTok): the pricing page of 2026-12-25
+  const page = {
+    'claude-opus-5-6': [4, 20, 0.2],
+    'claude-opus-5-5': [4, 20, 0.2],
+    'claude-opus-5': [5, 25, 0.5],
+    'claude-sonnet-5-6': [2, 10, 0.1],
+    'claude-sonnet-5-5': [2, 10, 0.1],
+    'claude-sonnet-5': [2, 10, 0.2],
+    'claude-haiku-5-5': [0.1, 0.5, 0.01],
+    'claude-fable-5-2': [8, 40, 0.2],
+    'claude-mythos-5-2': [8, 40, 0.2],
+    'claude-fable-5-1': [10, 50, 0.25],
+  };
+  Object.keys(page).forEach(function (id) {
+    const b = cost.costBreakdown({ model: id, inputTokens: 1000, cacheReadTokens: 1000 });
+    assert.strictEqual(b.fallback, false, id);
+    assert.ok(close(b.rates.input, page[id][0]), id + ' input ' + b.rates.input);
+    assert.ok(close(b.rates.output, page[id][1]), id + ' output ' + b.rates.output);
+    assert.ok(close(b.rates.cacheRead, page[id][2]), id + ' cache read ' + b.rates.cacheRead);
+  });
+  ['us.anthropic.claude-opus-5-6', 'global.anthropic.claude-opus-5-6-v1:0', 'claude-opus-5-6[1m]'].forEach(
+    function (id) {
+      assert.strictEqual(cost.priceFor(id).id, 'claude-opus-5-6', id);
+    },
+  );
+  assert.strictEqual(cost.priceFor('deepseek-v3').id, 'deepseek-v3', 'only a Bedrock id ends in a version');
+});
+
+test('a 900K prompt on a 4.6 or later model bills the standard price', function () {
+  ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-opus-4-8', 'claude-sonnet-4-6'].forEach(
+    function (id) {
+      const b = cost.costBreakdown({ model: id, inputTokens: 9e5, outputTokens: 1000 });
+      assert.strictEqual(b.longContext.applied, false, id);
+      assert.strictEqual(b.rates.input, cost.priceFor(id).inputPerMTok, id);
+    },
+  );
+});
+
+test('Claude Haiku 5.5 bills 5x on every rate once its prompt passes 100K tokens', function () {
+  assert.ok(close(cost.estimateCost({ model: 'claude-haiku-5-5', inputTokens: 100000, outputTokens: 1000 }), 0.0105));
+  const over = cost.costBreakdown({ model: 'claude-haiku-5-5', inputTokens: 1, cacheReadTokens: 100000 });
+  assert.strictEqual(over.longContext.applied, true);
+  assert.ok(close(over.rates.input, 0.5) && close(over.rates.output, 2.5) && close(over.rates.cacheRead, 0.05));
+});
+
+test('fast mode on the 5.x models is 2x, not the 6x of the 4.x ones', function () {
+  assert.strictEqual(cost.costBreakdown({ model: 'claude-opus-5-6', inputTokens: 1e6, fast: true }).rates.input, 8);
+  assert.strictEqual(cost.costBreakdown({ model: 'claude-fable-5-2', inputTokens: 1e6, fast: true }).rates.output, 80);
+});
+
+test('a price cache written before the bundle knew a model does not bring a premium back', function () {
+  const old = { 'claude-opus-5-6': { inputPerMTok: 4, outputPerMTok: 20, longContext: true, fast: false } };
+  const b = cost.costBreakdown({ model: 'claude-opus-5-6', inputTokens: 3e5, prices: old });
+  assert.strictEqual(b.longContext.applied, false);
+  assert.ok(close(b.totalUSD, 1.2), 'got ' + b.totalUSD);
+  // the list has dated ids too: they pay what the model of that name pays
+  const dated = {
+    'claude-opus-4-6-20260205': { inputPerMTok: 5, outputPerMTok: 25, longContext: true, fast: true },
+    'claude-opus-5-5-20260901': { inputPerMTok: 4, outputPerMTok: 20, longContext: false, fast: true },
+  };
+  const at = (model, o) => cost.costBreakdown(Object.assign({ model: model, prices: dated }, o));
+  assert.ok(close(at('claude-opus-4-6-20260205', { inputTokens: 3e5 }).totalUSD, 1.5));
+  assert.strictEqual(at('claude-opus-5-5-20260901', { fast: true }).rates.input, 8);
+  assert.ok(close(at('claude-opus-5-5-20260901', {}).rates.cacheRead, 0.2));
 });
 
 test('a live price overlay may raise a rate but never lower it below the bundled floor', function () {
@@ -102,10 +169,14 @@ test('rateCard exposes cache multipliers, the long-context tier and fast mode', 
   assert.strictEqual(opus.id, 'claude-opus-4-8');
   assert.strictEqual(opus.fallback, false);
   assert.deepStrictEqual(opus.cache, { read: 0.1, write5m: 1.25, write1h: 2 });
-  assert.strictEqual(opus.longContext.threshold, 200000);
-  assert.strictEqual(opus.longContext.inputMult, 2);
-  assert.strictEqual(opus.longContext.outputMult, 1.5);
+  assert.strictEqual(opus.longContext, null);
   assert.strictEqual(opus.fast, 6);
+  // the 1M beta of the models before 4.6 had a premium over 200K
+  assert.deepStrictEqual(cost.rateCard('claude-sonnet-4-5').longContext, {
+    threshold: 200000,
+    inputMult: 2,
+    outputMult: 1.5,
+  });
   // haiku: no 200K tier, no fast mode
   assert.strictEqual(cost.rateCard('claude-haiku-4-5').longContext, null);
   assert.strictEqual(cost.rateCard('claude-haiku-4-5').fast, null);
@@ -150,24 +221,27 @@ test('costBreakdown bills 1-hour cache writes at 2x the input rate (not the 1.25
 });
 
 test('costBreakdown applies the 200K long-context premium to the WHOLE request', function () {
-  const below = cost.costBreakdown({ model: 'claude-opus-4-8', inputTokens: 199999, outputTokens: 1000 });
+  const below = cost.costBreakdown({ model: 'claude-sonnet-4-5', inputTokens: 199999, outputTokens: 1000 });
   assert.strictEqual(below.longContext.applied, false);
-  assert.ok(close(below.totalUSD, 0.199999 * 5 + 0.001 * 25));
+  assert.ok(close(below.totalUSD, 0.199999 * 3 + 0.001 * 15));
   // exactly 200K is NOT over the threshold
-  assert.strictEqual(cost.costBreakdown({ model: 'claude-opus-4-8', inputTokens: 200000 }).longContext.applied, false);
-  const over = cost.costBreakdown({ model: 'claude-opus-4-8', inputTokens: 200001, outputTokens: 1000 });
+  assert.strictEqual(
+    cost.costBreakdown({ model: 'claude-sonnet-4-5', inputTokens: 200000 }).longContext.applied,
+    false,
+  );
+  const over = cost.costBreakdown({ model: 'claude-sonnet-4-5', inputTokens: 200001, outputTokens: 1000 });
   assert.strictEqual(over.longContext.applied, true);
-  assert.strictEqual(over.rates.input, 10); // 5 * 2
-  assert.strictEqual(over.rates.output, 37.5); // 25 * 1.5
-  assert.ok(close(over.totalUSD, 0.200001 * 10 + 0.001 * 37.5), 'got ' + over.totalUSD);
+  assert.strictEqual(over.rates.input, 6); // 3 * 2
+  assert.strictEqual(over.rates.output, 22.5); // 15 * 1.5
+  assert.ok(close(over.totalUSD, 0.200001 * 6 + 0.001 * 22.5), 'got ' + over.totalUSD);
 });
 
 test('cached tokens count toward the 200K threshold and are uprated with it', function () {
-  // 250K cache reads alone: prompt > 200K -> premium, read billed at 5*0.1*2 = 1 $/MTok
-  const b = cost.costBreakdown({ model: 'claude-opus-4-8', cacheReadTokens: 250000 });
+  // 250K cache reads alone: prompt > 200K -> premium, read billed at 3*0.1*2 = 0.6 $/MTok
+  const b = cost.costBreakdown({ model: 'claude-sonnet-4-5', cacheReadTokens: 250000 });
   assert.strictEqual(b.longContext.applied, true);
-  assert.strictEqual(b.rates.cacheRead, 1);
-  assert.ok(close(b.totalUSD, 0.25));
+  assert.ok(close(b.rates.cacheRead, 0.6));
+  assert.ok(close(b.totalUSD, 0.15));
   // a model without a 200K tier never applies it, even when forced
   const h = cost.costBreakdown({ model: 'claude-haiku-4-5', inputTokens: 1e6, longContext: true });
   assert.strictEqual(h.longContext.applied, false);
@@ -485,7 +559,7 @@ test('attribute costs each transcript line on its own (200K + fast + 1h cache)',
   writeSession(ctx, '-big', 'sessBig', [
     userLine('/big'),
     // one long-context request: 250K input -> premium on the whole request
-    asstLine('/big', 'claude-opus-4-8', { input_tokens: 250000, output_tokens: 1000 }),
+    asstLine('/big', 'claude-sonnet-4-5', { input_tokens: 250000, output_tokens: 1000 }),
     // one small request: no premium
     asstLine('/big', 'claude-opus-4-8', { input_tokens: 1000, output_tokens: 1000 }),
     // one fast request with a 1-hour cache write
@@ -498,7 +572,7 @@ test('attribute costs each transcript line on its own (200K + fast + 1h cache)',
     }),
   ]);
   const r = cost.attribute(ctx);
-  const expected = 0.25 * 10 + 0.001 * 37.5 + 0.001 * 5 + 0.001 * 25 + 0.001 * 10 * 6;
+  const expected = 0.25 * 6 + 0.001 * 22.5 + 0.001 * 5 + 0.001 * 25 + 0.001 * 10 * 6;
   assert.ok(close(r.byCwd[0].costUSD, expected), 'got ' + r.byCwd[0].costUSD + ' want ' + expected);
   assert.strictEqual(r.byCwd[0].models['claude-opus-4-8'].tokens.cacheCreation1h, 1000);
   assert.strictEqual(r.byCwd[0].tokens.cacheCreation, 0); // the 1h share is reported once, separately

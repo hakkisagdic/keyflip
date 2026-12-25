@@ -218,12 +218,17 @@ SCHEMA['desktop.cpuBusyPercent'] = {
 SCHEMA['agent.endpoint'] = {
   type: 'string',
   default: 'http://127.0.0.1:8787',
-  help: 'Local gateway endpoint used by the embedded agent when calling a decision model.',
+  help: 'Local gateway endpoint used by the embedded agent when calling a decision model (agent.decisionProvider wins).',
 };
 SCHEMA['agent.decisionModel'] = {
   type: 'string',
   default: '',
   help: 'Optional decision model identifier for K1-K4 agent judgment calls (empty = rules only).',
+};
+SCHEMA['agent.decisionProvider'] = {
+  type: 'string',
+  default: '',
+  help: 'The keyflip provider profile (its address and its key, so the account that pays) that agent.decisionModel is asked through, e.g. the one in agent.apiProvider. Empty: agent.endpoint, with the key of agent.provider when that profile has the same address. Never a subscription login.',
 };
 SCHEMA['agent.decisionTimeoutMs'] = {
   type: 'int',
@@ -294,7 +299,7 @@ SCHEMA['failover.cliTarget'] = {
 };
 SCHEMA['failover.modelIds'] = {
   type: 'string',
-  default: 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5',
+  default: 'claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5',
   help: 'Comma-separated real model IDs the gateway must serve for cli-settings.',
 };
 SCHEMA['failover.probeModels'] = {

@@ -1368,6 +1368,8 @@ function parseWarpChat(src, opts) {
 // A copy that `conv pull` made of a chat in a vendor's cloud.
 function parseCloudChat(input, src, opts) {
   const parsed = cloudchats.parse(input);
+  // Fewer words than there were is no news of the chat: the index keeps what it has of it.
+  if (parsed.damaged) throw new Error('unreadable copy of a cloud chat: a line of it is damaged');
   const messages = normalizeMessages(parsed.messages);
   const sid = safeId(src.sessionId || src.idHint);
   const conv = makeConv({
@@ -2356,6 +2358,7 @@ function archivedOfLive(ctx, file) {
 }
 
 export {
+  safeId,
   SCHEMA_VERSION,
   MAX_FILE_BYTES,
   MAX_STREAM_BYTES,

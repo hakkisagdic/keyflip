@@ -148,7 +148,11 @@ function buildQuestion(point, state, options) {
 
 function extractChoiceFromValue(val) {
   if (typeof val === 'string') {
-    const trimmed = val.trim();
+    // A model without structured output often puts the JSON in a code fence.
+    const trimmed = val
+      .trim()
+      .replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')
+      .trim();
     if (!trimmed) return null;
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
       try {
@@ -521,6 +525,8 @@ function recordShadow(ctx, entry) {
     source: cleanOrNull(entry.source),
     shadow: entry.shadow !== undefined ? Boolean(entry.shadow) : true,
     ms: typeof entry.ms === 'number' && Number.isFinite(entry.ms) ? Math.max(0, Math.round(entry.ms)) : 0,
+    provider: cleanOrNull(entry.provider), // the profile whose key was used (never the key)
+    reason: cleanOrNull(entry.reason),
     outcome: sanitizeText(computeOutcome(entry), home),
   };
 

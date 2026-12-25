@@ -365,7 +365,7 @@ keyflip proxy status                   # is it up? on what port? per-account tot
 keyflip proxy stats                    # requests, tokens, cache reads/writes, ~list-price spend
 keyflip proxy stop                     # stop it and unwire settings.json
 keyflip tier                           # each account's plan + whether a model may route to it
-keyflip cost rates [model]             # billable card: cache tiers, 200K premium, fast mode
+keyflip cost rates [model]             # billable card: cache tiers, long context, fast mode
 keyflip cost prices [--refresh]        # which price table is in use; refresh it from the public list
 ```
 - While up it routes each request to the active account and **fails over to the next
@@ -388,9 +388,8 @@ keyflip proxy explain --model claude-opus-4 --tokens 200000   # where would it g
   `keyflip tier <acct> <tier|auto>` pins or clears an override; `proxy.tierFilter=false`
   disables the filter.
 - **Spend is priced per request.** `proxy stats` adds cache reads/writes and an estimated
-  list-price cost (cache read 0.1×, 5-minute write 1.25×, 1-hour write 2×, a >200K prompt
-  2× input / 1.5× output on the whole request, fast mode 6×); `keyflip cost rates` prints
-  the card. Estimates from a dated snapshot — never a vendor invoice.
+  list-price cost, with the cache reads and writes, the long-context tier and the fast mode
+  of the model that answered; `keyflip cost rates` prints the card. Estimates from a dated snapshot — never a vendor invoice.
 - **The price table refreshes itself.** `keyflip cost prices --refresh` pulls the public
   price list, keeps the Claude rows, validates them and caches them; every later estimate
   uses the fresh numbers while the bundled snapshot stays as the floor. Only `--refresh`

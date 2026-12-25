@@ -41,6 +41,14 @@ function fixture() {
       input_cost_per_token: 0.000004,
       output_cost_per_token: 0.00002,
     },
+    'claude-tiered-9': {
+      litellm_provider: 'anthropic',
+      mode: 'chat',
+      max_input_tokens: 1000000,
+      input_cost_per_token: 0.000003,
+      input_cost_per_token_above_200k_tokens: 0.000006,
+      output_cost_per_token: 0.000015,
+    },
     'claude-old-1': {
       litellm_provider: 'anthropic',
       mode: 'chat',
@@ -125,10 +133,11 @@ test('buildRows keeps Claude rows, converts per-token to per-MTok, drops the res
   assert.strictEqual(built.rows['claude-opus-4-8'].outputPerMTok, 45);
   assert.strictEqual(built.rows['claude-sonnet-4-6'].inputPerMTok, 3);
   // A known bundled id keeps its capability flags.
-  assert.strictEqual(built.rows['claude-opus-4-8'].longContext, true);
+  assert.strictEqual(built.rows['claude-opus-4-8'].longContext, false);
   assert.strictEqual(built.rows['claude-opus-4-8'].fast, true);
-  // An unknown id infers the long-context tier from the upstream context size.
-  assert.strictEqual(built.rows['claude-new-9'].longContext, true);
+  // An unknown id has the long-context tier only when the list prices one: a 1M window alone is no premium.
+  assert.strictEqual(built.rows['claude-tiered-9'].longContext, true);
+  assert.strictEqual(built.rows['claude-new-9'].longContext, false);
   assert.strictEqual(built.rows['claude-new-9'].fast, false);
   // Non-Claude providers, non-chat modes, zero rates and junk keys are skipped.
   assert.strictEqual(built.rows['gpt-4o'], undefined);
@@ -153,7 +162,7 @@ test('a refresh caches the table, pins it by digest and cost estimates use it', 
   const res = await prices.refresh(ctx, { fetch: fakeFetch(text), url: 'https://example.test/prices.json' });
   assert.strictEqual(res.ok, true, res.error);
   assert.strictEqual(res.digest, digestOf(text));
-  assert.strictEqual(res.models, 5);
+  assert.strictEqual(res.models, 6);
   assert.ok(res.newModels >= 1);
   assert.ok(res.shadowed >= 1, 'known bundled ids are repriced, not duplicated');
   assert.ok(fs.existsSync(prices.cachePath(ctx)));
@@ -331,7 +340,7 @@ test('describe reports the bundled table until a refresh lands', async function 
   await prices.refresh(ctx, { fetch: fakeFetch(body()) });
   const after = prices.describe(ctx);
   assert.strictEqual(after.source, 'cache');
-  assert.strictEqual(after.models, 5);
+  assert.strictEqual(after.models, 6);
   assert.ok(after.shadowed >= 3, 'known bundled ids are repriced');
   assert.ok(after.added >= 1, 'new ids are added');
   assert.ok(after.ageHours >= 0);

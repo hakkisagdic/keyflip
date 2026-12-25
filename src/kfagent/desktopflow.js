@@ -332,6 +332,8 @@ async function runSteps(ctx, opts, hold) {
                 applied: res.choice,
                 source: res.source,
                 shadow: res.shadow,
+                provider: res.provider,
+                reason: res.reason,
                 ms: ms,
               });
             }
@@ -542,7 +544,7 @@ async function runSteps(ctx, opts, hold) {
       rawPre = null;
     }
     const pre = normalizeDetect(rawPre, ctx, opts.profileForOrg);
-    if (!pre.fallback && pre.profile && pre.profile === rec.target) {
+    if (!pre.fallback && pre.profile && pre.profile === rec.target && !_appauth.switchUnfinished(ctx)) {
       return closeFlow('completed', 'already on ' + rec.target);
     }
     let sessList;

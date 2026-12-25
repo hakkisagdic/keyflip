@@ -31,6 +31,11 @@ test('a backup carries metadata but NEVER a secret dir or an auth.json', functio
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
   fs.writeFileSync(path.join(ctx.configDir, 'app', 'me.cookies'), 'sessionKey=SECRET');
   fs.writeFileSync(path.join(ctx.configDir, 'auth.json'), '{"tokens":{"access_token":"SECRET"}}');
+  for (const n of ['agent/desktop/open.json', 'daemon/state.json']) {
+    fs.mkdirSync(path.dirname(path.join(ctx.configDir, n)), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, n), '{}');
+  }
+  fs.writeFileSync(path.join(ctx.configDir, 'fleet-key.json'), 'FAKE KEY');
 
   const snap = backup.create(ctx, {});
   const files = walk(snap.path);
@@ -38,6 +43,11 @@ test('a backup carries metadata but NEVER a secret dir or an auth.json', functio
   assert.strictEqual(files.indexOf('surfaces/codex/me/auth.json'), -1, 'surface captures are NEVER copied');
   assert.strictEqual(files.indexOf('app/me.cookies'), -1, 'app cookies are NEVER copied');
   assert.strictEqual(files.indexOf('auth.json'), -1, 'a loose auth.json is NEVER copied');
+  assert.deepStrictEqual(
+    files.filter((f) => /^(agent|daemon)\/|fleet-key/.test(f)),
+    [],
+    "the service's own files and the signing key stay here",
+  );
 });
 
 test('backup.prune keeps newest 3 old backups, moves older ones to Trash, and lets young extras wait', function () {
