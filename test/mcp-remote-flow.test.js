@@ -12,6 +12,7 @@ import { makeCtx, writeClaude } from './helpers.js';
 import * as core from '../src/core.js';
 import * as threads from '../src/threads.js';
 import * as logmod from '../src/log.js';
+import * as runner from '../src/runner.js';
 import * as _mcp from '../src/mcp.js';
 import * as _mcphttp from '../src/mcphttp.js';
 import * as _mcpauth from '../src/mcpauth.js';
@@ -381,6 +382,46 @@ test('remote MCP flow: a stranger behind the proxy locks out only themselves, wh
   assert.strictEqual((await submitLogin(m, url, PASSWORD)).status, 302, 'the owner, from another address');
 });
 
+test('remote MCP flow: one stranger with a whole IPv6 /64 is one source, and the owner still gets in', async function (t) {
+  const m = await machine(t);
+  const url = authorizeUrl(await register(m)).url;
+  const tries = [];
+  // More addresses than the waiting room has places.
+  for (let i = 1; i <= 60; i++)
+    tries.push(submitLogin(m, url, 'FAKE-wrong-' + i, { 'X-Test-From': '2001:db8:1:2::' + i.toString(16) }));
+  const codes = (await Promise.all(tries)).map((r) => r.status);
+  assert.strictEqual(codes.filter((c) => c === 401).length, 5, 'five free tries for the /64: ' + codes);
+  assert.ok(m.srv.stats.loginsMaxWaiting < 50, 'the waiting room keeps places for others');
+  assert.strictEqual((await submitLogin(m, url, PASSWORD, { 'X-Test-From': '2001:db8:1:3::1' })).status, 302);
+
+  const g = _mcphttp.sourceGroup;
+  assert.strictEqual(g('2001:DB8:1:2:3:4:5:6'), g('2001:db8:1:2::9'));
+  assert.notStrictEqual(g('2001:db8::1'), g('2001:db8:0:1::1'));
+  for (const ip of ['198.51.100.7', '::ffff:198.51.100.7', '127.0.0.1', '::1', '']) assert.strictEqual(g(ip), ip);
+  assert.strictEqual(g('fe80::1%en0'), g('fe80::2'));
+});
+
+test('remote MCP flow: registrations of a stranger do not push out the client the owner is signing in with', async function (t) {
+  const m = await machine(t);
+  const clientId = await register(m);
+  const a = authorizeUrl(clientId);
+  assert.strictEqual((await m.req('GET', a.url)).status, 200);
+  for (let i = 0; i < 60; i++) {
+    const r = await m.req('POST', '/register', {
+      json: { redirect_uris: ['https://evil.example.test/' + i] },
+      headers: { 'X-Test-From': '203.0.113.9' },
+    });
+    assert.strictEqual(r.status, 201, r.text);
+    m.clock.t++;
+  }
+  const back = await submitLogin(m, a.url, PASSWORD);
+  assert.strictEqual(back.status, 302, back.text);
+  const code = new URL(back.headers.location).searchParams.get('code');
+  assert.strictEqual((await exchange(m, clientId, code, a.verifier)).status, 200);
+  const clients = JSON.parse(fs.readFileSync(_mcpauth.oauthPath(m.ctx), 'utf8')).clients;
+  assert.strictEqual(Object.keys(clients).length, 50, 'the table stays bounded');
+});
+
 test('remote MCP flow: the addresses that are allowed are answered, in any case and with the default port', async function (t) {
   const m = await machine(t, {
     publicUrl: 'HTTPS://KF.Example.Test',
@@ -488,7 +529,30 @@ test('remote MCP tools: no exposed tool lets out a planted token, password or e-
       .join('\n') + '\n',
   );
   put(path.join(ctx.configDir, 'jobs.json'), {
-    jobs: [{ id: 'j1', prompt: prose, result: prose, status: 'done', cwd: '/w' }],
+    jobs: [
+      { id: 'j1', prompt: prose, result: prose, status: 'done', cwd: '/w' },
+      { id: 'j2', prompt: 'x', error: 'login failed, password: ' + planted.password, status: 'error', cwd: '/w' },
+    ],
+  });
+  const runId = 'j-20260101-100000-abcdef';
+  put(runner.jobFile(ctx, runId), {
+    id: runId,
+    owner: 'script:x',
+    tool: 'script',
+    state: 'exited',
+    exitCode: 0,
+    cwd: '/w',
+    cmd: [
+      'env',
+      'API_KEY=' + planted.password,
+      'sync',
+      '--password',
+      planted.password,
+      '-H',
+      'x-api-key: ' + planted.header,
+    ],
+    startedAt: '2026-01-01T10:00:00.000Z',
+    endedAt: '2026-01-01T10:00:01.000Z',
   });
   put(path.join(ctx.configDir, 'memory', 'migration.md'), '# migration\n' + prose);
   put(path.join(ctx.configDir, 'proxy-routes.json'), {
@@ -497,11 +561,17 @@ test('remote MCP tools: no exposed tool lets out a planted token, password or e-
   });
   logmod.init(ctx.configDir, false);
   logmod.log('switch to ' + planted.ownerMail + ' with ' + planted.github);
+  logmod.log('sync failed, password: ' + planted.password + ' was refused');
   const tool = (n) => _mcp.TOOLS.find((x) => x.name === n);
   await tool('keyflip_conv_index').run(ctx, { confirm: true });
   await tool('keyflip_provider_add').run(ctx, {
     name: 'relay',
     base_url: 'https://user:' + planted.header + '@relay.example.test/v1',
+    confirm: true,
+  });
+  await tool('keyflip_provider_add').run(ctx, {
+    name: 'relay2',
+    base_url: 'https://relay.example.test/v1?api_key=' + planted.header,
     confirm: true,
   });
   const thread = threads.create(ctx, { title: 'migration ' + planted.ownerMail, members: [{ sessionId: sid }] });
@@ -528,7 +598,9 @@ test('remote MCP tools: no exposed tool lets out a planted token, password or e-
     keyflip_threads: [{}, { suggest: true }, { slug: thread.slug, timeline: true }],
     keyflip_recall: [{ query: 'migration' }],
     keyflip_memory: [{ key: 'migration' }],
-    keyflip_jobs: [{}, { id: 'j1' }],
+    keyflip_jobs: [{}, { id: 'j1' }, { id: 'j2' }],
+    keyflip_run_list: [{ all: true }],
+    keyflip_run_status: [{ id: runId }],
     keyflip_audit_log: [{}],
     keyflip_pii_scrub_text: [{ text: prose }],
   };
@@ -553,6 +625,12 @@ test('remote MCP tools: no exposed tool lets out a planted token, password or e-
   assert.match(JSON.stringify(seen.keyflip_list), /b…@corp\.example/);
   assert.match(seen.keyflip_memory.content, /^# migration\nnotes:\n/);
   assert.match(JSON.stringify(seen.keyflip_conv_show), new RegExp(sid));
+  assert.strictEqual(seen.keyflip_run_list.jobs.length, 1);
+  assert.strictEqual(seen.keyflip_run_status.job.id, runId);
+  assert.deepStrictEqual(
+    [0, 2, 3, 5].map((i) => seen.keyflip_run_status.job.cmd[i]),
+    ['env', 'sync', '--password', '-H'],
+  );
 });
 
 test('remote MCP tools: a masked answer keeps ids and every key, and keeps nothing past the depth it reads', function () {
@@ -564,6 +642,8 @@ test('remote MCP tools: a masked answer keeps ids and every key, and keeps nothi
     session: 'local_11111111-2222-4333-8444-555555555555',
     sha: '1234567890abcdef1234567890abcdef12345678',
     tokenKind: 'oauth',
+    password: { value: 'FAKE-nested', list: ['FAKE-nested'] },
+    credentials: 'FAKE-nested',
     tags: { 'ali@example.test': ['a'], 'ayse@example.test': ['b'] },
     deep: deep,
   };
@@ -576,6 +656,7 @@ test('remote MCP tools: a masked answer keeps ids and every key, and keeps nothi
   assert.strictEqual(out.tokenKind, 'oauth');
   assert.deepStrictEqual(Object.values(out.tags), [['a'], ['b']], 'two addresses that look the same stay two keys');
   assert.ok(!JSON.stringify(out).includes('FAKE-deep-value'));
+  assert.ok(!JSON.stringify(out).includes('FAKE-nested'), 'everything under a secret field is the secret');
 });
 
 test('remote MCP tools: keyflip_recall does not spend a model call for a remote caller', async function (t) {

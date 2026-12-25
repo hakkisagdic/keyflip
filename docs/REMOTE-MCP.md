@@ -46,6 +46,8 @@ keyflip is its own single-user OAuth 2.1 authorization server:
 - Registration is open to anyone who can reach the server, so nothing is redirected before the right password: a bad
   sign-in request is answered with an error page. The page names the host you go back to after sign-in. Type the password
   only when you started the sign-in yourself and that host is your client's (`claude.ai` for a Claude connector).
+- At most 50 clients are kept. Past that a client with no live login is dropped, the oldest one of the source that
+  registered the most, so a stranger's registrations push out their own and not the one you are signing in with.
 - Authorization codes are one-use and live 60 seconds.
 - A refresh token is spent on use. Presenting a spent one again revokes every token of that login.
 - Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
@@ -58,6 +60,8 @@ keyflip is its own single-user OAuth 2.1 authorization server:
   Every attempt is counted before the password is checked, and at most 2 password checks run at once; the
   others wait. At most 50 attempts wait at the same time (delayed or queued); one more is refused with 429
   and `Retry-After`, and is not counted as a failure, because its password was never checked.
+- An IPv6 client counts as its /64, because one subscriber gets a whole /64: by address one stranger would have endless
+  tries and could fill the waiting places.
 - The source is the socket address, and that is the proxy itself when a tunnel or proxy sits in front, so
   all remote clients would share one source and one lock. Start the server with `--trust-proxy` to charge
   each client separately: for a connection from loopback (the only peer the server accepts from a proxy
@@ -128,7 +132,8 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
 `redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call). Every string a tool
 returns is masked before it leaves: known secret shapes everywhere, values of fields named like a credential, and in free
-text (conversations, prompts, notes) also what follows a password's or token's name and what looks like a key. E-mail
+text (conversations, prompts, notes, log and error lines) and command lines also what follows a password's or token's name
+and what looks like a key. E-mail
 addresses are cut to `o…@example.com`; use the account's name to refer to it.
 `keyflip mcp --tools <spec>` narrows the stdio server the same way; without the flag stdio still exposes every
 tool, but the flag with an empty value (`--tools ''`, `--tools=`, or `--tools` as the last word) means `readonly`

@@ -12,7 +12,7 @@
 //   * OAuth: RFC 8414 metadata, RFC 7591 open registration (public clients, PKCE S256 required),
 //     /authorize behind the owner's password, exact redirect_uri match, one-use 60 s codes,
 //     rotating refresh tokens with reuse detection, RFC 7009 revocation.
-//   * Brute force: password attempts back off per SOURCE (the proxy-set client address, see sourceOf) with
+//   * Brute force: password attempts back off per SOURCE (the proxy-set client address, see sourceOf and sourceGroup) with
 //     growing waits. A burst across many sources slows every attempt; the right password is refused only while the
 //     waiting room (MAX_LOGINS_WAITING) is full, and a refusal there is not counted as a failure.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
@@ -77,6 +77,22 @@ function sourceOf(peer, xff, trustProxy) {
   const parts = xff.split(',');
   const last = parts[parts.length - 1].trim();
   return net.isIP(last) ? last.toLowerCase() : sock;
+}
+
+// Who a source is for counting: an IPv4 address, or the /64 of an IPv6 one. One subscriber gets a whole /64, so counted
+// by address one stranger would never reach a lock, could fill the waiting room and so keep the owner out.
+function sourceGroup(ip) {
+  if (net.isIP(ip) !== 6 || isLoopback(ip)) return ip;
+  const sides = new URL('http://[' + ip.replace(/%.*$/, '') + ']/').hostname.slice(1, -1).split('::');
+  const parts = sides.map(function (x) {
+    return x ? x.split(':') : [];
+  });
+  const all = parts[0].concat(
+    Array(sides.length > 1 ? 8 - parts[0].length - parts[1].length : 0).fill('0'),
+    parts[1] || [],
+  );
+  if (all.slice(0, 6).join(':') === '0:0:0:0:0:ffff') return ip; // an IPv4 address in IPv6 form
+  return all.slice(0, 4).join(':') + '::/64';
 }
 
 // ---- brute-force guard --------------------------------------------------------------------------
@@ -175,9 +191,14 @@ function esc(s) {
 // Fields that hold a credential by name, whatever the value looks like (`x-goog-api-key` in a header that a proxy rule
 // sets, `apiKey`). Only the end of the name counts: `tokenKind` and `secretName` say something about one.
 const SECRET_FIELD =
-  /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passphrase|secret|token)$/i;
-// Fields that hold what a person or a model wrote. Their text is masked as conversation text also when it is one line.
+  /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passwd|pwd|passphrase|secret|credentials?|token)$/i;
+// Fields that hold what a person or a model wrote. Their text gets the rules for free text also when it is one word.
 const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
+// Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
+// (`--password`, `kiraz`).
+const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
+// One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
+const NAMED_WORD = /=|:\/\/[^/\s]*@/;
 
 // owner@example.com -> o…@example.com: accounts stay apart in the answer, the address does not leave the machine.
 function maskEmails(s) {
@@ -192,35 +213,40 @@ function maskEmails(s) {
   return out + s.slice(at);
 }
 
-// One string on its way out. An identifier (no white space) is only checked for the known shapes, because the
-// entropy rule of the conversation mask would take ids that later calls need.
-function maskRemote(s, prose) {
+// One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
+// would take ids that later calls need. `before`: the pieces of a command line in front of it.
+function maskRemote(s, prose, before) {
   let out = redact(s);
-  if (/\s/.test(out)) out = _convmask.maskConvOutput(out).text;
+  const free = prose || /\s/.test(out);
+  if (free) out = _convmask.maskConvOutput(out).text;
   else out = _secretscan.maskSecrets(out).text;
-  // Free text can hold a secret of no known shape (`password: kiraz`), so it gets the rules for text that leaves the
-  // machine as well.
-  if (prose || out.indexOf('\n') !== -1) out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text).text;
+  // Text can hold a secret of no known shape (`password: kiraz`, also in one line of a log or an error), so it gets the
+  // rules for text that leaves the machine as well.
+  if (free || before || NAMED_WORD.test(out))
+    out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
   return maskEmails(out);
 }
 
-function redactResult(v, depth, key) {
+function redactResult(v, depth, key, before) {
+  const secret = key !== undefined && SECRET_FIELD.test(key);
   if (typeof v === 'string') {
-    if (key !== undefined && SECRET_FIELD.test(key) && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
-    return maskRemote(v, key !== undefined && PROSE_FIELD.test(key));
+    if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
+    return maskRemote(v, key !== undefined && PROSE_FIELD.test(key), before);
   }
   if (!v || typeof v !== 'object') return v;
   if (depth > 64) return null; // nothing leaves unread
-  if (Array.isArray(v))
-    return v.map(function (x) {
-      return redactResult(x, depth + 1, key);
+  if (Array.isArray(v)) {
+    const argv = key !== undefined && ARGV_FIELD.test(key);
+    return v.map(function (x, i) {
+      return redactResult(x, depth + 1, key, argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined);
     });
+  }
   const out = {};
   Object.keys(v).forEach(function (k) {
     // A key can be an account's address too ({ groups: { <account>: [...] } }).
     let name = maskRemote(k, false);
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
-    out[name] = redactResult(v[k], depth + 1, k);
+    out[name] = redactResult(v[k], depth + 1, secret ? key : k); // `password: { value: … }`: all of it is the secret
   });
   return out;
 }
@@ -566,7 +592,7 @@ function start(ctx, opts) {
     const name = typeof body.client_name === 'string' ? body.client_name.slice(0, 100) : null;
     let r;
     try {
-      r = store.registerClient({ name: name, redirectUris: uris });
+      r = store.registerClient({ name: name, redirectUris: uris, from: sourceGroup(clientIp(req)) });
     } catch (e) {
       return oauthError(res, 503, 'temporarily_unavailable', e.message);
     }
@@ -655,7 +681,8 @@ function start(ctx, opts) {
     const client = checkAuthorize(res, q);
     if (!client) return;
     const ip = clientIp(req);
-    const wait = guard.wait(ip);
+    const source = sourceGroup(ip);
+    const wait = guard.wait(source);
     if (wait > 0) {
       logmod.log('mcp-http login refused (locked) ip=' + logField(ip));
       return sendHtml(res, 429, loginPage(q, client, 'Too many attempts. Try again later.'), {
@@ -675,7 +702,7 @@ function start(ctx, opts) {
     }
     // Charge the attempt before any await, so a parallel burst from one source locks that source while its first
     // checks still run; a correct password refunds it below.
-    guard.fail(ip);
+    guard.fail(source);
     if (mustWait) await waitForCheck(slow);
     else stats.scryptInflight++;
     stats.scryptCalls++;
@@ -693,7 +720,7 @@ function start(ctx, opts) {
       logmod.log('mcp-http login failed ip=' + logField(ip) + ' client=' + logField(q.client_id, 200));
       return sendHtml(res, 401, loginPage(q, client, 'Wrong password.'));
     }
-    guard.ok(ip);
+    guard.ok(source);
     const code = store.issueCode({
       clientId: q.client_id,
       redirectUri: q.redirect_uri,
@@ -977,4 +1004,4 @@ function start(ctx, opts) {
   });
 }
 
-export { start, createGuard, validRedirectUri, redactResponse, sourceOf };
+export { start, createGuard, validRedirectUri, redactResponse, sourceOf, sourceGroup };

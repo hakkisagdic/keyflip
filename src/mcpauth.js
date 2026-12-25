@@ -241,20 +241,27 @@ function createStore(ctx, opts) {
     const o = loadO();
     const ids = Object.keys(o.clients);
     if (ids.length >= MAX_CLIENTS) {
-      // Evict the oldest client that holds no live refresh token, so open registration cannot lock
-      // the owner out by filling the table.
+      // Evict a client that holds no live refresh token, so open registration cannot lock the owner out by filling the
+      // table: the oldest one of the source that registered the most of them. Were it the oldest of all, a stranger's
+      // registrations would push out the owner's client while the owner is still typing the password.
       const live = new Set(
         Object.keys(o.refresh).map(function (k) {
           return o.refresh[k].clientId;
         }),
       );
-      const idle = ids
-        .filter(function (id) {
-          return !live.has(id);
-        })
-        .sort(function (x, y) {
-          return o.clients[x].createdAt - o.clients[y].createdAt;
-        });
+      const perSource = new Map();
+      const from = function (id) {
+        return o.clients[id].from || '';
+      };
+      const idle = ids.filter(function (id) {
+        return !live.has(id);
+      });
+      idle.forEach(function (id) {
+        perSource.set(from(id), (perSource.get(from(id)) || 0) + 1);
+      });
+      idle.sort(function (x, y) {
+        return perSource.get(from(y)) - perSource.get(from(x)) || o.clients[x].createdAt - o.clients[y].createdAt;
+      });
       if (!idle.length) throw new Error('too many registered clients');
       delete o.clients[idle[0]];
     }
@@ -263,6 +270,7 @@ function createStore(ctx, opts) {
       name: meta.name || null,
       redirectUris: meta.redirectUris.slice(),
       createdAt: now(),
+      from: meta.from || undefined,
     };
     saveO(o);
     return { clientId: id, client: o.clients[id] };
