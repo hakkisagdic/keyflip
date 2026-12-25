@@ -36,17 +36,18 @@ function namesOf(v) {
   );
 }
 
-function isEmpty(file) {
+// Does the file give a message now? One that cannot be read gives none.
+function hasMessage(file) {
   try {
-    return fs.statSync(file).size === 0;
+    return rowsOf(fs.readFileSync(file, 'utf8'), file).rows.some(isMessage);
   } catch {
-    return true;
+    return false;
   }
 }
 
-// { days: [{ path, channel, day }], issues: [{ path, error, unread? }] }. A day in both formats is read from the .jsonl,
-// unless that one is empty. Links are not followed, as in the other sources. `unread`: a folder that could not be read,
-// so a day missing from the list may still be there.
+// { days: [{ path, channel, day, passedOver? }], issues: [{ path, error, unread? }] }. A day in both formats is read
+// from the .jsonl, unless only the .json gives messages: `passedOver` then names the .jsonl. Links are not followed, as
+// in the other sources. `unread`: a folder that could not be read, so a day missing from the list may still be there.
 function discover(ctx) {
   const root = rootOf(ctx);
   if (!root) return { days: [], issues: [] };
@@ -77,11 +78,14 @@ function discover(ctx) {
     files.forEach((f) => {
       const m = f.isFile() ? DAY_RE.exec(f.name) : null;
       if (!m) return;
-      const file = path.join(dir, f.name);
-      const other = byDay.get(m[1]);
-      if (!other || (m[2] === 'jsonl' ? !isEmpty(file) : isEmpty(other))) byDay.set(m[1], file);
+      byDay.set(m[1], Object.assign(byDay.get(m[1]) || {}, { [m[2]]: path.join(dir, f.name) }));
     });
-    byDay.forEach((file, day) => days.push({ path: file, channel: c.name, day: day }));
+    byDay.forEach((file, day) => {
+      const over = !!file.jsonl && !!file.json && !hasMessage(file.jsonl) && hasMessage(file.json);
+      const d = { path: over ? file.json : file.jsonl || file.json, channel: c.name, day: day };
+      if (over) d.passedOver = file.jsonl;
+      days.push(d);
+    });
   });
   return { days: days, issues: issues };
 }
@@ -141,10 +145,22 @@ function rowsOf(input, file) {
   return { rows: out, broken: broken };
 }
 
+// Is this row something a person or a bot said, with a text and a time?
+function isMessage(m) {
+  if (!m || typeof m !== 'object' || (m.subtype && !TALK.has(m.subtype))) return false;
+  return !!str(m.text, m.metin) && Number.isFinite(Number(m.ts));
+}
+
+function noMessage(file) {
+  return 'no line of ' + path.basename(file) + ' could be read as a message';
+}
+
 // `<author>: <text>` of a message that is not yours. The index tells who spoke by a `User: ` or `Assistant: ` after a
-// blank line (convmine.js), so a part of the message that opens like that follows without the blank line.
+// blank line (convmine.js), so a part of the message that opens like that follows without the blank line. The label is
+// optional in the expression, so a long run of line ends is matched once and not tried again from each of them.
+const BLANK_LINES = /(?:\r?\n){2,}((?:User|Assistant): )?/g;
 function quoted(author, text) {
-  return (author + ': ' + text).replace(/(?:\r?\n){2,}(?=(?:User|Assistant): )/g, '\n');
+  return (author + ': ' + text).replace(BLANK_LINES, (run, label) => (label ? '\n' + label : run));
 }
 
 // The day's messages in time order, in the shape conversations.js normalises. `warnings` gets a note when lines could
@@ -155,10 +171,8 @@ function parse(ctx, input, file, warnings) {
   const messages = [];
   const { rows, broken } = rowsOf(input, file);
   rows.forEach((m) => {
-    if (!m || typeof m !== 'object' || (m.subtype && !TALK.has(m.subtype))) return;
+    if (!isMessage(m)) return;
     const text = plain(str(m.text, m.metin), users).trim();
-    const ts = Number(m.ts);
-    if (!text || !Number.isFinite(ts)) return;
     const profile = m.user_profile || {};
     const id = str(m.user, m.bot_id);
     const author = str(m.author, m.yazar, users.get(id), profile.display_name, profile.real_name, m.username, id);
@@ -168,13 +182,13 @@ function parse(ctx, input, file, warnings) {
     messages.push({
       role: mine ? 'user' : 'assistant',
       text: mine ? text : quoted((author || 'unknown') + said, text),
-      ts: ts,
+      ts: Number(m.ts),
     });
   });
-  // Not "a day without messages": that would take the conversation out of the index.
-  if (broken && !messages.length) throw new Error('no line of ' + path.basename(file) + ' could be read as a message');
+  // Whatever the reason, not "a day without messages": that would take the conversation out of the index.
+  if (!messages.length) throw new Error(noMessage(file));
   if (broken && warnings) warnings.push({ path: file, error: 'skipped ' + broken + ' line(s) that could not be read' });
   return messages.sort((a, b) => a.ts - b.ts);
 }
 
-export { rootOf, discover, parse };
+export { rootOf, discover, parse, noMessage };

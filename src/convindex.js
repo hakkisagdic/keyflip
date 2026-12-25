@@ -4887,6 +4887,7 @@ async function buildRun(ctx, opts, box) {
     changed: 0,
     removed: 0,
     skipped: 0,
+    unreadable: 0,
     empty: 0,
     live: 0,
     rechunk: 0,
@@ -4944,6 +4945,7 @@ async function buildRun(ctx, opts, box) {
   // an unreadable history and an empty one must not print the same line.
   (sources.storeIssues || []).forEach((issue) => {
     report.skipped++;
+    if (issue.noMessage) report.unreadable++;
     report.errors.push(issue);
   });
   (sources.storeWarnings || []).forEach((w) => report.warnings.push(w));
@@ -5224,6 +5226,12 @@ async function buildRun(ctx, opts, box) {
       let outcome = 'done';
       let marked = false;
       try {
+        // The index has this Slack day from its .jsonl, which is still there but gives no message now (a store issue
+        // says so). The .json may hold less, so it does not replace the indexed day.
+        if (src.passedOver && byKey[path.resolve(src.passedOver)]) {
+          unreadableKeys.add(srcKey);
+          continue;
+        }
         // Fast path BEFORE parsing: an unchanged file keeps its id and hash by definition, so a
         // no-op build is a stat() per source instead of re-reading every transcript. A row from
         // an older id scheme is re-parsed once, so the id is re-derived under the current one.
@@ -5572,6 +5580,7 @@ async function buildRun(ctx, opts, box) {
           continue;
         }
         report.skipped++;
+        report.unreadable++;
         unreadableKeys.add(srcKey);
         pushCapped(
           report.errors,
@@ -5674,6 +5683,12 @@ async function buildRun(ctx, opts, box) {
         // deletes chat files on purpose and reads the history from the index. Superseded rows
         // (id scheme bump, collision re-claim) and rows with no chunks on disk are still removed.
         const goneOnly = !!s && !!sk && !claimedKeys.has(sk) && !discoveredKeys.has(sk);
+        // A Slack day can be missing from the discovery while its file is there: empty, or passed over for the day's
+        // other file. It is not gone.
+        if (goneOnly && s.app === 'slack' && fs.existsSync(s.path) && fs.existsSync(chunkPath(ctx, id))) {
+          next[id] = s;
+          return;
+        }
         if (goneOnly && !standsIn.has(id) && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
           next[id] = s.sourceGoneAt ? s : Object.assign({}, s, { sourceGoneAt: nowIsoForGone() });
           return;

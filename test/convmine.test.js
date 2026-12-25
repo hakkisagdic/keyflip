@@ -80,6 +80,21 @@ test('ownerTexts(): a turn split over several chunks keeps each speaker, and the
   assert.ok(seam[0].text.length > turn.length && seam[0].text.endsWith(turn.slice(-200)));
 });
 
+test('ownerTexts(): the blank line the splitter puts before a piece does not make a speaker label', function () {
+  // `User: ` stands `k` characters behind the cut; only after a blank line of the conversation is it a label.
+  for (const gap of ['x', '\n', '\n\n']) {
+    for (const k of [0, 1, 2]) {
+      const before = ('Assistant: ' + 'theirs '.repeat(300)).slice(0, 1220 + k - gap.length);
+      const turn = before + gap + 'User: words ' + 'mine '.repeat(300);
+      const head = turn.slice(0, 220).trimEnd() + ' …';
+      const own = ownerTexts([{ text: turn.slice(0, 1400) }, { text: head + '\n\n' + turn.slice(1220, 2620) }], 180);
+      const name = JSON.stringify(gap) + ' at ' + k;
+      if (gap === '\n\n') assert.match(own[1], /^words mine /, name);
+      else assert.deepStrictEqual(own, ['', ''], name);
+    }
+  }
+});
+
 test('ownerTexts(): several turns in one chunk; tool output, reminders and machine turns are left out', function () {
   const text = [
     'User: first <system-reminder>secret plan</system-reminder>ask',

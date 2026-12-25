@@ -1918,10 +1918,14 @@ function traycerSources(ctx) {
   return out;
 }
 
-// One conversation per channel and day of the folder `conv.slackDir` names.
+// One conversation per channel and day of the folder `conv.slackDir` names. `noMessage` marks the issue of a day file
+// that is there and gives no message, but is not among the sources: empty, or passed over for the .json of the same day.
 function slackSources(ctx) {
   const out = [];
   const found = slackdays.discover(ctx);
+  out.issues = found.issues.map((i) => Object.assign({ app: 'slack' }, i));
+  const givesNone = (file) =>
+    out.issues.push({ app: 'slack', path: file, error: slackdays.noMessage(file), noMessage: true });
   found.days.forEach((d) => {
     // two channel names may fold into one id ("satış" and "satıs"): the hash keeps them apart
     const channel = d.channel.normalize('NFC');
@@ -1934,9 +1938,14 @@ function slackSources(ctx) {
       idHint: name + ':' + d.day,
       title: '#' + channel + ' ' + d.day,
     });
-    if (src) out.push(src);
+    if (d.passedOver) givesNone(d.passedOver);
+    if (!src) {
+      if (fs.existsSync(d.path)) givesNone(d.path);
+      return;
+    }
+    if (d.passedOver) src.passedOver = d.passedOver;
+    out.push(src);
   });
-  out.issues = found.issues.map((i) => Object.assign({ app: 'slack' }, i));
   return out;
 }
 

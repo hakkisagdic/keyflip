@@ -8,6 +8,7 @@ import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as conversations from '../src/conversations.js';
 import * as convindex from '../src/convindex.js';
+import * as slackdays from '../src/slackdays.js';
 
 const TS = Date.parse('2026-12-15T12:00:00Z') / 1000;
 
@@ -207,6 +208,104 @@ test('a day caught while it is being written keeps its place in the index', asyn
     assert.deepStrictEqual([r.ids, r.report.removed], [[DAY], 0]);
     assert.match(r.report.errors[0].error, /no line of 2026-12-15\.jsonl could be read as a message/);
   }
+});
+
+// Files that are there and give no message, each for another reason.
+const JOINED = { ts: String(TS), user: 'U0ALI', subtype: 'channel_join', text: 'has joined the channel' };
+const RENAMED = { ts: String(TS), author: 'Ali', body: 'the text has another name' };
+const SILENT = {
+  jsonl: ['', '\n', '{"ts":"17', lines([JOINED]), lines([RENAMED])],
+  json: ['', '[]', '[{"ts":"17', JSON.stringify([JOINED]), JSON.stringify([RENAMED])],
+};
+const found = async (ctx, q) => (await convindex.search(ctx, q, { limit: 5 })).hits.map((h) => h.id);
+
+test('a day file that is there but gives no message never takes the day out of the index', async function () {
+  for (const keep of [true, false]) {
+    for (const ext of ['jsonl', 'json']) {
+      const { ctx, root } = setup();
+      config.set(ctx, 'conv.keepDeleted', keep);
+      const file = '2026-12-15.' + ext;
+      const text = said('the zebra rollout');
+      put(root, 'general', file, ext === 'json' ? '[' + text.trim() + ']' : text);
+      await build(ctx);
+      for (const content of SILENT[ext]) {
+        put(root, 'general', file, content);
+        const r = await build(ctx);
+        const name = [ext, keep, content].join(' ');
+        assert.deepStrictEqual(r.ids, [DAY], name);
+        assert.deepStrictEqual([r.report.removed, r.report.empty, r.report.unreadable], [0, 0, 1], name);
+        assert.strictEqual(r.report.errors[0].path, path.join(root, 'general', file), name);
+        assert.deepStrictEqual(await found(ctx, 'zebra rollout'), [DAY], name);
+      }
+      fs.rmSync(path.join(root, 'general', file));
+      const gone = await build(ctx);
+      assert.deepStrictEqual(gone.ids, keep ? [DAY] : [], 'a file that is gone: conv.keepDeleted decides');
+      assert.strictEqual(gone.report.unreadable, 0);
+    }
+  }
+});
+
+test('of a day in both formats the one that gives messages is read', async function () {
+  for (const content of SILENT.jsonl) {
+    const { ctx, root } = setup();
+    put(root, 'general', '2026-12-15.json', '[' + said('from the export').trim() + ']');
+    put(root, 'general', '2026-12-15.jsonl', content);
+    assert.strictEqual(read(ctx, DAY).messages[0].text, 'Ali: from the export', content);
+    const r = await build(ctx);
+    assert.deepStrictEqual([r.ids, r.report.unreadable], [[DAY], 1], content);
+    assert.match(r.report.errors[0].error, /no line of 2026-12-15\.jsonl could be read as a message/);
+  }
+});
+
+test('the .json of a day does not replace what was indexed from its .jsonl while that file is there', async function () {
+  const { ctx, root } = setup();
+  config.set(ctx, 'conv.keepDeleted', false);
+  put(root, 'general', '2026-12-15.jsonl', said('the zebra rollout') + said('the walrus migration'));
+  put(root, 'general', '2026-12-15.json', '[' + said('the zebra rollout').trim() + ']');
+  await build(ctx);
+  for (const content of SILENT.jsonl) {
+    put(root, 'general', '2026-12-15.jsonl', content);
+    const r = await build(ctx);
+    assert.deepStrictEqual([r.ids, r.report.removed, r.report.unreadable], [[DAY], 0, 1], content);
+    assert.deepStrictEqual(await found(ctx, 'walrus migration'), [DAY], content);
+  }
+  fs.rmSync(path.join(root, 'general', '2026-12-15.jsonl'));
+  assert.deepStrictEqual((await build(ctx)).ids, [DAY]);
+  assert.strictEqual(convindex.readMeta(ctx).sources[DAY].path, path.join(root, 'general', '2026-12-15.json'));
+});
+
+test('a day indexed from its .json stays when neither file gives a message', async function () {
+  const { ctx, root } = setup();
+  config.set(ctx, 'conv.keepDeleted', false);
+  put(root, 'general', '2026-12-15.json', '[' + said('the zebra rollout').trim() + ']');
+  await build(ctx);
+  put(root, 'general', '2026-12-15.json', '[]');
+  for (const content of SILENT.jsonl) {
+    put(root, 'general', '2026-12-15.jsonl', content);
+    const r = await build(ctx);
+    assert.deepStrictEqual([r.ids, r.report.removed, r.report.unreadable], [[DAY], 0, 1], content);
+    assert.deepStrictEqual(await found(ctx, 'zebra rollout'), [DAY], content);
+  }
+});
+
+test('a message with very many empty lines is read in no time', function () {
+  const { ctx, root } = setup();
+  const text = 'a' + '\n'.repeat(150000) + 'b';
+  const started = Date.now();
+  const messages = slackdays.parse(ctx, said(text), path.join(root, 'general', '2026-12-15.jsonl'));
+  assert.ok(Date.now() - started < 2000, 'took ' + (Date.now() - started) + ' ms');
+  assert.strictEqual(messages[0].text, 'Ali: ' + text);
+});
+
+test("a speaker label in someone else's long message is not yours where the message is cut", async function () {
+  const { ctx, root } = setup('Kim');
+  const before = 'the steps '.padEnd(1220 - 'Assistant: Ali: '.length, 'and so on ');
+  const text = before + 'User: presses the walrus button ' + 'and more '.repeat(150);
+  put(root, 'general', '2026-12-15.jsonl', said(text));
+  await build(ctx);
+  assert.match(fs.readFileSync(convindex.chunkPath(ctx, DAY), 'utf8'), / …\\n\\nUser: presses/, 'the cut is there');
+  assert.deepStrictEqual(await found(ctx, 'walrus button'), [DAY]);
+  assert.deepStrictEqual((await convindex.search(ctx, 'walrus button', { limit: 5, mine: true })).hits, []);
 });
 
 test('a day read without some of its lines says so', async function () {
