@@ -2,13 +2,14 @@
 //
 // The stdio server keeps exposing every tool by default (an agent on the same machine already has the
 // user's rights). The REMOTE (HTTP) server defaults to `readonly`: tools whose annotations say
-// readOnlyHint:true, MINUS the denylist below — read-only tools that still reveal secrets or credential
-// metadata, read a caller-named file, send a stored credential to the network, or spend a paid key.
+// readOnlyHint:true and that are on the REVIEWED list below. The DENYLIST holds the read-only tools that still
+// reveal secrets or credential metadata, read a caller-named file, send a stored credential to the network, or
+// spend a paid key.
 // A mutating or denylisted tool is reachable only when its exact name is listed with --tools.
 //
 // Spec grammar (comma separated, no spaces needed):
 //   readonly            the safe read-only set (default for --http)
-//   all                 every tool EXCEPT the denylist (mutating ones included) — still never the denylist
+//   all                 every tool EXCEPT the denylist and read-only tools nobody has reviewed (mutating ones included)
 //   <tool name>         that exact tool, whatever its annotations (the only way to reach a denylisted tool)
 // Tokens combine: `readonly,keyflip_switch` = the safe set plus one mutating tool.
 
@@ -54,13 +55,94 @@ const DENYLIST = Object.freeze({
   keyflip_checkpoint_list: 'reads the git state and checkpoints of any directory named by the caller',
   keyflip_checkpoint_latest: 'reads the git state and latest checkpoint of any directory named by the caller',
   keyflip_ctxsync_status: 'reads the context-sync policy of any directory named by the caller',
+  keyflip_conv_image: 'returns a picture from a conversation, and no masker can read what it shows',
   keyflip_conv_why: 'reads the git history of any directory named by the caller',
   keyflip_handoff: 'reads .keyflip/ of any directory named by the caller and returns it as one prompt',
 });
 
+// The read-only tools someone has looked at for remote use: nothing they return is a credential, an unmasked
+// conversation or a place of secrets, and they read no path, URL or key the caller names. A read-only tool in neither
+// list is NOT exposed by `readonly` or `all`, so a tool added to mcp.js stays closed until it is put in one of them
+// (a test names every tool that is in neither).
+const REVIEWED = new Set([
+  'keyflip_status',
+  'keyflip_list',
+  'keyflip_instances',
+  'keyflip_switch_plan',
+  'keyflip_providers',
+  'keyflip_provider_catalog',
+  'keyflip_resume_command',
+  'keyflip_conv_list',
+  'keyflip_conv_show',
+  'keyflip_conv_search',
+  'keyflip_conv_context',
+  'keyflip_conv_status',
+  'keyflip_conv_writes',
+  'keyflip_cowork',
+  'keyflip_doctor',
+  'keyflip_usage_history',
+  'keyflip_backups',
+  'keyflip_skills',
+  'keyflip_skill_agents',
+  'keyflip_proxy_status',
+  'keyflip_cooldowns',
+  'keyflip_proxy_routes',
+  'keyflip_proxy_explain',
+  'keyflip_tiers',
+  'keyflip_consolidate_plan',
+  'keyflip_gateway_status',
+  'keyflip_mcpreg_list',
+  'keyflip_links',
+  'keyflip_autoswitch_plan',
+  'keyflip_groups',
+  'keyflip_budget_status',
+  'keyflip_budget_keys',
+  'keyflip_shell_init',
+  'keyflip_audit_log',
+  'keyflip_cost_status',
+  'keyflip_cost_predict',
+  'keyflip_cost_by_project',
+  'keyflip_cost_rates',
+  'keyflip_cost_prices',
+  'keyflip_route_list',
+  'keyflip_route_explain',
+  'keyflip_cache_status',
+  'keyflip_config_list',
+  'keyflip_config_get',
+  'keyflip_codexbar',
+  'keyflip_provider_usage',
+  'keyflip_agents',
+  'keyflip_pii_scrub_text',
+  'keyflip_threads',
+  'keyflip_sessions_archived',
+  'keyflip_recall',
+  'keyflip_memory',
+  'keyflip_history',
+  'keyflip_quota',
+  'keyflip_usage_panel',
+  'keyflip_exceptions',
+  'keyflip_retention',
+  'keyflip_jobs',
+  'keyflip_policy_list',
+  'keyflip_policy_check',
+  'keyflip_license_status',
+  'keyflip_pools',
+  'keyflip_pools_pick',
+  'keyflip_state',
+  'keyflip_pace',
+  'keyflip_run_list',
+  'keyflip_run_status',
+  'keyflip_ledger_query',
+]);
+
 // Own keys only: a plain-object lookup would call 'toString' or 'constructor' denylisted.
 function isDenied(name) {
   return Object.hasOwn(DENYLIST, name);
+}
+
+// A read-only tool nobody has put in one of the two lists yet.
+function isUnreviewed(t) {
+  return isReadOnly(t) && !isDenied(t.name) && !REVIEWED.has(t.name);
 }
 
 function isReadOnly(t) {
@@ -86,11 +168,11 @@ function resolve(tools, spec) {
   tokens.forEach(function (tok) {
     if (tok === 'readonly') {
       tools.forEach(function (t) {
-        if (isReadOnly(t) && !isDenied(t.name)) names.add(t.name);
+        if (isReadOnly(t) && REVIEWED.has(t.name) && !isDenied(t.name)) names.add(t.name);
       });
     } else if (tok === 'all') {
       tools.forEach(function (t) {
-        if (!isDenied(t.name)) names.add(t.name);
+        if (!isDenied(t.name) && !isUnreviewed(t)) names.add(t.name);
       });
     } else if (byName.has(tok)) {
       names.add(tok);
@@ -103,6 +185,10 @@ function resolve(tools, spec) {
             DENYLIST[tok] +
             '); exposed because it is named exactly',
         );
+      else if (isUnreviewed(byName.get(tok)))
+        warnings.push(
+          "--tools: '" + tok + "' has not been reviewed for remote use; exposed because it is named exactly",
+        );
     } else {
       throw new Error("--tools: unknown tool or set '" + tok + "' (use readonly, all or exact tool names)");
     }
@@ -110,4 +196,4 @@ function resolve(tools, spec) {
   return { names: names, spec: raw, warnings: warnings };
 }
 
-export { DENYLIST, resolve, isReadOnly, isDenied };
+export { DENYLIST, REVIEWED, resolve, isReadOnly, isDenied, isUnreviewed };

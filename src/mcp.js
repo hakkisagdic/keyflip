@@ -172,7 +172,7 @@ const confirmProp = {
 };
 
 const PROTOCOL_VERSION = '2025-06-18';
-const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 let VERSION = '0.0.0';
 try {
@@ -8028,6 +8028,13 @@ async function handle(ctx, msg, opts) {
       if (opts && opts.remote && params.arguments && params.arguments.redact === false) {
         return respond({
           content: [{ type: 'text', text: 'redact:false is not available over remote MCP; secrets stay masked' }],
+          isError: true,
+        });
+      }
+      // Same reason as keyflip_brain_propose on the remote denylist: a model call spends the owner's account.
+      if (opts && opts.remote && toolName === 'keyflip_recall' && params.arguments && params.arguments.answer) {
+        return respond({
+          content: [{ type: 'text', text: 'answer:true is not available over remote MCP; it spends a model call' }],
           isError: true,
         });
       }

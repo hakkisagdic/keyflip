@@ -1796,7 +1796,7 @@ static bearer tokens. The server binds `127.0.0.1` only; you put an HTTPS tunnel
 
 ```bash
 keyflip mcp passwd                                   # login password, read without echo (min 12 chars)
-keyflip mcp --http --port 8797 --public-url https://<your-host>
+keyflip mcp --http --port 8797 --public-url https://<your-host> --trust-proxy   # --trust-proxy: behind Tailscale Funnel
 # tunnel/proxy: https://<your-host>/  ->  http://127.0.0.1:8797/
 # connector URL: https://<your-host>/mcp
 keyflip mcp token new --name laptop                  # static bearer token for a CLI client (shown once)
@@ -1804,8 +1804,8 @@ keyflip mcp token list
 keyflip mcp token revoke <id>
 ```
 
-By default (`--tools readonly`) only read-only tools are exposed, minus a denylist of read-only tools that
-touch credentials, read caller-named files or spend a key. A mutating tool is reachable only when you name
+By default (`--tools readonly`) only read-only tools that were reviewed for remote use are exposed, not the ones that
+touch credentials, read caller-named files or spend a key. Secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
 it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
 one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to

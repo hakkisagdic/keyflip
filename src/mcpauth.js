@@ -27,6 +27,10 @@ const MIN_PASSWORD = 12;
 // few times. A stored hash keeps the N it was made with (verifyPassword reads it back), so a password set
 // before this change still works until the next `keyflip mcp passwd`.
 const SCRYPT = { N: 1 << 17, r: 8, p: 1, keylen: 32 };
+// Most memory and rounds a stored hash may ask for (8 times today's cost): the numbers come from a file, and scrypt
+// throws on a memory limit past a safe integer, or tries to take whatever it is told.
+const SCRYPT_MAX_MEM = 1024 * 1024 * 1024;
+const SCRYPT_MAX_P = 16;
 const MAX_CLIENTS = 50;
 const MAX_SPENT = 500;
 
@@ -101,6 +105,7 @@ function storedHash(p) {
   // scrypt throws on parameters outside these
   if (![p.N, p.r, p.p].every((n) => Number.isSafeInteger(n) && n > 0) || p.N < 2 || !Number.isInteger(Math.log2(p.N)))
     return null;
+  if (128 * p.N * p.r > SCRYPT_MAX_MEM || p.p > SCRYPT_MAX_P) return null;
   const want = Buffer.from(p.hash, 'base64');
   return want.length === SCRYPT.keylen ? want : null;
 }

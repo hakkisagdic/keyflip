@@ -10,7 +10,12 @@ custom connector) can reach it through a tunnel or reverse proxy you put in fron
   event when the client accepts only a stream). `initialize` returns an `Mcp-Session-Id`; every later
   request must carry it. `DELETE /mcp` ends a session. There is no server-initiated stream (`GET` is 405).
 - At most 200 sessions are kept, and one idle for 24 h ends. Past 200 the session used least recently is
-  dropped, so a burst of `initialize` calls cannot push out a session that is in use.
+  dropped, so a burst of `initialize` calls cannot push out a session that is in use. Sessions live in memory:
+  after a restart of the server an old session id gets 404, which tells the client to `initialize` again. Logins
+  (access and refresh tokens) are on disk and survive it.
+- Protocol versions 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. `initialize` settles the version, whatever its
+  `MCP-Protocol-Version` header says; a later request that names another version gets 400. A client of the
+  2026-07-28 revision, which has no `initialize`, takes that 400 as the sign to fall back to it.
 - Calls run one at a time, in order, across all sessions (as on stdio: tools change the same accounts and
   config). A call that has not finished after 5 minutes is answered with an error and may still finish on the
   server. Until it has, read-only tools keep working and a call that may change accounts or config is refused
@@ -28,14 +33,19 @@ keyflip is its own single-user OAuth 2.1 authorization server:
 
 | Endpoint | Standard |
 | --- | --- |
-| `/.well-known/oauth-protected-resource` | RFC 9728 |
+| `/.well-known/oauth-protected-resource` | RFC 9728 (also with `/mcp` at the end) |
 | `/.well-known/oauth-authorization-server` | RFC 8414 |
 | `/register` | RFC 7591 dynamic client registration (public clients only) |
-| `/authorize` | password page; PKCE `S256` required; `redirect_uri` must match the registered one exactly |
+| `/authorize` | password page; PKCE `S256` required; `redirect_uri` must match the registered one |
 | `/token` | `authorization_code` and `refresh_token`; access tokens live 1 hour, refresh tokens rotate |
 | `/revoke` | RFC 7009 |
 
-- Redirect URIs must be `https`, or `http` to a loopback host.
+- Redirect URIs must be `https`, or `http` to a loopback host. The one in the sign-in request must be a registered one,
+  character for character; only for `http` to a loopback host may the port differ (RFC 8252 7.3), because Claude Code
+  listens on another port at every sign-in.
+- Registration is open to anyone who can reach the server, so nothing is redirected before the right password: a bad
+  sign-in request is answered with an error page. The page names the host you go back to after sign-in. Type the password
+  only when you started the sign-in yourself and that host is your client's (`claude.ai` for a Claude connector).
 - Authorization codes are one-use and live 60 seconds.
 - A refresh token is spent on use. Presenting a spent one again revokes every token of that login.
 - Changing the password (`keyflip mcp passwd`) ends every OAuth login made with the old one.
@@ -55,8 +65,11 @@ keyflip is its own single-user OAuth 2.1 authorization server:
   when that entry is an IP address; otherwise it is the socket address. Entries sent by the client come
   earlier in the header and are ignored, a header on a connection that is not from loopback is ignored,
   and without `--trust-proxy` the header is never read. Use it only behind a proxy that sets or appends
-  `X-Forwarded-For` itself. Whether Tailscale Funnel does is not verified yet: until it is measured, leave
-  `--trust-proxy` off behind it and know that all remote clients then share one source.
+  `X-Forwarded-For` itself. Tailscale Serve and Funnel set it to the address of the client and drop what the client sent
+  (`addProxyForwardedHeaders` in Tailscale's `ipn/ipnlocal/serve.go`), so use `--trust-proxy` behind them: without it
+  five wrong passwords from any stranger make you wait too. To see it on your own machine, type a wrong password once
+  from a phone on mobile data: the `mcp-http login failed ip=` line in keyflip's action log must show the phone's public
+  address, not `127.0.0.1`.
 - The login password is hashed with scrypt N=2^17 (128 MiB, about 0.2 s). A password set by an older
   build keeps its own cost and still works.
 
@@ -80,15 +93,18 @@ The directory is in keyflip's secret set: never versioned, backed up or synced.
 2. Start the server, naming the public URL your tunnel or proxy will serve:
 
    ```bash
-   keyflip mcp --http --port 8797 --public-url https://<your-host>
+   keyflip mcp --http --port 8797 --public-url https://<your-host> --trust-proxy
    ```
+
+   (`--trust-proxy` when the proxy in front sets `X-Forwarded-For`, as Tailscale Funnel does; see Login above.)
 
    `--public-url` sets the issuer and resource URLs in the metadata and allows its host. Add more hosts with
    `--allow-host <host>` and browser origins with `--allow-origin <origin>` (both repeatable). Without
    `--public-url` the server only answers as `http://127.0.0.1:<port>`.
 
 3. Put an HTTPS tunnel or reverse proxy in front that forwards `https://<your-host>/` to
-   `http://127.0.0.1:8797/` and keeps the `Host` header. keyflip does not configure it.
+   `http://127.0.0.1:8797/` and keeps the `Host` header. keyflip does not configure it. Name the port in
+   `--public-url` when it is not 443.
 
 4. In the client, add the connector URL `https://<your-host>/mcp`. The client registers itself, opens the
    sign-in page, and you type the password.
@@ -101,18 +117,23 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 
 `--tools` takes a comma list:
 
-- `readonly` (default): every tool whose annotations say `readOnlyHint: true`, minus the denylist below.
-- `all`: every tool, mutating ones included, still minus the denylist. A denylisted tool is never opened by
-  `all`; it is reachable only by its exact name.
+- `readonly` (default): the tools whose annotations say `readOnlyHint: true` and that were reviewed for remote use
+  (`REVIEWED` in `src/mcpexpose.js`), so not the denylist below. A read-only tool added later is on neither list and
+  stays closed until it is put on one.
+- `all`: every tool, mutating ones included, still minus the denylist and minus read-only tools nobody has reviewed. Those
+  are never opened by `all`; they are reachable only by their exact name.
 - an exact tool name: that tool, whatever its annotations. This is the only way to expose a mutating tool
   next to `readonly`, or a denylisted tool: `--tools readonly,keyflip_switch`.
 
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
-`redact: false` is refused and every string a tool returns passes through keyflip's secret redactor.
+`redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call). Every string a tool
+returns is masked before it leaves: known secret shapes everywhere, values of fields named like a credential, and in free
+text (conversations, prompts, notes) also what follows a password's or token's name and what looks like a key. E-mail
+addresses are cut to `o…@example.com`; use the account's name to refer to it.
 `keyflip mcp --tools <spec>` narrows the stdio server the same way; without the flag stdio still exposes every
 tool, but the flag with an empty value (`--tools ''`, `--tools=`, or `--tools` as the last word) means `readonly`
 on both transports (never "everything").
-Naming a denylisted tool exactly prints a `warning:` line on stderr and exposes it.
+Naming a denylisted or unreviewed tool exactly prints a `warning:` line on stderr and exposes it.
 
 Every flag that takes a value (`--tools`, `--port`, `--public-url`, `--allow-host`, `--allow-origin`,
 `--name`) also accepts the `--flag=value` form, with the same meaning: `--tools=all` is `--tools all`, and an
@@ -171,5 +192,6 @@ are logged too.
 | `keyflip_checkpoint_list` | reads the git state and checkpoints of any directory named by the caller |
 | `keyflip_checkpoint_latest` | reads the git state and latest checkpoint of any directory named by the caller |
 | `keyflip_ctxsync_status` | reads the context-sync policy of any directory named by the caller |
+| `keyflip_conv_image` | returns a picture from a conversation, and no masker can read what it shows |
 | `keyflip_conv_why` | reads the git history of any directory named by the caller |
 | `keyflip_handoff` | reads .keyflip/ of any directory named by the caller and returns it as one prompt |

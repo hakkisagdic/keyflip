@@ -16,7 +16,7 @@
 //     growing waits. A burst across many sources slows every attempt; the right password is refused only while the
 //     waiting room (MAX_LOGINS_WAITING) is full, and a refusal there is not counted as a failure.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
-//     and every string in a result is passed through the secret redactor before it leaves.
+//     and every string in a result has its secrets and e-mail addresses masked before it leaves (maskRemote).
 //   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments.
 import http from 'http';
 import crypto from 'crypto';
@@ -27,6 +27,10 @@ import * as mcpexpose from './mcpexpose.js';
 import * as logmod from './log.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _config from './config.js';
+import * as _convmask from './convmask.js';
+import * as _outboundmask from './outboundmask.js';
+import * as _pii from './pii.js';
+import * as _secretscan from './secretscan.js';
 import { redact } from './redact.js';
 
 const MAX_BODY = 1024 * 1024;
@@ -168,27 +172,86 @@ function esc(s) {
   });
 }
 
-function redactResult(v, depth) {
-  if (typeof v === 'string') return redact(v);
-  if (!v || typeof v !== 'object' || depth > 64) return v;
+// Fields that hold a credential by name, whatever the value looks like (`x-goog-api-key` in a header that a proxy rule
+// sets, `apiKey`). Only the end of the name counts: `tokenKind` and `secretName` say something about one.
+const SECRET_FIELD =
+  /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passphrase|secret|token)$/i;
+// Fields that hold what a person or a model wrote. Their text is masked as conversation text also when it is one line.
+const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
+
+// owner@example.com -> o…@example.com: accounts stay apart in the answer, the address does not leave the machine.
+function maskEmails(s) {
+  if (s.indexOf('@') === -1) return s;
+  let out = '';
+  let at = 0;
+  _pii.detect(s, { categories: ['email'] }).forEach(function (m) {
+    if (m.start < at) return;
+    out += s.slice(at, m.start) + m.match[0] + '…' + m.match.slice(m.match.lastIndexOf('@'));
+    at = m.end;
+  });
+  return out + s.slice(at);
+}
+
+// One string on its way out. An identifier (no white space) is only checked for the known shapes, because the
+// entropy rule of the conversation mask would take ids that later calls need.
+function maskRemote(s, prose) {
+  let out = redact(s);
+  if (/\s/.test(out)) out = _convmask.maskConvOutput(out).text;
+  else out = _secretscan.maskSecrets(out).text;
+  // Free text can hold a secret of no known shape (`password: kiraz`), so it gets the rules for text that leaves the
+  // machine as well.
+  if (prose || out.indexOf('\n') !== -1) out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text).text;
+  return maskEmails(out);
+}
+
+function redactResult(v, depth, key) {
+  if (typeof v === 'string') {
+    if (key !== undefined && SECRET_FIELD.test(key) && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
+    return maskRemote(v, key !== undefined && PROSE_FIELD.test(key));
+  }
+  if (!v || typeof v !== 'object') return v;
+  if (depth > 64) return null; // nothing leaves unread
   if (Array.isArray(v))
     return v.map(function (x) {
-      return redactResult(x, depth + 1);
+      return redactResult(x, depth + 1, key);
     });
   const out = {};
   Object.keys(v).forEach(function (k) {
-    out[k] = redactResult(v[k], depth + 1);
+    // A key can be an account's address too ({ groups: { <account>: [...] } }).
+    let name = maskRemote(k, false);
+    while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
+    out[name] = redactResult(v[k], depth + 1, k);
   });
   return out;
 }
 
-// Mask secret shapes in what a tool RETURNED (content, structuredContent, every string of an error). The tool
-// list is left alone, so tools/list stays byte-identical to stdio.
+// The text block of a tool result is its structuredContent as JSON. It is masked as the value it encodes: in the
+// JSON text a line break is the two characters \n, so a token at the start of a line would follow an `n` and no
+// rule that looks for the start of a word would see it.
+function redactContent(c) {
+  if (c && c.type === 'text' && typeof c.text === 'string' && /^\s*[{[]/.test(c.text)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(c.text);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed && typeof parsed === 'object')
+      return Object.assign({}, c, { text: JSON.stringify(redactResult(parsed, 0), null, 2) });
+  }
+  return redactResult(c, 0);
+}
+
+// Mask secrets and e-mail addresses in what a tool RETURNED (content, structuredContent, every string of an error).
+// The tool list is left alone, so tools/list stays byte-identical to stdio.
 function redactResponse(r) {
   if (!r || typeof r !== 'object') return r;
   const out = Object.assign({}, r);
   if (out.result && typeof out.result === 'object' && (out.result.content || out.result.structuredContent)) {
-    out.result = redactResult(out.result, 0);
+    const content = out.result.content;
+    out.result = redactResult(Object.assign({}, out.result, { content: undefined }), 0);
+    if (content === undefined) delete out.result.content;
+    else out.result.content = Array.isArray(content) ? content.map(redactContent) : redactResult(content, 0);
   }
   // Every string of an error (message, data, anything nested), not only its message.
   if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0);
@@ -244,7 +307,7 @@ function oauthError(res, status, code, desc) {
 }
 
 // A redirect_uri a public client may register: https anywhere, http only to a loopback host; never a
-// fragment. Matching later is EXACT string equality against the registered value.
+// fragment. Matching later is redirectMatches().
 function validRedirectUri(u) {
   if (typeof u !== 'string' || u.length > 2000) return false;
   let p;
@@ -255,8 +318,33 @@ function validRedirectUri(u) {
   }
   if (u.indexOf('#') !== -1 || p.hash) return false; // a bare trailing # has an empty p.hash
   if (p.protocol === 'https:') return true;
-  if (p.protocol === 'http:') return p.hostname === '127.0.0.1' || p.hostname === 'localhost' || p.hostname === '[::1]';
-  return false;
+  return isLoopbackRedirect(p);
+}
+
+function isLoopbackRedirect(p) {
+  return p.protocol === 'http:' && (p.hostname === 'localhost' || isLoopback(p.hostname));
+}
+
+// Is `uri` one of the registered ones? Exact string equality, with the one exception of RFC 8252 7.3: for a http
+// loopback address the PORT is ignored, because a native client (Claude Code) listens on another free port at every
+// sign-in and keeps its registration. Scheme, host, path and query still have to be the same.
+function redirectMatches(registered, uri) {
+  if (typeof uri !== 'string') return false;
+  if (registered.indexOf(uri) !== -1) return true;
+  if (!validRedirectUri(uri)) return false;
+  const portless = function (u) {
+    const p = new URL(u);
+    if (!isLoopbackRedirect(p) || p.username || p.password) return null;
+    p.port = '';
+    return p.href;
+  };
+  const want = portless(uri);
+  return (
+    want !== null &&
+    registered.some(function (r) {
+      return validRedirectUri(r) && portless(r) === want;
+    })
+  );
 }
 
 function loginPage(q, client, message) {
@@ -307,6 +395,9 @@ function sendHtml(res, status, html, extra) {
       Object.assign(
         {
           'Content-Type': 'text/html; charset=utf-8',
+          // Not 'no-referrer': under it a browser sends `Origin: null` with the form of this very page (Fetch
+          // standard), and route() refuses that. 'same-origin' sends nothing to any other site either.
+          'Referrer-Policy': 'same-origin',
           'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
           'X-Frame-Options': 'DENY',
         },
@@ -366,7 +457,7 @@ function start(ctx, opts) {
     if (
       typeof value !== 'string' ||
       !value
-        .replace(/^https?:\/\//, '')
+        .replace(/^https?:(?:\/\/|$)/i, '')
         .replace(/:\d*$/, '')
         .trim()
     )
@@ -446,6 +537,7 @@ function start(ctx, opts) {
       token_endpoint_auth_methods_supported: ['none'],
       revocation_endpoint_auth_methods_supported: ['none'],
       scopes_supported: ['mcp'],
+      authorization_response_iss_parameter_supported: true, // RFC 9207: redirectWith always gets `iss`
     });
   }
   function metaPR(res) {
@@ -499,30 +591,31 @@ function start(ctx, opts) {
     res.end();
   }
 
-  // Validate the authorization request. Client/redirect errors are shown, never redirected (an
-  // unverified redirect_uri must never receive anything); the rest go back to the client.
+  // Validate the authorization request. Every error is shown, never redirected: registration is open, so before the
+  // password anyone could register a client and use a link to this server to send people to an address of theirs
+  // (an open redirector, RFC 9700 4.11.2).
   function checkAuthorize(res, q) {
     const client = store.getClient(q.client_id);
     if (!client) {
       sendHtml(res, 400, '<p>Unknown client.</p>');
       return null;
     }
-    if (typeof q.redirect_uri !== 'string' || client.redirectUris.indexOf(q.redirect_uri) === -1) {
+    if (!redirectMatches(client.redirectUris, q.redirect_uri)) {
       sendHtml(res, 400, '<p>redirect_uri does not match the registered one.</p>');
       return null;
     }
-    const back = function (err, desc) {
-      redirectWith(res, q.redirect_uri, { error: err, error_description: desc, state: q.state, iss: cfg.baseUrl });
+    const refuse = function (err, desc) {
+      sendHtml(res, 400, '<p>' + esc(err) + ': ' + esc(desc) + '.</p>');
       return null;
     };
-    if (q.response_type !== 'code') return back('unsupported_response_type', 'response_type must be code');
+    if (q.response_type !== 'code') return refuse('unsupported_response_type', 'response_type must be code');
     if (
       q.code_challenge_method !== 'S256' ||
       typeof q.code_challenge !== 'string' ||
       !/^[A-Za-z0-9_-]{43}$/.test(q.code_challenge)
     )
-      return back('invalid_request', 'PKCE with code_challenge_method S256 is required');
-    if (!resourceOk(q.resource)) return back('invalid_target', 'unknown resource');
+      return refuse('invalid_request', 'PKCE with code_challenge_method S256 is required');
+    if (!resourceOk(q.resource)) return refuse('invalid_target', 'unknown resource');
     return client;
   }
 
@@ -685,13 +778,6 @@ function start(ctx, opts) {
   }
 
   async function mcpPost(req, res, principal) {
-    const pv = req.headers['mcp-protocol-version'];
-    if (pv && mcp.SUPPORTED_VERSIONS.indexOf(String(pv)) === -1)
-      return sendJson(res, 400, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32600, message: 'unsupported MCP-Protocol-Version' },
-      });
     let raw;
     try {
       raw = await readBody(req);
@@ -708,6 +794,16 @@ function start(ctx, opts) {
     const isInit = msgs.some(function (m) {
       return m && m.method === 'initialize';
     });
+    // `initialize` negotiates the version in its body, so a client that already names a newer one in the header gets
+    // an answer it can go on with. For anything else a 400 that is no error of the 2026-07-28 revision tells a client
+    // of that revision to fall back to `initialize`.
+    const pv = req.headers['mcp-protocol-version'];
+    if (!isInit && pv && mcp.SUPPORTED_VERSIONS.indexOf(String(pv)) === -1)
+      return sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'unsupported MCP-Protocol-Version' },
+      });
     pruneSessions();
     let sid = req.headers['mcp-session-id'];
     const extra = {};
