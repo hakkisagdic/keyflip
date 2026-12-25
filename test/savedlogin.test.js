@@ -267,6 +267,44 @@ test('a kept copy counts only when it reads back as the login that is there', fu
   assert.strictEqual(textOf(path.join(String(again), 'token.json')), 'token of alpha');
 });
 
+test('saveAll(): logins that belong together are written all, or none', function () {
+  const w = world();
+  const other = {
+    account: 'beta',
+    kind: 'tool',
+    parts: { 'token.json': path.join(w.ctx.configDir, 'surfaces', 'tool', 'beta', 'token.json') },
+  };
+  const items = (who, how) => [
+    { login: w.login, next: two(who), how: how },
+    { login: other, next: { 'token.json': 'beta ' + who }, how: person },
+  ];
+  assert.deepStrictEqual(savedlogin.saveAll(w.ctx, items('1', person)).saved, [
+    { wrote: true, kept: null },
+    { wrote: true, kept: null },
+  ]);
+  const all = () => saved(w.login).concat(saved(other));
+  const was = all();
+  const no = [
+    denying(other.parts['token.json'], () => savedlogin.saveAll(w.ctx, items('2', person))),
+    savedlogin.saveAll(w.ctx, items('2', { owner: null, holds: true })),
+    savedlogin.saveAll(
+      w.ctx,
+      items('2', person)
+        .reverse()
+        .concat({ login: other, next: { 'token.json': '' }, how: person }),
+    ),
+    failing('renameSync', /beta.token\.json$/, 'EIO', () =>
+      failing('writeFileSync', /beta.token\.json$/, 'EIO', () => savedlogin.saveAll(w.ctx, items('2', person))),
+    ),
+  ];
+  assert.deepStrictEqual(
+    no.map((r) => r.reason),
+    ['unreadable', 'unclear', 'empty', 'not-written'],
+  );
+  assert.match(String(no[0].detail), /^the tool login saved as beta stays/);
+  assert.deepStrictEqual(all(), was);
+});
+
 test('keep(): a login that is about to be written over in a program is copied, or the answer is no', function () {
   const w = world();
   const r = savedlogin.keep(w.ctx, null, 'app', { 'app.json': 'tokens', cookies: Buffer.from('cookies') });
@@ -298,7 +336,10 @@ test('remove(): by a person the login goes, and what may be the only copy of ano
   const no = denying(w.at('token.json'), () => savedlogin.remove(w.ctx, w.login, { person: false }));
   assert.strictEqual(no.reason, 'unreadable');
   assert.strictEqual(textOf(w.at('token.json')), 'token of alpha 2');
-  const moved = savedlogin.remove(w.ctx, w.login, { person: false });
+  const dir = path.dirname(w.at('x'));
+  fs.writeFileSync(path.join(dir, 'meta.json'), '{}');
+  const moved = savedlogin.remove(w.ctx, [w.login], { person: false, folder: dir });
+  assert.ok(!fs.existsSync(dir));
   assert.strictEqual(textOf(path.join(String(moved.kept), 'token.json')), 'token of alpha 2');
   assert.deepStrictEqual(saved(w.login), [null, null]);
 });
