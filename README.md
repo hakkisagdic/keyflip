@@ -2207,7 +2207,8 @@ your saved capture is perfectly fine, and it _looks_ like logins stopped working
 change on keyflip's side. `keyflip doctor` dates the installed bundle and says so
 ("the app was UPDATED <date> (vX)…) instead of implying a broken capture. `keyflip add
 --dry-run` shows what a capture _would_ save and whether the app's jar currently holds a
-usable session, without writing anything.
+usable session, without writing anything. On a Mac it opens no Keychain window; add
+`--read-keychain` to have it read which account the app is on.
 
 > Experimental: it rewrites the app's `config.json` login while the app is closed.
 > If a saved token has fully expired the app may ask you to log in again; just

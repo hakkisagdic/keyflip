@@ -1059,3 +1059,28 @@ test('one answered Keychain window is enough for a switch that asks a question',
   assert.strictEqual(m.asked.length, 1, r.text);
   noSecrets(r.text);
 });
+
+test('add --dry-run opens no Keychain window, unless the person asks for the read', async function (t) {
+  const there = { app: 'acct-b', used: { 'acct-a': 23, 'acct-b': 0 }, live: NOW, allow: true };
+  for (const argv of [
+    ['add', '--app', '--dry-run'],
+    ['add', 'acct-b', '--app', '--dry-run'],
+    ['add', '--dry-run'],
+  ]) {
+    const m = mac(t, Object.assign({}, byHand, there));
+    const r = await run(m, argv);
+    assert.strictEqual(m.asked.length, 0, argv.join(' '));
+    assert.strictEqual(r.code, 0, r.text);
+    assert.match(r.text, /Desktop app: signed in\. Which account that is was not read.*--read-keychain/);
+    assert.doesNotMatch(r.text, /would save 'acct|signed in as/, 'no guess is printed as the account');
+    const j = JSON.parse((await run(m, argv.concat('--json'))).text.match(/^\{.*\}$/m)[0]);
+    const app = argv.includes('--app') ? j : j.app;
+    assert.strictEqual(app.account, null);
+    assert.match(app.note, /was not read/);
+    const read = await run(m, argv.concat('--read-keychain'));
+    assert.strictEqual(m.asked.length, 1);
+    assert.match(read.text, /'?acct-b/);
+    assert.doesNotMatch(read.text, /was not read/);
+    noSecrets(r.text + read.text);
+  }
+});

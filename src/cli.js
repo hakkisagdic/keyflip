@@ -759,7 +759,8 @@ function usage() {
   print('  keyflip add [name] [--app]    save the account(s) you are logged into — Claude Code');
   print('                                 AND the desktop app, auto-detected. Once per account.');
   print('                                 (--app: desktop app only; name it if undetected;');
-  print('                                  --dry-run: show what WOULD be saved and touch nothing;');
+  print('                                  --dry-run: show what WOULD be saved and touch nothing, not even the');
+  print('                                  Keychain: which account the app is on needs --read-keychain on a Mac;');
   print('                                  --as <slot>: save the app login into a slot that holds another email)');
   print('  keyflip <name|number>         switch EVERY surface to that account: CLI, desktop app');
   print("                                 and the browser's claude.ai session (asks before closing");
@@ -18727,7 +18728,15 @@ function captureApp(ctx, nameArg, opts) {
   let name = nameArg || null;
   if (name && !profiles.isValidName(name)) return { ok: false, reason: "invalid profile name: '" + name + "'" };
 
-  const det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
+  // A dry run opens no Keychain window, like that of a switch, unless the person asks for the read (--read-keychain).
+  const quiet = dryRun && !(opts && opts.readKeychain);
+  const det = appauth.detectAppAccount(quiet ? ctx : Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
+  if (quiet && det.reason === 'keychain-locked' && !appauth.canReadSafeStorage(ctx) && ctx.platform === 'darwin')
+    return {
+      ok: false,
+      unread: true,
+      cookies: appauth.liveAppSession(ctx, {}).signedIn ? 'ok' : 'incomplete',
+    };
   // Incident 1 Dec 2026: `add --app` with the app signed in to one account saved it under another,
   // because the email came from scanning store files that keyflip's session sharing had copied across
   // accounts. The live token decides: its own email, or the saved profile whose account uuid it carries.
@@ -18964,6 +18973,10 @@ function warnIncompleteCookies(name) {
   print('   to it will NOT work. Quit Claude fully, reopen it, and run:  keyflip add');
 }
 
+const APP_NOT_READ =
+  'Which account that is was not read: it needs Keychain access, and a dry run does not ask for it. ' +
+  'To read it: add --read-keychain';
+
 // Unified `add`: capture EVERYTHING that's currently logged in — the Claude Code
 // (CLI) account and/or the desktop app's account — creating profiles as needed.
 // `--app` limits it to the desktop app (use with a name when auto-detect can't
@@ -18980,6 +18993,7 @@ async function cmdAdd(ctx, rest) {
   // as `keyflip <account> --dry-run`, which never logs `switch requested`).
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
   if (!dryRun) logmod.log('add invoked');
+  const readKeychain = rest.indexOf('--read-keychain') !== -1; // may a dry run ask for the Keychain?
   // --as <slot>: save the app login into this slot even when the slot holds another email (explicit).
   const asIdx = rest.indexOf('--as');
   const asSlot = asIdx !== -1 ? rest[asIdx + 1] || '' : null;
@@ -18989,8 +19003,8 @@ async function cmdAdd(ctx, rest) {
   })[0];
 
   if (appOnly) {
-    const r = captureApp(ctx, nameArg || null, { dryRun: dryRun, as: asSlot });
-    if (r.dryRun) {
+    const r = captureApp(ctx, nameArg || null, { dryRun: dryRun, as: asSlot, readKeychain: readKeychain });
+    if (r.dryRun || r.unread) {
       if (r.cookies !== 'ok') {
         print(
           style.warn('⚠') + ' the app jar holds no claude.ai session cookie right now — a capture would be INCOMPLETE.',
@@ -19001,6 +19015,11 @@ async function cmdAdd(ctx, rest) {
         return;
       }
       print(style.bold('keyflip add --dry-run') + style.dim(' — nothing is written.'));
+      if (r.unread) {
+        print('  Desktop app: signed in. ' + APP_NOT_READ);
+        jsonOut({ dryRun: true, surface: 'app', account: null, email: null, cookies: r.cookies, note: APP_NOT_READ });
+        return;
+      }
       print(
         '  Desktop app: signed in as ' +
           style.bold("'" + r.name + "'") +
@@ -19038,8 +19057,9 @@ async function cmdAdd(ctx, rest) {
   // (read-only) and never touches the store or the profile files.
   if (dryRun) {
     const cliEmail = core.currentEmail(ctx);
-    const appRes = captureApp(ctx, cliEmail ? null : nameArg, { dryRun: true });
-    if (!cliEmail && !appRes.ok) return fail('Nothing to capture. Log in in Claude first.');
+    const appRes = captureApp(ctx, cliEmail ? null : nameArg, { dryRun: true, readKeychain: readKeychain });
+    const unread = !!appRes.unread && appRes.cookies === 'ok';
+    if (!cliEmail && !appRes.ok && !unread) return fail('Nothing to capture. Log in in Claude first.');
     print(style.bold('keyflip add --dry-run') + style.dim(' — nothing is written.'));
     if (cliEmail) print('  Claude Code: would save the live CLI login for ' + style.bold(cliEmail));
     if (appRes.ok)
@@ -19049,12 +19069,17 @@ async function cmdAdd(ctx, rest) {
           (appRes.email ? ' (' + appRes.email + ')' : '') +
           style.dim(' (session cookie ' + appRes.cookies + ')'),
       );
+    else if (unread) print('  Desktop app: signed in. ' + APP_NOT_READ);
     else if (appRes.needName) print('  Desktop app: signed in, but its account could not be identified — name it.');
     print(style.dim('  ↳ re-run the same command without --dry-run to capture.'));
     jsonOut({
       dryRun: true,
       cli: cliEmail || null,
-      app: appRes.ok ? { account: appRes.name, email: appRes.email, cookies: appRes.cookies } : null,
+      app: appRes.ok
+        ? { account: appRes.name, email: appRes.email, cookies: appRes.cookies }
+        : unread
+          ? { account: null, email: null, cookies: appRes.cookies, note: APP_NOT_READ }
+          : null,
     });
     return;
   }
