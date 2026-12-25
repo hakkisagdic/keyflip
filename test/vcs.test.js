@@ -599,6 +599,17 @@ test('files that an older keyflip left out of the history stay when the first co
   assert.strictEqual(again.ok, false);
   assert.match(again.reason, /left nothing that undo can take back/);
   b.stay();
+
+  // git could not make that entry: the command makes none either, and the next one makes both.
+  const c = setUp();
+  fs.writeFileSync(c.at('v.json'), 'THREE');
+  fs.writeFileSync(c.at('.git/HEAD.lock'), '');
+  assert.strictEqual(vcs.autoCommit(c.ctx, 'three'), false);
+  fs.rmSync(c.at('.git/HEAD.lock'));
+  assert.strictEqual(vcs.autoCommit(c.ctx, 'four'), true);
+  assert.strictEqual(vcs.undo(c.ctx).ok, true);
+  assert.strictEqual(fs.readFileSync(c.at('v.json'), 'utf8'), 'TWO');
+  c.stay();
   assert.deepStrictEqual(
     fs.readdirSync(b.at('.git')).filter((n) => /^keyflip-/.test(n)),
     [],
