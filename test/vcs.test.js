@@ -168,6 +168,128 @@ test('restore to an entry that holds only the list of private files changes noth
   assert.strictEqual(vcs.restore(ctx, 'nothere').reason, 'bad-ref');
 });
 
+test('undo as the first command after an update writes no new text of a private file into the history', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' });
+  const chat = 'cloud-chats/warp-local/example/chat.jsonl';
+  fs.mkdirSync(path.dirname(at(chat)), { recursive: true });
+  fs.writeFileSync(at('.gitignore'), 'creds/\n'); // as an older keyflip had it
+  fs.writeFileSync(at(chat), 'OLD CHAT\n');
+  fs.writeFileSync(at('ledger.jsonl'), 'first line\n');
+  git('init', '-q');
+  ['ONE', 'TWO'].forEach(function (label) {
+    fs.writeFileSync(at('v.json'), label);
+    git('add', '-A');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', label);
+  });
+  fs.appendFileSync(at(chat), 'NEW CHAT\n');
+  fs.appendFileSync(at('ledger.jsonl'), 'second line\n');
+
+  const u = vcs.undo(ctx);
+  assert.strictEqual(u.ok, true, u.reason);
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE');
+  assert.strictEqual(fs.readFileSync(at(chat), 'utf8'), 'OLD CHAT\nNEW CHAT\n', 'the file itself is left alone');
+  const objects = git('cat-file', '--batch-all-objects', '--batch');
+  assert.match(objects, /OLD CHAT/);
+  assert.match(objects, /second line/, 'the new lines of a record are in the entry');
+  assert.doesNotMatch(objects, /NEW CHAT/);
+});
+
+test('a private file with a name that is not ASCII leaves the history too', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const git = (...args) => cp.execFileSync('git', ['-C', ctx.configDir].concat(args), { encoding: 'utf8' });
+  const chat = 'cloud-chats/warp-local/\u00f6rnek/chat.jsonl';
+  fs.mkdirSync(path.dirname(path.join(ctx.configDir, chat)), { recursive: true });
+  fs.writeFileSync(path.join(ctx.configDir, chat), 'CHAT\n');
+  git('init', '-q');
+  git('add', '-A', '-f');
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'old');
+  fs.appendFileSync(path.join(ctx.configDir, chat), 'NEW\n');
+  vcs.autoCommit(ctx, 'next');
+  assert.doesNotMatch(git('ls-files', '-z'), /warp-local/);
+  assert.doesNotMatch(git('cat-file', '--batch-all-objects', '--batch'), /NEW/);
+});
+
+test('undo takes back the change it looked at, not one that another command records meanwhile', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  if (process.platform === 'win32') return t.skip('the stand-in is a shell script');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  fs.writeFileSync(at('v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(at('v.json'), 'TWO');
+  vcs.autoCommit(ctx, 'two');
+  // A git that commits another change right before the first `git diff` it is asked for.
+  const real = cp.execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = path.join(ctx.home, 'bin');
+  const done = path.join(ctx.home, 'done');
+  fs.mkdirSync(bin);
+  const script = `#!/bin/sh
+if [ "$3" = diff ] && [ ! -e "${done}" ]; then
+  : > "${done}"
+  echo OTHER > "${at('other.json')}"
+  "${real}" -C "${ctx.configDir}" add other.json
+  "${real}" -C "${ctx.configDir}" -c user.name=t -c user.email=t@example.invalid commit -q -m other
+fi
+exec "${real}" "$@"
+`;
+  fs.writeFileSync(path.join(bin, 'git'), script, { mode: 0o755 });
+  const before = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + before;
+  let u;
+  try {
+    u = vcs.undo(ctx);
+  } finally {
+    process.env.PATH = before;
+  }
+  assert.ok(fs.existsSync(done), 'the other change was recorded in between');
+  assert.strictEqual(u.ok, true, u.reason);
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE');
+  assert.strictEqual(fs.readFileSync(at('other.json'), 'utf8'), 'OTHER\n');
+  assert.deepStrictEqual(
+    vcs.log(ctx, 2).map((e) => e.subject),
+    ['Revert "keyflip: two"', 'other'],
+  );
+  assert.strictEqual(vcs.autoCommit(ctx, 'left over'), false);
+});
+
+test('restore refuses a ref that git would read as an option', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  const files = fs.readdirSync(ctx.home);
+  const r = vcs.restore(ctx, '--output=' + path.join(ctx.home, 'written'));
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.reason, 'bad-ref');
+  assert.match(r.detail, /the history has no entry --output=/);
+  assert.deepStrictEqual(fs.readdirSync(ctx.home), files, 'git wrote no file');
+});
+
+test('undo and restore work in a repository with SHA-256 object names', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const f = path.join(ctx.configDir, 'v.json');
+  const made = cp.spawnSync('git', ['-C', ctx.configDir, 'init', '-q', '--object-format=sha256']);
+  if (made.status !== 0) return t.skip('this git has no SHA-256 repositories');
+  fs.writeFileSync(f, 'ONE');
+  vcs.autoCommit(ctx, 'one');
+  const first = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(f, 'TWO');
+  vcs.autoCommit(ctx, 'two');
+  assert.deepStrictEqual(vcs.restore(ctx, first), { ok: true });
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
+  const full = cp.execFileSync('git', ['-C', ctx.configDir, 'rev-parse', 'HEAD~1'], { encoding: 'utf8' }).trim();
+  assert.strictEqual(full.length, 64);
+  assert.deepStrictEqual(vcs.restore(ctx, full), { ok: true });
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'TWO');
+  assert.strictEqual(vcs.undo(ctx).ok, true);
+  assert.strictEqual(fs.readFileSync(f, 'utf8'), 'ONE');
+});
+
 // FAB-4800: going back in the history moves no login, so the account a person chose for the desktop app stays chosen.
 test('undo and restore keep the chosen account and the applied fleet commands, also when versioned before', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');

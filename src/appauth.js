@@ -23,6 +23,8 @@ import * as _win from './wincrypt.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _appsignin from './appsignin.js';
+import * as _sessionage from './sessionage.js';
+import * as _sqliteread from './sqliteread.js';
 import * as _log from './log.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 
@@ -48,6 +50,12 @@ function configPath(ctx) {
 // configDir for <name>.json).
 function profilePath(ctx, name) {
   return path.join(ctx.configDir, 'app', name + '.json');
+}
+// There from just before a switch replaces the first of the app's two files until both are in place, or both are what
+// they were again. Holds the time (epoch ms). While it is there, the token of one account may lie beside the cookies of
+// another.
+function unfinishedPath(ctx) {
+  return path.join(ctx.configDir, 'app', '.unfinished-switch');
 }
 function readJSON(p) {
   try {
@@ -379,7 +387,34 @@ function jarHasSession(file, runner) {
     r = null;
   }
   if (r && r.code === 0 && /^\s*\d+\s*$/.test(String(r.stdout || ''))) return parseInt(r.stdout, 10) > 0;
-  return cookiesLookLoggedIn(file);
+  return !isCutShort(file) && cookiesLookLoggedIn(file);
+}
+
+// Is this a SQLite file that is shorter than its own header says (a write that stopped half way)? SQLite refuses such a
+// file, so it is no login, although the cookie's name can be in the part that is there. The header's number of pages
+// counts only while its two change counters agree.
+function isCutShort(file) {
+  try {
+    const b = fs.readFileSync(file);
+    const pageSize = _sqliteread.open(b).pageSize; // throws when it is no SQLite file
+    return b.compare(b, 92, 96, 24, 28) === 0 && b.length < b.readUInt32BE(28) * pageSize;
+  } catch {
+    return false;
+  }
+}
+
+// Did a switch that failed leave the files of two accounts, with no sign-in made since? `jar`: a copy of the app's
+// cookies.
+function isUnfinished(ctx, jar, runner) {
+  let at;
+  try {
+    at = readOrNull(unfinishedPath(ctx));
+  } catch {
+    return true;
+  }
+  if (at === null) return false;
+  const made = _sessionage.jarTimes(jar, { run: runner });
+  return !(made && made.signedInAt > Number(at));
 }
 
 // Copy the live Cookies DB as consistently as possible: prefer sqlite3's online
@@ -564,6 +599,18 @@ function snapshotToProfile(ctx, name, opts) {
   if (typeof opts.accept === 'function' && !opts.accept(staged)) {
     dropFile(staged);
     return { ok: false, changed: true, reason: "the desktop app's sign-in changed while it was being saved" };
+  }
+  if (isUnfinished(ctx, staged, opts.run)) {
+    dropFile(staged);
+    const reason =
+      'a switch of the desktop app did not finish, so its files may hold the logins of two accounts, and they are not ' +
+      'saved until a switch succeeds or you sign in in Claude again';
+    try {
+      _log.log("warning: kept the saved desktop capture of '" + name + "': " + reason);
+    } catch {
+      /* logging is best effort */
+    }
+    return { ok: false, refused: true, unfinished: true, reason: reason };
   }
   // Never save a cookie-less capture over a saved one: a copy without the sessionKey cookie (the app had
   // not flushed it, or is signed out) never replaces an existing capture of this account, whether or not
@@ -815,16 +862,17 @@ function putBack(file, before) {
 }
 
 // Restore profile <name>'s desktop login into config.json. App must be closed.
-// When opts.instanceUserDataDir is given, the cookie snapshot goes into that
-// isolated clone instead of the base app dir; the token cache still lands in
-// config.json because Electron's safeStorage key is machine-wide.
+// When opts.instanceUserDataDir is given, both files go into that isolated clone (Electron's safeStorage key is
+// machine-wide, so it can read them) and the main app keeps its own: the token of this account beside the main app's
+// cookies would be saved as the login of the account that is open there.
 function applyFromProfile(ctx, name, opts) {
   opts = opts || {};
-  const cp = configPath(ctx);
+  const inst = opts.instanceUserDataDir || null;
+  const cp = inst ? path.join(inst, 'config.json') : configPath(ctx);
   if (!cp) return { ok: false, reason: 'no Claude desktop app data directory on this platform' };
   const snap = readJSON(profilePath(ctx, name));
   if (!snap) return { ok: false, reason: 'no saved desktop login for this profile' };
-  const cfg = readJSON(cp);
+  const cfg = readJSON(cp) || (inst && !fs.existsSync(cp) ? {} : null); // a clone that was never opened may have none
   if (!cfg) return { ok: false, reason: 'no desktop config.json' };
 
   // The session cookie IS the login. Refuse to restore a snapshot without it —
@@ -872,20 +920,21 @@ function applyFromProfile(ctx, name, opts) {
   // app keeps the login it had: the token of one account beside the cookie of another would be saved as the first one's.
   // Both are complete beside their targets before the first one is replaced. The cookies go first: the app holds that
   // file open more often, and while it cannot be written nothing else has changed.
-  const ck = opts.instanceUserDataDir ? path.join(opts.instanceUserDataDir, 'Cookies') : cookiesPath(ctx);
-  const journal = opts.instanceUserDataDir
-    ? path.join(opts.instanceUserDataDir, 'Cookies-journal')
-    : cookiesJournalPath(ctx);
+  const ck = inst ? path.join(inst, 'Cookies') : cookiesPath(ctx);
+  const journal = inst ? path.join(inst, 'Cookies-journal') : cookiesJournalPath(ctx);
   const notPut = function (e, left) {
     const code = (e && ((e.cause && e.cause.code) || e.code)) || 'error';
     const why = "the saved desktop login for '" + name + "' could not be put in place (" + code + '); ';
     return { ok: false, reason: why + left };
   };
+  const mark = inst ? null : unfinishedPath(ctx); // it speaks of the main app's two files
+  let markBefore = null; // an earlier switch may have left one
   let files;
   try {
+    if (mark) markBefore = readOrNull(mark);
     files = [
       { at: ck, data: fs.readFileSync(savedCkPre), before: readOrNull(ck) },
-      { at: cp, data: JSON.stringify(cfg, null, 2), before: fs.readFileSync(cp) },
+      { at: cp, data: JSON.stringify(cfg, null, 2), before: readOrNull(cp) },
     ];
   } catch (e) {
     return notPut(e, UNTOUCHED);
@@ -895,6 +944,8 @@ function applyFromProfile(ctx, name, opts) {
     const tried = [];
     try {
       files.forEach((f) => staged.push(stageWrite(f.at, f.data))); // keeps the file's mode
+      // Before the first file is replaced: after a failure the disk may have no room for it.
+      if (mark) fs.writeFileSync(mark, String(Date.now()), { mode: 0o600 });
       files.forEach(function (f, i) {
         tried.push(f);
         staged[i].put();
@@ -902,9 +953,11 @@ function applyFromProfile(ctx, name, opts) {
     } catch (e) {
       staged.forEach((s) => dropFile(s.tmp)); // first, for they take the room; the saved login still holds the same
       const lost = tried.filter((f) => !putBack(f.at, f.before)).map((f) => f.at);
+      if (mark && !lost.length) putBack(mark, markBefore);
       return notPut(e, lost.length ? notPutBack(lost, cp, copy) : UNTOUCHED);
     }
     dropFile(journal); // a stale journal of the cookies before
+    dropFile(mark);
     return { ok: true };
   });
 }

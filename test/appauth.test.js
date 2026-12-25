@@ -74,6 +74,30 @@ test('applyFromProfile restores tokens, preserves other keys, and backs up', fun
   );
 });
 
+test('a switch into a clone writes both files there and leaves the main app alone', function () {
+  const s = setup();
+  appauth.snapshotToProfile(s.ctx, 'A');
+  const other = JSON.stringify({ 'oauth:tokenCache': 'TOKEN-B-V1', keep: 'me' });
+  fs.writeFileSync(s.cfg, other);
+  fs.writeFileSync(s.cookies, 'sessionKey COOKIES-B');
+  const clone = path.join(s.ctx.home, 'clone');
+  fs.mkdirSync(clone);
+  // Once as a clone that was never opened, once with the settings that keyflip puts there.
+  for (const own of [null, { disableAutoUpdates: true }]) {
+    if (own) fs.writeFileSync(path.join(clone, 'config.json'), JSON.stringify(own));
+    const r = appauth.applyFromProfile(s.ctx, 'A', { instanceUserDataDir: clone });
+    assert.strictEqual(r.ok, true, r.reason);
+    const tokens = { 'oauth:tokenCache': 'TOKEN-A-V1', 'oauth:tokenCacheV2': 'TOKEN-A-V2' };
+    assert.deepStrictEqual(
+      JSON.parse(fs.readFileSync(path.join(clone, 'config.json'), 'utf8')),
+      Object.assign({}, own, tokens),
+    );
+    assert.strictEqual(fs.readFileSync(path.join(clone, 'Cookies'), 'utf8'), 'sessionKey COOKIES-A');
+    assert.strictEqual(fs.readFileSync(s.cfg, 'utf8'), other);
+    assert.strictEqual(fs.readFileSync(s.cookies, 'utf8'), 'sessionKey COOKIES-B');
+  }
+});
+
 test('applyFromProfile is not-ok when the profile has no saved desktop login', function () {
   const s = setup();
   assert.strictEqual(appauth.applyFromProfile(s.ctx, 'nope').ok, false);
@@ -184,6 +208,27 @@ test('snapshot reports cookies:"incomplete" when the live DB lacks the session c
   const r = appauth.snapshotToProfile(s.ctx, 'A');
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.cookies, 'incomplete');
+});
+
+test('a cookie file that was only half written does not replace a saved login', function () {
+  const s = setup();
+  // Three pages by its header, with the cookie's name on the second. sqlite3 is made up and reads nothing.
+  const jar = Buffer.alloc(3 * 4096);
+  jar.write('SQLite format 3\0', 0, 'latin1');
+  jar.writeUInt16BE(4096, 16);
+  jar.writeUInt32BE(7, 24);
+  jar.writeUInt32BE(3, 28);
+  jar.writeUInt32BE(7, 92);
+  jar.write('sessionKey EXAMPLE', 4200, 'latin1');
+  const save = function (bytes) {
+    fs.writeFileSync(s.cookies, bytes);
+    return appauth.snapshotToProfile(s.ctx, 'A', { run: () => ({ code: 1, stdout: '', stderr: '' }) });
+  };
+  assert.strictEqual(save(jar).cookies, 'ok', 'a whole one is saved');
+  const r = save(jar.subarray(0, 6000));
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(r.cookies, 'kept');
+  assert.ok(fs.readFileSync(appauth.profileCookiesPath(s.ctx, 'A')).equals(jar), 'the saved one is as it was');
 });
 
 test('applyFromProfile refuses to restore a snapshot without a session cookie', function () {

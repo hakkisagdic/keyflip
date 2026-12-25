@@ -120,8 +120,32 @@ function slow() {
   return clamp(Math.ceil(os.loadavg()[0] / (os.cpus().length || 1)));
 }
 
+// Run fn, a switch of the desktop app, while config.json cannot be written and the cookies only once: they are replaced,
+// and cannot be put back. The token of one account is then beside the cookies of the other.
+function withHalfSwitch(ctx, fn) {
+  const own = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  const config = path.join(ctx.appDataDir, 'config.json');
+  const cookies = path.join(ctx.appDataDir, 'Cookies');
+  let left = 1;
+  const guarded = (name, at) =>
+    function () {
+      const file = arguments[at];
+      if (file === config || (file === cookies && left-- <= 0))
+        throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+      return own[name].apply(fs, arguments);
+    };
+  fs.writeFileSync = guarded('writeFileSync', 0);
+  fs.renameSync = guarded('renameSync', 1);
+  try {
+    return fn();
+  } finally {
+    Object.assign(fs, own);
+  }
+}
+
 export {
   tmpdir,
+  withHalfSwitch,
   makeCtx,
   writeClaude,
   assertPrivateMode,

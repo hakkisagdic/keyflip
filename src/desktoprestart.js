@@ -723,8 +723,9 @@ const KINDS = {
       } catch (e) {
         kept = { reason: (e && e.code) || 'error' };
       }
-      // Without a session cookie there is no login to lose. A rollback has saved it already.
-      if (!(kept && kept.ok) && !opts.rollback && _appauth.mayHoldLogin(ctx))
+      // Without a session cookie there is no login to lose, and neither is there in the files of two accounts that a
+      // failed switch left: this switch puts them right. A rollback has saved it already.
+      if (!(kept && (kept.ok || kept.unfinished)) && !opts.rollback && _appauth.mayHoldLogin(ctx))
         return {
           ok: false,
           outgoingUnsaved: true,

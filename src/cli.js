@@ -18692,6 +18692,7 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   }
   if (r && r.ok && r.cookies === 'ok')
     print("  ↳ kept '" + cur + "'s app login + session cookie fresh for later reads.");
+  if (r && r.unfinished) print("  ↳ the app's login was not saved to '" + cur + "': " + r.reason + '.');
   return r && r.ok ? r : null;
 }
 
