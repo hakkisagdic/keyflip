@@ -211,37 +211,18 @@ const LOCAL = 'Local Extension Settings/' + EXT;
 const SYNC = 'Sync Extension Settings/' + EXT;
 const IDB = 'IndexedDB/chrome-extension_' + EXT + '_0.indexeddb.leveldb';
 const BLOB = 'IndexedDB/chrome-extension_' + EXT + '_0.indexeddb.blob';
-const BAK = '.keyflip-bak';
-const NEW = '.keyflip-new';
-const CUT_AT = Math.floor(Date.now() / 1000) - 3600; // when the older keyflip wrote its note
 
-// A made-up profile, as an older keyflip left it. put(folder, whose, when): by default written before the note.
+// A made-up profile. put(folder, whose)
 function extensionWorld() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-ext-'));
-  const w = { cfg: path.join(root, 'cfg'), profile: path.join(root, 'Default'), running: false };
+  const w = { cfg: path.join(root, 'cfg'), profile: path.join(root, 'Default') };
   fs.mkdirSync(w.profile, { recursive: true });
   w.b = { id: 'chrome', name: 'Chrome', proc: 'Google Chrome', cookies: path.join(w.profile, 'Cookies') };
-  w.notePath = path.join(w.cfg, 'browser-sessions', 'chrome.ext-owner.json');
-  w.put = function (rel, whose, when) {
+  w.put = function (rel, whose) {
     const file = path.join(w.profile, rel, 'nested', '000003.log');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, whose);
-    fs.utimesSync(file, when || CUT_AT - 60, when || CUT_AT - 60);
   };
-  w.whose = function (rel) {
-    const file = path.join(w.profile, rel, 'nested', '000003.log');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
-  };
-  w.note = function (text) {
-    fs.mkdirSync(path.dirname(w.notePath), { recursive: true });
-    fs.writeFileSync(w.notePath, typeof text === 'string' ? text : JSON.stringify(text));
-    fs.utimesSync(w.notePath, CUT_AT, CUT_AT);
-  };
-  w.cut = (absent, stores) =>
-    w.note({ account: null, restoring: { from: { known: true, account: 'own' }, absent: absent, stores: stores } });
-  w.run = () => (w.running ? { code: 0, stdout: '4242\n' } : { code: 1, stdout: '' });
-  w.undo = () => browser.undoCutRestore(w.cfg, w.b, w.run);
-  w.leftovers = () => fs.readdirSync(w.profile, { recursive: true }).filter((f) => /keyflip-/.test(String(f)));
   return w;
 }
 
@@ -256,144 +237,6 @@ test('hasClaudeExtension(): any of its folders in the profile, on the macOS and 
   const other = extensionWorld();
   other.put('Local Extension Settings/' + 'a'.repeat(32), 'another extension');
   assert.strictEqual(browser.hasClaudeExtension(other.b), false);
-});
-
-test('undoCutRestore(): cut at any step, the own folders go back to their place', function () {
-  // Per step: what has been renamed when it was cut. LOCAL and the IndexedDB are own, SYNC only comes with the copy.
-  const steps = [
-    [],
-    [[LOCAL, LOCAL + BAK]],
-    [
-      [LOCAL, LOCAL + BAK],
-      [LOCAL + NEW, LOCAL],
-    ],
-    [
-      [LOCAL, LOCAL + BAK],
-      [LOCAL + NEW, LOCAL],
-      [SYNC + NEW, SYNC],
-    ],
-    [
-      [LOCAL, LOCAL + BAK],
-      [LOCAL + NEW, LOCAL],
-      [SYNC + NEW, SYNC],
-      [IDB, IDB + BAK],
-      [BLOB, BLOB + BAK],
-    ],
-  ];
-  steps.forEach(function (renames, i) {
-    const w = extensionWorld();
-    [LOCAL, IDB, BLOB].forEach((rel) => w.put(rel, 'own'));
-    [LOCAL + NEW, SYNC + NEW].forEach((rel) => w.put(rel, 'copy'));
-    w.cut([SYNC], [LOCAL, SYNC]);
-    renames.forEach(([a, z]) => fs.renameSync(path.join(w.profile, a), path.join(w.profile, z)));
-    assert.strictEqual(w.undo(), null, 'step ' + i);
-    assert.deepStrictEqual([LOCAL, SYNC, IDB, BLOB].map(w.whose), ['own', null, 'own', 'own'], 'step ' + i);
-    assert.deepStrictEqual(w.leftovers(), [], 'step ' + i);
-    assert.ok(!fs.existsSync(w.notePath), 'step ' + i);
-  });
-});
-
-test('undoCutRestore(): what was written in that place since is never replaced, and the own folder is kept', function () {
-  const w = extensionWorld();
-  w.put(LOCAL + BAK, 'own');
-  w.put(LOCAL, 'written since', CUT_AT + 60);
-  w.put(SYNC, 'written since', CUT_AT + 60);
-  w.cut([SYNC], [LOCAL, SYNC]);
-  assert.strictEqual(w.undo(), null);
-  assert.deepStrictEqual([LOCAL, LOCAL + BAK, SYNC].map(w.whose), ['written since', 'own', 'written since']);
-  assert.strictEqual(w.undo(), null, 'and so it stays');
-  assert.deepStrictEqual([LOCAL, LOCAL + BAK].map(w.whose), ['written since', 'own']);
-
-  // Cut before its first rename: what is there is the browser's, however old its files are.
-  const early = extensionWorld();
-  early.put(LOCAL, 'written since');
-  early.put(LOCAL + NEW, 'copy');
-  early.cut([LOCAL], [LOCAL]);
-  assert.strictEqual(early.undo(), null);
-  assert.strictEqual(early.whose(LOCAL), 'written since');
-  assert.deepStrictEqual(early.leftovers(), []);
-});
-
-test('undoCutRestore(): the two IndexedDB folders are one database and stay together', function () {
-  const w = extensionWorld();
-  w.put(IDB + BAK, 'own');
-  w.put(BLOB + BAK, 'own');
-  w.put(IDB, 'written since', CUT_AT + 60);
-  w.cut([], [IDB]);
-  assert.strictEqual(w.undo(), null);
-  assert.deepStrictEqual([IDB, BLOB, IDB + BAK, BLOB + BAK].map(w.whose), ['written since', null, 'own', 'own']);
-});
-
-test('undoCutRestore(): with no note or a damaged one only an empty place is filled', function () {
-  for (const text of [null, '', '{"account":nu', 'null', '7']) {
-    const w = extensionWorld();
-    if (text !== null) w.note(text);
-    w.put(LOCAL + BAK, 'own');
-    w.put(SYNC + BAK, 'own');
-    w.put(SYNC, 'whose?');
-    assert.strictEqual(w.undo(), null, String(text));
-    assert.deepStrictEqual([LOCAL, SYNC, SYNC + BAK].map(w.whose), ['own', 'whose?', 'own'], String(text));
-  }
-});
-
-test('undoCutRestore(): of a finished restore only the leftovers go', function () {
-  const w = extensionWorld();
-  w.put(LOCAL, 'copy');
-  w.put(LOCAL + BAK, 'the account before');
-  w.put(IDB + BAK, 'the account before');
-  w.note({ account: 'other' });
-  assert.strictEqual(w.undo(), null);
-  assert.deepStrictEqual([LOCAL, IDB].map(w.whose), ['copy', null]);
-  assert.deepStrictEqual(w.leftovers(), []);
-});
-
-test('undoCutRestore(): it still works after the account that the note names was removed', function () {
-  const w = extensionWorld();
-  w.put(LOCAL + BAK, 'own');
-  w.put(LOCAL, 'copy');
-  w.cut([], [LOCAL]);
-  assert.deepStrictEqual(browser.forgetAccount(w.cfg, 'own'), []);
-  assert.ok(!fs.readFileSync(w.notePath, 'utf8').includes('own'));
-  assert.strictEqual(w.undo(), null);
-  assert.strictEqual(w.whose(LOCAL), 'own');
-});
-
-test('undoCutRestore(): an open browser is left alone; a folder that cannot be moved is said, and stays', function (t) {
-  const w = extensionWorld();
-  w.put(LOCAL + BAK, 'own');
-  w.cut([], [LOCAL]);
-  w.running = true;
-  assert.strictEqual(w.undo(), null);
-  assert.deepStrictEqual([LOCAL, LOCAL + BAK].map(w.whose), [null, 'own']);
-  assert.ok(fs.existsSync(w.notePath));
-
-  w.running = false;
-  fs.writeFileSync(w.b.cookies, 'sqlite-db-bytes');
-  const real = fs.renameSync;
-  t.after(function () {
-    fs.renameSync = real;
-  });
-  fs.renameSync = function (a, z) {
-    if (String(a).endsWith(BAK)) throw Object.assign(new Error('no'), { code: 'EPERM' });
-    return real(a, z);
-  };
-  const said = w.undo();
-  assert.match(said, /could not be put back: Local Extension Settings\/[a-p]{32} \(EPERM\)$/);
-  assert.ok(!said.includes(w.profile), 'no path of the machine');
-  // Nothing else is done with that profile either.
-  const calls = [];
-  const run = function (cmd) {
-    calls.push(path.basename(cmd));
-    return cmd === 'sqlite3' ? { code: 0, stdout: '' } : w.run();
-  };
-  const r = browser.clearClaudeCookies(w.b, { configDir: w.cfg, run: run });
-  assert.deepStrictEqual(r, { ok: false, reason: 'extension-aside', detail: said });
-  assert.ok(!calls.includes('sqlite3'));
-  assert.strictEqual(w.whose(LOCAL + BAK), 'own');
-
-  fs.renameSync = real;
-  assert.strictEqual(browser.clearClaudeCookies(w.b, { configDir: w.cfg, run: run }).ok, true);
-  assert.strictEqual(w.whose(LOCAL), 'own');
 });
 
 // #37: one Chromium profile holds ONE claude.ai account, so a second account needs a second

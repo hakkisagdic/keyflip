@@ -3391,7 +3391,7 @@ const TOOLS = [
       }
       if (surfaces.indexOf('browser') !== -1 && browser.supported(ctx.platform)) {
         browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
-          const r = browser.clearClaudeCookies(b, { configDir: ctx.configDir });
+          const r = browser.clearClaudeCookies(b, {});
           if (r.ok) out.push('browser:' + b.id);
         });
       }
@@ -3548,9 +3548,8 @@ const TOOLS = [
       if (!list.length) throw new Error('no matching installed browser (chrome|brave|edge|arc)');
       return {
         results: list.map(function (b) {
-          const r = browser.clearClaudeCookies(b, { configDir: ctx.configDir });
-          const reason = r.reason === 'extension-aside' ? r.detail : r.reason;
-          return { id: b.id, ok: !!r.ok, reason: reason || null, backup: r.backup || null };
+          const r = browser.clearClaudeCookies(b, {});
+          return { id: b.id, ok: !!r.ok, reason: r.reason || null, backup: r.backup || null };
         }),
       };
     },

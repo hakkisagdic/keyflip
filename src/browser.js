@@ -384,13 +384,11 @@ function restoreClaudeCookies(b, sql, opts) {
 // Phase 3 (conservative): clear this browser's claude.ai cookies so the next
 // visit prompts a fresh login as the right account. Backs up the Cookies DB
 // first and REFUSES while the browser is running (unless force). Reversible via
-// the returned backup path. opts.configDir: where undoCutRestore() finds its note.
+// the returned backup path.
 function clearClaudeCookies(b, opts) {
   opts = opts || {};
   const runner = opts.run || run;
   if (!opts.force && isRunning(b, runner)) return { ok: false, reason: 'browser-running' };
-  const cut = opts.configDir ? undoCutRestore(opts.configDir, b, runner) : null;
-  if (cut) return { ok: false, reason: 'extension-aside', detail: cut };
   let backup;
   try {
     backup = b.cookies + '.keyflip-bak';
@@ -491,19 +489,16 @@ function loadSession(configDir, name, b) {
 
 // ---- the Claude in Chrome extension (FAB-648) --------------------------------------------------------
 //
-// It signs in by itself from the browser's claude.ai session, so the cookies are all that a switch moves. Nothing here
-// opens, prints or returns a file's content: results carry folder names (relative to the profile) and error codes only.
+// It signs in by itself from the browser's claude.ai session, so the cookies are all that a switch moves. What the
+// extension keeps in the profile is never read, written or removed here.
 const EXTENSION_ID = 'fcoeoabgfenejglbffodgkkbkcdhcgfn';
 
-// The folders that hold the extension's data, relative to the profile. IndexedDB keeps large values in a `.blob` folder
-// beside its LevelDB, and one without the other is a broken database: they stay together.
+// The folders that hold the extension's data, relative to the profile. keyflip only looks whether one is there.
 const EXTENSION_STORES = [
-  ['Local Extension Settings/' + EXTENSION_ID],
-  ['Sync Extension Settings/' + EXTENSION_ID],
-  [
-    'IndexedDB/chrome-extension_' + EXTENSION_ID + '_0.indexeddb.leveldb',
-    'IndexedDB/chrome-extension_' + EXTENSION_ID + '_0.indexeddb.blob',
-  ],
+  'Local Extension Settings/' + EXTENSION_ID,
+  'Sync Extension Settings/' + EXTENSION_ID,
+  'IndexedDB/chrome-extension_' + EXTENSION_ID + '_0.indexeddb.leveldb',
+  'IndexedDB/chrome-extension_' + EXTENSION_ID + '_0.indexeddb.blob',
 ];
 
 // The profile folder. The Cookies DB sits directly in it, or in its `Network` folder (Windows).
@@ -524,114 +519,7 @@ function isDir(p) {
 
 function hasClaudeExtension(b) {
   const root = profileDirOf(b);
-  return !!root && EXTENSION_STORES.flat().some((rel) => isDir(path.join(root, rel)));
-}
-
-function rmTree(p) {
-  try {
-    fs.rmSync(p, { recursive: true, force: true });
-  } catch {
-    /* best-effort: a leftover is cleared by the next run */
-  }
-}
-
-// An older keyflip put a saved copy of these folders into the profile at a switch, and kept a note about it per browser:
-//   { account: X } → the last one was finished; what is still under the backup name is of the account before it
-//   { account: null, restoring: { from, absent, stores } } → it was cut (a crash, a power loss). from: whose data it was
-//     before; absent: the folders that the profile did not have; stores: the ones that were to come in
-// The note was written when the new folders were complete under `.keyflip-new`, before the first one got its place.
-const BAK = '.keyflip-bak';
-const NEW = '.keyflip-new';
-function restoreNotePath(configDir, browserId) {
-  return path.join(configDir, 'browser-sessions', browserId + '.ext-owner.json');
-}
-// -> { note, time }; time: when it was written. Throws when it is there and cannot be read. A damaged one says nothing.
-function readRestoreNote(configDir, browserId) {
-  const p = restoreNotePath(configDir, browserId);
-  let text = '';
-  let time = 0;
-  try {
-    text = fs.readFileSync(p, 'utf8');
-    time = fs.statSync(p).mtimeMs;
-  } catch (e) {
-    if (!isGone(e)) throw e;
-  }
-  let note = null;
-  try {
-    note = JSON.parse(text);
-  } catch {
-    /* none, or damaged */
-  }
-  return { note: note && typeof note === 'object' ? note : {}, time: time };
-}
-
-function writtenSince(dir, time) {
-  return fs.readdirSync(dir, { withFileTypes: true }).some(function (e) {
-    const p = path.join(dir, e.name);
-    return e.isDirectory() ? writtenSince(p, time) : fs.lstatSync(p).mtimeMs > time;
-  });
-}
-
-// Undo such a cut restore, with the browser closed, before anything else is done with the profile: the person's own
-// folders lie under the backup name and go back to their place. Only when nothing has been written in that place since:
-// there is nothing in it, or the copy that the restore itself put there. Else both stay as they are.
-// -> null (done, or nothing to do), or a sentence that says what could not be put back.
-function undoCutRestore(configDir, b, runner) {
-  const root = profileDirOf(b);
-  if (!root) return null;
-  const at = (rel, end) => path.join(root, rel) + (end || '');
-  const all = EXTENSION_STORES.flat();
-  let what = 'the note about it';
-  try {
-    const { note, time } = readRestoreNote(configDir, b.id);
-    const cut = note.restoring;
-    if (!cut && !all.some((rel) => isDir(at(rel, BAK)) || isDir(at(rel, NEW)))) return null;
-    if (isRunning(b, runner)) return null;
-    const lists = (names, rel) => Array.isArray(names) && names.includes(rel);
-    // An older keyflip that removed the account wrote the note again, without the name: its time then says nothing.
-    const timed = !!cut && !(cut.from && cut.from.known && !cut.from.account);
-    const isTheCopy = function (rel) {
-      if (!timed || (cut.stores && !lists(cut.stores, rel)) || isDir(at(rel, NEW))) return false;
-      return !writtenSince(at(rel), cut.at || time);
-    };
-    EXTENSION_STORES.forEach(function (together) {
-      const moved = together.filter((rel) => isDir(at(rel, BAK)) || (cut && lists(cut.absent, rel) && isDir(at(rel))));
-      if (!moved.length) return;
-      if (note.account) return moved.forEach((rel) => rmTree(at(rel, BAK)));
-      what = moved[0];
-      if (moved.some((rel) => isDir(at(rel)) && !isTheCopy(rel))) return;
-      moved.forEach(function (rel) {
-        what = rel;
-        fs.rmSync(at(rel), { recursive: true, force: true });
-        if (isDir(at(rel, BAK))) fs.renameSync(at(rel, BAK), at(rel));
-      });
-    });
-    what = 'the note about it';
-    if (cut) fs.rmSync(restoreNotePath(configDir, b.id), { force: true });
-    // Last: until the note is gone they say how far the restore had come.
-    all.forEach((rel) => rmTree(at(rel, NEW)));
-    return null;
-  } catch (e) {
-    return (
-      "the Claude extension's own data, which an interrupted switch of an older keyflip put aside, could not be put back: " +
-      what +
-      ' (' +
-      ((e && e.code) || 'error') +
-      ')'
-    );
-  }
-}
-
-// The account that a note names is removed: the note goes. One about a cut restore is still needed, and loses the name.
-function forgetInNote(configDir, browserId, name) {
-  const { note, time } = readRestoreNote(configDir, browserId);
-  const p = restoreNotePath(configDir, browserId);
-  const cut = note.restoring;
-  if (note.account === name) fs.rmSync(p, { force: true });
-  else if (cut && cut.from && cut.from.account === name) {
-    const left = { absent: cut.absent, stores: cut.stores, at: cut.at || time };
-    atomicWrite(p, JSON.stringify({ account: null, restoring: left }) + '\n', 0o600);
-  }
+  return !!root && EXTENSION_STORES.some((rel) => isDir(path.join(root, rel)));
 }
 
 // `name` is removed: its saved cookies go, for every browser, and the copies of the extension's data that an older
@@ -654,7 +542,6 @@ function forgetAccount(configDir, name) {
       if (m && m[1] === name) return fs.rmSync(p, { recursive: true, force: true });
       if (m && m[1] === _capturekeep.ASIDE)
         return stays.push({ path: p, why: 'an extension sign-in a switch replaced; it does not say whose it is' });
-      if (n.endsWith('.ext-owner.json')) forgetInNote(configDir, n.slice(0, -'.ext-owner.json'.length), name);
     } catch (e) {
       stays.push({ path: p, why: 'could not be removed (' + ((e && e.code) || 'error') + ')' });
     }
@@ -684,6 +571,5 @@ export {
   restoreClaudeCookies,
   profileDirOf,
   hasClaudeExtension,
-  undoCutRestore,
   forgetAccount,
 };

@@ -166,11 +166,6 @@ async function execute(ctx, name, p, deps) {
       out.skipped.push({ browser: row.browser, reason: 'did-not-quit' });
       continue;
     }
-    const left = _bs.cutRestoreLeft(ctx, b, run);
-    if (left) {
-      out.skipped.push(left);
-      continue;
-    }
     let ck = null;
     try {
       ck = br.readClaudeCookies(b, { run: run });

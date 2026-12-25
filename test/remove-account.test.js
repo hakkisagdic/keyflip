@@ -123,26 +123,6 @@ test('a kept login is never versioned or backed up', function () {
   assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
 });
 
-test('a note of an older keyflip about a removed account goes; one about a cut restore only loses the name', function () {
-  const ctx = makeCtx();
-  save(ctx, 'work');
-  save(ctx, 'home');
-  const note = (id) => path.join(ctx.configDir, 'browser-sessions', id + '.ext-owner.json');
-  const cut = { from: { known: true, account: 'work' }, absent: ['a'], stores: ['s'] };
-  put(ctx, 'browser-sessions/chrome.ext-owner.json', JSON.stringify({ account: 'work' }));
-  put(ctx, 'browser-sessions/brave.ext-owner.json', JSON.stringify({ account: 'home' }));
-  put(ctx, 'browser-sessions/edge.ext-owner.json', JSON.stringify({ account: null, restoring: cut }));
-  const time = fs.statSync(note('edge')).mtimeMs;
-  core.removeProfile(ctx, 'work');
-  assert.ok(!fs.existsSync(note('chrome')));
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(note('brave'), 'utf8')), { account: 'home' });
-  // The repair still needs it, with the time of the first one.
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(note('edge'), 'utf8')), {
-    account: null,
-    restoring: { absent: ['a'], stores: ['s'], at: time },
-  });
-});
-
 test('of the kept copies of its desktop login, a removed account loses the renewed ones, and the others are named', function () {
   const ctx = makeCtx();
   save(ctx, 'work');

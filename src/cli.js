@@ -19371,7 +19371,7 @@ async function cmdLogin(ctx, rest) {
   if (fresh && _browser.supported(ctx.platform)) {
     const browser = _browser;
     browser.installed(ctx.home, { platform: ctx.platform }).forEach(function (b) {
-      const cr = browser.clearClaudeCookies(b, { configDir: ctx.configDir });
+      const cr = browser.clearClaudeCookies(b, {});
       if (cr.ok) print(style.dim('· cleared ' + b.name + ' claude.ai session (backup: ' + cr.backup + ')'));
       else if (cr.reason === 'browser-running')
         print(
@@ -19380,8 +19380,6 @@ async function cmdLogin(ctx, rest) {
             b.name +
             ' first for --fresh to take effect (its claude.ai session is still active).',
         );
-      else if (cr.reason === 'extension-aside')
-        print(style.warn('⚠️') + ' ' + b.name + ' claude.ai session not cleared: ' + cr.detail + '.');
     });
   }
 
@@ -19772,10 +19770,8 @@ async function cmdOnboard(ctx, rest) {
                 await napMs(250);
               }
             }
-            const cr = browser.clearClaudeCookies(b, { force: true, configDir: ctx.configDir });
+            const cr = browser.clearClaudeCookies(b, { force: true });
             if (cr.ok) did = true;
-            else if (cr.reason === 'extension-aside')
-              print('  ' + style.warn('⚠️') + ' ' + b.name + ' claude.ai session not cleared: ' + cr.detail + '.');
           }
           if (did)
             print('  ' + style.dim('· signed the browser out of the previous account — the next sign-in is fresh.'));
@@ -19946,7 +19942,6 @@ function printBrowserLeg(name, em, res) {
     else if (s.reason === 'did-not-quit')
       why = 'it did not close — quit it, then `keyflip ' + name + ' --only browser`';
     else if (s.reason === 'outgoing-unsaved') why = 'the login it holds could not be kept (' + s.detail + ')';
-    else if (s.reason === 'extension-aside') why = s.detail;
     else why = 'its claude.ai session could not be written (' + s.reason + ')';
     print('  ' + style.warn('⏭') + ' browser ' + s.browser + ' NOT switched: ' + why + '.');
   });
@@ -20056,11 +20051,6 @@ function browserCapture(ctx, name, opts) {
   const wantOrg = orgOf(name);
   const out = { name: name, email: emailOf(name), saved: [], skipped: [], withExtension: [] };
   installed.forEach(function (b) {
-    const left = _browserswitch.cutRestoreLeft(ctx, b, opts.run);
-    if (left) {
-      out.skipped.push(left);
-      return;
-    }
     let ck = null;
     try {
       ck = read(b);
@@ -20303,7 +20293,7 @@ async function cmdBrowser(ctx, rest) {
       }
     }
     list.forEach(function (b) {
-      const r = browser.clearClaudeCookies(b, { force: force, configDir: ctx.configDir });
+      const r = browser.clearClaudeCookies(b, { force: force });
       if (r.ok) print('  ' + style.ok('✅') + ' ' + b.name + ': claude.ai session cleared (backup: ' + r.backup + ').');
       else if (r.reason === 'browser-running')
         print('  ' + style.warn('⏭') + ' ' + b.name + ': still running — skipped (quit it, or --force).');
@@ -20347,9 +20337,13 @@ async function cmdBrowser(ctx, rest) {
             "' — nothing saved (filing it under the wrong account would poison every later read).",
         );
       else if (s.reason === 'snapshot-failed')
-        print('  ' + style.err('✗') + ' ' + s.browser + ': could not read its cookies into a snapshot.');
-      else if (s.reason === 'extension-aside')
-        print('  ' + style.err('✗') + ' ' + s.browser + ': nothing saved: ' + s.detail + '.');
+        print(
+          '  ' +
+            style.err('✗') +
+            ' ' +
+            s.browser +
+            ': nothing saved: its cookies, or the session saved before, could not be read or written.',
+        );
       else
         print(
           '  ' +
@@ -23164,7 +23158,7 @@ async function logoutSurfaces(ctx, opts) {
           await napMs(250);
         } // let it exit
       }
-      const r = browser.clearClaudeCookies(b, { force: closeApps || !!opts.forceBrowser, configDir: ctx.configDir });
+      const r = browser.clearClaudeCookies(b, { force: closeApps || !!opts.forceBrowser });
       if (r.ok) {
         print(
           '  ' +
@@ -23176,10 +23170,7 @@ async function logoutSurfaces(ctx, opts) {
         out.push('browser:' + b.id);
       } else if (r.reason === 'browser-running')
         print('  ' + style.warn('⏭') + ' ' + b.name + ' is running — quit it, then re-run to clear its session.');
-      else {
-        const why = r.reason === 'extension-aside' ? r.detail : r.reason;
-        print('  ' + style.warn('⚠️') + ' ' + b.name + ': ' + why);
-      }
+      else print('  ' + style.warn('⚠️') + ' ' + b.name + ': ' + r.reason);
     }
   }
 

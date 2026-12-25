@@ -282,13 +282,6 @@ function preview(ctx, name, opts) {
   });
 }
 
-// What an interrupted switch of an older keyflip left in the profile is put right before anything else is done with it.
-// Where that fails the profile is left alone: -> its row for `skipped`, or null.
-function cutRestoreLeft(ctx, b, run) {
-  const detail = _browser.undoCutRestore(ctx.configDir, b, run);
-  return detail ? { browser: b.name, reason: 'extension-aside', detail: detail } : null;
-}
-
 // Execute the browser leg for `name`. Returns
 //   { synced: [browserName], already: [browserName], skipped: [{ browser, reason }], preserved: [{ browser, account }], unverified: [{ browser, reason }],
 //     asides: [{ browser, path }] (a replaced login of no saved account, kept as a copy),
@@ -322,12 +315,6 @@ async function align(ctx, name, opts) {
     const sql = s.sql;
     const d = s.d;
     if (d.action === 'already') {
-      // The switch that was cut had moved the cookies first, so the same command again comes this way.
-      const left = cutRestoreLeft(ctx, b, run);
-      if (left) {
-        out.skipped.push(left);
-        continue;
-      }
       // It IS this account and signed in: keep its saved snapshot as fresh as the live one.
       try {
         br.saveSession(ctx.configDir, name, b, { run: run });
@@ -354,11 +341,6 @@ async function align(ctx, name, opts) {
         out.skipped.push({ browser: b.name, reason: 'did-not-quit' });
         continue;
       }
-    }
-    const left = cutRestoreLeft(ctx, b, run);
-    if (left) {
-      out.skipped.push(left);
-      continue;
     }
     // Re-snapshot the account this browser is LEAVING (after the quit, so the jar is flushed).
     const kept = keepLeavingLogin(ctx, ck, name, b, br, run);
@@ -562,7 +544,6 @@ function status(ctx, opts) {
 export {
   align,
   keepLeavingLogin,
-  cutRestoreLeft,
   preview,
   status,
   decide,

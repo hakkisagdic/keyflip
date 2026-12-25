@@ -184,29 +184,13 @@ test('align(): the extension is named where its profile was written, and its fol
   assert.deepStrictEqual((await failed.align()).withExtension, []);
 });
 
-test('align(): what a cut switch of an older keyflip put aside goes back first, or the profile is left alone', async function (t) {
+test('align(): what a cut switch of a version that copied the extension left in the profile stays as it is', async function () {
+  const left = { [LOCAL + '.keyflip-bak']: 'own', [LOCAL + '.keyflip-new']: 'copy' };
   for (const jar of ['yahoo', 'gmail']) {
-    const w = withProfile({ jar: signedInAs(jar) }, { [LOCAL + '.keyflip-bak']: 'own' });
+    const w = withProfile({ jar: signedInAs(jar) }, left);
     const r = await w.align();
-    assert.deepStrictEqual(r.skipped, [], jar);
-    assert.deepStrictEqual([w.tree(), w.has(LOCAL)], [['own'], true], jar);
-  }
-  const real = fs.renameSync;
-  t.after(function () {
-    fs.renameSync = real;
-  });
-  fs.renameSync = function (a, z) {
-    if (String(a).endsWith('.keyflip-bak')) throw Object.assign(new Error('no'), { code: 'EPERM' });
-    return real(a, z);
-  };
-  for (const jar of ['yahoo', 'gmail']) {
-    const w = withProfile({ jar: signedInAs(jar) }, { [LOCAL + '.keyflip-bak']: 'own' });
-    const r = await w.align();
-    assert.deepStrictEqual([r.synced, r.already, r.skipped.length], [[], [], 1], jar);
-    assert.strictEqual(r.skipped[0].reason, 'extension-aside', jar);
-    assert.match(r.skipped[0].detail, /could not be put back: .*\(EPERM\)$/, jar);
-    assert.deepStrictEqual([w.f.calls.restored, w.f.calls.saved], [[], []], jar);
-    assert.deepStrictEqual([w.tree(), w.has(LOCAL + '.keyflip-bak')], [['own'], true], jar);
+    assert.deepStrictEqual([r.skipped, r.synced.length + r.already.length], [[], 1], jar);
+    assert.deepStrictEqual([w.tree().sort(), w.has(LOCAL)], [['copy', 'own'], false], jar);
   }
 });
 
