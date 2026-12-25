@@ -15,7 +15,7 @@ import * as fosurface from '../src/fosurface.js';
 import { main as cliMain } from '../src/cli.js';
 
 const FAKE_GW_KEY = 'ks_FAKE_GATEWAY_KEY_FOR_TESTS';
-const ALL_MODELS = ['claude-failover', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+const ALL_MODELS = ['claude-failover', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'];
 
 function setupGateway(ctx) {
   const ksPath = path.join(ctx.home, 'keysmith-config.json');

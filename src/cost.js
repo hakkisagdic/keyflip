@@ -13,30 +13,43 @@ import * as _history from './history.js';
 
 // ---------------------------------------------------------------------------
 // PRICING SNAPSHOT -- USD per 1,000,000 tokens (input / output). This is a
-// hand-maintained mid-2026 snapshot; list prices DRIFT (models launch, intro
-// pricing lapses, tiers change), so treat every dollar figure as an ESTIMATE
-// and re-check platform.claude.com/docs/en/pricing periodically.
-//   * Current-gen rows are the authoritative table cached in the claude-api
-//     skill (as-of below). Legacy rows are best-known historical list prices,
-//     kept so old transcripts still cost out instead of hitting the fallback.
-//   * Sonnet 5 has an intro rate ($2/$10 through 2026-08-31); we price at the
-//     STANDARD $3/$15 so estimates never understate steady-state spend.
+// hand-maintained snapshot; list prices DRIFT (models launch, tiers change), so
+// treat every dollar figure as an ESTIMATE and re-check
+// platform.claude.com/docs/en/about-claude/pricing periodically.
+//   * Current rows were read from that page on the as-of date below. Legacy rows
+//     are best-known historical list prices, kept so old transcripts still cost
+//     out instead of hitting the fallback.
 // ---------------------------------------------------------------------------
-const PRICING_AS_OF = '2026-06-24';
-// Rows may carry two capability flags (see the rate card below):
-//   longContext: the model bills a PREMIUM once the request's input (fresh +
-//                cache) passes 200K tokens — 2x input, 1.5x output today.
-//   fast:        the model offers fast mode, billed at a flat 6x multiplier.
-// Legacy rows carry neither: a retired model is priced at its plain list rate.
+const PRICING_AS_OF = '2026-12-25';
+// Rows may carry three optional fields (see the rate card below):
+//   longContext: what a request pays once its prompt (fresh + cache) passes a
+//                threshold. true = the 200K premium of the models before 4.6
+//                (2x input, 1.5x output); { threshold, inputMult, outputMult } =
+//                a tier of the model's own. The page: 4.6 and later models pay the
+//                standard price across the whole 1M window, except Claude Haiku 5.5.
+//   fast:        the model offers fast mode: true = the 6x of the 4.x models,
+//                a number = the model's own multiplier.
+//   cacheRead:   a cache read as a share of the input rate, where it is not 0.1x.
+const HAIKU_5_5_LONG = Object.freeze({ threshold: 100000, inputMult: 5, outputMult: 5 });
 const PRICING = Object.freeze({
   // --- current generation (authoritative) ---
-  'claude-fable-5': { inputPerMTok: 10, outputPerMTok: 50, longContext: true, fast: true },
-  'claude-mythos-5': { inputPerMTok: 10, outputPerMTok: 50, longContext: true, fast: true },
-  'claude-opus-4-8': { inputPerMTok: 5, outputPerMTok: 25, longContext: true, fast: true },
-  'claude-opus-4-7': { inputPerMTok: 5, outputPerMTok: 25, longContext: true, fast: true },
-  'claude-opus-4-6': { inputPerMTok: 5, outputPerMTok: 25, longContext: true, fast: true },
-  'claude-sonnet-5': { inputPerMTok: 3, outputPerMTok: 15, longContext: true },
-  'claude-sonnet-4-6': { inputPerMTok: 3, outputPerMTok: 15, longContext: true },
+  'claude-fable-5-2': { inputPerMTok: 8, outputPerMTok: 40, cacheRead: 0.025, fast: 2 },
+  'claude-mythos-5-2': { inputPerMTok: 8, outputPerMTok: 40, cacheRead: 0.025, fast: 2 },
+  'claude-fable-5-1': { inputPerMTok: 10, outputPerMTok: 50, cacheRead: 0.025 },
+  'claude-mythos-5-1': { inputPerMTok: 10, outputPerMTok: 50, cacheRead: 0.025 },
+  'claude-fable-5': { inputPerMTok: 10, outputPerMTok: 50, fast: true },
+  'claude-mythos-5': { inputPerMTok: 10, outputPerMTok: 50, fast: true },
+  'claude-opus-5-6': { inputPerMTok: 4, outputPerMTok: 20, cacheRead: 0.05, fast: 2 },
+  'claude-opus-5-5': { inputPerMTok: 4, outputPerMTok: 20, cacheRead: 0.05, fast: 2 },
+  'claude-opus-5': { inputPerMTok: 5, outputPerMTok: 25, fast: 2 },
+  'claude-opus-4-8': { inputPerMTok: 5, outputPerMTok: 25, fast: true },
+  'claude-opus-4-7': { inputPerMTok: 5, outputPerMTok: 25, fast: true },
+  'claude-opus-4-6': { inputPerMTok: 5, outputPerMTok: 25, fast: true },
+  'claude-sonnet-5-6': { inputPerMTok: 2, outputPerMTok: 10, cacheRead: 0.05 },
+  'claude-sonnet-5-5': { inputPerMTok: 2, outputPerMTok: 10, cacheRead: 0.05 },
+  'claude-sonnet-5': { inputPerMTok: 2, outputPerMTok: 10 },
+  'claude-sonnet-4-6': { inputPerMTok: 3, outputPerMTok: 15 },
+  'claude-haiku-5-5': { inputPerMTok: 0.1, outputPerMTok: 0.5, longContext: HAIKU_5_5_LONG },
   'claude-haiku-4-5': { inputPerMTok: 1, outputPerMTok: 5 },
   // --- legacy (still active or recently retired) -- historical list prices ---
   'claude-opus-4-5': { inputPerMTok: 5, outputPerMTok: 25, longContext: true },
@@ -59,21 +72,23 @@ const FALLBACK_PRICE = Object.freeze({
 });
 
 // Cache-token economics, relative to the model's INPUT rate (see the prompt-
-// caching docs): reads bill ~0.1x, 5-minute writes ~1.25x, 1-hour writes ~2x.
+// caching docs): reads bill 0.1x unless the row says otherwise, 5-minute writes
+// 1.25x, 1-hour writes 2x.
 // Applied on top of the same input $/MTok so cache tokens are costed without a
 // second table.
 const CACHE_READ_MULT = 0.1;
 const CACHE_WRITE_MULT = 1.25; // 5-minute writes (the long-standing default)
 const CACHE_WRITE_1H_MULT = 2;
 
-// Long-context premium: a request whose total input passes 200K tokens bills a
-// higher rate for the WHOLE request (not just the excess): 2x input, 1.5x
-// output on models that support the 1M-context beta.
+// Long-context premium: a request whose total input passes the threshold bills a
+// higher rate for the WHOLE request (not just the excess). These are the figures
+// of the 1M-context beta (`longContext: true`); a row may state its own.
 const LONG_CONTEXT_THRESHOLD = 200000;
 const LONG_CONTEXT_INPUT_MULT = 2;
 const LONG_CONTEXT_OUTPUT_MULT = 1.5;
 
-// Fast mode is a flat 6x on every rate of the request.
+// Fast mode is a flat multiplier on every rate of the request: 6x where the row
+// says only that the model has it.
 const FAST_MULT = 6;
 
 // ---- pricing lookup --------------------------------------------------------
@@ -85,6 +100,8 @@ const FAST_MULT = 6;
 function normalizeModel(model) {
   let s = String(model == null ? '' : model)
     .toLowerCase()
+    .replace(/\[1m\]$/, '') // Claude Code's 1M-context form of an id
+    .replace(/(anthropic\..+)-v\d+(:\d+)?$/, '$1') // Bedrock "-v1:0"
     .replace(/[^a-z0-9._@-]/g, '');
   if (!s) return '';
   s = s.slice(0, 100);
@@ -99,21 +116,23 @@ function normalizeModel(model) {
 // never leave one unpriced.
 //
 // A live row never LOWERS a rate below the bundled snapshot: a drop in the
-// upstream list is usually intro pricing (Sonnet 5 was $2/$10 while the bundle
-// prices the standard $3/$15) or a stale upstream row, and an estimate that
-// understates spend is worse than one that overstates it. A live row may RAISE
-// a rate -- a real price increase -- and may add models the bundle never had.
+// upstream list is usually intro pricing or a stale upstream row, and an estimate
+// that understates spend is worse than one that overstates it. A live row may RAISE
+// a rate -- a real price increase -- and may add models the bundle never had. What
+// the bundle says of a model's tiers stands, also for a dated id of it: a cache written
+// before the bundle knew the model holds only a guess about them.
 function lookup(id, table) {
-  const bundled = Object.prototype.hasOwnProperty.call(PRICING, id) ? PRICING[id] : null;
-  if (!table || !Object.prototype.hasOwnProperty.call(table, id)) return bundled;
-  const live = table[id];
-  if (!bundled) return live;
-  return {
-    inputPerMTok: Math.max(bundled.inputPerMTok, live.inputPerMTok),
-    outputPerMTok: Math.max(bundled.outputPerMTok, live.outputPerMTok),
-    longContext: !!(bundled.longContext || live.longContext),
-    fast: !!(bundled.fast || live.fast),
+  const own = function (k) {
+    return Object.prototype.hasOwnProperty.call(PRICING, k) ? PRICING[k] : null;
   };
+  if (!table || !Object.prototype.hasOwnProperty.call(table, id)) return own(id);
+  const live = table[id];
+  const known = own(id) || own(id.replace(/-\d{8}$/, ''));
+  if (!known) return live;
+  return Object.assign({}, known, {
+    inputPerMTok: Math.max(known.inputPerMTok, live.inputPerMTok),
+    outputPerMTok: Math.max(known.outputPerMTok, live.outputPerMTok),
+  });
 }
 
 // priceFor(model) -> { id, inputPerMTok, outputPerMTok, fallback }. fallback is
@@ -145,7 +164,7 @@ function num(x) {
 
 // rateCard(model) -> the BILLABLE rate card behind a model, on top of the
 // stable 4-field priceFor() shape: cache multipliers, the long-context premium
-// (null when the model has no 200K+ tier) and the fast-mode multiplier (null
+// (null when the model has no such tier) and the fast-mode multiplier (null
 // when the model has no fast mode). Unknown models inherit the fallback card,
 // which assumes BOTH premiums so an estimate is never understated.
 function rateCard(model, table) {
@@ -156,15 +175,18 @@ function rateCard(model, table) {
     inputPerMTok: p.inputPerMTok,
     outputPerMTok: p.outputPerMTok,
     fallback: p.fallback,
-    cache: { read: CACHE_READ_MULT, write5m: CACHE_WRITE_MULT, write1h: CACHE_WRITE_1H_MULT },
+    cache: { read: row.cacheRead || CACHE_READ_MULT, write5m: CACHE_WRITE_MULT, write1h: CACHE_WRITE_1H_MULT },
     longContext: row.longContext
-      ? {
-          threshold: LONG_CONTEXT_THRESHOLD,
-          inputMult: LONG_CONTEXT_INPUT_MULT,
-          outputMult: LONG_CONTEXT_OUTPUT_MULT,
-        }
+      ? Object.assign(
+          {
+            threshold: LONG_CONTEXT_THRESHOLD,
+            inputMult: LONG_CONTEXT_INPUT_MULT,
+            outputMult: LONG_CONTEXT_OUTPUT_MULT,
+          },
+          row.longContext === true ? null : row.longContext,
+        )
       : null,
-    fast: row.fast ? FAST_MULT : null,
+    fast: row.fast ? (row.fast === true ? FAST_MULT : row.fast) : null,
   };
 }
 
@@ -201,11 +223,11 @@ function costBreakdown(opts) {
   );
   const lcIn = lcOn ? card.longContext.inputMult : 1;
   const lcOut = lcOn ? card.longContext.outputMult : 1;
-  const fastMult = fast ? FAST_MULT : 1;
+  const fastMult = fast ? card.fast || FAST_MULT : 1;
   const rates = {
     input: card.inputPerMTok * lcIn * fastMult,
     output: card.outputPerMTok * lcOut * fastMult,
-    cacheRead: card.inputPerMTok * CACHE_READ_MULT * lcIn * fastMult,
+    cacheRead: card.inputPerMTok * card.cache.read * lcIn * fastMult,
     cacheWrite: card.inputPerMTok * CACHE_WRITE_MULT * lcIn * fastMult,
     cacheWrite1h: card.inputPerMTok * CACHE_WRITE_1H_MULT * lcIn * fastMult,
   };

@@ -547,7 +547,7 @@ function sayLockWait(what) {
 
 // The command that holds a lock now. held: its locks; said: the lines it printed, hidden: not shown yet (showHidden);
 // yes: the answer it already has { key, agreed, inputs }; agreed: what a yes to its question covers (turnsAgreed);
-// inputs: what it read (readInput); over: it ended.
+// inputs: what it read (readInput, keyForRun); over: it ended.
 const lockScope = new AsyncLocalStorage();
 function heldScope() {
   const s = lockScope.getStore();
@@ -591,6 +591,16 @@ function readInput(src) {
   const text = fs.readFileSync(src === '-' ? 0 : src, 'utf8');
   if (scope) scope.inputs.set(src, text);
   return text;
+}
+
+// Where this command keeps the Keychain key of the desktop app (safeStorageMemo), in memory only: the run after a
+// question opens no second Keychain window.
+const APP_KEY = Symbol('app key');
+function keyForRun() {
+  const scope = heldScope();
+  if (!scope) return {};
+  if (!scope.inputs.has(APP_KEY)) scope.inputs.set(APP_KEY, {});
+  return scope.inputs.get(APP_KEY);
 }
 
 // The lines a second run said again before the question: shown after all when it takes another way.
@@ -639,9 +649,9 @@ async function lockedOnce(ctx, fn, resource, yes) {
       showHidden(scope);
       scope.over = true;
     }
-    l.release();
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
-    // funnel point — the command label is stashed on ctx by main().
+    // funnel point — the command label is stashed on ctx by main(). Before the lock goes: an `undo` that waits for it
+    // would find no entry of this change yet and take back the one before.
     if (ok && !refused) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
@@ -649,6 +659,7 @@ async function lockedOnce(ctx, fn, resource, yes) {
         /* never break a mutation on versioning */
       }
     }
+    l.release();
   }
 }
 
@@ -749,7 +760,8 @@ function usage() {
   print('  keyflip add [name] [--app]    save the account(s) you are logged into — Claude Code');
   print('                                 AND the desktop app, auto-detected. Once per account.');
   print('                                 (--app: desktop app only; name it if undetected;');
-  print('                                  --dry-run: show what WOULD be saved and touch nothing;');
+  print('                                  --dry-run: show what WOULD be saved and touch nothing, not even the');
+  print('                                  Keychain: which account the app is on needs --read-keychain on a Mac;');
   print('                                  --as <slot>: save the app login into a slot that holds another email)');
   print('  keyflip <name|number>         switch EVERY surface to that account: CLI, desktop app');
   print("                                 and the browser's claude.ai session (asks before closing");
@@ -1455,8 +1467,10 @@ async function cmdSwitch(ctx, rest, held) {
               : null,
           notify: async function (message) {
             print('  ↳ ' + message);
-            await _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
-            return { sent: true }; // it stands in the output of the command that asked for the cut
+            const r = await _desktoprestart.notifyLoud(ctx, 'desktop-restart', message);
+            // The line above is seen on a terminal; in a log or in a pipe nobody may read it in time.
+            const seen = (JSON_MODE ? process.stderr : process.stdout).isTTY;
+            return { sent: !!seen || !!(r && r.sent) };
           },
         });
   // A switch moves EVERY surface by default (CLI login, desktop-app login, browser claude.ai
@@ -1544,11 +1558,11 @@ async function cmdSwitch(ctx, rest, held) {
 
   // Which account the app is on, read once for the whole switch (a dry run asks for no Keychain access). Unless it
   // is confirmed it is a guess: good enough to go and switch, never to say that the app is already there.
-  const appKey = held ? held.appKey : {}; // the Keychain key of this switch, so that one answered dialog is enough
+  const appKey = held ? held.appKey : keyForRun(); // the Keychain key of this switch: one answered dialog is enough
   const appRead = liveAppLogin(ctx, appKey);
   const prevApp = appRead.profile;
   const appIsOn = function (n) {
-    return appRead.confirmed && appRead.profile === n;
+    return appRead.confirmed && appRead.profile === n && !appauth.switchUnfinished(ctx);
   };
   // "Already there" is a choice too when a person at a terminal says it: a switch of the app to another account that is
   // under way gives way to it. A script that asks every hour would hold the app here for ever.
@@ -1638,6 +1652,12 @@ async function cmdSwitch(ctx, rest, held) {
   let signedIn = null;
   async function checkSignIn(appl) {
     if (!appReopened || !appl || !appl.ok || instanceUserDataDir) return;
+    if (!(await waitForOpen(ctx))) {
+      // Its cookies lie there untouched, which says nothing about the sign-in.
+      appReopened = 0;
+      print('  ' + style.warn('⚠') + ' Claude did not open again. Open it yourself.');
+      return;
+    }
     print('  ↳ ' + style.dim('checking that Claude accepts the saved sign-in (about half a minute)...'));
     signedIn = await verifyAppRelogin(ctx, { since: appReopened });
     _appsignin.noteVerdict(ctx, name, signedIn);
@@ -1740,9 +1760,8 @@ async function cmdSwitch(ctx, rest, held) {
       return;
     }
     const why = out.reason || out.state;
-    const unchanged = out.cutSessions
-      ? ' No login was changed, but ' + out.cutSessions + ' working session(s) had been cut.'
-      : ' Nothing was changed.';
+    const wereCut = out.cutSessions ? out.cutSessions + ' working session(s) had been cut.' : '';
+    const unchanged = wereCut ? ' No login was changed, but ' + wereCut : ' Nothing was changed.';
     if (out.state === 'deferred')
       return fail(
         'The desktop switch is still waiting (' +
@@ -1772,7 +1791,7 @@ async function cmdSwitch(ctx, rest, held) {
         out.state +
         (out.reason ? ': ' + why : '') +
         ').' +
-        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? unchanged : ''),
+        (out.state === 'quit-failed' || out.state === 'critical-timeout' ? unchanged : wereCut && ' ' + wereCut),
     );
   }
 
@@ -1832,7 +1851,7 @@ async function cmdSwitch(ctx, rest, held) {
         return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
       }
     }
-    preserveOutgoingAppLogin(ctx);
+    preserveOutgoingAppLogin(ctx, appKey);
     const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     const lagCons = consolidateAndReport(ctx);
     if (appRunning) {
@@ -1886,7 +1905,8 @@ async function cmdSwitch(ctx, rest, held) {
     const appNow = appRead.profile;
     const appSaved = appauth.hasProfile(ctx, name);
     const unconfirmed = appRead.note;
-    if (!instanceUserDataDir && (appNow === null || appNow === name || !appSaved)) {
+    const half = appNow === name && appauth.switchUnfinished(ctx);
+    if (!instanceUserDataDir && (appNow === null || (appNow === name && !half) || !appSaved)) {
       const both = appIsOn(name);
       staysHere();
       print("'" + em + "' is already active" + (both ? ' (CLI + desktop app).' : ' (CLI).'));
@@ -1913,7 +1933,9 @@ async function cmdSwitch(ctx, rest, held) {
     print(
       instanceUserDataDir
         ? '  ↳ the CLI is already on this account — switching the login of ' + instanceTarget + '.'
-        : '  ↳ the CLI is already on this account, but the desktop app is on ' +
+        : half
+          ? '  ↳ the CLI is already on this account, but the last switch of the desktop app did not finish — switching the app login again.'
+          : '  ↳ the CLI is already on this account, but the desktop app is on ' +
             (appNow || "another account keyflip hasn't saved") +
             (unconfirmed ? ' (' + unconfirmed + ')' : '') +
             ' — switching the app login.',
@@ -1943,10 +1965,11 @@ async function cmdSwitch(ctx, rest, held) {
     const askedAt = ctx.askedAt;
     ctx.afterLock = async function () {
       try {
-        await _forceafter.hold(ctx, agents, sw, {
+        const end = await _forceafter.hold(ctx, agents, sw, {
           sessions: () => _desktoprestart.workingSessions(ctx),
           onWait: (why) => print('  ↳ ' + why),
         });
+        if (end === 'unasked') return fail('the switch was stopped, ' + unchanged() + ': ' + _forceafter.UNASKED);
         await withLock(ctx, function () {
           ctx.askedAt = askedAt;
           return cmdSwitch(ctx, args, { appKey: appKey, sw: sw, owners: owners, cut: cutAgents });
@@ -2367,7 +2390,7 @@ async function cmdSwitch(ctx, rest, held) {
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-    preserveOutgoingAppLogin(ctx);
+    preserveOutgoingAppLogin(ctx, appKey);
     const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
     if (cutAgents.length || ended.length) record(ended, appl && appl.ok ? name : appRead.profile);
     const cons = consolidateAndReport(ctx);
@@ -2397,7 +2420,7 @@ async function cmdSwitch(ctx, rest, held) {
   await refreshIfNeeded();
   const did = core.performSwitch(ctx, name);
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-  preserveOutgoingAppLogin(ctx);
+  preserveOutgoingAppLogin(ctx, appKey);
   const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
   const cons = consolidateAndReport(ctx);
   printMoved(did, appl, manage ? '' : '. Restart Claude Code to apply.');
@@ -4521,7 +4544,8 @@ async function cmdCost(ctx, rest) {
       return a.indexOf('-') !== 0;
     })[0];
     const money = function (n) {
-      return '$' + (Math.round(n * 100) / 100).toFixed(2);
+      const cents = (Math.round(n * 100) / 100).toFixed(2);
+      return '$' + (Math.abs(Number(cents) - n) < 1e-9 ? cents : String(Number(n.toFixed(4))));
     };
     const describe = function (id) {
       const c = cost.rateCard(id, table);
@@ -4536,7 +4560,9 @@ async function cmdCost(ctx, rest) {
           '/MTok',
       );
       print(
-        '  cache  read 0.1x ' +
+        '  cache  read ' +
+          c.cache.read +
+          'x ' +
           money(c.inputPerMTok * c.cache.read) +
           ' · 5m write 1.25x ' +
           money(c.inputPerMTok * c.cache.write5m) +
@@ -4546,11 +4572,16 @@ async function cmdCost(ctx, rest) {
       print(
         '  long context  ' +
           (lc
-            ? '200K+ prompt -> in 2x ' +
+            ? lc.threshold / 1000 +
+              'K+ prompt -> in ' +
+              lc.inputMult +
+              'x ' +
               money(c.inputPerMTok * lc.inputMult) +
-              ' · out 1.5x ' +
+              ' · out ' +
+              lc.outputMult +
+              'x ' +
               money(c.outputPerMTok * lc.outputMult)
-            : 'not offered'),
+            : 'no premium'),
       );
       print('  fast mode     ' + (c.fast ? c.fast + 'x on every rate' : 'not offered'));
     };
@@ -10986,7 +11017,8 @@ async function cmdAgent(ctx, rest) {
   if (sub === 'ab') {
     let logPath = null;
     let armsRaw = 'A,B,C,D';
-    let endpoint = _cfg.get(ctx, 'agent.endpoint') || 'http://127.0.0.1:8787';
+    let endpoint = null;
+    let apiKey = null;
     let mismatchesPath = null;
     let k4Path = null;
     let timeoutMs = _cfg.get(ctx, 'agent.decisionTimeoutMs') || 2000;
@@ -11052,10 +11084,19 @@ async function cmdAgent(ctx, rest) {
       return fail('K4 fixture file not found: ' + k4Path);
     }
 
+    if (!endpoint) {
+      // the address and key the agent's own decisions use; an --endpoint gets no key of ours
+      const at = await (await import('./agentmodel.js')).decisionEndpoint(ctx);
+      if (!at.ok) return fail('agent.decisionProvider: ' + at.reason);
+      endpoint = at.endpoint;
+      apiKey = at.key;
+    }
+
     const report = await _kfreplay.runAb(ctx, {
       logPath: logPath,
       arms: arms,
       endpoint: endpoint,
+      apiKey: apiKey || undefined,
       timeoutMs: timeoutMs,
       mismatchesPath: mismatchesPath,
       k4Path: k4Path,
@@ -14972,7 +15013,8 @@ const cmdFleet = makeCmdFleet({
   resolveMachine,
   // For a command that asks another question after it changed something: the person may leave there, and then lockedOnce
   // never gets to write the history.
-  saveHistory: (ctx) => _vcs.autoCommit(ctx, ctx._vcsLabel || 'update'),
+  // Always an entry: a note that was shown changes no file here, and undo must not take back what came before it.
+  saveHistory: (ctx) => _vcs.autoCommit(ctx, ctx._vcsLabel || 'update', { always: true }),
   unlocked,
   withLock,
 });
@@ -17042,6 +17084,14 @@ function cmdBackup(ctx, rest) {
     if (!rest[1]) return fail('usage: keyflip backup restore <number|name>');
     const r = backup.restore(ctx, rest[1]);
     print(style.ok('✅') + ' restored ' + r.name + ' (' + r.files + ' files). A pre-restore safety backup was taken.');
+    const has = (n) => fs.existsSync(path.join(ctx.configDir, n));
+    if (has('fleet.json') && !has('fleet-key.json'))
+      print(
+        '  The key this machine signs its fleet commands with is private and in no backup. The next `keyflip fleet push`' +
+          ' makes a new one; the other machines take it after `keyflip fleet trust ' +
+          _fleet.identity(ctx).machineId +
+          ' --passphrase-file <f>`.',
+      );
     jsonOut({ restored: r.name });
     return;
   }
@@ -18143,7 +18193,6 @@ async function cmdRun(ctx, rest) {
     dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory });
     prepOk = true;
   } finally {
-    prepLock.release();
     if (prepOk) {
       try {
         _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
@@ -18151,6 +18200,7 @@ async function cmdRun(ctx, rest) {
         /* never break a mutation on versioning */
       }
     }
+    prepLock.release();
   }
   const se = session.sessionEnv(ctx, dir);
   se.scrubbed.forEach(function (k) {
@@ -18181,7 +18231,6 @@ async function cmdRun(ctx, rest) {
       if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
       syncOk = true;
     } finally {
-      syncLock.release();
       if (syncOk) {
         try {
           _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
@@ -18189,6 +18238,7 @@ async function cmdRun(ctx, rest) {
           /* never break a mutation on versioning */
         }
       }
+      syncLock.release();
     }
   }
   if (r.error) return fail('could not launch ' + bin + ': ' + r.error.message);
@@ -18682,11 +18732,11 @@ function appActiveProfile(ctx) {
 // only on a CONFIRMED token decrypt: the allowlist-org fallback is a guess, and a
 // wrong guess would overwrite a good capture with another account's blob (same rule
 // `keyflip add` follows when it refuses to auto-name an unidentified app login).
-function preserveOutgoingAppLogin(ctx) {
+function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (!ctx.appDataDir || appctl.isDesktopAppRunning(ctx.platform)) return null;
   let det = null;
   try {
-    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true }));
+    det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true, safeStorageMemo: keyMemo }));
   } catch (e) {
     return null;
   }
@@ -18701,6 +18751,7 @@ function preserveOutgoingAppLogin(ctx) {
   }
   if (r && r.ok && r.cookies === 'ok')
     print("  ↳ kept '" + cur + "'s app login + session cookie fresh for later reads.");
+  if (r && r.unfinished) print("  ↳ the app's login was not saved to '" + cur + "': " + r.reason + '.');
   return r && r.ok ? r : null;
 }
 
@@ -18749,7 +18800,15 @@ function captureApp(ctx, nameArg, opts) {
   let name = nameArg || null;
   if (name && !profiles.isValidName(name)) return { ok: false, reason: "invalid profile name: '" + name + "'" };
 
-  const det = appauth.detectAppAccount(Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
+  // A dry run opens no Keychain window, like that of a switch, unless the person asks for the read (--read-keychain).
+  const quiet = dryRun && !(opts && opts.readKeychain);
+  const det = appauth.detectAppAccount(quiet ? ctx : Object.assign({}, ctx, { allowKeychainPrompt: true })) || {};
+  if (quiet && det.reason === 'keychain-locked' && !appauth.canReadSafeStorage(ctx) && ctx.platform === 'darwin')
+    return {
+      ok: false,
+      unread: true,
+      cookies: appauth.liveAppSession(ctx, {}).signedIn ? 'ok' : 'incomplete',
+    };
   // Incident 1 Dec 2026: `add --app` with the app signed in to one account saved it under another,
   // because the email came from scanning store files that keyflip's session sharing had copied across
   // accounts. The live token decides: its own email, or the saved profile whose account uuid it carries.
@@ -18986,6 +19045,10 @@ function warnIncompleteCookies(name) {
   print('   to it will NOT work. Quit Claude fully, reopen it, and run:  keyflip add');
 }
 
+const APP_NOT_READ =
+  'Which account that is was not read: it needs Keychain access, and a dry run does not ask for it. ' +
+  'To read it: add --read-keychain';
+
 // Unified `add`: capture EVERYTHING that's currently logged in — the Claude Code
 // (CLI) account and/or the desktop app's account — creating profiles as needed.
 // `--app` limits it to the desktop app (use with a name when auto-detect can't
@@ -19002,6 +19065,7 @@ async function cmdAdd(ctx, rest) {
   // as `keyflip <account> --dry-run`, which never logs `switch requested`).
   const dryRun = rest.indexOf('--dry-run') !== -1 || rest.indexOf('--plan') !== -1;
   if (!dryRun) logmod.log('add invoked');
+  const readKeychain = rest.indexOf('--read-keychain') !== -1; // may a dry run ask for the Keychain?
   // --as <slot>: save the app login into this slot even when the slot holds another email (explicit).
   const asIdx = rest.indexOf('--as');
   const asSlot = asIdx !== -1 ? rest[asIdx + 1] || '' : null;
@@ -19011,8 +19075,8 @@ async function cmdAdd(ctx, rest) {
   })[0];
 
   if (appOnly) {
-    const r = captureApp(ctx, nameArg || null, { dryRun: dryRun, as: asSlot });
-    if (r.dryRun) {
+    const r = captureApp(ctx, nameArg || null, { dryRun: dryRun, as: asSlot, readKeychain: readKeychain });
+    if (r.dryRun || r.unread) {
       if (r.cookies !== 'ok') {
         print(
           style.warn('⚠') + ' the app jar holds no claude.ai session cookie right now — a capture would be INCOMPLETE.',
@@ -19023,6 +19087,11 @@ async function cmdAdd(ctx, rest) {
         return;
       }
       print(style.bold('keyflip add --dry-run') + style.dim(' — nothing is written.'));
+      if (r.unread) {
+        print('  Desktop app: signed in. ' + APP_NOT_READ);
+        jsonOut({ dryRun: true, surface: 'app', account: null, email: null, cookies: r.cookies, note: APP_NOT_READ });
+        return;
+      }
       print(
         '  Desktop app: signed in as ' +
           style.bold("'" + r.name + "'") +
@@ -19060,8 +19129,9 @@ async function cmdAdd(ctx, rest) {
   // (read-only) and never touches the store or the profile files.
   if (dryRun) {
     const cliEmail = core.currentEmail(ctx);
-    const appRes = captureApp(ctx, cliEmail ? null : nameArg, { dryRun: true });
-    if (!cliEmail && !appRes.ok) return fail('Nothing to capture. Log in in Claude first.');
+    const appRes = captureApp(ctx, cliEmail ? null : nameArg, { dryRun: true, readKeychain: readKeychain });
+    const unread = !!appRes.unread && appRes.cookies === 'ok';
+    if (!cliEmail && !appRes.ok && !unread) return fail('Nothing to capture. Log in in Claude first.');
     print(style.bold('keyflip add --dry-run') + style.dim(' — nothing is written.'));
     if (cliEmail) print('  Claude Code: would save the live CLI login for ' + style.bold(cliEmail));
     if (appRes.ok)
@@ -19071,12 +19141,17 @@ async function cmdAdd(ctx, rest) {
           (appRes.email ? ' (' + appRes.email + ')' : '') +
           style.dim(' (session cookie ' + appRes.cookies + ')'),
       );
+    else if (unread) print('  Desktop app: signed in. ' + APP_NOT_READ);
     else if (appRes.needName) print('  Desktop app: signed in, but its account could not be identified — name it.');
     print(style.dim('  ↳ re-run the same command without --dry-run to capture.'));
     jsonOut({
       dryRun: true,
       cli: cliEmail || null,
-      app: appRes.ok ? { account: appRes.name, email: appRes.email, cookies: appRes.cookies } : null,
+      app: appRes.ok
+        ? { account: appRes.name, email: appRes.email, cookies: appRes.cookies }
+        : unread
+          ? { account: null, email: null, cookies: appRes.cookies, note: APP_NOT_READ }
+          : null,
     });
     return;
   }
@@ -22971,6 +23046,16 @@ async function waitForQuit(ctx, timeoutMs) {
   }
 }
 
+// Did the app come up after it was opened?
+async function waitForOpen(ctx) {
+  const deadline = ctx.openWaitMs !== undefined ? ctx.openWaitMs : 15000;
+  for (let waited = 0; !appctl.isDesktopAppUp(ctx.platform); waited += 500) {
+    if (waited >= deadline) return false;
+    await sleep(500);
+  }
+  return true;
+}
+
 // Delete ALL of keyflip's saved data: every profile secret from the credential
 // store, then the whole config dir. Shared by `clean` and `uninstall --purge`.
 function wipeKeyflipData(ctx) {
@@ -24382,21 +24467,14 @@ async function dispatch(ctx, cmd, rest) {
       case 'auditlog':
         return cmdAuditLog(ctx, rest);
       case 'undo':
-        return withLock(
-          ctx,
-          function () {
-            return cmdUndo(ctx);
-          },
-          'undo',
-        );
+        // The general lock: undo rewrites the files that every other command changes under it.
+        return withLock(ctx, function () {
+          return cmdUndo(ctx);
+        });
       case 'restore':
-        return withLock(
-          ctx,
-          function () {
-            return cmdRestore(ctx, rest);
-          },
-          'restore',
-        );
+        return withLock(ctx, function () {
+          return cmdRestore(ctx, rest);
+        });
       case 'handover':
         return cmdHandover(ctx, rest);
       case 'consolidate':

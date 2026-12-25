@@ -527,7 +527,7 @@ const SAVED_MARKER = '{"marker":"saved"}';
 // A fresh temp home: the app is signed in to FAB670_ORG_LIVE with a token that carries no email; a store
 // record keyflip's sharing copied into it carries pat_lee@example.com; slot pat_lee holds that email with
 // `savedOauthAccount` and (unless opts.noAppFile) a desktop login app/pat_lee.json. `extraSlots` are more
-// saved profiles. opts.badToken writes an undecryptable token, so detectAppAccount returns a truthy reason.
+// saved profiles. opts.noStoreEmail leaves the copied record out. opts.badToken writes an undecryptable token, so detectAppAccount returns a truthy reason.
 function appFixture(t, savedOauthAccount, extraSlots, opts) {
   const o = opts || {};
   const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'keyflip-fab670-'));
@@ -543,7 +543,11 @@ function appFixture(t, savedOauthAccount, extraSlots, opts) {
   fs.writeFileSync(path.join(appDataDir, 'Cookies'), 'sessionKey LIVE');
   const lam = path.join(appDataDir, 'local-agent-mode-sessions', FAB670_ACCT, FAB670_ORG_LIVE);
   fs.mkdirSync(lam, { recursive: true });
-  fs.writeFileSync(path.join(lam, 'x.json'), JSON.stringify({ oauthAccount: { emailAddress: 'pat_lee@example.com' } }));
+  if (!o.noStoreEmail)
+    fs.writeFileSync(
+      path.join(lam, 'x.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'pat_lee@example.com' } }),
+    );
   fs.mkdirSync(path.join(appDataDir, 'claude-code-sessions', FAB670_ACCT, FAB670_ORG_LIVE), { recursive: true });
   profiles.write(configDir, {
     name: 'pat_lee',
@@ -653,6 +657,28 @@ test('add --app with a token without email never fills a slot that has no organi
   assert.strictEqual(ok.ok, true, ok.reason);
   assert.strictEqual(ok.name, 'pat_lee');
   assert.notStrictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+});
+
+test('add --app with no email anywhere never fills a slot that holds only an email', function (t) {
+  // The slot: an email and an empty oauthAccount. The app: another account, a token with only its org, no record that
+  // names an email. Nothing contradicts the slot, and nothing confirms it.
+  const f = appFixture(t, {}, [], { noStoreEmail: true });
+  const cookies = path.join(f.configDir, 'app', 'pat_lee.cookies');
+  fs.writeFileSync(cookies, 'sessionKey SAVED');
+  const profile = fs.readFileSync(path.join(f.configDir, 'pat_lee.json'), 'utf8');
+  for (const dryRun of [true, false]) {
+    const auto = cli.captureApp(f.ctx, null, { dryRun: dryRun });
+    assert.deepStrictEqual([auto.ok, auto.needName], [false, true], 'without a name it asks for one');
+    assertUnconfirmedRefusal(cli.captureApp(f.ctx, 'pat_lee', { dryRun: dryRun }));
+  }
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
+  assert.strictEqual(fs.readFileSync(cookies, 'utf8'), 'sessionKey SAVED');
+  assert.strictEqual(fs.readFileSync(path.join(f.configDir, 'pat_lee.json'), 'utf8'), profile);
+
+  // A new name takes the login, and the slot stays as it was.
+  const saved = cli.captureApp(f.ctx, 'acct_b');
+  assert.deepStrictEqual([saved.ok, saved.name, saved.email], [true, 'acct_b', null], saved.reason);
+  assert.strictEqual(fs.readFileSync(f.savedPath, 'utf8'), SAVED_MARKER);
 });
 
 test('add --app with an unconfirmed token (det.reason set) never fills an existing slot', function (t) {

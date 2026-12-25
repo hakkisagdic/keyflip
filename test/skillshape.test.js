@@ -35,6 +35,11 @@ const ALLOWED_REWRITTEN_OLD_PROSE = new Set([
   '  each target, its path and why one is skipped. Codex (TOML), Continue (array shape) and Copilot',
   '- `keyflip gateway use <provider>` — route the Claude **desktop app** through a',
   '  provider gateway (restart the app to apply).',
+  '  0.1x / 5m write 1.25x / 1h write 2x, the 200K long-context premium 2x in / 1.5x out on the whole',
+  '  request, fast mode 6x), `keyflip cost prices [--refresh|--clear|--pin <sha256>]` (which price table',
+  '**estimated list-price** cost per account, priced per request (cache read 0.1x,',
+  '5m write 1.25x, 1h write 2x, 200K prompt 2x in / 1.5x out on the whole request,',
+  'fast 6x); `keyflip cost rates [model]` prints the card. The price table itself can',
 ]);
 
 const ALLOWED_REPLACEMENT_PROSE = new Set([
@@ -51,6 +56,12 @@ const ALLOWED_REPLACEMENT_PROSE = new Set([
   // The command that does it (FAB-5260): `gateway use` answers that it is disabled
   '- `keyflip desktop gateway-experimental <provider>` — experimental: route the Claude',
   '  **desktop app** through a provider gateway (restart the app to apply); `keyflip gateway off` undoes it.',
+  // Each model has rates of its own (FAB-5817)
+  '  0.025x to 0.1x by model / 5m write 1.25x / 1h write 2x, a long-context tier only where the model has',
+  '  one, fast mode 2x on 5.x and 6x on 4.x), `keyflip cost prices [--refresh|--clear|--pin <sha256>]` (which price table',
+  '**estimated list-price** cost per account, priced per request (cache read 0.025x to 0.1x,',
+  '5m write 1.25x, 1h write 2x, the long-context tier and the fast mode of the model',
+  'that answered); `keyflip cost rates [model]` prints the card. The price table itself can',
 ]);
 
 const ALLOWED_REF_HEADERS = new Set(['# Read state details', '# Switching details']);

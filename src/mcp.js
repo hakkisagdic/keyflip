@@ -2439,7 +2439,7 @@ const TOOLS = [
     name: 'keyflip_conv_status',
     title: 'Conversation index status',
     description:
-      'What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip\'s copy of the Warp terminal\'s chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.',
+      "What keyflip can search on this machine: index location, build time, conversation/message/chunk counts per app, embedding model+host, per-layer vector spaces (with dims, chunk coverage, disk bytes, searchActive, and build-space embedRate/embedEta), live embedShards/raw.embedding.shards (shard, pid, done/total), embedUrlStats, searchSpace selection, and profanityFilter/profanityModel/profanityMasked/profanityModelMasked counts. `localCopies` (macOS) says whether keyflip's copy of the Warp terminal's chats is `current`, `behind` or `missing`; only the user can renew it, with the command in `run`. `exists:false` means keyflip_conv_index has not run yet. Read-only.",
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: RO,
     run: async function (ctx) {
@@ -2981,7 +2981,18 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      return backup.restore(ctx, args.which);
+      const l = await lock.acquire(ctx.configDir);
+      try {
+        const r = backup.restore(ctx, args.which);
+        const has = (n) => fs.existsSync(_path.join(ctx.configDir, n));
+        if (has('fleet.json') && !has('fleet-key.json'))
+          r.note =
+            'the key this machine signs its fleet commands with is private and in no backup: the next fleet push makes a ' +
+            'new one, and the other machines take it after `keyflip fleet trust <this machine> --passphrase-file <f>`';
+        return r;
+      } finally {
+        l.release();
+      }
     },
   },
 
@@ -3729,13 +3740,22 @@ const TOOLS = [
       needConfirm(args);
       const fleet = _fleet;
       const b = fleet.bus(ctx, { passphrase: fs.readFileSync(String(args.passphrase_file), 'utf8').trim() });
-      const status = fleet.publish(ctx, b, { withSecrets: !!args.with_secrets });
-      const reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
-      const outcome = await fleet.processInbox(ctx, b, {
-        reconcile: reconcile,
-        allowSwitch: !!args.apply,
-        allowSave: !!args.apply,
-      });
+      // Like `keyflip fleet push`: it can switch the CLI login and writes down what was carried out here.
+      const l = await lock.acquire(ctx.configDir);
+      let status;
+      let reconcile;
+      let outcome;
+      try {
+        status = fleet.publish(ctx, b, { withSecrets: !!args.with_secrets });
+        reconcile = fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b));
+        outcome = await fleet.processInbox(ctx, b, {
+          reconcile: reconcile,
+          allowSwitch: !!args.apply,
+          allowSave: !!args.apply,
+        });
+      } finally {
+        l.release();
+      }
       // Counts only — never echo the status (or creds, with with_secrets) back into the transcript.
       return {
         published: {
@@ -5139,7 +5159,7 @@ const TOOLS = [
     name: 'keyflip_cost_rates',
     title: 'Billable rate card for a model',
     description:
-      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.1x, 5-minute write 1.25x, 1-hour write 2x), the long-context tier (a prompt over 200K bills 2x input / 1.5x output on the whole request) and the fast-mode multiplier (6x). Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
+      'The billable rate card behind keyflip cost estimates: per-MTok input/output, the cache multipliers (read 0.025x to 0.1x by model, 5-minute write 1.25x, 1-hour write 2x), the long-context tier of a model that has one (its threshold and multipliers, on the whole request) and the fast-mode multiplier. `multipliers` holds the defaults; the card of each model says what it pays. Pass a model id for its card (unknown ids return the conservative fallback, flagged); omit it for the whole table. Estimates from a dated snapshot — Read-only.',
     inputSchema: { type: 'object', properties: { model: { type: 'string' } }, additionalProperties: false },
     annotations: RO,
     run: async function (ctx, args) {
@@ -7119,7 +7139,13 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const r = vcs.undo(ctx);
+      const l = await lock.acquire(ctx.configDir);
+      let r;
+      try {
+        r = vcs.undo(ctx);
+      } finally {
+        l.release();
+      }
       if (!r.ok) throw new Error('cannot undo: ' + (r.reason || 'unknown'));
       return { undone: true };
     },
@@ -7138,8 +7164,17 @@ const TOOLS = [
     annotations: MUT,
     run: async function (ctx, args) {
       needConfirm(args);
-      const r = vcs.restore(ctx, String(args.ref));
-      if (!r.ok) throw new Error('restore failed: ' + (r.reason || 'unknown'));
+      const l = await lock.acquire(ctx.configDir);
+      let r;
+      try {
+        r = vcs.restore(ctx, String(args.ref));
+      } finally {
+        l.release();
+      }
+      if (!r.ok)
+        throw new Error(
+          'restore failed: ' + (r.reason || 'unknown') + (r.detail ? ' (' + String(r.detail).trim() + ')' : ''),
+        );
       return { restored: args.ref };
     },
   },

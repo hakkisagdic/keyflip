@@ -659,6 +659,44 @@ test('background services: a job that has said nothing past twice its cadence is
   assert.match(c.detail, /conv: silent for 3 d while it is scheduled every 30 min/);
 });
 
+test('background services: a job whose last run failed is called out, though it wrote to its log just now', async function () {
+  const ctx = serviceCtx();
+  const held = serviceRunner([schedule.CONV_LABEL, schedule.REFRESH_LABEL, schedule.JOBS.daemon.label]);
+  let rows = '';
+  const runner = function (cmd, args) {
+    if (cmd === 'launchctl' && args.length === 1) return { code: 0, stdout: 'PID\tStatus\tLabel\n' + rows };
+    return held(cmd, args);
+  };
+  ['conv', 'refresh'].forEach(function (job) {
+    schedule.install(ctx, { job: job, interval: 30, home: ctx.home, run: runner });
+    const log = schedule.logPath(ctx.home, { job: job });
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.writeFileSync(log, 'Error: Cannot find module\n');
+  });
+  const check = async function () {
+    return find((await doctor.diagnose(ctx, { run: runner, now: () => Date.now() })).checks, 'background services');
+  };
+  rows = '-\t127\t' + schedule.CONV_LABEL + '\n812\t-9\t' + schedule.REFRESH_LABEL + '\n-\t1\tcom.other.job\n';
+  let c = await check();
+  assert.strictEqual(c.ok, 'warn');
+  assert.match(c.detail, /conv: its last run failed \(exit 127\) — read .*conv-keyflip\.log/);
+  assert.match(c.detail, /refresh: its last run failed \(signal 9\)/);
+  rows = '-\t0\t' + schedule.CONV_LABEL + '\n-\t-\t' + schedule.REFRESH_LABEL + '\n';
+  c = await check();
+  assert.strictEqual(c.ok, true, c.detail);
+  assert.deepStrictEqual(
+    c.services.map((r) => r.lastExit),
+    [null, null, null, 0],
+  );
+  // launchd restarted the always-on daemon after a crash: it runs, so the exit before that is no alarm
+  schedule.install(ctx, { job: 'daemon', home: ctx.home, run: runner });
+  rows = '431\t1\t' + schedule.JOBS.daemon.label + '\n';
+  c = await check();
+  assert.strictEqual(c.ok, true, c.detail);
+  rows = '-\t1\t' + schedule.JOBS.daemon.label + '\n';
+  assert.match((await check()).detail, /daemon: its last run failed \(exit 1\)/);
+});
+
 test('background services: a job younger than two cadences is not blamed for silence', async function () {
   const ctx = serviceCtx();
   const runner = serviceRunner([schedule.CONV_LABEL]);

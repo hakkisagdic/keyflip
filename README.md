@@ -1547,16 +1547,18 @@ meta JSON, so no new state file appears.
 
 `keyflip proxy stats` reports, per account: requests, fresh input/output tokens,
 cache reads/writes, and an estimated **list-price** cost. The engine bills the
-way the invoice does — cache reads at 0.1× the input rate, 5-minute cache writes
-at 1.25×, 1-hour writes at 2×, a request whose prompt passes **200K tokens** at
-2× input / 1.5× output on the whole request (cached tokens count toward the
-threshold and are uprated too), and fast mode at a flat 6×. Cost is priced **per
-request** as the proxy records it, so a long-context or fast request is not
+way the invoice does — cache reads at 0.1× the input rate (0.05× on Opus and
+Sonnet 5.5 and 5.6, 0.025× on Fable 5.1 and 5.2), 5-minute cache writes at 1.25×,
+1-hour writes at 2×, and fast mode at 2× on the 5.x models (6× on the 4.x ones).
+Models from 4.6 on cost the same across their whole context. The long-context
+tiers that do exist — Haiku 5.5 over **100K tokens**, Sonnet 4.5 over 200K —
+bill the whole request (cached tokens count toward the threshold and are uprated
+too). Cost is priced **per request** as the proxy records it, so a long-context or fast request is not
 averaged away; `keyflip cost by-project` costs each transcript line the same way.
 
 ```bash
-keyflip cost rates                  # billable table: in/out, cache tiers, 200K premium, fast mode
-keyflip cost rates claude-opus-4-8  # one model; an unknown id shows the flagged fallback card
+keyflip cost rates                  # billable table: in/out, cache tiers, long context, fast mode
+keyflip cost rates claude-opus-5-6  # one model; an unknown id shows the flagged fallback card
 keyflip proxy stats [--json]        # cache tokens + estimated spend per account
 ```
 
@@ -1662,7 +1664,7 @@ account with headroom or engages the capped `keysmith` API failover as an atomic
   gateway env (`stillCarrying`). MCP exposes `keyflip_failover` (`status|on|off`, including `surface`
   and `exhausted`) and read-only `keyflip_failover_verify`.
 - **Failover config keys (`keyflip config set failover.<key> <val>`):** `cliTarget` (`launcher`|`settings`),
-  `modelIds` (`claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5`), `probeModels` (`sonnet`),
+  `modelIds` (`claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5`), `probeModels` (`sonnet`),
   `probeTimeoutSeconds` (`90`), `probeEnabled` (`true`), `mcpConfig` (`''`), `desktopLeakGuard` (`true`),
   `keysmithUsageLog` (`~/.local/share/keysmith/usage.jsonl`).
 
@@ -1858,7 +1860,7 @@ keyflip ledger calls --days 30          # how often each command and MCP tool wa
 ```
 
 - `--owner` is `<tool>:<session-or-name>`, tool one of claude, claude-desktop,
-  kiro, agy, qoder, cursor, codex, chatgpt, script or other. The command returns
+  kiro, agy, qoder, cursor, codex, copilot, chatgpt, script or other. The command returns
   the job id at once; the job table lives in `runner/jobs/` under the keyflip
   config directory and survives a restart of the runner (live jobs are
   re-adopted).
@@ -2077,6 +2079,8 @@ alone: desktop moves stay with it, behind the switch gate. `keyflip daemon statu
 
 The agent's model is its own, never a subscription login: keysmith first (`agent.provider`,
 `agent.model`), then a local Ollama (`agent.ollamaModel`), then a Claude API key (`agent.apiProvider`).
+Its own decisions in a desktop switch (`agent.decisionModel`) run on the account in
+`agent.decisionProvider`, and `keyflip ledger` names the profile that paid.
 With no model reachable, renewals, readings and pacing still run; the advice and the daily summary's
 wording wait. Its task skills (`skills/agent/`: collect quotas, renew logins, desktop move, daily
 summary) are `SKILL.md` folders; a tool outside a skill's `allowed-tools` is denied, and no tool can
@@ -2209,7 +2213,8 @@ your saved capture is perfectly fine, and it _looks_ like logins stopped working
 change on keyflip's side. `keyflip doctor` dates the installed bundle and says so
 ("the app was UPDATED <date> (vX)…) instead of implying a broken capture. `keyflip add
 --dry-run` shows what a capture _would_ save and whether the app's jar currently holds a
-usable session, without writing anything.
+usable session, without writing anything. On a Mac it opens no Keychain window; add
+`--read-keychain` to have it read which account the app is on.
 
 > Experimental: it rewrites the app's `config.json` login while the app is closed.
 > If a saved token has fully expired the app may ask you to log in again; just
@@ -2219,7 +2224,7 @@ usable session, without writing anything.
 >
 > - **Interactive** (menu, or `keyflip <name>` in a terminal): if Claude is open you're **asked before it's closed** — answer _no_ to cancel.
 > - `--restart`: close & reopen Claude without asking (macOS).
-> - `--force-after[=<seconds>]`: like `--restart`, for an agent whose turn hangs. The switch waits this long (60 by default) for the sessions that are working, then asks whether to cut them. Yes, or no answer within a minute: they are interrupted, ended if that does not help, and recorded for the resume on the new account. No: the switch waits until they are done. Without a terminal a notification comes instead of the question, and `keyflip agent wait` says no.
+> - `--force-after[=<seconds>]`: like `--restart`, for an agent whose turn hangs. The switch waits this long (60 by default) for the sessions that are working, then asks whether to cut them. Yes, or no answer within a minute: they are interrupted, ended if that does not help, and recorded for the resume on the new account. No: the switch waits until they are done. Without a terminal a notification comes instead of the question, and `keyflip agent wait` says no; if nobody could see either, nothing is cut.
 > - `--force`: switch without closing Claude — restart it yourself afterward. If the **desktop app** is running on another account it can rewrite the shared login and undo the swap; `--force` warns you and suggests `--restart`.
 > - `--dry-run`: prints the plan (which surfaces would be written, what blocks it, whether that account can still authenticate) and writes nothing — safe with Claude open.
 > - Every switch then **reads itself back**: it re-checks the account it just moved to (token expiry, the app's session cookie, the CLI identity on disk) and tells you `usable now` / `usable, decaying` / `NOT usable` instead of trusting a clean exit. `--no-verify` skips it; `--rollback-on-fail` additionally puts the previous account back when the read-back says the switch didn't land — opt-in, because a rollback re-writes credential stores and `keyflip undo` cannot help (it only reverts keyflip's metadata repo).

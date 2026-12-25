@@ -104,9 +104,9 @@ and provider mode are permissive, and if every account refuses it answers 503
 before spending anything. `keyflip tier` shows the plan + source,
 `keyflip tier <acct> <tier|auto>` pins/clears an override; `proxy.tierFilter=false`
 disables the filter. `keyflip proxy stats` reports cache reads/writes and an
-**estimated list-price** cost per account, priced per request (cache read 0.1x,
-5m write 1.25x, 1h write 2x, 200K prompt 2x in / 1.5x out on the whole request,
-fast 6x); `keyflip cost rates [model]` prints the card. The price table itself can
+**estimated list-price** cost per account, priced per request (cache read 0.025x to 0.1x,
+5m write 1.25x, 1h write 2x, the long-context tier and the fast mode of the model
+that answered); `keyflip cost rates [model]` prints the card. The price table itself can
 refresh: `keyflip cost prices` shows the source/age/digest, `--refresh` pulls the
 public list (the only command that hits the network), `--clear` drops it — and a
 sha-256 pin (`cost.pricesSha256`, or `--pin`) refuses a mismatching refresh;
