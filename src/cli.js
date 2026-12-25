@@ -20745,6 +20745,17 @@ function cmdKiroApikey(ctx, args) {
   }
 }
 
+// The copies that src/savedlogin.js keeps, for the person: where they are.
+function printKeptLogins(what, dirs) {
+  dirs.forEach((d) => print(style.warn('·') + ' ' + what + d));
+}
+
+function printStayingLogins(stays) {
+  if (!stays.length) return;
+  print(style.warn('·') + ' still on this machine; look at each, and delete yourself what you do not need:');
+  stays.forEach((x) => print('    ' + x.path + ' (' + x.why + ')'));
+}
+
 async function cmdKiro(ctx, rest) {
   logmod.log('kiro invoked');
   if (ctx.platform !== 'darwin') {
@@ -20835,10 +20846,14 @@ async function cmdKiro(ctx, rest) {
   if (sub === 'capture' || sub === 'save') {
     const surfaces = cliOnly ? ['cli'] : ideOnly ? ['ide'] : ['cli', 'ide'];
     const required = cliOnly ? ['cli'] : ideOnly ? ['ide'] : [];
+    const fromAt = args.indexOf('--from');
+    const from = fromAt === -1 ? undefined : args[fromAt + 1];
+    if (fromAt !== -1 && !from) return fail('usage: keyflip kiro capture <name> --from <folder>');
     const r = _kiro.captureAccount(ctx, {
-      name: positional[0],
+      name: positional.filter((a) => a !== from)[0],
       surfaces: surfaces,
       require: required,
+      from: from,
     });
     print(
       style.ok('✓') +
@@ -20860,8 +20875,24 @@ async function cmdKiro(ctx, rest) {
           ' login found — that surface was left as previously captured.',
       );
     }
+    if (r.ideNotSaved) {
+      print(style.warn('·') + ' the Kiro IDE login in place was not saved: ' + r.ideNotSaved + '.');
+      print('  Say whose it is: ' + style.bold('keyflip kiro capture <name> --ide-only'));
+    }
+    if (r.ideAssumed) {
+      print(style.warn('·') + ' the Kiro IDE login names no account; it was saved as ' + r.slug + '.');
+      print('  If Kiro is signed in as somebody else: ' + style.bold('keyflip kiro capture <name> --ide-only'));
+    }
+    printKeptLogins('the login that was saved there before is kept in ', r.kept);
     print(style.dim('  tokens live in ' + r.dir + ' (0600); meta.json holds no secrets.'));
-    jsonOut({ account: r.meta, captured: r.captured, missing: r.missing });
+    jsonOut({
+      account: r.meta,
+      captured: r.captured,
+      missing: r.missing,
+      ideNotSaved: r.ideNotSaved,
+      ideAssumed: r.ideAssumed,
+      kept: r.kept,
+    });
     return;
   }
 
@@ -20893,6 +20924,12 @@ async function cmdKiro(ctx, rest) {
     print(style.ok('✓') + ' switched Kiro to ' + style.bold(r.target) + (r.email ? ' (' + r.email + ')' : ''));
     if (r.capturedOutgoing) {
       print('  ' + style.dim('saved the outgoing session as ') + style.bold(r.capturedOutgoing));
+    }
+    if (r.ideAside) {
+      printKeptLogins('nothing saved says whose Kiro IDE login was in place, so no account got it. It is kept in ', [
+        r.ideAside,
+      ]);
+      print('  To save it: ' + style.bold('keyflip kiro capture <name> --from ' + JSON.stringify(r.ideAside)));
     }
     if (r.refreshed) print('  ' + style.dim('the new token rotated while checking it — capture updated.'));
     if (!r.verified) {
@@ -20959,6 +20996,7 @@ async function cmdKiro(ctx, rest) {
     const r = _kiro.importLegacy(ctx, positional, { force: force });
     r.imported.forEach(function (a) {
       print(style.ok('✓') + ' imported ' + style.bold(a.name) + ' (legacy Keychain capture)');
+      printKeptLogins('the login that was saved there before is kept in ', a.kept);
     });
     r.skipped.forEach(function (s) {
       print(style.dim('·') + ' skipped ' + s.name + ': ' + s.reason);
@@ -20971,6 +21009,7 @@ async function cmdKiro(ctx, rest) {
     if (!positional[0]) return fail('usage: keyflip kiro remove <name|number> --force');
     const r = _kiro.removeAccount(ctx, positional[0], { force: force });
     print(style.ok('✓') + ' removed Kiro account ' + style.bold(r.removed));
+    printStayingLogins(r.stays);
     jsonOut(r);
     return;
   }
@@ -21536,6 +21575,7 @@ async function cmdAntigravity(ctx, rest) {
           ' (0600); meta.json holds no secrets.',
       ),
     );
+    if (r.kept) printKeptLogins('the login that was saved there before is kept in ', [r.kept]);
     jsonOut({ account: r });
     return;
   }
@@ -21556,8 +21596,14 @@ async function cmdAntigravity(ctx, rest) {
     }
     const slug = _antigravity.resolveCapture(ctx, positional[0]);
     if (!slug) return fail("no such Antigravity account: '" + positional[0] + "' (see `keyflip antigravity list`)");
-    const r = await _antigravity.switchTo(ctx, slug, {});
-    print(style.ok('✓') + ' switched Antigravity to ' + style.bold(slug));
+    const r = await _antigravity.switchTo(ctx, slug, { force: force });
+    print(
+      style.ok('✓') +
+        (r.already
+          ? ' Antigravity is on ' + style.bold(slug) + ' already; its login stays as it is'
+          : ' switched Antigravity to ' + style.bold(slug)),
+    );
+    if (r.aside) printKeptLogins('the login that was in place is in no saved copy; it is kept in ', [r.aside]);
     jsonOut(r);
     return;
   }
@@ -21578,6 +21624,7 @@ async function cmdAntigravity(ctx, rest) {
     }
     const r = _antigravity.removeCapture(ctx, slug);
     print(style.ok('✓') + ' removed Antigravity account ' + style.bold(r.removed));
+    printStayingLogins(r.stays);
     jsonOut(r);
     return;
   }
@@ -23416,7 +23463,15 @@ async function cmdReset(ctx, rest) {
   } catch (e) {
     /* none */
   }
-  if (!names.length && !appCount && !backupCount && !logout) {
+  // Logins of the other tools, and the copies that src/savedlogin.js kept, count too: they are deleted as well.
+  const loginDirs = ['surfaces', 'browser-sessions', 'kept-logins'].filter(function (d) {
+    try {
+      return fs.readdirSync(path.join(ctx.configDir, d)).length > 0;
+    } catch (e) {
+      return false;
+    }
+  });
+  if (!names.length && !appCount && !backupCount && !loginDirs.length && !logout) {
     print('Nothing to reset — keyflip has no saved data.');
     jsonOut({ reset: 'factory', wiped: false });
     return;
@@ -23431,6 +23486,7 @@ async function cmdReset(ctx, rest) {
       backupCount +
       '  · Keychain keyflip:*',
   );
+  if (loginDirs.length) print('  • other saved logins, and copies of replaced ones: ' + loginDirs.join(', '));
   print('  • providers, usage history, proxy/breaker state, caches, logs');
   if (logout)
     print(

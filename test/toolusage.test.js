@@ -9,6 +9,8 @@ import * as ts from '../src/toolswitch.js';
 import * as profiles from '../src/profiles.js';
 import * as needshuman from '../src/needshuman.js';
 import * as ledger from '../src/ledger.js';
+import * as lock from '../src/lock.js';
+import * as savedlogin from '../src/savedlogin.js';
 
 const NOW = Date.parse('2026-12-04T10:00:00Z');
 const json = (b, status = 200) => ({ ok: status < 400, status, json: async () => b });
@@ -617,6 +619,79 @@ test('FAB-3513: toolswitch reports a failed rollback instead of "went back"', as
   assert.match(r.reason, /and going back to acct-a failed:/);
   assert.doesNotMatch(r.reason, /went back to/);
   assert.ok(s.agy.loginFailed(ctx, 'acct-b', nowMs + 1000));
+});
+
+test('FAB-3513: toolswitch says where the agy login is that it put aside, whether the move worked or not', async () => {
+  const ctx = makeCtx();
+  const s = await agyTwoCaptures(ctx);
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  // The saved login can be renewed and the one in place cannot: that one goes over no saved copy, it is kept beside.
+  const strong = JSON.stringify({ email: 'a@example.com', token: { refresh_token: 'RT-FAKE-a' } });
+  fs.writeFileSync(path.join(ctx.configDir, 'surfaces', 'antigravity', 'acct-a', 'token.json'), strong);
+  const base = { tools: ['antigravity'], nowMs, rows: agySpentRows(nowMs) };
+  const [r] = await ts.tick(ctx, Object.assign({ agy: { keychain: s.keychain, runner: s.runner } }, base));
+  assert.strictEqual(r.state, 'error');
+  const kept = savedlogin.list(ctx, 'acct-a', 'antigravity').map((k) => k.dir);
+  assert.strictEqual(kept.length, 1);
+  assert.strictEqual(fs.readFileSync(path.join(kept[0], 'token.json'), 'utf8'), s.tokA);
+  assert.ok(r.reason.includes(kept[0]), r.reason);
+
+  const adapter = {
+    active: async () => 'acct-a',
+    accounts: () => [{ slug: 'acct-a' }, { slug: 'acct-b' }],
+    busy: () => [],
+    switchTo: async () => ({ aside: '/made-up/copy' }),
+  };
+  const [ok] = await ts.tick(makeCtx(), Object.assign({ adapters: { antigravity: adapter } }, base));
+  assert.strictEqual(ok.state, 'switched');
+  assert.match(ok.reason, /kept in \/made-up\/copy$/);
+  // The ledger cuts a long reason at its end: the place of the login stays, the text before gives way.
+  const far = '/' + 'far/'.repeat(30) + 'copy';
+  adapter.switchTo = async () => {
+    throw savedlogin.tellKept(new Error('x'.repeat(400)), far);
+  };
+  const ctx2 = makeCtx();
+  const [bad] = await ts.tick(ctx2, Object.assign({ adapters: { antigravity: adapter } }, base));
+  assert.ok(bad.reason.endsWith(far), bad.reason);
+  const [line] = ledger.query(ctx2, { kind: 'limit.switch' });
+  assert.ok(line.reason.length <= 300 && line.reason.endsWith('kept in ' + far), line.reason);
+});
+
+test('FAB-3513: toolswitch waits for another keyflip, and looks again at what it read before the lock', async () => {
+  const ctx = makeCtx();
+  const nowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const rows = [{ tool: 'codex', account: 'one', pool: 'weekly', used: 100, ageSeconds: 5 }];
+  let live = 'one';
+  let saved = ['one', 'two'];
+  let onBusy = () => {};
+  const moves = [];
+  const codex = {
+    active: async () => live,
+    accounts: () => saved.map((slug) => ({ slug })),
+    busy: () => (onBusy(), []),
+    switchTo: async (to) => {
+      assert.strictEqual(lock.tryAcquire(ctx.configDir), null, 'the switch holds the lock');
+      moves.push(to);
+    },
+  };
+  const pass = async () => (await ts.tick(ctx, { tools: ['codex'], nowMs, rows, adapters: { codex } }))[0];
+  const other = lock.tryAcquire(ctx.configDir);
+  assert.strictEqual((await pass()).state, 'deferred');
+  other.release();
+  onBusy = () => (live = 'two'); // a person has moved it
+  assert.match((await pass()).reason, /^the accounts changed meanwhile/);
+  onBusy = () => (live = null); // the tool gave no answer this time
+  live = 'one';
+  assert.match((await pass()).reason, /could not be read again/);
+  live = 'one';
+  onBusy = () => (saved = ['one']); // a person has removed the target
+  assert.strictEqual((await pass()).state, 'deferred');
+  assert.deepStrictEqual(moves, []);
+  saved = ['one', 'two'];
+  onBusy = () => {};
+  assert.strictEqual((await pass()).state, 'switched');
+  assert.deepStrictEqual(moves, ['two']);
+  lock.tryAcquire(ctx.configDir).release(); // it was let go
 });
 
 test('Kiro: without opt-in readKiro skips on darwin even when run is injected; readKeychain enables it', async () => {

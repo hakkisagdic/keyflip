@@ -5,6 +5,8 @@ import path from 'path';
 import * as surfacesteps from '../src/surfacesteps.js';
 import * as antigravity from '../src/antigravity.js';
 import * as config from '../src/config.js';
+import * as ledger from '../src/ledger.js';
+import * as lock from '../src/lock.js';
 import { makeCtx } from './helpers.js';
 
 const NOW_MS = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -407,4 +409,72 @@ test('FAB-3513: a reading without an answer goes back but does not hold the logi
     assert.deepStrictEqual([r.antigravity.rolledBack, r.antigravity.held], [true, false]);
     assert.strictEqual(antigravity.loginFailed(ctx, 'acct-b', NOW_MS + 1000), null);
   }
+});
+
+test('FAB-3513: the agy step switches only under the lock, and what it read before the lock is looked at again', async function () {
+  const start = async function (atPgrep) {
+    const ctx = makeCtx();
+    config.set(ctx, 'autoswitch.surfaces', 'antigravity');
+    const kc = fakeKeychain();
+    const toks = await setupTwoAccounts(ctx, kc);
+    antigravity.writeLastUsage(ctx, 'acct-b', {
+      readAt: new Date(NOW_MS - 2 * 60 * 1000).toISOString(),
+      groups: { gemini: { windows: { weekly: { used: 10, left: 90, resetsAt: '2026-01-03T00:00:00Z' } } } },
+    });
+    const fresh = [];
+    const runner = async function (cmd, args) {
+      if (cmd === 'pgrep') {
+        if (atPgrep) await atPgrep(ctx, kc, toks);
+        return { code: 1, stdout: '', stderr: '' };
+      }
+      if (cmd === 'agy' && args.indexOf('/usage') !== -1) {
+        const isB = kc.state.current === toks.tokB;
+        if (isB) assert.strictEqual(lock.tryAcquire(ctx.configDir), null, 'the way back is under the same lock');
+        const left = isB || fresh.includes(kc.state.current) ? 0.9 : 0.02;
+        return { code: 0, stdout: usagePayload(left, 0.9), stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: '' };
+    };
+    const tick = () => surfacesteps.onTick(ctx, { runner: runner, keychain: kc.adapter, nowMs: NOW_MS });
+    return { ctx, kc, toks, tick, fresh };
+  };
+
+  let s = await start(null);
+  const other = lock.tryAcquire(s.ctx.configDir);
+  const wait = await s.tick();
+  assert.deepStrictEqual([wait.event, wait.antigravity.reason], ['agy-switch-pending', 'another keyflip is at work']);
+  assert.strictEqual(s.kc.state.current, s.toks.tokA);
+  other.release();
+  assert.strictEqual((await s.tick()).event, 'agy-switched');
+  lock.tryAcquire(s.ctx.configDir).release(); // it was let go
+
+  s = await start((ctx) => antigravity.removeCapture(ctx, 'acct-b'));
+  assert.strictEqual((await s.tick()).antigravity.reason, 'changed-meanwhile');
+  s = await start((ctx, kc, toks) => antigravity.switchTo(ctx, 'acct-b', { keychain: kc.adapter }));
+  assert.strictEqual((await s.tick()).antigravity.reason, 'changed-meanwhile');
+
+  // Put off, and then a person moved agy to a third account: the switch that was put off is of no use any more.
+  s = await start(null);
+  const third = JSON.stringify({ email: 'c@example.com', access_token: 'tok-c' });
+  s.kc.state.current = third;
+  await antigravity.capture(s.ctx, 'acct-c', { keychain: s.kc.adapter });
+  s.kc.state.current = s.toks.tokA;
+  const busy = lock.tryAcquire(s.ctx.configDir);
+  assert.strictEqual((await s.tick()).event, 'agy-switch-pending');
+  busy.release();
+  await antigravity.switchTo(s.ctx, 'acct-c', { keychain: s.kc.adapter });
+  s.fresh.push(third);
+  assert.strictEqual((await s.tick()).event, 'below');
+  assert.strictEqual(s.kc.state.current, third);
+  assert.strictEqual(surfacesteps.readPending(s.ctx), null);
+
+  // The login in place is in no saved copy: where it is kept is in the answer and in the ledger.
+  s = await start(null);
+  const strong = JSON.stringify({ email: 'a@example.com', token: { refresh_token: 'RT-FAKE-a' } });
+  fs.writeFileSync(path.join(s.ctx.configDir, 'surfaces', 'antigravity', 'acct-a', 'token.json'), strong);
+  const moved = await s.tick();
+  assert.strictEqual(moved.event, 'agy-switched');
+  assert.strictEqual(moved.antigravity.kept.length, 1);
+  const lines = ledger.query(s.ctx, { kind: 'limit.switch' });
+  assert.ok(lines[0].reason.endsWith(moved.antigravity.kept[0]), lines[0].reason);
 });

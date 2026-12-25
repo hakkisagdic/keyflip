@@ -27,6 +27,7 @@ import * as toolusage from './toolusage.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 import { isMissing, unreadable } from './readfault.js';
 import * as _lock from './lock.js';
+import { placeNow } from './savedlogin.js';
 import * as _journal from './kfagent/journal.js';
 
 const HOUR = 3600000;
@@ -618,7 +619,7 @@ function antigravityRows(ctx, deps, nowMs) {
         next: 'sign in to Antigravity as ' + c.email + ', then: keyflip antigravity capture ' + c.slug,
       });
     const tokenPath = path.join(ctx.configDir, 'surfaces', 'antigravity', c.slug, 'token.json');
-    const t = readJson(tokenPath);
+    const t = readJson(placeNow(tokenPath));
     if (!t)
       return row('antigravity', c.slug, 'cli', {
         kind: 'oauth',

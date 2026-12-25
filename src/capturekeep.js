@@ -285,33 +285,20 @@ function forgetAccount(ctx, account) {
   SURFACES.map((s) => surfaceDir(ctx, account, s))
     .concat(path.join(rootDir(ctx), safeSegment(account)))
     .forEach(dropIfEmpty);
-  // The kept copies of its desktop login (savedlogin.js): the ones that a newer copy of the same login followed go. So
-  // does a copy that a run cut short began: the login it was taken from was still in place then.
-  const keptApp = savedlogin.keptDir(ctx, account, 'app');
-  try {
-    fs.readdirSync(keptApp).forEach((n) => n.startsWith('.unfinished-') && remove(path.join(keptApp, n)));
-  } catch (e) {
-    failed(keptApp, 'read', e);
-  }
   const kept = savedlogin.remove(
     ctx,
     { account: account, kind: 'app', parts: appFiles(ctx, account) },
     { person: true },
   );
   if (kept.stays) stays.push(...kept.stays);
-  else stays.push({ path: keptApp, why: kept.detail || 'could not be removed' });
-  [keptApp, path.dirname(keptApp)].forEach(dropIfEmpty);
-  const unnamed = function (dir, what, count) {
-    try {
-      const n = count();
-      if (n)
-        stays.push({ path: dir, why: n + ' ' + what + ' login(s) a switch replaced; they do not say whose they are' });
-    } catch (e) {
-      failed(dir, 'read', e.cause || e);
-    }
-  };
-  unnamed(savedlogin.keptDir(ctx, null, 'app'), 'desktop', () => savedlogin.list(ctx, null, 'app').length);
-  unnamed(surfaceDir(ctx, ASIDE, 'browser'), 'browser', () => list(ctx, ASIDE, 'browser').length);
+  else stays.push({ path: savedlogin.keptDir(ctx, account, 'app'), why: kept.detail || 'could not be removed' });
+  const aside = surfaceDir(ctx, ASIDE, 'browser');
+  try {
+    const n = list(ctx, ASIDE, 'browser').length;
+    if (n) stays.push({ path: aside, why: n + ' browser login(s) a switch replaced; they do not say whose they are' });
+  } catch (e) {
+    failed(aside, 'read', e.cause || e);
+  }
   return stays;
 }
 

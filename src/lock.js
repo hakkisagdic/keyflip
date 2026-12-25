@@ -22,6 +22,7 @@ import { ownerState } from './lockowner.js';
 // A guard is held only for a re-read and a remove (microseconds). One whose owner died is reclaimed at
 // once; this is its staleMs (see judge) where the system cannot tell whose pid it is.
 const GUARD_STALE_MS = 5 * 60 * 1000;
+const STALE_MS = 5 * 60 * 1000; // the staleMs of the lock itself (see acquire)
 // Guards of guards (a remover that died holding a guard whose own remover died ...) are followed this deep.
 const GUARD_DEPTH = 3;
 
@@ -191,6 +192,17 @@ function removeIfSame(p, raw, staleMs, st, depth, next) {
   return 'busy';
 }
 
+// A lock of ours that could not be let go (a full disk, no free file handle). Its owner still runs, so nobody else may
+// take it away: it is tried again until it is gone. A process that ends meanwhile is a dead owner like any other.
+const AGAIN_MS = 5000;
+function letGo(file, raw, staleMs) {
+  try {
+    removeIfSame(file, raw, staleMs, { linkable: true }, 0);
+  } catch {
+    setTimeout(() => letGo(file, raw, staleMs), AGAIN_MS).unref();
+  }
+}
+
 // Is this the lock of a holder that asked for more time (holderContent) and still has some left?
 function stillBusy(info) {
   return !!(info && info.forMs > 0 && Date.now() < info.at + info.forMs);
@@ -216,7 +228,7 @@ async function acquire(configDir, opts) {
   const timeoutMs = opts.timeoutMs !== undefined ? opts.timeoutMs : 10000;
   // How old a lock must be to be reclaimed when nobody can tell whether its owner still runs (see judge), and the
   // longest a patient caller waits in all.
-  const staleMs = opts.staleMs !== undefined ? opts.staleMs : 5 * 60 * 1000;
+  const staleMs = opts.staleMs !== undefined ? opts.staleMs : STALE_MS;
   const st = { linkable: true };
   const start = Date.now();
   const patient = opts.timeoutMs === undefined || typeof opts.onWait === 'function';
@@ -247,11 +259,7 @@ async function acquire(configDir, opts) {
     if (held === null) return;
     const raw = held;
     held = null;
-    try {
-      removeIfSame(file, raw, staleMs, st, 0);
-    } catch {
-      /* unreadable or not removable — left for stale-reclaim */
-    }
+    letGo(file, raw, staleMs);
   }
 
   for (;;) {
@@ -283,6 +291,23 @@ async function acquire(configDir, opts) {
   }
 }
 
+// The same lock for a step that can be left for the next time and must not wait: -> { release() }, or null when another
+// one holds it.
+function tryAcquire(configDir, opts) {
+  const file = path.join(configDir, '.lock');
+  const st = { linkable: true };
+  const mine = holderContent(opts);
+  const release = () => letGo(file, mine, STALE_MS);
+  for (let tries = 0; tries < 5; tries++) {
+    if (createExclusive(file, mine, st)) return { release: release };
+    const raw = readRaw(file);
+    if (raw === null) continue; // it was just let go
+    const v = judge(file, raw, STALE_MS);
+    if (!v.gone && (!v.stale || removeIfSame(file, raw, STALE_MS, st, 0) === 'busy')) return null;
+  }
+  return null;
+}
+
 const EXIT_TEMPFAIL = 75;
 
 function isBusy(err) {
@@ -312,6 +337,7 @@ function busyMessage(what, err, opts) {
 
 export {
   acquire,
+  tryAcquire,
   EXIT_TEMPFAIL,
   isBusy,
   busyMessage,

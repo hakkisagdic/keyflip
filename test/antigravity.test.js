@@ -321,3 +321,18 @@ test('status() on darwin with no keychain adapter threads opts.run for attribute
   assert.strictEqual(read.keychainSkipped, undefined, 'the consent of the context counts');
   assert.deepStrictEqual([read.slug, asked], ['alpha', [true]]);
 });
+
+test('FAB-3513: a write to the Keychain has an end, and one without an answer is a failure', async function () {
+  const seen = [];
+  const late = function (cmd, args, input, opts) {
+    seen.push([args[0], opts && opts.timeoutMs]);
+    return { code: 1, stdout: '', stderr: '', timedOut: true };
+  };
+  const opts = { platform: 'darwin', run: late };
+  await assert.rejects(antigravity.writeKeychainToken('FAKE-token', opts), /failed to write keychain token/);
+  await assert.rejects(antigravity.deleteKeychainToken(opts), /failed to delete keychain token/);
+  assert.deepStrictEqual(seen, [
+    ['-i', 60000],
+    ['delete-generic-password', 60000],
+  ]);
+});

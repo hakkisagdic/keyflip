@@ -243,6 +243,51 @@ test('save(): a folder that cannot be moved in, or was cut on the way, leaves th
   assert.ok(kept(w, w.ext).some((k) => logOf(path.join(k.dir, 'store')) === 'state of delta'));
 });
 
+test('save(): an `.old` folder that is in the way is no way back, and a new folder that came in vain is not lost', function () {
+  const w = world();
+  const place = w.ext.parts.store;
+  savedlogin.save(w.ctx, w.ext, folder(w, 'alpha'), mine);
+  // From an older version, and a program has a file of it open.
+  fs.cpSync(place, place + '.old', { recursive: true });
+  fs.writeFileSync(path.join(place + '.old', 'Local', '000003.log'), 'state of delta');
+  const next = folder(w, 'beta');
+  const r = failing('rmSync', /alpha\.ext\.old$/, 'EBUSY', () => savedlogin.save(w.ctx, w.ext, next, person));
+  assert.strictEqual(r.reason, 'not-written');
+  assert.match(String(r.detail), /alpha\.ext\.old is in the way and cannot be removed \(EBUSY\)/);
+  assert.deepStrictEqual([place, place + '.old', next.store.folder].map(logOf), [
+    'state of alpha',
+    'state of delta',
+    'state of beta',
+  ]);
+  fs.rmSync(place + '.old', { recursive: true });
+  // Two folders that belong together: the second one cannot get its place.
+  const both = { ...w.ext, parts: { ...w.ext.parts, zwei: place + '2' } };
+  const other = path.join(w.ctx.configDir, 'browser-sessions', 'zwei');
+  fs.cpSync(next.store.folder, other, { recursive: true });
+  const parts = { ...next, zwei: { folder: other } };
+  const no = failing('renameSync', /alpha\.ext2$/, 'EIO', () => savedlogin.save(w.ctx, both, parts, person));
+  assert.strictEqual(no.reason, 'not-written');
+  assert.deepStrictEqual([place, next.store.folder, other].map(logOf), [
+    'state of alpha',
+    'state of beta',
+    'state of beta',
+  ]);
+  assert.ok(!fs.existsSync(place + '.old') && !fs.existsSync(place + '2'));
+});
+
+test('save(): a part that the new login does not have does not come back, and a clock that goes back deletes no new copy', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  const r = savedlogin.save(w.ctx, w.login, { 'token.json': 'token of beta', 'reg.json': null }, person);
+  assert.ok(r.ok && !fs.existsSync(w.at('reg.json') + '.old'));
+  assert.ok(savedlogin.save(w.ctx, w.login, { 'token.json': 'token of beta', 'reg.json': null }, person).ok);
+  assert.deepStrictEqual(saved(w.login), ['token of beta', null]);
+  for (let i = 0; i < 5; i++) savedlogin.save(w.ctx, w.login, two('v' + i), { ...mine, same: true });
+  w.ctx.now = () => '2020-01-01T00:00:00.000Z';
+  const last = savedlogin.save(w.ctx, w.login, two('v9'), { ...mine, same: true });
+  assert.strictEqual(textOf(path.join(String(last.kept), 'token.json')), 'token of v4');
+});
+
 test('a kept copy counts only when it reads back as the login that is there', function () {
   const w = world();
   savedlogin.save(w.ctx, w.login, two('alpha'), person);
@@ -303,6 +348,14 @@ test('saveAll(): logins that belong together are written all, or none', function
   );
   assert.match(String(no[0].detail), /^the tool login saved as beta stays/);
   assert.deepStrictEqual(all(), was);
+  // It is named that could not be written, not the last one.
+  const first = failing('renameSync', /alpha.token\.json$/, 'EIO', () =>
+    failing('writeFileSync', /alpha.token\.json$/, 'EIO', () => savedlogin.saveAll(w.ctx, items('2', person))),
+  );
+  assert.match(
+    String(first.detail),
+    /saved as alpha stays, .*could not be put back\. What was there is in .*kept-logins/,
+  );
 });
 
 test('keep(): a login that is about to be written over in a program is copied, or the answer is no', function () {
@@ -350,6 +403,45 @@ test('remove(): by a person the login goes, and what may be the only copy of ano
   assert.deepStrictEqual(saved(w.login), [null, null]);
 });
 
+test('remove(): of several logins all go, or none', function () {
+  const w = world();
+  const other = {
+    account: 'beta',
+    kind: 'tool',
+    parts: { 'token.json': path.join(w.ctx.configDir, 'b', 'token.json') },
+  };
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  savedlogin.save(w.ctx, other, { 'token.json': 'token of beta' }, person);
+  const all = () => saved(w.login).concat(saved(other));
+  const was = all();
+  for (const how of [{ person: true }, { person: false }])
+    for (const [name, on] of /** @type {[string, RegExp][]} */ ([
+      ['renameSync', /b.token\.json\.old$/],
+      ['rmSync', /alpha.token\.json\.old$/],
+    ])) {
+      // The first time that name is removed is the look for a left over one: nothing is there then.
+      const r = failing(name, on, 'EPERM', () => savedlogin.remove(w.ctx, [w.login, other], how));
+      assert.deepStrictEqual([r.ok, all()], [false, was], name);
+      assert.match(String(r.detail), /could not be removed \(EPERM\)/);
+    }
+  // One is gone already when the next cannot be deleted: the answer names it.
+  const real = fs.rmSync;
+  fs.rmSync = function (p, o) {
+    if (/b.token\.json\.old$/.test(String(p)) && fs.existsSync(p))
+      throw Object.assign(new Error('x'), { code: 'EPERM' });
+    return real(p, o);
+  };
+  let r;
+  try {
+    r = savedlogin.remove(w.ctx, [w.login, other], { person: true });
+  } finally {
+    fs.rmSync = real;
+  }
+  assert.strictEqual(r.reason, 'not-removed');
+  assert.match(String(r.detail), /EPERM at .*; removed: .*alpha.token\.json, .*alpha.reg\.json/);
+  assert.deepStrictEqual(all(), [null, null, 'token of beta']);
+});
+
 test('list(): a copy that says nothing about itself counts as one that may be the only one; an unfinished one is none', function () {
   const w = world();
   savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
@@ -361,4 +453,126 @@ test('list(): a copy that says nothing about itself counts as one that may be th
   assert.ok(!fs.existsSync(path.join(base, '.unfinished-999999999-ab')));
   assert.strictEqual(kept(w, w.login).length, 1 + savedlogin.KEEP_RENEWED);
   assert.strictEqual(savedlogin.remove(w.ctx, w.login, { person: true }).stays.length, 1);
+});
+
+const put = function (p, text) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, text);
+  return p;
+};
+
+test('remove(): the half copies of a run that died go with the login; those of a running process stay and are named', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  const halves = (pid) => [
+    put(path.join(savedlogin.keptDir(w.ctx, 'alpha', 'tool'), '.unfinished-' + pid + '-ab', 'token.json'), 'half'),
+    put(path.join(savedlogin.keptDir(w.ctx, null, 'tool'), '.unfinished-' + pid + '-ab', 'token.json'), 'half'),
+    put(w.at('token.json.tmp-' + pid + '-1'), 'half'),
+  ];
+  const dead = halves(999999999); // no process has this number
+  const alive = halves(process.pid);
+  put(w.at('meta.json'), '{}');
+  const dir = path.dirname(w.at('x'));
+  const r = savedlogin.remove(w.ctx, w.login, { person: true, folder: dir });
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(dead.map(textOf), [null, null, null]);
+  assert.deepStrictEqual(alive.map(textOf), ['half', 'half', 'half']);
+  const named = [path.dirname(alive[0]), path.dirname(alive[1]), alive[2]];
+  assert.deepStrictEqual(r.stays.map((s) => s.path).sort(), named.sort());
+  r.stays.forEach((s) => assert.match(s.why, /still running/));
+  assert.deepStrictEqual(fs.readdirSync(dir), [path.basename(alive[2])], 'all the rest of the folder goes');
+});
+
+test('remove(): a copy of nobody’s that is this very login goes too, any other one is named; no empty folder is left', function () {
+  const w = world();
+  for (const who of ['alpha 0', 'alpha 1']) savedlogin.keep(w.ctx, null, 'tool', two(who));
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true });
+  assert.deepStrictEqual(savedlogin.remove(w.ctx, w.login, { person: true }).stays, []);
+  assert.deepStrictEqual(fs.readdirSync(path.join(w.ctx.configDir, savedlogin.ROOT)), []);
+
+  savedlogin.keep(w.ctx, null, 'tool', two('a stranger'));
+  savedlogin.save(w.ctx, w.login, two('alpha 2'), person);
+  const { stays } = savedlogin.remove(w.ctx, w.login, { person: true });
+  assert.strictEqual(stays.length, 1);
+  assert.strictEqual(stays[0].path, savedlogin.keptDir(w.ctx, null, 'tool'));
+  assert.match(stays[0].why, /^1 tool login\(s\).*do not say whose/);
+  assert.strictEqual(savedlogin.list(w.ctx, null, 'tool').length, 1);
+});
+
+test('remove(): the kept copies are listed before the login goes, and what fails after it is named', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true });
+  const no = denying(savedlogin.keptDir(w.ctx, 'alpha', 'tool'), () =>
+    savedlogin.remove(w.ctx, w.login, { person: true }),
+  );
+  assert.deepStrictEqual([no.ok, no.reason], [false, 'unreadable']);
+  assert.deepStrictEqual(saved(w.login), Object.values(two('alpha 1')), 'not removed, as it says');
+
+  const copy = kept(w, w.login)[0].dir;
+  const dir = path.dirname(w.at('x'));
+  const r = failing('rmSync', /(?:kept-logins.*Z|tool.alpha)$/, 'EACCES', () =>
+    savedlogin.remove(w.ctx, w.login, { person: true, folder: dir }),
+  );
+  assert.strictEqual(r.ok, true);
+  assert.deepStrictEqual(saved(w.login), [null, null]);
+  const why = 'could not be removed (EACCES)';
+  assert.deepStrictEqual(r.stays, [
+    { path: copy, why: why },
+    { path: dir, why: why },
+  ]);
+});
+
+test('placeNow(): the login of a removal that was cut is found under its `.old` name, and the next removal ends it', function () {
+  const w = world();
+  savedlogin.save(w.ctx, w.login, two('alpha'), person);
+  const p = w.at('token.json');
+  assert.strictEqual(savedlogin.placeNow(p), p);
+  fs.renameSync(p, p + '.old');
+  assert.strictEqual(savedlogin.placeNow(p), p + '.old');
+  assert.strictEqual(savedlogin.placeNow(w.at('none.json')), w.at('none.json'));
+  assert.ok(savedlogin.remove(w.ctx, w.login, { person: true }).ok);
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(p)), []);
+});
+
+test('renew(): a reading writes under the lock, and only over the login it knew', function () {
+  const w = world();
+  const lockFile = path.join(w.ctx.configDir, '.lock');
+  const write = function () {
+    assert.ok(fs.existsSync(lockFile), 'the lock is held');
+    return savedlogin.save(w.ctx, w.login, two('alpha 1'), { ...mine, same: true }).wrote;
+  };
+  assert.strictEqual(savedlogin.markOf(w.login), null);
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, null, write), null, 'there was none');
+
+  savedlogin.save(w.ctx, w.login, two('alpha 0'), person);
+  const was = savedlogin.markOf(w.login);
+  assert.ok(was && !was.includes('token of'), 'the mark does not hold the login');
+  // Another keyflip has the lock.
+  put(lockFile, JSON.stringify({ pid: process.pid, at: Date.now(), token: 'x' }));
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, was, write), null);
+  assert.deepStrictEqual(saved(w.login), Object.values(two('alpha 0')));
+  fs.rmSync(lockFile);
+
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, was, write), true);
+  assert.ok(!fs.existsSync(lockFile), 'and let go');
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, was, write), null, 'another one is there now');
+  const now = savedlogin.markOf(w.login);
+  savedlogin.remove(w.ctx, w.login, { person: true });
+  assert.strictEqual(savedlogin.renew(w.ctx, w.login, now, write), null, 'it was removed');
+  assert.deepStrictEqual(saved(w.login), [null, null]);
+});
+
+test('tellKept(): names the copy, and no more says that nothing was changed', function () {
+  const e = Object.assign(new Error('not switched, nothing was changed: x. Nothing was changed.'), { code: 'X' });
+  assert.strictEqual(savedlogin.tellKept(e, null), e);
+  assert.match(e.message, /nothing was changed: x/);
+  const told = savedlogin.tellKept(e, '/made-up/copy');
+  assert.deepStrictEqual([told === e, told.code, told.kept], [true, 'X', '/made-up/copy']);
+  assert.strictEqual(
+    told.message,
+    'not switched, the login in place was not changed: x. The login in place was not changed. ' +
+      'The login that was in place is kept in /made-up/copy',
+  );
 });

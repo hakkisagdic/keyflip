@@ -36,12 +36,21 @@ import * as _antigravity from './antigravity.js';
 // ---------------------------------------------------------------------------
 function defaultRunner(cmd, args, opts) {
   // Synchronous CLI runner. Wrapped so a missing binary (ENOENT) or any spawn
-  // failure returns a shaped result instead of throwing.
+  // failure returns a shaped result instead of throwing. A reading asks nobody for a sign-in: the tool has no input and
+  // the first `open` on its PATH refuses. That `open` is there for the time of the run, so what the tool started must
+  // not outlive it: a tool out of time is ended with its whole process group.
   try {
-    const r = child_process.spawnSync(cmd, args || [], {
-      encoding: 'utf8',
-      timeout: (opts && opts.timeoutMs) || 5000,
-      maxBuffer: 8 * 1024 * 1024,
+    const r = _agyusage.withoutOpeners((env) => {
+      const done = child_process.spawnSync(cmd, args || [], {
+        encoding: 'utf8',
+        timeout: (opts && opts.timeoutMs) || 5000,
+        maxBuffer: 8 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: env,
+        detached: process.platform !== 'win32',
+      });
+      if (done.error && done.pid && process.platform !== 'win32') _agyusage.killGroup(done.pid, 'SIGKILL');
+      return done;
     });
     if (r.error) return { code: -1, stdout: '', stderr: String(r.error.message || r.error), error: true };
     return { code: typeof r.status === 'number' ? r.status : -1, stdout: r.stdout || '', stderr: r.stderr || '' };
@@ -54,6 +63,9 @@ function resolveDeps(deps) {
   deps = deps || {};
   return {
     runner: deps.runner || defaultRunner,
+    // agy opens a sign-in page when its silent login fails, so agyusage.js starts it itself. Only a runner that the
+    // caller handed in (a test) stands in for that start; defaultRunner never does.
+    agyRunner: deps.runner,
     // fetch defaults to NULL (fail-closed), NOT the global fetch: an 'api' provider reads a
     // real token from env into an Authorization header, so implicitly defaulting to the global
     // fetch would send the user's live provider tokens over the network from any caller (incl.
@@ -678,7 +690,7 @@ const antigravityProvider = {
   },
   read: async function (ctx, deps) {
     const res = await _agyusage.readUsage(ctx, {
-      runner: deps.runner,
+      runner: deps.agyRunner,
       now: deps.now,
       timeoutMs: _agyusage.AGY_TIMEOUT_MS,
     });

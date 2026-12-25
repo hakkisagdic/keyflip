@@ -4,6 +4,9 @@
 // windows (5h, weekly) into { used, left, resetsAt }, and writes lastUsage (never secrets)
 // into the active capture's meta.json.
 import { spawn } from 'child_process';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { withUserBin } from './exec.js';
 import { liveSlug, writeLastUsage } from './antigravity.js';
 import * as loginhold from './loginhold.js';
@@ -14,6 +17,40 @@ const AGY_TIMEOUT_MS = 60000;
 // terminal it opens an interactive browser OAuth on the owner's screen (5 Dec 2026, several times). A reading must
 // therefore never give agy a controlling terminal: the child starts in its own session (detached => setsid on POSIX)
 // with stdin closed. A detached child is not reaped with us, so the timeout ends the whole process group.
+// Since 1.5.26 agy starts `open <sign-in page>` even without a terminal, so the first `open` on its PATH is one that
+// refuses. No refusing `open`, no reading: a slow Keychain is enough to make the silent login fail.
+const OPENERS = ['open', 'xdg-open'];
+function refusingOpeners() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keyflip-no-open-'));
+  OPENERS.forEach(function (name) {
+    fs.writeFileSync(path.join(dir, name), '#!/bin/sh\necho "a keyflip reading opens no page" >&2\nexit 1\n', {
+      mode: 0o755,
+    });
+  });
+  return dir;
+}
+
+function removeOpeners(dir) {
+  try {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* a few bytes in the temp folder */
+  }
+}
+
+// The same for a reading that waits for its tool: `start` gets the environment with the refusing `open` first.
+function withoutOpeners(start) {
+  const env = Object.assign({}, process.env);
+  if (process.platform === 'win32') return start(env);
+  const shims = refusingOpeners();
+  try {
+    env.PATH = shims + path.delimiter + (env.PATH || '');
+    return start(env);
+  } finally {
+    removeOpeners(shims);
+  }
+}
+
 const KILL_GRACE_MS = 1500;
 const REAP_WAIT_MS = 1000;
 // A caller with a time budget gets its answer, and no process left behind, before the budget ends: the request to end
@@ -40,18 +77,35 @@ function killGroup(pid, sig) {
   }
 }
 
+// The one place that starts agy, whoever asks. `start` can stand in for the start of the process (a test does that);
+// what keeps agy from opening something is made here and handed to it: the PATH with the refusing `open` first, and a
+// session of its own. A `start` that does not take both from its options is not one for agy.
+async function startAgy(start, args, opts) {
+  const posix = process.platform !== 'win32';
+  let shims = null;
+  try {
+    const env = Object.assign({}, withUserBin(undefined) || process.env);
+    if (posix) {
+      shims = refusingOpeners();
+      env.PATH = shims + path.delimiter + (env.PATH || '');
+    }
+    return await start('agy', args, Object.assign({}, opts, { env: env, detached: posix }));
+  } finally {
+    removeOpeners(shims);
+  }
+}
+
 function defaultRunner(cmd, args, opts) {
-  const timeoutMs = (opts && opts.timeoutMs) || AGY_TIMEOUT_MS;
-  const graceMs = (opts && opts.graceMs) || KILL_GRACE_MS;
+  const timeoutMs = opts.timeoutMs || AGY_TIMEOUT_MS;
+  const graceMs = opts.graceMs || KILL_GRACE_MS;
   return new Promise(function (resolve) {
     let child;
     const posix = process.platform !== 'win32';
     try {
-      child = spawn(cmd, args || [], {
-        detached: posix,
+      child = spawn(cmd, args, {
+        detached: opts.detached,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: withUserBin(opts && opts.env),
-        cwd: opts && opts.cwd,
+        env: opts.env,
       });
     } catch (e) {
       resolve({ code: 1, stdout: '', stderr: '', error: e, timedOut: false });
@@ -90,12 +144,13 @@ function defaultRunner(cmd, args, opts) {
         error: spawnError,
         timedOut: timedOut,
       };
-      if (!posix || !child.pid) return resolve(result);
+      const done = () => resolve(result);
+      if (!posix || !child.pid) return done();
       killGroup(child.pid, 'SIGKILL');
       // answer only once the group is really gone (a killed child stays a zombie until it is reaped)
       const until = Date.now() + Math.min(REAP_WAIT_MS, graceMs);
       const poll = function () {
-        if (!groupAlive(child.pid) || Date.now() >= until) return resolve(result);
+        if (!groupAlive(child.pid) || Date.now() >= until) return done();
         setTimeout(poll, 20);
       };
       poll();
@@ -331,8 +386,18 @@ function isLoginRefusal(res) {
 }
 
 // -> { status: 'ok' | 'unknown', readAt, credits, groups, windows, reason?, refused? }. refused: true only when agy
-// itself turned the login away.
+// itself turned the login away. opts.confirmRefusal: after a switch, one refusal is asked about again a little later:
+// a Keychain that answers slowly makes agy refuse a good login, and a refusal holds it back for a day.
+const REFUSAL_WAIT_MS = 10 * 1000;
 async function readUsage(ctx, opts) {
+  const first = await readOnce(ctx, opts);
+  if (!opts || !opts.confirmRefusal || first.refused !== true) return first;
+  const waitMs = process.env.KEYFLIP_TEST_OFFLINE === '1' ? 0 : REFUSAL_WAIT_MS;
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  return readOnce(ctx, opts);
+}
+
+async function readOnce(ctx, opts) {
   opts = opts || {};
   const runner = typeof opts.runner === 'function' ? opts.runner : defaultRunner;
   const timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : AGY_TIMEOUT_MS;
@@ -374,7 +439,7 @@ async function readUsage(ctx, opts) {
 
   let usageRes;
   try {
-    usageRes = await runner('agy', ['-p', '/usage', '--output-format', 'json'], usageOpts);
+    usageRes = await startAgy(runner, ['-p', '/usage', '--output-format', 'json'], usageOpts);
   } catch (e) {
     usageRes = null;
   }
@@ -409,7 +474,7 @@ async function readUsage(ctx, opts) {
     if (creditsOpts) {
       let credRes;
       try {
-        credRes = await runner('agy', ['-p', '/credits', '--output-format', 'json'], creditsOpts);
+        credRes = await startAgy(runner, ['-p', '/credits', '--output-format', 'json'], creditsOpts);
       } catch (e) {
         credRes = null;
       }
@@ -440,4 +505,13 @@ async function readUsage(ctx, opts) {
   };
 }
 
-export { AGY_TIMEOUT_MS, normalizePoolName, parseUsageJson, parseCreditsJson, poolStats, readUsage };
+export {
+  AGY_TIMEOUT_MS,
+  normalizePoolName,
+  parseUsageJson,
+  parseCreditsJson,
+  poolStats,
+  readUsage,
+  withoutOpeners,
+  killGroup,
+};

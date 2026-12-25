@@ -6,7 +6,6 @@
 // { file: { function: number of writes } }
 export const AROUND = {
   'accountdir.js': { syncBack: 1 },
-  'antigravity.js': { capture: 3, switchTo: 1, removeCapture: 1 },
   'browser.js': { saveSession: 2, rmTree: 1, snapshotExtension: 9, forgetAccount: 1 },
   'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
   'cli.js': { cmdAddToken: 1, wipeKeyflipData: 3 },
@@ -14,7 +13,6 @@ export const AROUND = {
   'codex.js': { refreshLive: 3, capture: 2, removeCapture: 1, switchTo: 3 },
   'commandcode.js': { capture: 2, removeAccount: 1 },
   'core.js': { refreshCurrent: 1, removeProfile: 2, forgetKeychainLogins: 1 },
-  'kiro.js': { keepEarlierIde: 2, captureAccount: 5, importLegacy: 5, removeAccount: 1 },
   'kiroapikey.js': { addByValue: 1, removeKey: 2 },
   'login.js': { performLogin: 1, captureFromIso: 1, performLoginManual: 1, performLongLived: 2 },
   'oauth.js': { refreshOneInternal: 1 },
@@ -27,7 +25,7 @@ export const AROUND = {
 
 export const OTHER = {
   'accountdir.js': { prepare: 3, forgetDir: 2 },
-  'antigravity.js': { writeActive: 1, writeLastUsage: 1 },
+  'antigravity.js': { writeActive: 1, writeLastUsage: 1, capture: 2 },
   'appauth.js': {
     copyCookieDb: 2,
     liveAppSession: 1,
@@ -94,7 +92,15 @@ export const OTHER = {
     engage: 2,
     release: 4,
   },
-  'kiro.js': { clearLoginFailed: 1, compileHelper: 1, ensureHelper: 1, restoreFile: 2, switchAccount: 2 },
+  'kiro.js': {
+    captureAccount: 2,
+    importLegacy: 1,
+    clearLoginFailed: 1,
+    compileHelper: 1,
+    ensureHelper: 1,
+    restoreFile: 2,
+    switchAccount: 2,
+  },
   'kiroapikey.js': { writeMeta: 1, readOwnedKey: 2 },
   'loginhealth.js': { writeJson: 2 },
   'oauth.js': { writeRefreshState: 1 },

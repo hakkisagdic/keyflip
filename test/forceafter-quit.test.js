@@ -113,6 +113,7 @@ const OTHERS = {
   'mcpstale.js delegateCall': 'the call it started',
   'mcpstale.js killChildPid': 'the same',
   'pools.js endChild': 'the command it started',
+  'provusage.js defaultRunner': 'the usage command it started',
   'proxy.js stop': 'the proxy of keyflip',
   'proxyroutes.js finish': 'the hook it started',
   'runner.js fastAlive': 'signal 0',

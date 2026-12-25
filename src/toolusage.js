@@ -74,8 +74,9 @@ const KIRO_NOT_READ = 'Kiro login not read: ';
 const kiroUnknown = (why) => ({ state: 'unknown', reason: KIRO_NOT_READ + why });
 
 // The CLI renews its own token when it runs (`whoami` is read-only and cheap). It reads the Keychain itself, so it
-// is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js).
-// -> null, or why the login must not be read now.
+// is not started at all while a hold stands, another read waits, or the last one got no answer (kirohold.js), nor while
+// another kiro-cli works and renews the login itself (kiro.kiroInUse).
+// -> { email: who is signed in, when it said so } or { why: the login must not be read now }
 function wakeKiroCli(ctx, deps, run) {
   let who;
   try {
@@ -83,10 +84,11 @@ function wakeKiroCli(ctx, deps, run) {
       run(deps.kiroCli || 'kiro-cli', ['whoami'], undefined, { timeoutMs: 20000, killGroup: true }),
     );
   } catch {
-    return 'kiro-cli could not be started';
+    return { why: 'kiro-cli could not be started' };
   }
-  if (!who.ok) return who.reason;
-  return who.result && who.result.timedOut ? 'kiro-cli gave no answer in time' : null;
+  if (!who.ok) return { why: who.reason };
+  if (who.result && who.result.timedOut) return { why: 'kiro-cli gave no answer in time' };
+  return { email: who.result && who.result.code === 0 ? kiro.parseWhoami(who.result.stdout) : null };
 }
 async function readKiro(ctx, deps) {
   deps = deps || {};
@@ -103,14 +105,24 @@ async function readKiro(ctx, deps) {
     return { reason: 'Kiro CLI Keychain read skipped (set KEYFLIP_KIRO_KEYCHAIN=1 to read)' };
   }
   const run = deps.run || execRun;
-  const why = wakeKiroCli(ctx, deps, run);
-  if (why) return kiroUnknown(why);
-  const raw = kiro.readCliRaw(ctx, { run: run });
+  const held = kirohold.blocked(ctx, deps);
+  if (held) return kiroUnknown(held);
+  const used = kiro.kiroInUse(ctx, { run: run, running: deps.running });
+  if (used && used.renewing) return kiroUnknown('kiro-cli is running and renews it now');
+  // Read before kiro-cli is asked too: it may renew the login, and this one says which saved account it is.
+  const before = used ? null : kiro.readCliRaw(ctx, { run: run });
+  if (before && before.held && !before.present) return kiroUnknown(before.held);
+  const woke = used ? { email: null } : wakeKiroCli(ctx, deps, run);
+  if (woke.why) return kiroUnknown(woke.why);
+  const raw = used ? used.raw : kiro.readCliRaw(ctx, { run: run });
   if (raw.held && !raw.present) return kiroUnknown(raw.held);
   // There and not readable (refused, locked) is not the same as signed out: the last reading is kept.
   if (raw.corrupt) return kiroUnknown('it could not be understood');
   if (!raw.present && !raw.missing) return kiroUnknown('the read was refused, or the Keychain is locked');
   if (!raw.present) return { reason: 'no Kiro CLI login on this machine' };
+  // kiro-cli renewed it to answer: the saved one is spent, whatever the usage service says below.
+  if (before && before.present && before.token !== raw.token)
+    kiro.renewCopy(ctx, raw, woke.email, { run: run }, before);
   const r = await getJson(
     doFetch,
     'https://q.us-east-1.amazonaws.com/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST',
@@ -121,6 +133,8 @@ async function readKiro(ctx, deps) {
   );
   if (!r.body)
     return { reason: 'the usage call answered HTTP ' + (r.status || '?') + ' (sign in again: kiro-cli login)' };
+  // The service took this login: the saved copy gets what was renewed since.
+  kiro.renewCopy(ctx, raw, woke.email, { run: run }, before);
   const p = parseKiro(r.body);
   if (!p || p.used === null) return { reason: 'the usage answer carried no limit' };
   return {
@@ -701,6 +715,7 @@ async function readAgy(ctx, deps) {
   });
   if (!res || res.status !== 'ok')
     return { slug: slug, status: 'unknown', reason: (res && res.reason) || 'agy gave no reading' };
+  await antigravity.renewCopy(ctx, slug, { keychain: deps.keychain });
   return { slug: slug, status: 'ok', readAt: res.readAt };
 }
 
