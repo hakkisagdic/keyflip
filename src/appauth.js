@@ -16,7 +16,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
-import { atomicWrite } from './fsutil.js';
+import { atomicWrite, stageWrite } from './fsutil.js';
 import { run } from './exec.js';
 import * as profiles from './profiles.js';
 import * as _win from './wincrypt.js';
@@ -778,6 +778,42 @@ function pruneConfigBackups(ctx, keep) {
 
 const UNTOUCHED = 'the app keeps the login it had';
 
+function readOrNull(file) {
+  try {
+    return fs.readFileSync(file);
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+// Make a file what it was (null: absent) after a write that failed. -> is it?
+function putBack(file, before) {
+  const is = function () {
+    try {
+      const now = readOrNull(file);
+      return now === null || before === null ? now === before : now.equals(before);
+    } catch {
+      return false;
+    }
+  };
+  if (is()) return true; // the write did not get as far as the file
+  if (before === null) dropFile(file);
+  else {
+    try {
+      atomicWrite(file, before);
+    } catch (e) {
+      dropFile(e && e.tmpPath);
+      try {
+        fs.writeFileSync(file, before); // no room for a second copy
+      } catch {
+        /* is() says so */
+      }
+    }
+  }
+  return is();
+}
+
 // Restore profile <name>'s desktop login into config.json. App must be closed.
 // When opts.instanceUserDataDir is given, the cookie snapshot goes into that
 // isolated clone instead of the base app dir; the token cache still lands in
@@ -807,10 +843,11 @@ function applyFromProfile(ctx, name, opts) {
   }
 
   // Back up config.json once (keep the last few).
+  let copy = null;
   try {
     const ts = String(ctx.now()).replace(/[:.]/g, '-');
     const bdir = path.join(ctx.configDir, 'backups');
-    copyBackupExclusive(cp, bdir, 'config-' + ts, '.json');
+    copy = copyBackupExclusive(cp, bdir, 'config-' + ts, '.json');
     pruneConfigBackups(ctx, 5);
   } catch (e) {
     /* non-fatal */
@@ -833,42 +870,56 @@ function applyFromProfile(ctx, name, opts) {
   // The session cookies are the app's actual login: without them the app re-authenticates from the old cookie and
   // rewrites the old tokens. The two files belong together, so either both are written (a Ctrl+C waits for that) or the
   // app keeps the login it had: the token of one account beside the cookie of another would be saved as the first one's.
+  // Both are complete beside their targets before the first one is replaced. The cookies go first: the app holds that
+  // file open more often, and while it cannot be written nothing else has changed.
   const ck = opts.instanceUserDataDir ? path.join(opts.instanceUserDataDir, 'Cookies') : cookiesPath(ctx);
   const journal = opts.instanceUserDataDir
     ? path.join(opts.instanceUserDataDir, 'Cookies-journal')
     : cookiesJournalPath(ctx);
   const notPut = function (e, left) {
-    const why = "the saved desktop login for '" + name + "' could not be put in place (" + ((e && e.code) || 'error');
-    return { ok: false, reason: why + '); ' + left };
+    const code = (e && ((e.cause && e.cause.code) || e.code)) || 'error';
+    const why = "the saved desktop login for '" + name + "' could not be put in place (" + code + '); ';
+    return { ok: false, reason: why + left };
   };
-  let before;
-  let jar;
+  let files;
   try {
-    before = fs.readFileSync(cp);
-    jar = fs.readFileSync(savedCkPre);
+    files = [
+      { at: ck, data: fs.readFileSync(savedCkPre), before: readOrNull(ck) },
+      { at: cp, data: JSON.stringify(cfg, null, 2), before: fs.readFileSync(cp) },
+    ];
   } catch (e) {
     return notPut(e, UNTOUCHED);
   }
   return signalsLater(function () {
+    const staged = [];
+    const tried = [];
     try {
-      atomicWrite(cp, JSON.stringify(cfg, null, 2)); // keeps the file's mode
+      files.forEach((f) => staged.push(stageWrite(f.at, f.data))); // keeps the file's mode
+      files.forEach(function (f, i) {
+        tried.push(f);
+        staged[i].put();
+      });
     } catch (e) {
-      return notPut(e, e && e.tmpPath ? e.message : UNTOUCHED);
-    }
-    try {
-      atomicWrite(ck, jar);
-    } catch (e) {
-      if (e && e.tmpPath) dropFile(e.tmpPath); // the saved login still holds the same
-      try {
-        atomicWrite(cp, before);
-      } catch (e2) {
-        return notPut(e, 'config.json could not be put back either, so sign in in Claude once');
-      }
-      return notPut(e, UNTOUCHED);
+      staged.forEach((s) => dropFile(s.tmp)); // first, for they take the room; the saved login still holds the same
+      const lost = tried.filter((f) => !putBack(f.at, f.before)).map((f) => f.at);
+      return notPut(e, lost.length ? notPutBack(lost, cp, copy) : UNTOUCHED);
     }
     dropFile(journal); // a stale journal of the cookies before
     return { ok: true };
   });
+}
+
+// What is wrong with the app's login now, and what to do. lost: the files that are not what they were.
+function notPutBack(lost, cp, copy) {
+  const one = lost.length === 1;
+  const config = lost.indexOf(cp) !== -1;
+  return (
+    lost.join(' and ') +
+    ' could not be put back either and may be damaged, so the app may be signed out or on the wrong account. ' +
+    'Quit Claude' +
+    (config && copy ? ', copy ' + copy + ' over ' + (one ? 'that file' : cp) : '') +
+    ' and run the same command again, or sign in in Claude once'
+  );
 }
 
 // Sign the desktop app out: remove its login tokens from config.json (app closed).

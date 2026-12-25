@@ -518,6 +518,67 @@ test('applyFromProfile leaves the login that was there when the cookies cannot b
   }
 });
 
+// Windows: Claude or a virus scanner holds a file open, so it cannot be replaced, and writing into it stops half way.
+test('applyFromProfile puts back what a write that failed has damaged, and says so when it cannot', function (t) {
+  const own = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
+  t.after(() => Object.assign(fs, own));
+  const other = JSON.stringify({ keep: 'me', 'oauth:tokenCacheV2': 'TOKEN-B-V2' });
+  // file: which one; times: how many writes into it stop half way.
+  const apply = function (file, times, cookiesBefore) {
+    const s = setup();
+    appauth.snapshotToProfile(s.ctx, 'A');
+    own.writeFileSync(s.cfg, other);
+    if (cookiesBefore === null) fs.rmSync(s.cookies);
+    else own.writeFileSync(s.cookies, cookiesBefore);
+    const bad = s[file];
+    let left = times;
+    fs.renameSync = function (from, to) {
+      if (to === bad) throw Object.assign(new Error('made up'), { code: 'EPERM' });
+      return own.renameSync(from, to);
+    };
+    fs.writeFileSync = function (to, data) {
+      if (to !== bad || left-- <= 0) return own.writeFileSync.apply(fs, arguments);
+      own.writeFileSync(to, String(data).slice(0, 5));
+      throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+    };
+    const r = appauth.applyFromProfile(s.ctx, 'A');
+    Object.assign(fs, own);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /^the saved desktop login for 'A' could not be put in place \(EBUSY\); /);
+    assert.deepStrictEqual(
+      fs.readdirSync(s.ctx.appDataDir).filter((n) => n.includes('.tmp-')),
+      [],
+      'no copy of a login is left',
+    );
+    const read = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null);
+    return Object.assign(s, { reason: r.reason, now: [read(s.cfg), read(s.cookies)] });
+  };
+  const B = 'sessionKey COOKIES-B';
+  for (const file of ['cookies', 'cfg'])
+    for (const before of [B, null]) {
+      const s = apply(file, 1, before);
+      assert.deepStrictEqual(s.now, [other, before], file);
+      assert.match(s.reason, /; the app keeps the login it had$/);
+    }
+
+  const c = apply('cookies', 9, B);
+  assert.deepStrictEqual(c.now, [other, 'sessi'], 'the token of the other account is not beside it');
+  assert.doesNotMatch(c.reason, /keeps the login it had|over that file/);
+  assert.ok(c.reason.includes(c.cookies + ' could not be put back either and may be damaged'), c.reason);
+  assert.match(c.reason, /Quit Claude and run the same command again, or sign in in Claude once/);
+  // What it says to do works.
+  assert.strictEqual(appauth.applyFromProfile(c.ctx, 'A').ok, true);
+
+  const d = apply('cfg', 9, B);
+  assert.strictEqual(d.now[1], B);
+  assert.doesNotMatch(d.reason, /keeps the login it had/);
+  assert.ok(d.reason.includes(d.cfg + ' could not be put back either and may be damaged'), d.reason);
+  const copy = /Quit Claude, copy (.*) over that file and run the same command again/.exec(d.reason);
+  assert.strictEqual(fs.readFileSync(copy[1], 'utf8'), other);
+  fs.copyFileSync(copy[1], d.cfg);
+  assert.strictEqual(appauth.applyFromProfile(d.ctx, 'A').ok, true);
+});
+
 test(
   'Ctrl+C does not leave the token of one account beside the cookie of another',
   { skip: process.platform === 'win32' },
@@ -527,15 +588,17 @@ test(
     fs.writeFileSync(s.cfg, JSON.stringify({ 'oauth:tokenCacheV2': 'TOKEN-B-V2' }));
     fs.writeFileSync(s.cookies, 'sessionKey COOKIES-B');
     const file = path.join(s.ctx.home, 'apply.mjs');
-    // The signal comes when the token is in place, and is given time to arrive.
+    // The signal comes when the first of the two files is in place, and is given time to arrive.
     fs.writeFileSync(
       file,
       `import fs from 'fs';
 import * as appauth from ${JSON.stringify(new URL('../src/appauth.js', import.meta.url).href)};
 const rename = fs.renameSync;
+let sent = false;
 fs.renameSync = function (a, b) {
   rename(a, b);
-  if (!String(b).endsWith('config.json')) return;
+  if (sent || !/(config\\.json|Cookies)$/.test(String(b))) return;
+  sent = true;
   process.kill(process.pid, 'SIGINT');
   const t = Date.now();
   while (Date.now() - t < 200);

@@ -11,6 +11,7 @@ import * as cli from '../src/cli.js';
 import * as config from '../src/config.js';
 import * as desktophold from '../src/desktophold.js';
 import * as desktoprestart from '../src/desktoprestart.js';
+import * as exec from '../src/exec.js';
 import * as fa from '../src/forceafter.js';
 import * as lock from '../src/lock.js';
 import * as notify from '../src/notify.js';
@@ -29,6 +30,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const idOf = (name) => 'local_' + name;
 const alive = (p) => p.exitCode === null && p.signalCode === null;
 
+const CHANNEL = path.resolve('/made-up/notice-channel');
 function machine(t) {
   const ctx = makeCtx({ platform: 'darwin', appDataDir: true });
   t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
@@ -40,8 +42,11 @@ function machine(t) {
     process.exitCode = 0;
   });
   ctx.fetch = null;
-  // The tests have no terminal: without a channel that takes the notice nobody would be asked, and nothing cut.
-  notify.setConfig(ctx, { command: [process.execPath, '-e', ''] });
+  // The tests have no terminal: without a channel that takes the notice nobody would be asked, and nothing cut. This one
+  // takes it at once: a real process can start later than the time limit of the channel allows, on a busy machine or
+  // when shortNaps() cuts that limit too, and then the notice counts as not sent.
+  notify.setConfig(ctx, { command: [CHANNEL] });
+  ctx.run = (bin, ...more) => (bin === CHANNEL ? { code: 0, stdout: '', stderr: '' } : exec.run(bin, ...more));
   ctx.forceAnswerMs = 30;
   for (const n of ['home', 'work']) {
     profiles.write(ctx.configDir, {
@@ -365,7 +370,7 @@ for (const answer of ['another account', 'a no'])
 
 // Saved logins of the app, and the one it has now. -> the text of the latter
 function appLogins(ctx) {
-  ctx.run = (bin) => ({ code: bin === process.execPath ? 0 : 1, stdout: '', stderr: '' });
+  ctx.run = (bin) => ({ code: bin === CHANNEL ? 0 : 1, stdout: '', stderr: '' });
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
   fs.mkdirSync(ctx.appDataDir, { recursive: true });
   for (const n of ['home', 'work']) {

@@ -168,6 +168,73 @@ test('undo and restore keep the chosen account and the applied fleet commands, a
   assert.deepStrictEqual(both(c), ['TWO', 'third']);
 });
 
+// keyflip.log gets lines without an entry in the history; git refused to revert as soon as it had one more.
+test('undo works with new lines in the log and the ledger, and neither undo nor restore loses a line', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  const records = ['logs/keyflip.log', 'ledger/2026-01.jsonl', '.update-check.json'];
+  const all = [];
+  const line = function (text) {
+    all.push(text);
+    records.forEach((n) => fs.appendFileSync(at(n), text + '\n'));
+  };
+  const change = function (label) {
+    line('during ' + label);
+    fs.writeFileSync(at('v.json'), label);
+    if (label === 'TWO') fs.writeFileSync(at('new.json'), 'made by TWO');
+    vcs.autoCommit(ctx, label);
+    line('after ' + label);
+  };
+  const check = function (what, label) {
+    assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), label, what);
+    assert.strictEqual(fs.existsSync(at('new.json')), label === 'TWO', what);
+    records.forEach((n) => assert.strictEqual(fs.readFileSync(at(n), 'utf8'), all.join('\n') + '\n', what + ': ' + n));
+  };
+  fs.mkdirSync(at('logs'));
+  fs.mkdirSync(at('ledger'));
+  fs.writeFileSync(at('v.json'), 'ONE');
+  line('first');
+  vcs.ensureRepo(ctx);
+  const first = vcs.log(ctx, 1)[0].ref;
+  change('TWO');
+  const undo = function (what, label) {
+    const u = vcs.undo(ctx);
+    assert.strictEqual(u.ok, true, what + ': ' + u.reason + ' ' + u.detail);
+    check(what, label);
+    assert.strictEqual(vcs.autoCommit(ctx, 'left over'), false, what + ': everything is in its entry');
+    line('after the ' + what);
+  };
+  undo('undo', 'ONE');
+  undo('undo of the undo', 'TWO');
+  assert.match(vcs.log(ctx, 1)[0].subject, /^Revert "Revert "keyflip: TWO""$/);
+  assert.strictEqual(vcs.restore(ctx, first).ok, true);
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'ONE');
+  records.forEach((n) => assert.strictEqual(fs.readFileSync(at(n), 'utf8'), all.join('\n') + '\n', 'restore: ' + n));
+});
+
+test('undo does not touch a file that was changed since the last entry, and says so', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  for (const n of ['a.json', 'v.json']) fs.writeFileSync(at(n), 'ONE');
+  vcs.ensureRepo(ctx);
+  for (const n of ['a.json', 'v.json']) fs.writeFileSync(at(n), 'TWO');
+  vcs.autoCommit(ctx, 'two');
+  const ref = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(at('v.json'), 'not in the history');
+  const u = vcs.undo(ctx);
+  assert.strictEqual(u.ok, false);
+  assert.match(u.reason, /nothing was taken back: a file was changed since the last entry .*v\.json/);
+  assert.strictEqual(vcs.log(ctx, 1)[0].ref, ref);
+  assert.strictEqual(fs.readFileSync(at('a.json'), 'utf8'), 'TWO');
+  assert.strictEqual(fs.readFileSync(at('v.json'), 'utf8'), 'not in the history');
+  assert.deepStrictEqual(
+    fs.readdirSync(at('.git')).filter((n) => n.startsWith('keyflip')),
+    [],
+  );
+});
+
 test('disable writes a .noversion marker; isEnabled then false', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const ctx = makeCtx();
