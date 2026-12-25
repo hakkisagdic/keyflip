@@ -1322,7 +1322,7 @@ function parseTraycer(input, src, opts) {
 
 function parseSlackDay(ctx, input, src, warnings) {
   const messages = normalizeMessages(slackdays.parse(ctx, input, src.path, warnings));
-  return makeConv({
+  const conv = makeConv({
     id: 'slack:' + src.idHint,
     app: 'slack',
     surface: src.surface,
@@ -1334,6 +1334,9 @@ function parseSlackDay(ctx, input, src, warnings) {
     mtimeMs: src.mtimeMs,
     size: src.size,
   });
+  // Own messages that hold only harness text are dropped above. Also then the day is unreadable, not empty.
+  if (!conv.messages.length) throw new Error(slackdays.noMessage(src.path));
+  return conv;
 }
 
 function parseDroidSession(input, src, opts) {

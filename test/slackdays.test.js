@@ -245,6 +245,18 @@ test('a day file that is there but gives no message never takes the day out of t
   }
 });
 
+test('a day whose only messages are my own harness text keeps its indexed text', async function () {
+  for (const text of ['<task-notification>x', '<system-reminder>only this</system-reminder>']) {
+    const { ctx, root } = setup('Kim');
+    put(root, 'general', '2026-12-15.jsonl', said('the zebra rollout'));
+    await build(ctx);
+    put(root, 'general', '2026-12-15.jsonl', lines([{ ts: String(TS), author: 'Kim', text: text }]));
+    const r = await build(ctx);
+    assert.deepStrictEqual([r.ids, r.report.removed, r.report.empty, r.report.unreadable], [[DAY], 0, 0, 1], text);
+    assert.deepStrictEqual(await found(ctx, 'zebra rollout'), [DAY], text);
+  }
+});
+
 test('of a day in both formats the one that gives messages is read', async function () {
   for (const content of SILENT.jsonl) {
     const { ctx, root } = setup();
