@@ -11,6 +11,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { run } from './exec.js';
+import * as _log from './log.js';
 import * as secretpaths from './secretpaths.js';
 import { isMissing, unreadable } from './readfault.js';
 
@@ -159,14 +160,14 @@ function git(ctx, args, input, env) {
 function ensureRepo(ctx) {
   if (!isEnabled(ctx) || !dirExists(ctx)) return false;
   const gi = path.join(ctx.configDir, '.gitignore');
-  let older = null;
   // REFRESH the managed .gitignore every run (not just when absent) so an already-init'd
   // repo picks up newly-added secret patterns — otherwise a stale .gitignore keeps leaking.
   try {
     const cur = fs.existsSync(gi) ? fs.readFileSync(gi, 'utf8') : null;
     if (cur !== GITIGNORE) {
+      // First, so that a command cut short here leaves it. One that is there already is older still.
+      if (cur !== null && isRepo(ctx) && !fs.existsSync(olderList(ctx))) fs.writeFileSync(olderList(ctx), cur);
       fs.writeFileSync(gi, GITIGNORE);
-      older = cur;
     }
   } catch (e) {
     /* ignore */
@@ -178,7 +179,7 @@ function ensureRepo(ctx) {
     git(ctx, ['config', 'user.name', 'keyflip']);
     commit(ctx, 'init keyflip versioning');
   } else {
-    if (older !== null) recordNewlyCovered(ctx, older);
+    if (fs.existsSync(olderList(ctx))) recordNewlyCovered(ctx);
     // Untrack anything now-ignored that was committed before the rule existed (e.g. app/ oauth
     // cache leaked by an older keyflip). This stops FUTURE commits from carrying it; it does not
     // scrub history. Every time: once it failed (git's lock file was there), nothing else would.
@@ -195,38 +196,49 @@ function ensureRepo(ctx) {
 // A line in the entry of recordNewlyCovered, by which undo knows it.
 const COVERED = 'Keyflip-Entry: newly-covered';
 
-// Files that lay here all along and that `older`, the list of private files of the keyflip before this one, left out:
-// into an entry of their own. In the entry of the command that comes first, undo would take them for new files of that
-// command and delete them. Made in an index of its own, so that nothing of the command gets into it.
-function recordNewlyCovered(ctx, older) {
-  const list = path.join(ctx.configDir, '.git', 'keyflip-older-ignore');
+// Files that lay here all along and that the keyflip before this one left out of the history, by the list of private
+// files it had (olderList): into an entry of their own. In the entry of the command that comes first, undo would take
+// them for new files of that command and delete them. Made in an index of its own, so that nothing of the command gets
+// into it. The older list stays until that entry is there, and no other one is made before it (commit).
+const olderList = (ctx) => path.join(ctx.configDir, '.git', 'keyflip-older-ignore');
+function recordNewlyCovered(ctx) {
   const env = { GIT_INDEX_FILE: path.join(ctx.configDir, '.git', 'keyflip-covered-index') };
+  // -> what git printed; throws when it did not do it
+  const must = function (args, own) {
+    const r = git(ctx, args, undefined, own);
+    if (!r || r.code !== 0) throw new Error('git ' + args[0]);
+    return String(r.stdout || '');
+  };
   const parts = function (names, each) {
     for (let i = 0; i < names.length; i += 500) each(names.slice(i, i + 500));
   };
   try {
     const head = commitId(ctx, 'HEAD');
-    if (!head) return; // no entry yet: the first one takes everything, and undo takes nothing back from it
-    fs.writeFileSync(list, older);
     const names = [];
-    parts(listed(git(ctx, ['ls-files', '-o', '-z', '--exclude-standard'])), function (some) {
-      const was = ['--literal-pathspecs', 'ls-files', '-o', '-i', '-z', '--exclude-from=' + list, '--'];
-      names.push(...listed(git(ctx, was.concat(some))));
-    });
-    if (!names.length) return;
-    git(ctx, ['read-tree', head], undefined, env);
-    parts(names, (some) => git(ctx, ['--literal-pathspecs', 'add', '--'].concat(some), undefined, env));
-    const tree = git(ctx, ['write-tree'], undefined, env);
-    if (!tree || tree.code !== 0) return;
-    const says = ['-m', 'keyflip: files that an older keyflip left out of the history', '-m', COVERED];
-    const made = git(ctx, IDENT.concat(['commit-tree', String(tree.stdout).trim(), '-p', head], says));
-    if (!made || made.code !== 0) return;
-    git(ctx, ['update-ref', '-m', 'keyflip: newly covered files', 'HEAD', String(made.stdout).trim(), head]);
-    parts(names, (some) => git(ctx, ['--literal-pathspecs', 'add', '--'].concat(some)));
+    // No entry yet: the first one takes everything, and undo takes nothing back from it.
+    if (head)
+      parts(listed({ stdout: must(['ls-files', '-o', '-z', '--exclude-standard']) }), function (some) {
+        const was = ['--literal-pathspecs', 'ls-files', '-o', '-i', '-z', '--exclude-from=' + olderList(ctx), '--'];
+        names.push(...listed({ stdout: must(was.concat(some)) }));
+      });
+    if (names.length) {
+      names.push('.gitignore');
+      const add = function (some, own) {
+        if (!stage(ctx, ['--'].concat(some), own)) throw new Error('git add');
+      };
+      must(['read-tree', head], env);
+      parts(names, (some) => add(some, env));
+      const tree = must(['write-tree'], env).trim();
+      const says = ['-m', 'keyflip: files that an older keyflip left out of the history', '-m', COVERED];
+      const made = must(IDENT.concat(['commit-tree', tree, '-p', head], says)).trim();
+      must(['update-ref', '-m', 'keyflip: newly covered files', 'HEAD', made, head]);
+      parts(names, (some) => add(some));
+    }
+    fs.rmSync(olderList(ctx), { force: true });
   } catch {
-    /* best effort, as every entry is */
+    /* the next command tries again */
   } finally {
-    for (const f of [list, env.GIT_INDEX_FILE]) fs.rmSync(f, { force: true });
+    fs.rmSync(env.GIT_INDEX_FILE, { force: true });
   }
 }
 
@@ -243,13 +255,40 @@ function purgeIgnoredFromIndex(ctx) {
     git(ctx, ['--literal-pathspecs', 'rm', '--cached', '-f', '-q', '--'].concat(files.slice(i, i + 500)));
 }
 
+// `git add` that goes on past what git cannot take: a file that cannot be read, a folder that is a repository without a
+// commit. One of them kept every entry from being made, and nothing said so. What is left out is said once in
+// keyflip.log. -> were the others staged? (No while another git holds the index.)
+function stage(ctx, what, env) {
+  const r = git(ctx, ['--literal-pathspecs', 'add', '--ignore-errors'].concat(what), undefined, env);
+  // It ends with 1 for that, and says what it left; without a word it was stopped, and nothing is staged.
+  const some = r && r.code === 1 && !r.error && !!String(r.stderr || '').trim();
+  if (!r || (r.code !== 0 && !some)) return false;
+  if (what[0] !== '-A') return true; // the entry that follows asks for everything again
+  const said = path.join(ctx.configDir, '.git', 'keyflip-left-out');
+  const now = r.code
+    ? String(r.stderr || '')
+        .split('\n')
+        .filter((l) => l && !/^(hint|warning): /.test(l))
+        .join('; ')
+    : '';
+  try {
+    const before = fs.existsSync(said) ? fs.readFileSync(said, 'utf8') : '';
+    if (now === before) return true;
+    if (now) fs.writeFileSync(said, now);
+    else fs.rmSync(said, { force: true });
+    if (now) _log.log('warning: the change history (keyflip history) goes on without what git cannot take: ' + now);
+  } catch {
+    /* the entry matters more */
+  }
+  return true;
+}
+
 // Stage everything (minus .gitignore'd secrets) and commit IF something changed. Best-effort.
 // opts.always: also when nothing changed, for work that leaves no trace in the versioned files (see undo).
 function commit(ctx, message, opts) {
   const always = !!(opts && opts.always);
-  if (!isEnabled(ctx) || !isRepo(ctx)) return false;
-  const add = git(ctx, ['add', '-A']);
-  if (!add || add.code !== 0) return false;
+  if (!isEnabled(ctx) || !isRepo(ctx) || fs.existsSync(olderList(ctx))) return false;
+  if (!stage(ctx, ['-A'])) return false;
   const st = git(ctx, ['status', '--porcelain']);
   if (!st || (!always && !String(st.stdout || '').trim())) return false; // nothing to commit
   const how = ['commit', '-q'].concat(always ? ['--allow-empty'] : []);

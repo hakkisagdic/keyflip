@@ -33,7 +33,8 @@ function accounts(t, cliOn, desktopLogins) {
   login(ctx, cliOn + '@x.com', 'u' + (order.indexOf(cliOn) + 1), toks[cliOn]);
   fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
   (desktopLogins || order).forEach(function (n) {
-    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{}');
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.json'), '{"oauth:tokenCacheV2":"x"}');
+    fs.writeFileSync(path.join(ctx.configDir, 'app', n + '.cookies'), 'sessionKey');
   });
   return ctx;
 }
@@ -131,6 +132,13 @@ test('an account whose saved desktop sign-in claude.ai refused is not picked: th
   const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
   assert.strictEqual(r.desktop.state, 'requested');
   assert.strictEqual(r.desktop.target, 'c');
+});
+
+test('an account whose saved desktop login has no session cookie is not picked: the next best is', async function (t) {
+  const ctx = accounts(t, 'a');
+  fs.writeFileSync(path.join(ctx.configDir, 'app', 'a.cookies'), 'no login here');
+  const r = await autosw.tick(ctx, opts({ fetch: usageFetch({ TA: 5, TB: 100, TC: 20 }) }));
+  assert.deepStrictEqual([r.desktop.state, r.desktop.target], ['requested', 'c']);
 });
 
 test('next-available picks the next profile in rotation order after the app account', async function (t) {

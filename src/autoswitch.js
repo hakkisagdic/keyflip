@@ -712,7 +712,7 @@ async function desktopSurfaceTick(ctx, opts, cliResult) {
     typeof opts.hasDesktopLogin === 'function'
       ? opts.hasDesktopLogin
       : function (c, name) {
-          return _appauth.hasProfile(c, name);
+          return !_appauth.savedLoginProblem(c, name);
         };
   const appIdx = list.findIndex(function (e) {
     return e.name === app;
@@ -1735,7 +1735,7 @@ async function tickInner(ctx, opts, out) {
       const requestDesktop =
         opts.requestDesktop ||
         function (to) {
-          if (!ctx.appDataDir || !_appauth.hasProfile(ctx, to.name)) return false;
+          if (!ctx.appDataDir || _appauth.savedLoginProblem(ctx, to.name)) return false;
           _desktoprestart.request(
             ctx,
             { kind: 'account', target: to.name, email: to.email || null, reason: 'autoswitch-early' },

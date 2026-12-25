@@ -1742,6 +1742,7 @@ async function cmdSwitch(ctx, rest, held) {
         onDeferred: function (why) {
           print('  ↳ ' + why);
         },
+        onAside: printAside,
       });
     });
     if (out.alreadyOn) {
@@ -1817,6 +1818,9 @@ async function cmdSwitch(ctx, rest, held) {
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
     if (!instanceUserDataDir) return await switchAppViaAgent();
+    // Closing Claude for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.savedLoginProblem(ctx, name);
+    if (unusable) return fail('the desktop app was not switched, nothing was changed: ' + unusable + '.');
     const appRunning = appctl.isDesktopAppUp(ctx.platform);
     let gq = null;
     if (appRunning) {
@@ -1858,8 +1862,8 @@ async function cmdSwitch(ctx, rest, held) {
         return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
       }
     }
-    preserveOutgoingAppLogin(ctx, appKey);
-    const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    const kept = preserveOutgoingAppLogin(ctx, appKey);
+    const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
     const lagCons = consolidateAndReport(ctx);
     if (appRunning) {
       print('Reopening Claude...');
@@ -2334,6 +2338,12 @@ async function cmdSwitch(ctx, rest, held) {
   }
   // App is open and we can close it: confirm, then close -> switch -> reopen.
   if (running && manage) {
+    // Closing it for a login that is refused afterwards interrupts work for nothing.
+    const unusable = appauth.hasProfile(ctx, name) && appauth.savedLoginProblem(ctx, name);
+    if (unusable)
+      return fail(
+        'the switch was stopped, ' + unchanged() + ': ' + unusable + '. The CLI alone: keyflip ' + name + ' --only cli',
+      );
     const agreed = await turnsAgreed(ctx, autoYes);
     if (!autoYes) {
       if (!process.stdin.isTTY) {
@@ -2397,8 +2407,8 @@ async function cmdSwitch(ctx, rest, held) {
     await refreshIfNeeded();
     const did = core.performSwitch(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-    preserveOutgoingAppLogin(ctx, appKey);
-    const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+    const kept = preserveOutgoingAppLogin(ctx, appKey);
+    const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
     if (cutAgents.length || ended.length) record(ended, appl && appl.ok ? name : appRead.profile);
     const cons = consolidateAndReport(ctx);
     print('Reopening Claude...');
@@ -2427,8 +2437,8 @@ async function cmdSwitch(ctx, rest, held) {
   await refreshIfNeeded();
   const did = core.performSwitch(ctx, name);
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
-  preserveOutgoingAppLogin(ctx, appKey);
-  const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir });
+  const kept = preserveOutgoingAppLogin(ctx, appKey);
+  const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
   const cons = consolidateAndReport(ctx);
   printMoved(did, appl, manage ? '' : '. Restart Claude Code to apply.');
   await emitSwitched(did, appl, cons);
@@ -18696,12 +18706,20 @@ async function cmdStatus(ctx, rest) {
 }
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
+function printAside(dir) {
+  print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir) + '.');
+}
+// opts.kept: the login the app holds was saved to its account just now (preserveOutgoingAppLogin).
 async function switchDesktopLogin(ctx, name, opts) {
   opts = opts || {};
   // Only touch config.json while the app is closed.
   const ask = Object.assign(guardOf(ctx), { closed: true }, opts.instanceUserDataDir ? null : { target: name });
   const put = await _guard.guarded(ctx, ask, function () {
-    return appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+    const apply = () => appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
+    // A clone has files of its own, and a rollback puts back what a switch replaced.
+    return opts.kept || opts.rollback || opts.instanceUserDataDir
+      ? apply()
+      : _desktoprestart.withAside(ctx, name, apply);
   });
   let a = put.value;
   if (put.answer === 'stop') a = { ok: false, reason: put.reason };
@@ -18713,6 +18731,7 @@ async function switchDesktopLogin(ctx, name, opts) {
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
   else if (a.reason !== NO_APP_LOGIN) print('  ⚠️ desktop app NOT switched: ' + (a.reason || 'failed'));
+  if (a.aside) printAside(a.aside);
   return a;
 }
 
@@ -18788,6 +18807,8 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (!det || det.reason || !det.org) return null;
   const cur = appauth.ownerOfLogin(ctx, det);
   if (!cur) return null; // never saved, or a different person's profile: nothing to update
+  // Older than the saved one, which the person may have put back since (`keyflip restore-capture`): nothing to keep.
+  if (appauth.liveSignInIsOlder(ctx, cur) === true) return { ok: true, older: true };
   let r = null;
   try {
     r = appauth.snapshotToProfile(ctx, cur, { preserve: true });
@@ -18797,7 +18818,9 @@ function preserveOutgoingAppLogin(ctx, keyMemo) {
   if (r && r.ok && r.cookies === 'ok')
     print("  ↳ kept '" + cur + "'s app login + session cookie fresh for later reads.");
   if (r && r.unfinished) print("  ↳ the app's login was not saved to '" + cur + "': " + r.reason + '.');
-  return r && r.ok ? r : null;
+  if (r && !r.ok && !r.refused && !r.unfinished)
+    print('  ' + style.warn('⚠') + " the app's login was not saved to '" + cur + "': " + r.reason + '.');
+  return r && r.ok && r.cookies === 'ok' ? r : null; // the cookie is the login
 }
 
 // Capture the desktop app's CURRENT login into a profile — fully independent of
@@ -24235,12 +24258,7 @@ async function dispatch(ctx, cmd, rest) {
               );
             if (
               !(await confirm(
-                'Delete account ' +
-                  style.bold(n) +
-                  (em ? ' (' + em + ')' : '') +
-                  '? ' +
-                  core.REMOVAL +
-                  ' [y/N] ',
+                'Delete account ' + style.bold(n) + (em ? ' (' + em + ')' : '') + '? ' + core.REMOVAL + ' [y/N] ',
               ))
             ) {
               print('Cancelled.');
