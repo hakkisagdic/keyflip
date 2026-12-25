@@ -170,7 +170,7 @@ function keepParts(ctx, account, kind, parts, why, renewed) {
     fs.renameSync(tmp, dir);
     return dir;
   } catch (e) {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmQuiet(tmp);
     throw stop('not-kept', 'the login that is there could not be copied to ' + base + ' (' + causeOf(e) + ')');
   }
 }
@@ -208,14 +208,12 @@ function holdsStill(k) {
 
 // Of the copies that a newer one of the same login followed, the last few stay. The others are never touched here.
 function clearRenewed(ctx, account, kind) {
-  const old = list(ctx, account, kind).filter((k) => k.note && k.note.renewed === true);
-  old.slice(0, Math.max(0, old.length - KEEP_RENEWED)).forEach(function (k) {
-    try {
-      fs.rmSync(k.dir, { recursive: true, force: true });
-    } catch {
-      /* it goes the next time */
-    }
-  });
+  try {
+    const old = list(ctx, account, kind).filter((k) => k.note && k.note.renewed === true);
+    old.slice(0, Math.max(0, old.length - KEEP_RENEWED)).forEach((k) => rmQuiet(k.dir));
+  } catch {
+    /* they go the next time */
+  }
 }
 
 // ---- the three things a module may do --------------------------------------------------------------
@@ -350,7 +348,7 @@ function rmQuiet(p) {
   try {
     fs.rmSync(p, { recursive: true, force: true });
   } catch {
-    /* a leftover that is in the kept copy too */
+    /* it goes the next time, or stays: a leftover, or a login that is in a kept copy too */
   }
 }
 
@@ -371,7 +369,7 @@ function keepLeftOver(ctx, login) {
   });
   if (Object.keys(old).some((n) => !isEmptyPart(old[n])))
     keepParts(ctx, login.account, login.kind, old, 'replaced', false);
-  Object.keys(old).forEach((n) => fs.rmSync(login.parts[n] + '.old', { recursive: true, force: true }));
+  Object.keys(old).forEach((n) => rmQuiet(login.parts[n] + '.old'));
 }
 function readKind(p) {
   try {
