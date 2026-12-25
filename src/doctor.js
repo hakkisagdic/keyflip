@@ -1092,7 +1092,7 @@ function daemonCheck(ctx, add, opts) {
       loaded: st.loaded,
       alive: st.alive,
       parts: st.parts.map(function (p) {
-        return { name: p.name, state: p.state, lastRunAt: p.lastRunAt };
+        return { name: p.name, state: p.state, lastRunAt: p.lastRunAt, failed: p.failed };
       }),
       doubled: st.doubled,
       notices: st.notices,
@@ -1134,6 +1134,24 @@ function daemonCheck(ctx, add, opts) {
       'warn',
       'running, but not every part is up: ' + partsText + nh,
       'keyflip daemon logs <part>',
+      extra,
+    );
+  // A periodic part waits between its runs whether the last one worked or not.
+  const failed = st.parts.filter(function (p) {
+    return p.failed;
+  });
+  if (failed.length)
+    return add(
+      'daemon',
+      'warn',
+      'running, but the last run failed: ' +
+        failed
+          .map(function (p) {
+            return p.name + ' (' + p.failed + ')';
+          })
+          .join(', ') +
+        nh,
+      'keyflip daemon logs ' + failed[0].name,
       extra,
     );
   return add('daemon', st.notices ? 'warn' : true, 'running: ' + partsText + nh, undefined, extra);
@@ -1181,6 +1199,14 @@ function backgroundServices(ctx, add, opts) {
     if (r.kind === 'launchd' && r.loaded === false)
       problems.push(
         r.job + ': the plist is on disk but launchd is not holding it — re-install with `' + r.install + '`',
+      );
+    if (r.lastExit)
+      problems.push(
+        r.job +
+          ': its last run failed (' +
+          (r.lastExit < 0 ? 'signal ' + -r.lastExit : 'exit ' + r.lastExit) +
+          ')' +
+          (r.log ? ' — read ' + r.log : ''),
       );
     if (!r.cadenceMs) return; // a KeepAlive daemon has no cadence to be silent against
     const due = r.installedAt ? Date.parse(r.installedAt) + 2 * r.cadenceMs : null;
