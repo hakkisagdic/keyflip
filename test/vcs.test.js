@@ -494,6 +494,27 @@ test('undo does not touch a file that was changed since the last entry, and says
   );
 });
 
+test("undo and restore name git's lock file when it is what stops them", function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const f = path.join(ctx.configDir, 'v.json');
+  fs.writeFileSync(f, 'ONE');
+  vcs.ensureRepo(ctx);
+  const first = vcs.log(ctx, 1)[0].ref;
+  fs.writeFileSync(f, 'TWO');
+  vcs.autoCommit(ctx, 'two');
+  const held = path.join(ctx.configDir, '.git', 'index.lock');
+  fs.writeFileSync(held, '');
+  for (const r of [vcs.undo(ctx), vcs.restore(ctx, first)]) {
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /git cannot lock its index \(.*index\.lock.*delete it/);
+    assert.doesNotMatch(r.reason, /a file was changed|bad-ref/);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'TWO');
+  }
+  fs.rmSync(held);
+  assert.strictEqual(vcs.undo(ctx).ok, true);
+});
+
 test('disable writes a .noversion marker; isEnabled then false', function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const ctx = makeCtx();

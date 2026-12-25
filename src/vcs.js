@@ -87,6 +87,7 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     '# transient runtime junk',
     '.lock',
     '.lock-*',
+    '.lock.*', // of a keyflip that waits for the lock, or takes a dead one away: gone again at any moment
     '*.pid',
     '*.sock',
     'sockets/',
@@ -311,6 +312,19 @@ function commitId(ctx, ref) {
   return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id) ? id : ''; // SHA-1 or SHA-256
 }
 
+// Why git did not do it, for a person. Its own lock file (another git at work, or one that was killed) is said as such:
+// it has nothing to do with the files here or with the entry that was asked for.
+function failed(r, why) {
+  const said = String((r && r.stderr) || '').split('\n')[0];
+  const at = /'([^']*index\.lock)'/.exec(said);
+  let reason = (why || 'git failed') + (said ? ' (' + said + ')' : '');
+  if (at) {
+    reason = 'nothing was changed: git cannot lock its index (' + said + '). Another git may be at work: try again';
+    if (fs.existsSync(at[1])) reason += '. If no git runs, one that was killed left that file: delete it';
+  }
+  return { ok: false, reason: reason, detail: r && r.stderr };
+}
+
 // Undo the most recent change (a NEW commit that reverses it — history is preserved). `git revert` would refuse as soon
 // as a record got one more line, so the tree to go to is put together in an index of its own: HEAD with the files that
 // go back as they were before it. Only files that differ between the two are touched, and git refuses when one of them
@@ -336,10 +350,6 @@ function undo(ctx) {
         ' left nothing that undo can take back. To go back further: keyflip history, then keyflip restore <ref>',
     };
   }
-  const failed = function (r, why) {
-    const said = String((r && r.stderr) || '').split('\n')[0];
-    return { ok: false, reason: (why || 'git failed') + (said ? ' (' + said + ')' : ''), detail: r && r.stderr };
-  };
   const index = path.join(ctx.configDir, '.git', 'keyflip-undo-index');
   let tree = '';
   try {
@@ -422,12 +432,14 @@ function restore(ctx, ref) {
   if (!held || held.code !== 0) return { ok: false, reason: 'bad-ref', detail: held && held.stderr };
   if (!listed(held).length) return { ok: true };
   // What was changed since the last entry would be lost for good.
+  const add = git(ctx, ['add', '-A']);
+  if (add && /index\.lock/.test(String(add.stderr))) return failed(add);
   commit(ctx, 'before restore ' + String(ref));
   const open = git(ctx, ['status', '--porcelain', '-z', '--'].concat(GOES_BACK));
   if (!open || open.code !== 0 || listed(open).length)
     return { ok: false, reason: 'unrecorded', detail: 'a change made since the last entry could not be recorded' };
   const co = keepModes(ctx, listed(held), () => git(ctx, ['checkout', id, '--'].concat(GOES_BACK)));
-  if (!co || co.code !== 0) return { ok: false, reason: 'bad-ref', detail: co && co.stderr };
+  if (!co || co.code !== 0) return failed(co);
   commit(ctx, 'restore ' + String(ref));
   return { ok: true };
 }
