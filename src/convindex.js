@@ -9474,6 +9474,12 @@ function makeSnippet(text, terms) {
   );
 }
 
+// The title of a hit, masked. For a remote client its end is masked before another mask makes the title shorter.
+function shownTitle(src, opts) {
+  const masked = _convmask.maskConvOutput(src.title || '');
+  return opts.maskText ? { text: maskTitle(src.title || ''), count: masked.count } : masked;
+}
+
 // Same text, another conversation: the duplicate is dropped from the page, so keep a pointer
 // to where else it lives.
 function foldTwin(twin, id) {
@@ -9955,7 +9961,7 @@ function lexical(ctx, query, opts) {
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
     const maskedBody = _convmask.maskConvOutput(shown);
-    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const maskedTitle = shownTitle(src, opts);
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
     if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
@@ -10577,10 +10583,12 @@ async function semantic(ctx, query, opts) {
   let scan = 'full';
   let rowsMs = 0;
   let missing = false; // more than 1% of the listed vectors cannot be read
+  let left = false; // the prefilter handed on only a part of the vectors
   if (bits) {
     const select = typeof opts._selectBits === 'function' ? opts._selectBits : _convbits.select; // a test's own ranking
     const cands = select(bits, qv, validIds, bitsWantOf(ctx, totalVectors));
     bitsMs += tick();
+    left = cands.length < validVectors;
     let unreadSources = 0;
     let fallback = false;
     if (cands.length) {
@@ -10646,6 +10654,7 @@ async function semantic(ctx, query, opts) {
     observedDim = full.observedDim;
     scanned = full.scanned;
     scan = 'full';
+    left = false;
     rowsMs += tick();
   }
   // The space was chosen from the lists. When the vectors they name are not on disk, look at the files and choose again.
@@ -10690,7 +10699,7 @@ async function semantic(ctx, query, opts) {
     const src = meta.sources[h.id];
     seen[h.id] = used + 1;
     const maskedBody = _convmask.maskConvOutput(shown);
-    const maskedTitle = _convmask.maskConvOutput(src.title || '');
+    const maskedTitle = shownTitle(src, opts);
     const hitMasked = maskedBody.count + maskedTitle.count;
     totalMasked += hitMasked;
     if (opts._maskMap instanceof Map) opts._maskMap.set((opts._layer || 'main') + '\0' + h.id + '\0' + c.n, hitMasked);
@@ -10720,10 +10729,14 @@ async function semantic(ctx, query, opts) {
     hits.push(hit);
   }
   const textMs = tick();
+  // Only the nearest chunks were read. With `mine`, or when a few long conversations hold them all, they can leave the page
+  // short although more would match. `_page`: how many hits the caller shows of a wider list.
+  const partial = hits.length < (opts._page || page) && (left || scored.length >= want);
   return {
     ok: true,
     mode: 'semantic',
     hits: hits,
+    ...(partial ? { partial: true } : {}),
     collapsed: collapsed,
     masked: totalMasked,
     coverage: { sources: covered, total: keys.length },
@@ -10854,8 +10867,8 @@ async function searchLayers(ctx, query, opts, mode) {
   if (mode !== 'lexical') reads.chosen = resolveSearchSpace(ctx, opts); // the main layer's choice holds for the raw one
   const wide = Object.assign({}, opts, {
     raw: false,
-    account: null,
     limit: Math.max(page, 50),
+    _page: opts._page || page,
   });
   const main = await searchMode(ctx, query, Object.assign({}, wide, { _layer: 'main' }), mode);
   const rctx = rawCtx(ctx);
@@ -10904,7 +10917,7 @@ async function searchLayers(ctx, query, opts, mode) {
 // reads chunk text, never image bytes.
 async function searchImages(ctx, query, opts, mode) {
   const limit = opts.limit || 10;
-  const wide = Object.assign({}, opts, { hasImage: false, limit: Math.max(limit * 10, 100) });
+  const wide = Object.assign({}, opts, { hasImage: false, limit: Math.max(limit * 10, 100), _page: null });
   const r = await search(ctx, query, wide);
   if (!r || !r.ok || !r.hits) return r;
   const cache = new Map();
@@ -10917,10 +10930,11 @@ async function searchImages(ctx, query, opts, mode) {
     kept.push(Object.assign({}, h, { images: ls }));
     if (kept.length >= limit) break;
   }
-  return _convmask.maskSearchResult(
-    Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode }),
-    opts._maskMap,
-  );
+  const out = Object.assign({}, r, { hits: kept, hasImage: true, mode: r.mode || mode });
+  // The labels are looked for after the wide page was filled, so behind a full one there can be more.
+  if (kept.length >= (opts._page || limit)) delete out.partial;
+  else if (r.hits.length >= wide.limit) out.partial = true;
+  return _convmask.maskSearchResult(out, opts._maskMap);
 }
 
 async function searchMode(ctx, query, opts, mode) {
@@ -10928,7 +10942,8 @@ async function searchMode(ctx, query, opts, mode) {
   if (mode === 'semantic') return semantic(ctx, query, opts);
   if (mode === 'hybrid') {
     // Independent retrievers: run them together so a hybrid is not the sum of both latencies.
-    const wide = Object.assign({}, opts, { limit: Math.max(opts.limit || 10, 50) });
+    const page = opts.limit || 10;
+    const wide = Object.assign({}, opts, { limit: Math.max(page, 50), _page: opts._page || page });
     const both = await Promise.all([lexical(ctx, query, wide), semantic(ctx, query, wide)]);
     const lex = both[0];
     const sem = both[1];
@@ -10936,7 +10951,6 @@ async function searchMode(ctx, query, opts, mode) {
       // `lex` ran wide (max(limit,50)) so that fusion would have enough candidates to survive
       // diversify. With no semantic list there is nothing to fuse, so cut back to the page the
       // caller asked for — otherwise `--limit 3` silently printed 50 results.
-      const page = opts.limit || 10;
       const hits = lex.hits.slice(0, page);
       // Each kept hit already carries the twins folded into it, so counting them here stays
       // honest about this page (twins folded into hits beyond the cut are not claimed).
@@ -10967,7 +10981,7 @@ async function searchMode(ctx, query, opts, mode) {
     if (sem.space) out.semanticSpace = sem.space;
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     if (lex.mineUnread) out.mineUnread = lex.mineUnread;
-    if (lex.partial) out.partial = true;
+    if (lex.partial || sem.partial) out.partial = true;
     return out;
   }
   return { ok: false, reason: 'bad-mode', hits: [] };
@@ -10999,7 +11013,7 @@ function expandHit(ctx, hit, opts) {
     parts.push(opts && opts.maskText ? shownText(chunks, i, { maskText: opts.maskText }) : mr.text);
   }
   const src = meta.sources[hit.id];
-  const titleRes = _convmask.maskConvOutput(src.title || '');
+  const titleRes = shownTitle(src, opts || {});
   maskedCount += titleRes.count;
   if (opts && opts.stats) opts.stats.masked = (opts.stats.masked || 0) + maskedCount;
   const out = {
@@ -11043,7 +11057,7 @@ function contextPack(ctx, query, hits, opts) {
     // A raw-layer block says what it is: machine output or the agent's own notes, not something a person said.
     const rawLabel = ex.layer === 'raw' ? ' (raw: ' + (ex.kind || 'item') + (ex.tool ? ' ' + ex.tool : '') + ')' : '';
     const head = [
-      '## ' + (n + 1) + '. [' + appLabel + '] ' + (opts.maskText ? maskTitle(s.title) : s.title) + rawLabel,
+      '## ' + (n + 1) + '. [' + appLabel + '] ' + s.title + rawLabel,
       'source: `' + s.id + '` · updated: ' + (s.updatedAt || '?') + (s.cwd ? ' · cwd: ' + s.cwd : ''),
       '',
     ].join('\n');

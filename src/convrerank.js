@@ -152,7 +152,8 @@ async function search(ctx, query, opts, asked) {
   };
   if (no) return plain(no);
   const page = opts.limit || 10;
-  const wide = await _convindex.search(ctx, query, Object.assign({}, opts, { limit: Math.max(page, set.candidates) }));
+  const wideOpts = Object.assign({}, opts, { limit: Math.max(page, set.candidates), _page: page });
+  const wide = await _convindex.search(ctx, query, wideOpts);
   if (!wide || !wide.ok || !(wide.hits || []).length) return wide;
   const t0 = Date.now();
   let got;

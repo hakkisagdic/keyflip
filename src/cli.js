@@ -14062,10 +14062,15 @@ async function cmdConv(ctx, rest) {
         scan: r.scan || null,
         vectors: r.vectors || 0,
         ms: r.ms || null,
+        ...(r.partial ? { partial: true } : {}),
         ...(r.fuzzy ? { fuzzy: r.fuzzy } : {}),
         ...(r.rerank ? { rerank: r.rerank } : {}),
         ...(qopts.mine ? { mine: true, mineUnread: r.mineUnread || 0 } : {}),
       });
+    if (r.partial)
+      print(
+        style.warn('·') + ' not every match was read, so more can be there: narrow with --app/--since/--cwd/--account.',
+      );
     if (r.mineUnread)
       print(
         style.warn('·') +

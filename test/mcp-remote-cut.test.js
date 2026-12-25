@@ -85,6 +85,32 @@ test('cutShown(): a cut hides no value from the mask, and changes nothing else',
   assert.strictEqual(cutShown('one\n two  three four', 14, true), 'one two thre');
 });
 
+test('cutShown(): only the value that the cut hides is masked, the rest stays as it was written', function () {
+  // The first address stands whole before the cut, the second one is cut behind its `@`.
+  const note = words(2500) + 'ayse@fakemail.example ' + words(1473) + 'bora@fakemail.example tail';
+  assert.strictEqual(note.slice(3995, 4000), 'bora@');
+  assert.strictEqual(cutShown(note, 4000), note.slice(0, 3996) + '…@');
+  const title = 'ask ayse@fakemail.example about ' + LOGIN + ' now';
+  const cut = cutShown(title, title.indexOf('FAKE') + 6);
+  assert.ok(cut.startsWith('ask ayse@fakemail.example about ') && !cut.includes('FAKE'), cut);
+  // What gives this value away stands behind the cut, and the words between them stay.
+  const behind = 'note FAKEmango2 is the password of the box';
+  assert.strictEqual(cutShown(behind, 25), 'note [REDACTED:secret] is');
+  // A cut can also make a word look like a name (`pass`). That hides nothing.
+  assert.strictEqual(cutShown('run FAKEbuild2 has passed now', 23), 'run FAKEbuild2 has pass');
+});
+
+test('threads: a long note keeps what the owner wrote, but for the value at its cut', async function (t) {
+  const ctx = mkctx(t);
+  const notes = words(2500) + 'ayse@fakemail.example ' + words(1473) + 'bora@fakemail.example tail';
+  threads.create(ctx, { slug: 'one', title: 'ask ayse@fakemail.example', notes: notes });
+  const shown = async (remote) => (await call(ctx, 'keyflip_threads', { slug: 'one' }, remote)).thread;
+  const local = await shown();
+  assert.strictEqual(local.title, 'ask ayse@fakemail.example');
+  assert.strictEqual(local.notes, notes.slice(0, 3996) + '…@');
+  assert.ok(!/ayse|bora/.test(JSON.stringify(await shown(true))));
+});
+
 test('partOf(): the masked part that belongs to a part of the text', function () {
   const full = 'alpha FAKEkiraz beta FAKEmango gamma';
   const masked = 'alpha [REDACTED:secret] beta [REDACTED:secret] gamma';
@@ -100,6 +126,12 @@ test('maskTitle(): a title that was stored cut in the middle of a value', functi
   assert.strictEqual(maskTitle('Fix the login page'), 'Fix the login page');
   assert.ok(!maskTitle(words(80) + LOGIN.slice(0, 20)).includes('FAKEk'));
   assert.ok(!maskTitle(words(80) + 'write to owner.fake@mail').includes('owner'));
+  // A short one too: an index of an older version cut the title first, and a mask made it shorter then.
+  for (const end of [LOGIN.slice(0, 20), 'owner.fake@mail', 'ghp_FAKE1234567890']) {
+    const shown = maskTitle('old [REDACTED:secret] new ' + end);
+    assert.ok(shown.startsWith('old [REDACTED:secret] new ') && !/FAKE|owner/.test(shown), shown);
+    assert.strictEqual(maskTitle(shown), shown, 'a second mask changes nothing');
+  }
 });
 
 test('keyHeads(): how a key begins, read out of the rule that knows the whole key', function () {
@@ -152,6 +184,15 @@ test('remote MCP tools: half a key at the end of a stored title, label or note i
   const titles = async (remote) => JSON.stringify((await call(ctx, 'keyflip_conv_list', {}, remote)).conversations);
   assert.ok((await titles()).includes('ghp_FAKE'), 'the old title is in place');
   assert.ok(!(await titles(true)).includes('ghp_'));
+  // That version masked the title after the cut, so it can be a short one by now.
+  Object.values(meta.sources).forEach((s) => (s.title = 'old [REDACTED:secret] new ghp_FAKE1234567890'));
+  fs.writeFileSync(file, JSON.stringify(meta));
+  for (const name of ['keyflip_conv_list', 'keyflip_conv_search', 'keyflip_conv_context']) {
+    const args = name === 'keyflip_conv_list' ? {} : { query: 'zebra', mode: 'lexical' };
+    assert.ok(JSON.stringify(await call(ctx, name, args)).includes('new ghp_FAKE1'), name + ': the title is in place');
+    const away = JSON.stringify(await call(ctx, name, args, true));
+    assert.ok(away.includes('old [REDACTED:secret] new ') && !away.includes('ghp_'), name + ': ' + away);
+  }
 
   // A thread: the cuts are at 200 and 4000 characters.
   const long = { title: words(185) + KEY + ' end', notes: words(3985) + KEY + ' end' };
@@ -358,6 +399,28 @@ test('remote MCP tools: a word search that did not read every match says partial
   assert.ok(page.count === 1 && !('partial' in page), 'a full page is no partial answer');
   const local = await ask('keyflip_conv_search', { limit: 1 });
   assert.ok(local.count === 1 && !('partial' in local));
+});
+
+test('keyflip_conv_search: raw with an account fills the page from that account', async function (t) {
+  const ctx = mkctx(t);
+  // More better matches of another account than the 50 that each layer hands on.
+  for (let i = 0; i < 55; i++) {
+    writeChat(ctx, i.toString(16), 'zebra zebra zebra number ' + i);
+    sessionmap.set(ctx, sidOf(i.toString(16)), 'fakework');
+  }
+  writeChat(ctx, 'ff', 'zebra ' + words(600));
+  sessionmap.set(ctx, sidOf('ff'), 'fakehome');
+  await buildIndex(ctx);
+  const args = { query: 'zebra', mode: 'lexical', raw: true, account: 'fakehome', limit: 10 };
+  for (const remote of [false, true]) {
+    const r = await call(ctx, 'keyflip_conv_search', args, remote);
+    assert.deepStrictEqual(
+      r.hits.map((h) => h.id.slice(-36)),
+      [sidOf('ff')],
+      'remote: ' + remote,
+    );
+    assert.ok(!('partial' in r));
+  }
 });
 
 test('remote MCP tools: a search in the action log says partial when older entries were not read', async function (t) {

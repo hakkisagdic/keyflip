@@ -32,9 +32,10 @@ const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippe
 const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
 // One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
 const NAMED_WORD = /=|:\/\/[^/\s]*@/;
-// Fields that are stored cut, and the length from which their last word can be half of one. Titles and labels are cut at
-// 100 to 200 characters, a little less once their line breaks are folded.
-const CUT_FIELD = { title: 80, label: 80, preview: 80, notes: 4000 };
+// Fields that are stored cut, and the length from which their last word can be half of one. Labels and previews are cut at
+// 100 to 200 characters. The index cuts a title first and masks it then, and a mask is often shorter than its value, so a
+// title of any length can be a cut one.
+const CUT_FIELD = { title: 0, label: 80, preview: 80, notes: 4000 };
 // Half of a URL's user and password, and half of an e-mail address, before the sign of a cut: `…`, or the line that the
 // write store (src/writeindex.js) puts where it cut a file. What gave them away stood behind the cut.
 const HALF_URL = /(:\/\/[^\s/@"'`<>]{0,200}:)[^\s@"'`<>…]{1,400}(?=\s?(?:…|«keyflip_truncated))/g;
@@ -139,6 +140,7 @@ function maskHalves(s) {
 // The masked text `out` of a field that may be stored cut (CUT_FIELD): its last word can be half a value too.
 function maskCutEnd(key, s, out) {
   if (!Object.hasOwn(CUT_FIELD, key) || s.length < CUT_FIELD[key]) return out;
+  if (out.endsWith(_secretscan.SECRET_MARKER)) return out; // masked already
   return maskHalves(out + '…').slice(0, -1);
 }
 
@@ -147,19 +149,73 @@ function maskTitle(s) {
   return maskCutEnd('title', s, maskRemote(s, true));
 }
 
+// The values that a mask took out of `full`: [{ from, to, mark }], where `mark` stands in `masked` instead. What stands
+// between two marks is found again in `full`.
+function valuesIn(full, masked) {
+  const marks = masked.match(MARK) || [];
+  const out = [];
+  let value = null; // the one that ends where the next text is found
+  let at = 0;
+  masked.split(MARK).forEach(function (text, i) {
+    const found = text ? full.indexOf(text, at) : -1;
+    if (found !== -1) {
+      if (value) value.to = found;
+      value = null;
+      at = found + text.length;
+    }
+    if (i === marks.length) return;
+    if (!value) out.push((value = { from: at, to: full.length, mark: '' }));
+    value.mark += (found === -1 ? text : '') + marks[i];
+  });
+  return out;
+}
+
 // The first `max` characters of `s`, for a text that is stored cut. Where the cut would take away what gives a value away
-// (it goes through the value, or its `@` stands behind the cut), the text before the cut is stored masked instead.
-// `fold`: as one line.
+// (it goes through the value, or its `@` stands behind the cut), that value is stored masked. Everything else is stored as
+// it was written, other values too: the mask of a remote answer still knows those. `fold`: as one line.
 function cutShown(s, max, fold) {
   const line = function (t) {
     return fold ? t.replace(/\s+/g, ' ') : t;
   };
-  const plain = line(s.slice(0, max));
-  if (plain === s) return s;
+  if (line(s.slice(0, max)) === s) return s;
   const from = Math.max(0, max - CUT_MARGIN);
-  const all = line(maskRemote(s.slice(from, max + CUT_MARGIN), true));
-  if (all.startsWith(maskRemote(line(s.slice(from, max)), true))) return plain;
-  return line(s.slice(0, from)) + all.slice(0, max - from);
+  const cut = max - from;
+  const text = s.slice(from, max + CUT_MARGIN);
+  const masked = maskRemote(text, true);
+  const all = line(masked);
+  const values = valuesIn(text, masked).filter((v) => v.from < cut);
+  const hidden = new Set(); // the values that are stored masked
+  const stored = function () {
+    let out = '';
+    let at = 0;
+    for (const v of values) {
+      if (!hidden.has(v)) continue;
+      out += text.slice(at, v.from) + v.mark;
+      at = v.to;
+    }
+    return line(out + text.slice(at, cut)).slice(0, cut);
+  };
+  // Does the mask of what is stored show only what the mask of the whole text shows?
+  const safe = function () {
+    const shown = maskRemote(stored(), true).split(MARK);
+    let at = 0;
+    return shown.every(function (part) {
+      const found = all.indexOf(part, at);
+      at = found + part.length;
+      return found !== -1;
+    });
+  };
+  // From the cut backwards: nearly always it is the last value, or none.
+  for (let i = values.length; !safe(); ) {
+    if (!i) return line(s.slice(0, from)) + all.slice(0, cut); // a mask that cannot be taken apart
+    hidden.add(values[--i]);
+  }
+  // A value on the way to the one that had to be masked stays as it was written.
+  for (const v of [...hidden]) {
+    hidden.delete(v);
+    if (!safe()) hidden.add(v);
+  }
+  return line(s.slice(0, from)) + stored();
 }
 
 // The part of `masked` that shows full[from, to), where `masked` is `full` masked. A mask leaves everything but the values,

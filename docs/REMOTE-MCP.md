@@ -141,6 +141,8 @@ addresses are cut to `o…@example.com`; use the account's name to refer to it. 
 of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`, `query` and `path` of `keyflip_conv_writes`,
 `cwd` of the conversation tools, and a title given to `keyflip_conv_show` or `keyflip_threads` look at the masked text only.
 Where a text was stored cut, the beginning of a key is masked by its prefix (`ghp_`, `sk-`, `AKIA`, ...), however short it is.
+Nothing tells whether a title was cut, so the end of every title is read this way: a last word that only begins like a key
+(`ACL`), or the port at the end of a URL, is masked too, and a search in titles does not find it.
 
 **What masking promises.** Masking keeps a remote reader from reading a private value. It does not keep someone who
 already knows or guesses a whole value from confirming it. A guess can be confirmed in these ways:
@@ -159,8 +161,10 @@ No search gives a remote client a numeric `score`, because it would tell how nea
 **`partial: true`** in the answer of a search means that a reading limit was reached: there can be more, also when the
 answer is empty. Ask again with a filter (`since`, `cwd`, `app`, `path`) or a rarer word. The limits: the word search reads
 at most 200 matching pieces beyond the page (a hybrid or reranked search reads a wider page), and with `mine` at most 5,000
-conversations; `keyflip_conv_writes` looks at some 5,000,000 characters, in the order of the paths, whatever the query is;
-`grep` of `keyflip_audit_log` reads the newest 256 KB of the log and says `truncated` as well. `keyflip_conv_list`,
+conversations; a search by meaning in conversations reads the nearest pieces, 20 for each hit of the page and at least 50,
+five times as many with `mine`, but no more than its prefilter hands on (`conv.bitsCandidates`, by default at least 3,000),
+and says `partial` when they did not fill the page; `keyflip_conv_writes` looks at some 5,000,000 characters, in the order of
+the paths, whatever the query is; `grep` of `keyflip_audit_log` reads the newest 256 KB of the log and says `truncated` as well. `keyflip_conv_list`,
 `keyflip_cowork`, `keyflip_threads` and `keyflip_recall` have no such limit.
 
 An answer holds at most 500,000 characters, a batch in all about as much. A longer one is cut and says so in
