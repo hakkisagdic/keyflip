@@ -15,8 +15,8 @@ const DEFAULT_KEEP = 3;
 // plus backup's own volatile/self-referential dirs.
 // 'archive' = archived chat transcripts (gzip). They are neither metadata nor secret-free, so a
 // backup must not duplicate them; vcs.js ignores the same path, so git and backup stay in sync.
-const SKIP = secretpaths.SECRET_DIRS.concat([
-  'backups',
+// These are keyflip's own folders at the top; a folder of that name in a saved skill is part of the skill.
+const SKIP_AT_TOP = [
   'logs',
   'runner',
   'agent', // the service's own: an older copy of its journal opens a finished desktop switch again
@@ -25,7 +25,7 @@ const SKIP = secretpaths.SECRET_DIRS.concat([
   'skill-backups',
   'archive',
   'calls',
-]);
+];
 // Never copy a secret-shaped FILE (shared source of truth — *.cred/*.cookies/*.key/*.token/
 // *.pem/*.sql, .credentials.json, mcp-registry.json, stray *credentials.json) or a volatile
 // cache/lock, wherever it sits.
@@ -33,7 +33,7 @@ const SKIP = secretpaths.SECRET_DIRS.concat([
 // volatile too: restoring a stale one would replay a restart or re-engage a paid API. So is the account a person
 // chose for the desktop app (desktophold.js): a restore moves no login, so that choice must not go back either.
 const VOLATILE_FILE =
-  /^\.lock|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^desktop-manual\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
+  /^\.lock|\.json\.lock$|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^desktop-manual\.json$|^desktop-resume\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
 function skipFile(name) {
   return VOLATILE_FILE.test(name) || secretpaths.isSecretFile(name);
 }
@@ -68,8 +68,8 @@ function copyOver(src, dest) {
   }
 }
 
-// skip: names left out at the top level, besides what is never copied.
-function copyInto(srcDir, destDir, skip) {
+// skip: names left out at the top level, besides what is never copied. inner: srcDir is not the top level.
+function copyInto(srcDir, destDir, skip, inner) {
   let entries = [];
   try {
     entries = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -80,8 +80,9 @@ function copyInto(srcDir, destDir, skip) {
   entries.forEach(function (ent) {
     if (skip && skip.indexOf(ent.name) !== -1) return;
     if (ent.isDirectory()) {
-      if (SKIP.indexOf(ent.name) !== -1) return;
-      n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name));
+      if (secretpaths.SECRET_DIRS.indexOf(ent.name) !== -1) return;
+      if (!inner && SKIP_AT_TOP.indexOf(ent.name) !== -1) return;
+      n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name), [], true);
     } else if (ent.isFile()) {
       if (skipFile(ent.name)) return;
       fs.mkdirSync(destDir, { recursive: true });
@@ -118,6 +119,11 @@ function create(ctx, opts) {
     dest = path.join(backupsDir(ctx), name);
   }
   fs.mkdirSync(dest, { recursive: true });
+  try {
+    fs.chmodSync(dest, 0o700); // the change history goes with it: an entry of an older keyflip can hold a private file
+  } catch {
+    /* a file system without modes */
+  }
   const files = copyInto(ctx.configDir, dest);
   // keep:Infinity skips pruning (used by the pre-restore safety snapshot so it
   // can never evict the very backup being restored).

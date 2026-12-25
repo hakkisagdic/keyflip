@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import * as cloudaside from '../src/cloudaside.js';
 import * as cloudchats from '../src/cloudchats.js';
 import * as conversations from '../src/conversations.js';
+import * as convforget from '../src/convforget.js';
 import * as convindex from '../src/convindex.js';
 import * as warp from '../src/warp.js';
 import * as warpcopy from '../src/warpcopy.js';
@@ -267,6 +268,20 @@ test('conv forget takes the copy of a chat in Warp on this Mac too, and its clou
   assert.ok((await shown(ctx, 'warp')).includes('warp:c-old'));
 });
 
+test('conv forget takes one chat of Warp, not all that Warp gives no cloud id', SKIP, async () => {
+  const ctx = makeCtx();
+  seedWarp(ctx.home);
+  await warpcopy.pull(ctx, { forgotten: convindex.forgottenChats(ctx) });
+  const before = await shown(ctx, 'warp');
+  assert.ok(before.includes('warp:c-full') && before.includes('warp:c-kid'), before.join());
+  assert.deepStrictEqual(forget(ctx, 'warp:c-full').copies, [localCopy(ctx, 'c-full')]);
+  assert.deepStrictEqual(
+    await shown(ctx, 'warp'),
+    before.filter((id) => id !== 'warp:c-full'),
+  );
+  assert.strictEqual(convindex.readForgotten(ctx).size, 1);
+});
+
 test('one Droid session id in two folders: forgetting one leaves the other and the cloud copy', async () => {
   const ctx = makeCtx();
   const local = (folder, text) => {
@@ -521,14 +536,172 @@ test('--undo writes over nothing: a copy that is there stays, and the older one 
   forget(ctx, 'warp:c-1');
   const file = writeCopy(ctx, 'warp', 'c-1', ['yeni']);
   const now = fs.readFileSync(file, 'utf8');
+  const root = path.join(ctx.configDir, 'cloud-chats', 'forgotten');
+  const finder = path.join(root, fs.readdirSync(root)[0], 'warp', '.DS_Store');
+  fs.writeFileSync(finder, 'Finder');
   const res = convindex.forget(ctx, 'warp:c-1', { undo: true });
+  fs.rmSync(finder);
   assert.deepStrictEqual([res.undone, res.copies, res.leftOnDisk.length], [true, [], 1]);
   assert.strictEqual(fs.readFileSync(file, 'utf8'), now);
   assert.deepStrictEqual(aside(ctx), [old]);
   assert.strictEqual(fs.readFileSync(res.leftOnDisk[0].file, 'utf8'), old);
 });
 
+test('a pull beside --undo leaves no copy that nobody puts back', async () => {
+  const start = async () => {
+    const ctx = makeCtx();
+    await pull(ctx, 'warp', [run('r-1', 'c-1', 20)], { 'r-1': talk('söz') });
+    await shown(ctx, 'warp');
+    const file = copyOf(ctx, 'warp', 'c-1');
+    const text = fs.readFileSync(file, 'utf8');
+    forget(ctx, 'warp:c-1');
+    assert.ok(!fs.existsSync(file));
+    return { ctx, file, text };
+  };
+  const one = (file) => ({ id: 'c-1', file: file });
+
+  // The pull is there after the copy came back and before the entry is gone.
+  const a = await start();
+  const lock = convindex.metaLockPath(a.ctx);
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now(), updatedAt: Date.now(), token: 'x' }));
+  let left = null;
+  const sleepSync = () => {
+    if (left) return;
+    assert.ok(fs.existsSync(a.file), 'the copy is back');
+    fs.rmSync(lock);
+    left = convindex.forgottenChats(a.ctx).leaveOut('warp', [one(a.file)]);
+    assert.ok(!fs.existsSync(a.file), 'and aside again');
+  };
+  const res = convindex.forget(a.ctx, 'warp:c-1', { undo: true, sleepSync: sleepSync });
+  assert.deepStrictEqual(left, { notMoved: [] });
+  assert.deepStrictEqual([res.copies, res.leftOnDisk], [[a.file], undefined]);
+  assert.deepStrictEqual([fs.readFileSync(a.file, 'utf8'), aside(a.ctx)], [a.text, []]);
+
+  // The pull has read the entry, and it is gone before the pull gets to the copy.
+  const b = await start();
+  const gone = convindex.forgottenChats(b.ctx).leaveOut('warp', [
+    {
+      id: 'c-1',
+      get file() {
+        convindex.forget(b.ctx, 'warp:c-1', { undo: true });
+        delete this.file;
+        this.file = b.file;
+        return b.file;
+      },
+    },
+  ]);
+  assert.strictEqual(gone, null, 'not forgotten any more');
+  assert.deepStrictEqual([fs.readFileSync(b.file, 'utf8'), aside(b.ctx)], [b.text, []]);
+});
+
+test('a chat of two forgets stays forgotten when one of them is undone while a pull is at it', async () => {
+  const ctx = makeCtx();
+  writeCopy(ctx, 'warp', 'r-1', ['A']);
+  writeCopy(ctx, 'warp', 'c-1', ['A', 'a']);
+  await shown(ctx, 'warp');
+  forget(ctx, 'warp:r-1');
+  forget(ctx, 'warp:c-1');
+  let undone = false;
+  const file = writeCopy(ctx, 'warp', 'r-1', ['A']);
+  const gone = convindex.forgottenChats(ctx).leaveOut('warp', [
+    {
+      id: 'r-1',
+      get file() {
+        if (!undone) convindex.forget(ctx, 'warp:r-1', { undo: true });
+        undone = true;
+        return file;
+      },
+    },
+    { id: 'c-1', file: copyOf(ctx, 'warp', 'c-1') },
+  ]);
+  assert.deepStrictEqual(gone, { notMoved: [] });
+  assert.ok(!fs.existsSync(file));
+});
+
+test('a copy that waits for the lock too long stays, and is said', async () => {
+  const ctx = makeCtx();
+  await pull(ctx, 'warp', [run('r-1', 'c-1', 20)], { 'r-1': talk('söz') });
+  await shown(ctx, 'warp');
+  forget(ctx, 'warp:c-1');
+  const file = writeCopy(ctx, 'warp', 'c-1', ['söz']);
+  const core = { dirOf: convindex.dirOf, withMetaLock: () => ({ acquired: false }) };
+  const gone = convforget.forgottenChats(ctx, core).leaveOut('warp', [{ id: 'c-1', file: file }]);
+  assert.deepStrictEqual(
+    gone.notMoved.map((l) => [l.file, /meta\.lock/.test(l.reason)]),
+    [[file, true]],
+  );
+  assert.ok(fs.existsSync(file));
+});
+
+test('--undo takes nothing from behind a link', { skip: process.platform === 'win32' }, async () => {
+  const links = {
+    'the copy is a link': (dir, other) => {
+      fs.rmSync(path.join(dir, 'c-1.jsonl'));
+      fs.symlinkSync(other.file, path.join(dir, 'c-1.jsonl'));
+      return path.join(dir, 'c-1.jsonl');
+    },
+    'its folder is a link': (dir, other) => {
+      fs.rmSync(dir, { recursive: true });
+      fs.symlinkSync(path.dirname(other.file), dir);
+      return dir;
+    },
+    'the folder of the forget is a link': (dir, other) => {
+      const moved = path.join(path.dirname(other.file), 'moved');
+      fs.renameSync(path.dirname(dir), moved);
+      fs.symlinkSync(moved, path.dirname(dir));
+      return dir;
+    },
+  };
+  for (const how of Object.keys(links)) {
+    const ctx = makeCtx();
+    const other = victim(ctx);
+    fs.copyFileSync(other.file, path.join(path.dirname(other.file), 'c-9.jsonl'));
+    await pull(ctx, 'warp', [run('r-1', 'c-1', 20)], { 'r-1': talk('söz') });
+    await shown(ctx, 'warp');
+    forget(ctx, 'warp:c-1');
+    const root = path.join(ctx.configDir, 'cloud-chats', 'forgotten');
+    const [key] = fs.readdirSync(root);
+    const named = links[how](path.join(root, key, 'warp'), other);
+    const tree = () => fs.readdirSync(path.dirname(other.file), { recursive: true }).sort();
+    const before = tree();
+    const res = convindex.forget(ctx, 'warp:c-1', { undo: true });
+    assert.deepStrictEqual([res.copies, res.leftOnDisk.map((l) => l.file)], [[], [named]], how);
+    assert.deepStrictEqual([tree(), fs.readdirSync(cloudchats.dirOf(ctx, 'warp'))], [before, []], how);
+    other.same();
+  }
+});
+
 // ---- the small ones ----
+
+test('what Finder writes into the folders of the forgotten ones does not disturb --undo', async () => {
+  const ctx = makeCtx();
+  await pull(ctx, 'warp', [run('r-1', 'c-1', 20)], { 'r-1': talk('söz') });
+  await shown(ctx, 'warp');
+  forget(ctx, 'warp:c-1');
+  const root = path.join(ctx.configDir, 'cloud-chats', 'forgotten');
+  const [key] = fs.readdirSync(root);
+  [root, path.join(root, key), path.join(root, key, 'warp')].forEach((dir) =>
+    fs.writeFileSync(path.join(dir, '.DS_Store'), 'Finder'),
+  );
+  const res = convindex.forget(ctx, 'warp:c-1', { undo: true });
+  assert.deepStrictEqual([res.copies, res.leftOnDisk], [[copyOf(ctx, 'warp', 'c-1')], undefined]);
+  assert.ok(!fs.existsSync(root));
+});
+
+test('the copy of a chat whose id is longer than the ones of today goes with it', async () => {
+  for (const app of ['warp', 'droid']) {
+    const ctx = makeCtx();
+    const id = 'a'.repeat(128);
+    const file = writeCopy(ctx, app, id, ['uzun kimlik']);
+    const other = writeCopy(ctx, app, 'a'.repeat(127) + 'b', ['öbürü']);
+    await shown(ctx, app);
+    const row = conversations.discover(ctx, { apps: [app] }).find((s) => s.path === file);
+    assert.ok(row, 'the index has it');
+    const res = forget(ctx, convindex.catalog(ctx, { apps: [app] }).conversations.find((c) => c.path === file).id);
+    assert.deepStrictEqual([res.copies, fs.existsSync(file), fs.existsSync(other)], [[file], false, true], app);
+    assert.strictEqual(aside(ctx).length, 1);
+  }
+});
 
 test('a copy with a damaged line is said although the chat did not change, and the index keeps its words', async () => {
   const ctx = makeCtx();
@@ -574,6 +747,14 @@ test('a run without a conversation keeps the title and the closing words of the 
     const now = { status_message: { message: words }, updated_at: '2026-12-21T1' + i + ':00:00Z' };
     await pull(ctx, 'warp', [Object.assign(second, now)]);
   }
+  assert.deepStrictEqual(
+    cloudchats.parse(fs.readFileSync(copyOf(ctx, 'warp', 'c-1'), 'utf8')).messages.map((m) => m.text),
+    ['A', 'Yarıda kaldı', 'B', 'Adım 3'],
+  );
+  // A list that has no status now leaves the last one in place.
+  const silent = Object.assign({}, second, { updated_at: '2026-12-21T20:00:00Z' });
+  delete silent.status_message;
+  await pull(ctx, 'warp', [silent]);
   assert.deepStrictEqual(
     cloudchats.parse(fs.readFileSync(copyOf(ctx, 'warp', 'c-1'), 'utf8')).messages.map((m) => m.text),
     ['A', 'Yarıda kaldı', 'B', 'Adım 3'],

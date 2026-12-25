@@ -54,6 +54,8 @@ function own(ctx, file) {
   return { folder: folder, name: name };
 }
 
+const isCopyName = (name) => NAME.test(name);
+
 function isOwn(ctx, file) {
   try {
     return !!own(ctx, file);
@@ -74,8 +76,12 @@ function putAside(ctx, key, file) {
   return to;
 }
 
+// What Finder writes into a folder that it shows.
+const FINDER = '.DS_Store';
+
 function removeEmpty(dir) {
   try {
+    if (fs.readdirSync(dir).join() === FINDER) fs.rmSync(path.join(dir, FINDER));
     fs.rmdirSync(dir);
   } catch {
     /* it holds something, or is no folder */
@@ -101,6 +107,7 @@ function putBack(ctx, key) {
       continue;
     }
     names
+      .filter((n) => n !== FINDER)
       .map((n) => ({ name: n, m: NAME_ASIDE.exec(n) }))
       .sort((a, b) => Number((b.m && b.m[2]) || 1) - Number((a.m && a.m[2]) || 1))
       .forEach(({ name, m }) => {
@@ -122,4 +129,4 @@ function putBack(ctx, key) {
   return out;
 }
 
-export { isOwn, putAside, putBack };
+export { isCopyName, isOwn, putAside, putBack };

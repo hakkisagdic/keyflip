@@ -19,13 +19,15 @@
 import fs from 'fs';
 import path from 'path';
 import * as backuprotate from './backuprotate.js';
+import * as savedlogin from './savedlogin.js';
 import { isMissing, unreadable } from './readfault.js';
 
 const KEEP = 3;
 const SURFACES = ['app', 'cli', 'browser'];
 const SESSION_MARKERS = ['sessionKey'];
 const UNCONFIRMED = 'unconfirmed.txt';
-// The slot of the browser logins a switch replaced without knowing whose they are. No account can have this name.
+// The slot of the browser logins a switch replaced without knowing whose they are. No account can have this
+// name.
 const ASIDE = '.replaced';
 
 function safeSegment(s) {
@@ -236,7 +238,7 @@ function browserFile(ctx, account, browserId) {
 }
 
 // `account` is removed: its desktop capture (with what a cut save left of it) and its dated backups go. A backup marked
-// as not confirmed may be the only copy of another account's login, so it stays. So do the browser logins kept aside.
+// as not confirmed may be the only copy of another account's login, so it stays. So do the logins kept aside.
 // -> what stays: [{ path, why }]
 function forgetAccount(ctx, account) {
   const stays = [];
@@ -273,23 +275,43 @@ function forgetAccount(ctx, account) {
       failed(base, 'read', e);
     }
   });
-  // Only folders that are empty now.
+  const dropIfEmpty = function (d) {
+    try {
+      fs.rmdirSync(d);
+    } catch {
+      /* not there, or something stays in it */
+    }
+  };
   SURFACES.map((s) => surfaceDir(ctx, account, s))
     .concat(path.join(rootDir(ctx), safeSegment(account)))
-    .forEach(function (d) {
-      try {
-        fs.rmdirSync(d);
-      } catch {
-        /* not there, or something stays in it */
-      }
-    });
-  const aside = surfaceDir(ctx, ASIDE, 'browser');
+    .forEach(dropIfEmpty);
+  // The kept copies of its desktop login (savedlogin.js): the ones that a newer copy of the same login followed go. So
+  // does a copy that a run cut short began: the login it was taken from was still in place then.
+  const keptApp = savedlogin.keptDir(ctx, account, 'app');
   try {
-    const n = list(ctx, ASIDE, 'browser').length;
-    if (n) stays.push({ path: aside, why: n + ' browser login(s) a switch replaced; they do not say whose they are' });
+    fs.readdirSync(keptApp).forEach((n) => n.startsWith('.unfinished-') && remove(path.join(keptApp, n)));
   } catch (e) {
-    failed(aside, 'read', e.cause || e);
+    failed(keptApp, 'read', e);
   }
+  const kept = savedlogin.remove(
+    ctx,
+    { account: account, kind: 'app', parts: appFiles(ctx, account) },
+    { person: true },
+  );
+  if (kept.stays) stays.push(...kept.stays);
+  else stays.push({ path: keptApp, why: kept.detail || 'could not be removed' });
+  [keptApp, path.dirname(keptApp)].forEach(dropIfEmpty);
+  const unnamed = function (dir, what, count) {
+    try {
+      const n = count();
+      if (n)
+        stays.push({ path: dir, why: n + ' ' + what + ' login(s) a switch replaced; they do not say whose they are' });
+    } catch (e) {
+      failed(dir, 'read', e.cause || e);
+    }
+  };
+  unnamed(savedlogin.keptDir(ctx, null, 'app'), 'desktop', () => savedlogin.list(ctx, null, 'app').length);
+  unnamed(surfaceDir(ctx, ASIDE, 'browser'), 'browser', () => list(ctx, ASIDE, 'browser').length);
   return stays;
 }
 

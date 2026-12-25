@@ -50,6 +50,20 @@ test('a backup carries metadata but NEVER a secret dir or an auth.json', functio
   );
 });
 
+test("a backup holds a skill's own folder named like one of keyflip's, and only its owner may read it", function () {
+  const ctx = makeCtx();
+  const put = function (rel) {
+    fs.mkdirSync(path.dirname(path.join(ctx.configDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, rel), 'x');
+  };
+  ['skills/a/agent/x.md', 'skills/a/yarn.lock', 'agent/j.json', 'desktop-resume.json', 'q.json.lock'].forEach(put);
+  const b = backup.create(ctx);
+  const has = (rel) => fs.existsSync(path.join(b.path, rel));
+  assert.ok(has('skills/a/agent/x.md') && has('skills/a/yarn.lock'));
+  assert.ok(!has('agent') && !has('desktop-resume.json') && !has('q.json.lock'));
+  if (process.platform !== 'win32') assert.strictEqual(fs.statSync(b.path).mode & 0o777, 0o700);
+});
+
 test('backup.prune keeps newest 3 old backups, moves older ones to Trash, and lets young extras wait', function () {
   const DAY = 24 * 60 * 60 * 1000;
   const nowMs = Date.parse('2026-12-10T12:00:00.000Z');

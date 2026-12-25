@@ -6,7 +6,6 @@
 // { file: { function: number of writes } }
 export const AROUND = {
   'accountdir.js': { syncBack: 1 },
-  'appauth.js': { snapshotToProfile: 3 },
   'browser.js': { saveSession: 2, rmTree: 1, snapshotExtension: 9, forgetAccount: 1 },
   'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
   'cli.js': { cmdAddToken: 1, wipeKeyflipData: 3 },
