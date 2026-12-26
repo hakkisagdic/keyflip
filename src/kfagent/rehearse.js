@@ -341,6 +341,7 @@ function status(ctx, opts) {
     ageMs: ageMs,
     ageSeconds: Math.floor(ageMs / 1000),
     sessions: Array.isArray(rec.sessions) ? rec.sessions.length : 0,
+    asides: _journal.asidesOf(ctx, rec),
   };
 }
 

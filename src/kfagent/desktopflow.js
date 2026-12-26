@@ -465,15 +465,9 @@ async function runSteps(ctx, opts, hold) {
     }
   }
 
-  // Copies of replaced logins that are not in the journal yet.
-  let asides = [];
-  function noteAside(r) {
-    if (r && r.aside) asides.push(r.aside);
-  }
-
   // Every ending names the copies of the logins that the flow replaced.
   async function closeFlow(result, reason, notifyMsg, closeOpts) {
-    const kept = keptNote((rec.asides || []).concat(asides));
+    const kept = _desktoprestart.keptNote(_journal.asidesOf(ctx, _journal.read(ctx, rec.id)));
     const cleanReason = reason ? _journal.sanitizeText(reason + kept, ctx && ctx.home) : null;
     if (notifyMsg) await sendNotice(kept ? notifyMsg.replace(/\.?$/, '') + kept + '.' : notifyMsg);
     rec = endFlow(ctx, rec, result, Object.assign({ nowMs: now(), reason: cleanReason }, closeOpts), isRunning);
@@ -1001,7 +995,7 @@ async function runSteps(ctx, opts, hold) {
     });
     if (put.answer !== 'go') return await heldBack(put);
     const applyRes = put.value;
-    noteAside(applyRes);
+    if (applyRes && applyRes.aside) _journal.addAside(ctx, rec.id, applyRes.aside);
     if (applyRes && applyRes.ok === false) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
@@ -1028,9 +1022,7 @@ async function runSteps(ctx, opts, hold) {
       status: 'done',
       nextStep: 'open',
       nowMs: now(),
-      asides: asides,
     });
-    asides = [];
     await hook('swap');
   }
 
@@ -1171,7 +1163,6 @@ async function runSteps(ctx, opts, hold) {
         force: opts.force,
         working: readWorking,
       });
-      noteAside(rb);
       if (!rb.ok) {
         if (rb.code === 'stop') return closeFlow('stopped', rb.reason);
         if (rb.code === 'ask') return waitForTurns(rb.reason);
@@ -1330,13 +1321,6 @@ function addCut(ctx, id, working) {
   });
 }
 
-// The logins that a flow replaced and no account has: what the reason of its ending says of them.
-function keptNote(asides) {
-  return asides.length
-    ? '; the login the app had was saved to no account, a copy of it is in ' + asides.join(' and ')
-    : '';
-}
-
 /**
  * Restore the previous Desktop login stored in a flow journal: quit if running,
  * apply previous profile while closed, reopen, and verify the restored login.
@@ -1418,6 +1402,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
   if (put.answer !== 'go') return heldBack(put);
   const rbApply = put.value;
   const aside = (rbApply && rbApply.aside) || null; // every answer from here on names it: it may be the only copy
+  if (aside && rec.id) _journal.addAside(ctx, rec.id, aside);
   await open();
   const reopened = await pollUntil(
     function () {
@@ -1509,16 +1494,15 @@ async function abortOpen(ctx, opts) {
   }
   const rec = openList[0];
   const postSwapSteps = ['open', 'verify', 'resume', 'close'];
-  const needsRestore = Boolean(
-    rec.previous && (rec.step === 'swap' || stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1),
-  );
+  const swapped = stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1;
+  const atSwap = swapped || rec.step === 'swap';
+  const needsRestore = Boolean(rec.previous && atSwap);
   let notReopened = false;
-  let note = keptNote(rec.asides || []);
+  const asides = () => _journal.asidesOf(ctx, _journal.read(ctx, rec.id));
   let kept = null; // the account a person chose since the flow began: it stays, only the flow ends
   if (needsRestore) {
     const rb = await rollbackToPrevious(ctx, rec, opts);
     notReopened = !!rb.ok && !rb.reopened;
-    note = keptNote((rec.asides || []).concat(rb.aside || []));
     kept = rb.code === 'stop' ? rb.chosen : null;
     if (!rb.ok && !kept) {
       return {
@@ -1526,15 +1510,22 @@ async function abortOpen(ctx, opts) {
         open: true,
         aborted: false,
         restored: null,
-        journal: rec,
-        reason: rb.reason + note,
+        journal: _journal.read(ctx, rec.id) || rec,
+        reason: rb.reason + _desktoprestart.keptNote(asides()),
+        asides: asides(),
         inTurn: rb.code === 'ask',
       };
     }
   }
   let reason = 'aborted before swap';
-  if (kept) reason = 'aborted; ' + kept + ' stays: a person chose it for the desktop meanwhile' + note;
-  else if (needsRestore) reason = 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '') + note;
+  if (kept) reason = 'aborted; ' + kept + ' stays: a person chose it for the desktop meanwhile';
+  else if (needsRestore) reason = 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '');
+  else if (atSwap)
+    reason =
+      'aborted ' +
+      (swapped ? 'after' : 'at') +
+      ' the swap; the account before it is not known, so nothing was put back';
+  reason += _desktoprestart.keptNote(asides());
   const closed = endFlow(ctx, rec, 'aborted', { nowMs: now(), reason: reason }, isRunning);
   return {
     ok: true,
@@ -1542,6 +1533,8 @@ async function abortOpen(ctx, opts) {
     aborted: true,
     restored: needsRestore && !kept ? rec.previous : null,
     kept: kept,
+    notPutBack: atSwap && !needsRestore,
+    asides: asides(),
     journal: closed,
     reason: reason,
   };

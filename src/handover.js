@@ -47,7 +47,7 @@ function sleepMs(ms) {
 function sessionOf(ctx, userDataDir, deps) {
   if (typeof deps.signedIn === 'function') return !!deps.signedIn(userDataDir);
   try {
-    return !!_appauth.liveAppSession(Object.assign({}, ctx, { appDataDir: userDataDir }), {}).signedIn;
+    return !!_appauth.liveAppSession(Object.assign({}, ctx, { appDataDir: userDataDir }), { run: ctx.run }).signedIn;
   } catch {
     return false;
   }

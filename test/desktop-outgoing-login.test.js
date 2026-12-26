@@ -24,6 +24,8 @@ import * as profiles from '../src/profiles.js';
 import * as savedlogin from '../src/savedlogin.js';
 import * as secretpaths from '../src/secretpaths.js';
 
+const posix = { skip: process.platform === 'win32' && 'clones of Claude are for macOS' };
+
 // Consent and a key from the developer's shell must not decide these tests.
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
 delete process.env.KEYFLIP_SAFE_STORAGE_PW;
@@ -742,8 +744,8 @@ async function command(t, s, args) {
 const TOLD = /saved to no account[\s,;.]+a copy of it is in \S*\.unknown/i;
 // From here on every write of the app's login stops halfway: the cookies are in, the token is not, and they cannot be put
 // back.
-function halfSwitches(t, ctx) {
-  const at = (name) => path.join(ctx.appDataDir, name);
+function halfSwitches(t, ctx, dir) {
+  const at = (name) => path.join(dir || ctx.appDataDir, name);
   const own = { renameSync: fs.renameSync, writeFileSync: fs.writeFileSync };
   let cookies = 0;
   const no = (file) => file === at('config.json') || (file === at('Cookies') && cookies++ > 0);
@@ -884,6 +886,126 @@ test('the answer of a switch in --json names the copy, also when the switch fail
     cut();
     assert.match(String(failed.asides), /\.unknown/, args.join(' ') + ', half');
   }
+});
+
+// The app's login can be read, and no account has it.
+function unsaved(s) {
+  s.ctx.safeStoragePassword = KEY;
+  forget(s, 'b');
+}
+// Every command that can replace a login, where the login is that it replaces, and what else can fail after that.
+const WORK = 'claude/work';
+const REPLACING = [
+  { args: ['c'] },
+  { args: ['c', '--only', 'app'], before: unsaved }, // it replaces no login that it cannot read
+  { args: ['c', '--instance', WORK], clone: 'work' },
+  { args: ['c', '--only', 'app', '--instance', WORK], clone: 'work' },
+  { args: ['agent', 'rehearse', '--to', 'c'] },
+  { args: ['agent', 'abort'], before: cutFlow },
+  { args: ['handover', 'c'], clone: 'c', fails: { 'the window does not open': (s) => (s.opens = false) } },
+];
+for (const row of REPLACING) {
+  test('`keyflip ' + row.args.join(' ') + '` names the copy of the login it replaced', posix, async function (t) {
+    claudeIs(t, 'stopped');
+    const ends = Object.assign({ 'all goes well': () => {}, 'the write stops halfway': null }, row.fails);
+    for (const end of Object.keys(ends))
+      for (const json of [true, false]) {
+        const s = setup(t);
+        s.opens = true;
+        s.ctx.run = (cmd, args) => ({
+          code: (cmd === 'open' && s.opens) || (cmd === 'sqlite3' && args[0] === '-separator') ? 0 : 1,
+          stdout: '',
+          stderr: '',
+        });
+        s.ctx.instancesBase = path.join(s.ctx.home, 'clones');
+        const clone = row.clone && path.join(s.ctx.instancesBase, 'claude', row.clone, 'User Data');
+        if (clone) {
+          fs.mkdirSync(clone, { recursive: true });
+          fs.writeFileSync(path.join(clone, 'config.json'), '{}');
+          fs.writeFileSync(path.join(clone, 'Cookies'), 'sessionKey EXAMPLE-CLONE');
+        }
+        if (row.before) row.before(s);
+        const stop = ends[end] ? ends[end](s) : halfSwitches(t, s.ctx, clone);
+        const said = await command(t, s, row.args.concat(json ? '--json' : []));
+        if (!ends[end]) stop();
+        const where = end + (json ? ', --json' : '') + ': ' + said.out + said.err;
+        const base = path.join(s.ctx.configDir, 'kept-logins', '.unknown', 'app');
+        const copies = fs.readdirSync(base).map((n) => path.join(base, n));
+        assert.strictEqual(copies.length, 1, where);
+        assert.strictEqual(asides(s.ctx)[0].cookies, clone ? 'sessionKey EXAMPLE-CLONE' : LIVE_COOKIES);
+        if (json) assert.deepStrictEqual(JSON.parse(said.out).asides, copies, where);
+        // A reason that comes from the record of a flow writes the home folder as ~.
+        else assert.ok((said.out + said.err).includes(path.relative(s.ctx.home, copies[0])), where);
+      }
+  });
+}
+
+test('an abort after a swap whose account before is not known says so, and names the copy another keyflip made', async function (t) {
+  claudeIs(t, 'stopped');
+  for (const args of [[], ['--json']]) {
+    const s = setup(t);
+    const cut = { afterStep: (step) => (step === 'swap' ? Promise.reject(new Error('made up')) : null) };
+    const opts = { target: 'c', leaveUnknown: true, detect: () => null };
+    await assert.rejects(flow.runTick(s.ctx, Object.assign({}, s.deps, opts, cut)), /made up/);
+    const status = await command(t, s, ['agent', 'status']);
+    assert.match(status.out, TOLD, 'while it is open');
+    const said = await command(t, s, ['agent', 'abort'].concat(args));
+    if (args.length) {
+      const r = JSON.parse(said.out);
+      assert.match(r.reason, /^aborted after the swap; the account before it is not known, so nothing was put back/);
+      assert.match(r.reason, TOLD);
+      assert.ok(fs.existsSync(path.join(r.asides[0], 'cookies')), String(r.asides));
+    } else {
+      assert.match(said.out, TOLD);
+      assert.match(said.out, /nothing was put back/);
+    }
+    assert.match(rehearse.status(s.ctx).lastError.reason, TOLD);
+    assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
+  }
+});
+
+test('the copy of an abort that failed is named by the status and by the next abort', async function (t) {
+  claudeIs(t, 'stopped');
+  const s = setup(t);
+  cutFlow(s);
+  await command(t, s, ['agent', 'abort']);
+  assert.strictEqual(journal.listOpen(s.ctx).length, 1);
+  assert.match((await command(t, s, ['agent', 'status'])).out, TOLD);
+  assert.doesNotMatch(
+    fs.readFileSync(path.join(journal.journalDir(s.ctx), journal.listOpen(s.ctx)[0].id + '.json'), 'utf8'),
+    new RegExp(s.ctx.home),
+  );
+  const again = JSON.parse((await command(t, s, ['agent', 'abort', '--json'])).out);
+  assert.strictEqual(again.asides.length, 1);
+  assert.match(again.reason, TOLD);
+});
+
+['closed', 'open, without the agent', 'open, and it does not come back'].forEach(function (app) {
+  test('a request whose login was replaced and then failed names the copy, app ' + app, async function (t) {
+    const s = setup(t, { running: app !== 'closed' });
+    const half = !/come back/.test(app);
+    const aside = path.join(s.ctx.configDir, 'kept-logins', '.unknown', 'app', 'made-up');
+    const account = () => ({ ok: !half, half: half, reason: 'made up', aside: aside });
+    if (!half) s.deps.open = () => {};
+    dr.request(s.ctx, {
+      kind: 'account',
+      target: 'c',
+      reason: 'autoswitch',
+      source: half && app === 'closed' ? dr.DESKTOP_QUOTA_SOURCE : undefined,
+    });
+    const r = await dr.processPending(s.ctx, Object.assign({}, s.deps, { kinds: { account: account }, openWaitMs: 4 }));
+    assert.strictEqual(r.state, half ? 'apply-failed' : 'open-failed');
+    assert.match(r.reason, TOLD);
+    if (app !== 'closed') assert.match(s.notices.join(), TOLD);
+  });
+});
+
+test('a write of the login that throws leaves the copy named', function (t) {
+  const s = setup(t);
+  const r = dr.withAside(s.ctx, 'c', function () {
+    throw new Error('made up');
+  });
+  assert.deepStrictEqual([r.ok, r.reason, dr.asidesOfRun.includes(r.aside)], [false, 'made up', true]);
 });
 
 test('a clone whose login cannot be copied aside is named in the refusal', function (t) {

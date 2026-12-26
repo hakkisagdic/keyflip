@@ -733,6 +733,10 @@ function keepLogin(ctx, name) {
   };
 }
 
+// The copies that this run made of logins it replaced and no account has. Whoever answers for the run reads them here
+// (cli.jsonOut), so no caller in between can forget one. cli.main() empties it.
+const asidesOfRun = [];
+
 // Run put() (it writes the login of `target`) where no saved account is known to own the login the app holds: that one is
 // copied aside first, and put() does not run when it cannot be. The copy stays, also when the switch fails.
 // -> put()'s answer, with { aside: folder } when the app does not hold that login any more (it was replaced, or put()
@@ -753,13 +757,29 @@ function withAside(ctx, target, put, opts) {
         (clone ? 'clone' : 'app') +
         ' was not switched',
     };
-  const r = put();
-  if (!left.dir || left.saved) return r;
+  if (!left.dir || left.saved) return put();
+  let r;
+  try {
+    r = put();
+  } catch (e) {
+    r = { ok: false, half: true, reason: (e && e.message) || String(e) }; // nobody knows how far it came
+  }
+  const where = clone ? 'the clone' : 'the app';
   const what = r.ok
-    ? 'that ' + target + ' replaced in the app'
-    : 'the app had before a switch to ' + target + ' failed';
+    ? 'that ' + target + ' replaced in ' + where
+    : where + ' had before a switch to ' + target + ' failed';
   _log.log('desktop: the login ' + what + ' is saved under no account; copy: ' + left.dir);
-  return r.ok || r.half ? Object.assign(r, { aside: left.dir }) : r;
+  if (!r.ok && !r.half) return r;
+  if (!asidesOfRun.includes(left.dir)) asidesOfRun.push(left.dir);
+  return Object.assign(r, { aside: left.dir });
+}
+
+// What a reason says of such copies.
+function keptNote(dirs) {
+  const all = [...new Set(dirs)];
+  return all.length
+    ? '; the login that was there was saved to no account, a copy of it is in ' + all.join(' and ')
+    : '';
 }
 
 // What a person is told about it.
@@ -1443,7 +1463,9 @@ function heldBack(ctx, rec, g, now) {
 }
 
 // Every action of the request, in order; the first failure stops the rest (a half-applied state is reported).
+// note: what the reason of a failure after this one has to say of replaced logins; that of this one says it already.
 async function applyActions(ctx, rec, kinds, applyOpts) {
+  const asides = [];
   for (let i = 0; i < rec.actions.length; i++) {
     const a = rec.actions[i];
     const fn = kinds[a.kind];
@@ -1455,9 +1477,11 @@ async function applyActions(ctx, rec, kinds, applyOpts) {
       r = { ok: false, reason: (e && e.message) || String(e) };
     }
     if (r && r.outgoingUnsaved) return r;
-    if (r && r.ok === false) return { ok: false, reason: describeAction(a) + ': ' + (r.reason || 'failed') };
+    if (r && r.aside) asides.push(r.aside);
+    if (r && r.ok === false)
+      return { ok: false, reason: describeAction(a) + ': ' + (r.reason || 'failed') + keptNote(asides) };
   }
-  return { ok: true };
+  return { ok: true, note: keptNote(asides) };
 }
 
 // Why autoswitch asked for this restart, in words a session can read; '' for any other requester.
@@ -2284,7 +2308,7 @@ async function processPendingFollow(ctx, deps, after) {
   const openWaitMs = deps.openWaitMs !== undefined ? deps.openWaitMs : 15000;
   for (let ms = 0; !isRunning() && ms < openWaitMs; ms += pollMs) await sleep(pollMs);
   if (!isRunning()) {
-    const why = 'Claude Desktop did not reopen after the restart to ' + what;
+    const why = 'Claude Desktop did not reopen after the restart to ' + what + a.note;
     _log.log('desktop: ' + why);
     await notify('desktop-restart', why + '. Open it yourself.');
     return { state: 'open-failed', reason: why };
@@ -2301,13 +2325,15 @@ async function processPendingFollow(ctx, deps, after) {
       return { state: 'restarted' };
     }
     if (kept !== false) return landed();
-    const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target;
+    const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target + a.note;
     _log.log('desktop: restarted to ' + what + ', but ' + reason);
     await notify(
       'desktop-restart',
       'Claude opened on its sign-in screen: the saved sign-in of ' +
         acct0.target +
-        ' is no longer accepted. Sign in once.',
+        ' is no longer accepted. Sign in once' +
+        a.note +
+        '.',
     );
     return { state: 'sign-in-needed', reason: reason };
   };
@@ -2485,6 +2511,8 @@ export {
   isMainAppRunning,
   KINDS,
   withAside,
+  asidesOfRun,
+  keptNote,
   loginPut,
   asideText,
   PENDING_FILE,
