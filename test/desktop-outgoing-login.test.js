@@ -19,6 +19,7 @@ import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
 import * as profiles from '../src/profiles.js';
 import * as savedlogin from '../src/savedlogin.js';
+import * as secretpaths from '../src/secretpaths.js';
 
 // Consent and a key from the developer's shell must not decide these tests.
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
@@ -703,4 +704,9 @@ test('copies of a sign-in that ran out, and all but the last few of one sign-in,
       .concat(jars.slice(5), s.jar(THEN + 9))
       .sort(),
   );
+});
+
+test('the kept copies of logins stay out of the history of keyflip and of what it hands out', function () {
+  assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
+  assert.ok(secretpaths.gitignoreLines().some((l) => l.includes(savedlogin.ROOT)));
 });
