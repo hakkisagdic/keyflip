@@ -16,6 +16,7 @@ import * as config from '../src/config.js';
 import * as dr from '../src/desktoprestart.js';
 import * as flow from '../src/kfagent/desktopflow.js';
 import * as journal from '../src/kfagent/journal.js';
+import * as rehearse from '../src/kfagent/rehearse.js';
 import * as ledger from '../src/ledger.js';
 import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
@@ -738,7 +739,24 @@ async function command(t, s, args) {
   }
   return said;
 }
-const TOLD = /saved to no account\W+a copy of it is in \S*\.unknown/i;
+const TOLD = /saved to no account[\s,;.]+a copy of it is in \S*\.unknown/i;
+// From here on every write of the app's login stops halfway: the cookies are in, the token is not, and they cannot be put
+// back.
+function halfSwitches(t, ctx) {
+  const at = (name) => path.join(ctx.appDataDir, name);
+  const own = { renameSync: fs.renameSync, writeFileSync: fs.writeFileSync };
+  let cookies = 0;
+  const no = (file) => file === at('config.json') || (file === at('Cookies') && cookies++ > 0);
+  const guard = (name, n) =>
+    function () {
+      if (no(arguments[n])) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+      return own[name].apply(fs, arguments);
+    };
+  fs.renameSync = guard('renameSync', 1);
+  fs.writeFileSync = guard('writeFileSync', 0);
+  t.after(() => Object.assign(fs, own));
+  return () => Object.assign(fs, own);
+}
 // A flow that put b in the place of c and was cut before it could look at the app.
 function cutFlow(s) {
   const flow = journal.open(s.ctx, { target: 'b', nowMs: Date.now() });
@@ -784,7 +802,7 @@ test('`keyflip agent abort` keeps the login it replaces and says where', async f
     const said = await command(t, s, ['agent', 'abort'].concat(args));
     assert.strictEqual(s.appToken(), SAVED_TOKEN.c, said.err);
     assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }]);
-    if (args.length) assert.match(JSON.parse(said.out).aside, /\.unknown/);
+    if (args.length) assert.match(JSON.parse(said.out).asides.join(), /\.unknown/);
     else assert.match(said.out + said.err, TOLD);
   }
 });
@@ -821,6 +839,50 @@ test('a way back that fails after it replaced the login names the copy too', asy
     );
     assert.strictEqual(out.result, 'stopped', out.reason);
     assert.match(own.notices.join('\n'), TOLD, code);
+    assert.match(rehearse.status(own.ctx).lastError.reason, TOLD, code + ', as `keyflip agent status` shows it');
+  }
+});
+
+test('every ending of a flow that copied a login aside names the copy, in its notice and in its record', async function (t) {
+  const a = { profile: 'a' };
+  const b = { profile: 'b' };
+  const ends = {
+    'open-failed': { open: () => {} },
+    'sign-in-needed': { signedIn: async () => false },
+    unverified: { detect: () => null },
+    'rolled-back': { looks: [a, b, a] },
+    'stopped, nothing to go back to': { looks: [null, b] },
+    'stopped at a question of the sign-in screen': {
+      looks: [a, { profile: 'c' }],
+      ui: { checkLoginScreen: async () => ({ isChallenge: true }) },
+      decide: async (point) => (point === 'K4' ? 'needs-person' : 'now'),
+    },
+    'apply-failed': { apply: (c, n) => withHalfSwitch(c, () => dr.KINDS.account(c, n, { leaveUnknown: true })) },
+  };
+  for (const end of Object.keys(ends)) {
+    const s = setup(t);
+    const looks = ends[end].looks || [];
+    const opts = { target: 'c', leaveUnknown: true, openWaitMs: 20, detect: () => looks.shift() || null };
+    const r = await flow.runTick(s.ctx, Object.assign({}, s.deps, opts, ends[end]));
+    assert.strictEqual(r.result, end.split(',')[0].split(' ')[0], r.reason);
+    assert.match(s.notices.join('\n'), TOLD, end);
+    assert.match(rehearse.status(s.ctx).lastError ? rehearse.status(s.ctx).lastError.reason : r.reason, TOLD, end);
+  }
+});
+
+test('the answer of a switch in --json names the copy, also when the switch failed', async function (t) {
+  claudeIs(t, 'stopped');
+  for (const args of [['c'], ['c', '--only', 'app']]) {
+    const s = setup(t, { key: true });
+    forget(s, 'b');
+    const r = JSON.parse((await command(t, s, args.concat('--json'))).out);
+    assert.match(String(r.asides), /\.unknown/, args.join(' '));
+    const half = setup(t, { key: true });
+    forget(half, 'b');
+    const cut = halfSwitches(t, half.ctx);
+    const failed = JSON.parse((await command(t, half, args.concat('--json'))).out);
+    cut();
+    assert.match(String(failed.asides), /\.unknown/, args.join(' ') + ', half');
   }
 });
 

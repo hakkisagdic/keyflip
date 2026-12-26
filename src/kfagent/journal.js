@@ -197,6 +197,8 @@ function advance(ctx, id, step, update) {
   if (update.exhaustedGraceStartedAt !== undefined) rec.exhaustedGraceStartedAt = update.exhaustedGraceStartedAt;
   // The switch gate's memory between ticks (switchgate.tick): when it started, which jobs it saw, whose.
   if (update.gate !== undefined) rec.gate = update.gate;
+  // The copies of logins that the flow replaced and no account has.
+  if (Array.isArray(update.asides)) rec.asides = update.asides.map((dir) => sanitizeText(dir, home));
   if (update.notified !== undefined) rec.notified = !!update.notified;
   if (update.reason !== undefined) {
     rec.reason = update.reason === null ? null : sanitizeText(update.reason, home);

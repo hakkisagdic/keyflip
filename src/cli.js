@@ -694,14 +694,17 @@ function jsonOut(obj) {
   // A Keychain read that timed out or was skipped makes the answer incomplete: say which items were not read
   // (FAB-5184). The answer itself is still delivered, with the same exit code.
   const kc = _keychainwait.report(KEYCHAIN_MARK);
-  const body =
+  let body =
     kc && obj && typeof obj === 'object' && !Array.isArray(obj) && obj.keychain === undefined
       ? Object.assign({}, obj, { keychain: kc })
       : obj;
+  if (ASIDES.length) body = Object.assign({}, body, { asides: ASIDES }); // an answer that failed names them too
   process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, body)) + '\n');
 }
 // Where this run's Keychain records start (main() sets it; an in-process caller may run main() more than once).
 let KEYCHAIN_MARK = 0;
+// Copies of desktop logins that this run replaced and no account has (printAside).
+let ASIDES = [];
 let keychainExitLine = false;
 function sayUnreadKeychainOnExit() {
   if (keychainExitLine) return;
@@ -10969,7 +10972,7 @@ async function cmdAgent(ctx, rest) {
       target: target,
       dryRun: dryRun,
       onLockWait: sayLockWait,
-      onAside: (dir) => printAside(dir),
+      onAside: printAside,
       underLock: function (flow) {
         return withLock(ctx, flow, 'claude-desktop');
       },
@@ -10994,7 +10997,7 @@ async function cmdAgent(ctx, rest) {
   }
   if (sub === 'abort') {
     const cut = rest.indexOf('--yes') !== -1 || rest.indexOf('-y') !== -1;
-    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait, cut: cut });
+    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait, onAside: printAside, cut: cut });
     if (JSON_MODE) {
       jsonOut(res);
       if (!res.ok) process.exitCode = 1;
@@ -11018,7 +11021,6 @@ async function cmdAgent(ctx, rest) {
     print(
       style.ok('✅') + ' aborted desktop agent flow' + (res.restored ? ' (restored ' + res.restored + ')' : '') + '.',
     );
-    if (res.aside) printAside(res.aside);
     if (res.kept) print('  ↳ the desktop app stays on ' + res.kept + ': you chose it after that switch began.');
     if (res.stillPending) print('  ↳ the requested switch to ' + res.stillPending + ' stays pending.');
     return;
@@ -18705,6 +18707,7 @@ async function cmdStatus(ctx, rest) {
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
 function printAside(dir, opts) {
+  ASIDES.push(dir);
   print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir, opts) + '.');
 }
 // opts.kept: the login the app holds was saved to its account just now (preserveOutgoingAppLogin).
@@ -24037,6 +24040,7 @@ async function main(argv, injectedCtx) {
   const cmd = argv[0];
   const rest = argv.slice(1);
   KEYCHAIN_MARK = _keychainwait.mark();
+  ASIDES = [];
   sayUnreadKeychainOnExit();
   // Before anything is created, opened, logged or migrated: asking for help changes nothing.
   if (helpRequested(cmd, rest)) {

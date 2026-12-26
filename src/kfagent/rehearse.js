@@ -156,15 +156,10 @@ async function rehearse(ctx, opts) {
   const startedAt = now();
   const baselineCli = await readCli(ctx);
   const ui = resolveDefaultUi(ctx, opts);
-  const asides = [];
 
   const flowOpts = Object.assign({}, opts, {
     // A person named the target: a login that cannot be named does not stop it, it is copied aside.
     leaveUnknown: true,
-    onAside: function (dir) {
-      asides.push(dir);
-      if (typeof opts.onAside === 'function') opts.onAside(dir);
-    },
     isRunning:
       typeof opts.isRunning === 'function'
         ? opts.isRunning
@@ -272,7 +267,6 @@ async function rehearse(ctx, opts) {
     totalDurationMs: durations.totalDurationMs,
     identityChecks: identityChecks,
     reportPath: reportPath,
-    asides: asides,
     written: true,
     report: report,
   };
