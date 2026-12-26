@@ -23054,14 +23054,16 @@ async function waitForOpen(ctx) {
 // the command ends with exit code 1. -> { accounts, left: [where] }
 function wipeKeyflipData(ctx) {
   const names = profiles.list(ctx.configDir);
-  const refused = names.filter(function (n) {
-    return [n, longtoken.storeName(n)].filter((item) => {
+  const kept = {}; // account name -> the store's names of what was not deleted
+  names.forEach(function (n) {
+    const items = [n, longtoken.storeName(n)].filter((item) => {
       try {
         return ctx.store.delProfile(item) === false;
       } catch (e) {
         return true; // the Keychain is locked or gives no answer
       }
-    }).length;
+    });
+    if (items.length) kept[n] = items;
   });
   try {
     fs.rmSync(ctx.configDir, { recursive: true, force: true });
@@ -23069,12 +23071,17 @@ function wipeKeyflipData(ctx) {
     /* told below */
   }
   const still = fs.existsSync(ctx.configDir) ? profiles.list(ctx.configDir) : null;
-  const left = (still ? [ctx.configDir] : []).concat(refused.map((n) => 'the saved login of ' + n));
+  const left = (still ? [ctx.configDir] : []).concat(
+    // with the names of the items: the next reset no longer knows the account, so these are deleted by hand
+    Object.keys(kept).map(
+      (n) => 'the saved login of ' + n + ' (' + kept[n].map((i) => 'keyflip:' + i).join(', ') + ')',
+    ),
+  );
   if (left.length) {
     process.exitCode = 1;
     print('  ' + style.warn('⚠️') + ' some keyflip data could not be deleted and may hold logins: ' + left.join(', '));
   }
-  return { accounts: names.filter((n) => !refused.includes(n) && !(still || []).includes(n)).length, left: left };
+  return { accounts: names.filter((n) => !kept[n] && !(still || []).includes(n)).length, left: left };
 }
 
 // Sign the machine OUT of Claude across every surface selected in `opts`

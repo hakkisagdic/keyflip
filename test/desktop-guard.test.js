@@ -1543,7 +1543,7 @@ test('reset says so when keyflip data could not be deleted', async function (t) 
   const j = await person(kept, ['reset', '--force', '--json']);
   const said = JSON.parse(j.out);
   assert.deepStrictEqual([said.wiped, j.code, fs.existsSync(kept.configDir)], [false, 1, false]);
-  assert.match(j.text, /may hold logins: the saved login of acct-b\n/);
+  assert.match(j.text, /may hold logins: the saved login of acct-b \(keyflip:[^)]*acct-b\)\n/);
 });
 
 test('chat that may not close Claude gives one error, and one JSON', async function (t) {
