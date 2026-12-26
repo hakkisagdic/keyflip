@@ -7,6 +7,7 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { spawnSync } from 'child_process';
 import { PassThrough } from 'stream';
 import { makeCtx, withHalfSwitch } from './helpers.js';
 import * as appauth from '../src/appauth.js';
@@ -718,19 +719,21 @@ test('the kept copies of logins stay out of the history of keyflip and of what i
 // Runs the command. Its waits (up to half an hour) are over at once. -> { out, err }: what it printed
 async function command(t, s, args) {
   const wait = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (fn, _ms, ...more) => wait(fn, 0, ...more));
+  const mocks = [t.mock.method(globalThis, 'setTimeout', (fn, _ms, ...more) => wait(fn, 0, ...more))];
   const said = { out: '', err: '' };
   Object.entries({ out: process.stdout, err: process.stderr }).forEach(function ([to, stream]) {
     const write = stream.write; // what is no text is the test runner's own
-    t.mock.method(stream, 'write', (x, ...more) =>
-      typeof x === 'string' ? ((said[to] += x), true) : write.call(stream, x, ...more),
+    mocks.push(
+      t.mock.method(stream, 'write', (x, ...more) =>
+        typeof x === 'string' ? ((said[to] += x), true) : write.call(stream, x, ...more),
+      ),
     );
   });
   const code = process.exitCode;
   try {
     await cli.main(args, s.ctx);
   } finally {
-    t.mock.restoreAll();
+    mocks.forEach((m) => m.mock.restore());
     process.exitCode = code;
   }
   return said;
@@ -819,6 +822,31 @@ test('a way back that fails after it replaced the login names the copy too', asy
     assert.strictEqual(out.result, 'stopped', out.reason);
     assert.match(own.notices.join('\n'), TOLD, code);
   }
+});
+
+test('a clone whose login cannot be copied aside is named in the refusal', function (t) {
+  const s = setup(t);
+  const clone = path.join(s.ctx.home, 'clone');
+  fs.mkdirSync(clone);
+  fs.writeFileSync(path.join(clone, 'Cookies'), 'sessionKey EXAMPLE-CLONE');
+  fs.writeFileSync(path.join(s.ctx.configDir, 'kept-logins'), '');
+  const r = dr.withAside(s.ctx, 'c', () => assert.fail('nothing is written'), { instanceUserDataDir: clone });
+  assert.match(r.reason, /^the login this clone has .*so the clone was not switched$/);
+});
+
+test('whether the app may hold a login is asked with the runner of the context', function (t) {
+  const s = setup(t);
+  s.ctx.run = () => ({ code: 0, stdout: '0\n', stderr: '' });
+  assert.strictEqual(appauth.mayHoldLogin(s.ctx), false);
+});
+
+['kfagent/desktopflow.js', 'desktoprestart.js'].forEach(function (first) {
+  test('src/' + first + ' can be the first module that is loaded', function () {
+    const url = new URL('../src/' + first, import.meta.url).href;
+    const code = 'import(' + JSON.stringify(url) + ').then((m) => m.formatQuitDetailFields({}))';
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.strictEqual(r.status, 0, r.stderr);
+  });
 });
 
 test('an automatic switch closes Claude again once another login is in the app', async function (t) {

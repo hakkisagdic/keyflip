@@ -740,14 +740,18 @@ function keepLogin(ctx, name) {
 function withAside(ctx, target, put, opts) {
   if (_appauth.savedLoginProblem(ctx, target)) return put(); // it writes nothing then, and says why
   const left = _appauth.setAside(ctx, opts);
+  const clone = !!(opts && opts.instanceUserDataDir);
   if (left.failed)
     return {
       ok: false,
       outgoingUnsaved: true,
       reason:
-        "the desktop app's current login is saved under no account and could not be copied aside (" +
+        (clone ? 'the login this clone has' : "the desktop app's current login") +
+        ' is saved under no account and could not be copied aside (' +
         left.failed +
-        '), so the app was not switched',
+        '), so the ' +
+        (clone ? 'clone' : 'app') +
+        ' was not switched',
     };
   const r = put();
   if (!left.dir || left.saved) return r;
@@ -2448,8 +2452,7 @@ async function switchViaAgent(ctx, target, deps) {
   return Object.assign({}, out, { waitedMs: nowFn() - started });
 }
 
-const formatQuitDetailFields = _desktopflow.formatQuitDetailFields;
-
+export { formatQuitDetailFields } from './kfagent/desktopflow.js';
 export {
   isIgnoredBusySession,
   detectedSessions,
@@ -2497,7 +2500,6 @@ export {
   dropRefusedAuto,
   notifyOncePerEpisode,
   formatQuitFailedOwnerNotice,
-  formatQuitDetailFields,
   EPISODE_NOTIFY_COOLDOWN_MS,
   defaultNotify as notifyLoud,
 };

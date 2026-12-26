@@ -1252,7 +1252,7 @@ function mayHoldLogin(ctx, jar) {
   } catch {
     return true;
   }
-  return jarSession(jar) !== false;
+  return jarSession(jar, ctx.run) !== false;
 }
 
 // The only saved profile of an organization: '' = none is saved, null = several are, so the organization alone names
