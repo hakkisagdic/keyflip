@@ -18718,6 +18718,7 @@ async function switchDesktopLogin(ctx, name, opts) {
   let a = put.value;
   if (put.answer === 'stop') a = { ok: false, reason: put.reason };
   if (put.answer === 'ask') a = { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN };
+  if (!opts.instanceUserDataDir) _desktoprestart.loginPut(ctx, a);
   // A person switched the main app by hand: autoswitch must not undo it (desktophold.js). A rollback
   // only puts back what was there and a clone is another app, so neither sets the hold.
   if (a.ok && !opts.instanceUserDataDir && !opts.rollback)

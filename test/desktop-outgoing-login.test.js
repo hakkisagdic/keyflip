@@ -11,6 +11,7 @@ import { PassThrough } from 'stream';
 import { makeCtx, withHalfSwitch } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as cli from '../src/cli.js';
+import * as config from '../src/config.js';
 import * as dr from '../src/desktoprestart.js';
 import * as flow from '../src/kfagent/desktopflow.js';
 import * as journal from '../src/kfagent/journal.js';
@@ -710,6 +711,47 @@ test('copies of a sign-in that ran out, and all but the last few of one sign-in,
 test('the kept copies of logins stay out of the history of keyflip and of what it hands out', function () {
   assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
   assert.ok(secretpaths.gitignoreLines().some((l) => l.includes(savedlogin.ROOT)));
+});
+
+test('an automatic switch closes Claude again once another login is in the app', async function (t) {
+  claudeIs(t, 'stopped');
+  const ways = {
+    'keyflip c --only app': (s) => dr.switchViaAgent(s.ctx, 'c', s.deps),
+    'keyflip c': async (s) => void (await cli.switchDesktopLogin(s.ctx, 'c', { kept: true })),
+    menu: (s) => pick(s),
+  };
+  for (const way of Object.keys(ways)) {
+    const s = setup(t, { key: true });
+    config.set(s.ctx, 'desktop.minSwitchIntervalHours', '0');
+    const automatic = function (target) {
+      dr.request(s.ctx, { kind: 'account', target: target, reason: 'autoswitch' });
+      return dr.processPending(s.ctx, s.deps);
+    };
+    // b's login cannot be saved, which only shows when Claude is closed.
+    const saved = appauth.profilePath(s.ctx, 'b');
+    const before = fs.readFileSync(saved);
+    fs.rmSync(saved);
+    fs.mkdirSync(path.join(saved, 'x'), { recursive: true });
+    assert.match((await automatic('c')).reason, /could not be saved to 'b'/);
+    assert.deepStrictEqual(s.log.splice(0), ['quit', 'open']);
+    fs.rmSync(saved, { recursive: true });
+    fs.writeFileSync(saved, before);
+    assert.match((await automatic('c')).reason, /not closed for one again within 6 hours/);
+    assert.deepStrictEqual(s.log, []);
+
+    const write = process.stdout.write;
+    const out = t.mock.method(process.stdout, 'write', (x, ...more) =>
+      typeof x === 'string' ? true : write.call(process.stdout, x, ...more),
+    );
+    await ways[way](s).finally(() => out.mock.restore());
+    assert.strictEqual(s.appToken(), SAVED_TOKEN.c, way);
+    s.deps.open();
+    s.log.length = 0;
+    await new Promise((done) => setTimeout(done, 5)); // the request comes after the choice of the person
+    const r = await automatic('a');
+    assert.strictEqual(r.state, 'restarted', way + ': ' + r.reason);
+    assert.deepStrictEqual(s.log, ['quit', 'open'], way);
+  }
 });
 
 test('a copy that ran out takes the place of no copy that still works', function (t) {

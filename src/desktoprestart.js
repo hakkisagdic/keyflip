@@ -769,6 +769,17 @@ function asideText(dir, opts) {
   );
 }
 
+// Another login is in the app (r: the answer of the write): the one that could not be saved is not there any more, so an
+// automatic switch may close Claude again. -> r
+function loginPut(ctx, r) {
+  const map = r.ok ? readEpisodeNotifies(ctx) : {};
+  if (map[CLOSED_IN_VAIN] !== undefined) {
+    delete map[CLOSED_IN_VAIN];
+    writeEpisodeNotifies(ctx, map);
+  }
+  return r;
+}
+
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
 //   account -> the desktop login of profile `target`. The outgoing login is saved first; when that cannot be
 //   done nothing is written ({ ok: false, outgoingUnsaved: true }). opts.rollback puts back the login a
@@ -789,10 +800,13 @@ const KINDS = {
     // cookie is only on disk now that the app is closed), or the app renewed the one it has.
     if (out.known && out.profile) {
       const lost = keepLogin(ctx, out.profile);
-      if (!lost) return _appauth.applyFromProfile(ctx, target);
+      if (!lost) return loginPut(ctx, _appauth.applyFromProfile(ctx, target));
       if (!opts.rollback) return lost;
     }
-    const put = withAside(ctx, target, () => _appauth.applyFromProfile(ctx, target));
+    const put = loginPut(
+      ctx,
+      withAside(ctx, target, () => _appauth.applyFromProfile(ctx, target)),
+    );
     if (put.aside && typeof opts.onAside === 'function') opts.onAside(put.aside);
     return put;
   },
@@ -2468,6 +2482,7 @@ export {
   isMainAppRunning,
   KINDS,
   withAside,
+  loginPut,
   asideText,
   PENDING_FILE,
   DESKTOP_QUOTA_SOURCE,
