@@ -2,7 +2,10 @@
 // app untouched. Everything outside is a fake: no clone is made, no app is opened or quit.
 import test from 'node:test';
 import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
 import { makeCtx } from './helpers.js';
+import * as appauth from '../src/appauth.js';
 import * as hv from '../src/handover.js';
 
 function world(over) {
@@ -153,4 +156,42 @@ test('--close-old with a busy main app waits a bounded time and then leaves it o
   assert.match(r.closeOld.reason, /still busy/);
   assert.ok(clock >= 5000 && clock <= 7000, 'bounded wait: ' + clock);
   assert.ok(!w.calls.some((c) => c[0] === 'quit'));
+});
+
+test('a login that the clone still holds is copied aside before another one is put there', async function (t) {
+  const ctx = darwin();
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  ctx.run = () => ({ code: 1, stdout: '', stderr: '' });
+  fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+  fs.writeFileSync(appauth.profilePath(ctx, 'beta'), JSON.stringify({ 'oauth:tokenCacheV2': 'EXAMPLE-BETA' }));
+  fs.writeFileSync(appauth.profileCookiesPath(ctx, 'beta'), 'sessionKey EXAMPLE-BETA');
+  const clone = path.join(ctx.home, 'clone');
+  fs.mkdirSync(clone);
+  fs.writeFileSync(path.join(clone, 'config.json'), '{}');
+  fs.writeFileSync(path.join(clone, 'Cookies'), 'sessionKey EXAMPLE-CLONE');
+  // It counted as signed out for a moment: another program held its cookie file.
+  const w = world({ signedIn: false, instance: { userDataDir: clone } });
+  delete w.deps.applyLogin;
+  // The command prints only the message of an answer that failed.
+  const failed = await hv.handover(ctx, 'beta', {}, Object.assign({}, w.deps, { run: () => ({ code: 1 }) }));
+  assert.strictEqual(failed.code, 'open-failed');
+  assert.match(failed.message, /open failed\. .*A copy of it is in \S*\.unknown/);
+
+  fs.writeFileSync(path.join(clone, 'Cookies'), 'sessionKey EXAMPLE-CLONE');
+  const r = await hv.handover(ctx, 'beta', {}, w.deps);
+  assert.strictEqual(r.ok, true, r.message);
+  assert.strictEqual(fs.readFileSync(path.join(clone, 'Cookies'), 'utf8'), 'sessionKey EXAMPLE-BETA');
+  const told = /A copy of it is in (\S*\.unknown\S*)\./.exec(r.warnings.join('\n'));
+  assert.ok(told, r.warnings.join('\n'));
+  assert.strictEqual(fs.readFileSync(path.join(told[1], 'cookies'), 'utf8'), 'sessionKey EXAMPLE-CLONE');
+});
+
+test('a main app that cannot be closed does not hide that the new window is open', async function () {
+  const w = world();
+  w.deps.detector.check = function () {
+    throw new Error('made up');
+  };
+  const r = await hv.handover(darwin(), 'beta', { closeOld: true }, w.deps);
+  assert.deepStrictEqual([r.ok, r.closeOld.closed], [true, false]);
+  assert.match(r.closeOld.reason, /could not be closed: made up/);
 });

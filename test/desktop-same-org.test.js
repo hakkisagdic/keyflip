@@ -334,9 +334,10 @@ test('a login that cannot be written after the app was quit: reopened, recorded 
     for (let i = 0; i < 2; i++) {
       const r = await backgroundPass(s, over);
       assert.strictEqual(r.state, 'apply-failed', 'agent ' + agent);
-      assert.match(r.reason, /could not be saved to 'b'/);
+      assert.match(r.reason, i ? /could not be saved when Claude was closed.*--only app/ : /could not be saved to 'b'/);
     }
-    assert.deepStrictEqual([s.log.slice(0, 2), s.appOn()], [['quit', 'open'], 'live'], 'agent ' + agent);
+    // The second pass does not close Claude for the same answer; hours later one tries again.
+    assert.deepStrictEqual([s.log, s.appOn()], [['quit', 'open'], 'live'], 'agent ' + agent);
     assert.strictEqual(told.filter((x) => /could not be saved to 'b'/.test(x)).length, 1, 'agent ' + agent);
     const fails = ledger.query(s.ctx, {}).filter((e) => e.kind === 'switch.fail');
     assert.deepStrictEqual(
@@ -345,5 +346,8 @@ test('a login that cannot be written after the app was quit: reopened, recorded 
       'agent ' + agent,
     );
     assert.strictEqual(dr.readPending(s.ctx), null);
+    s.log.length = 0;
+    await backgroundPass(s, Object.assign({}, over, { nowMs: 2000 + 6 * 3600000 }));
+    assert.ok(s.log.includes('quit'), 'agent ' + agent);
   }
 });

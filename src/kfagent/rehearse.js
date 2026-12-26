@@ -158,6 +158,8 @@ async function rehearse(ctx, opts) {
   const ui = resolveDefaultUi(ctx, opts);
 
   const flowOpts = Object.assign({}, opts, {
+    // A person named the target: a login that cannot be named does not stop it, it is copied aside.
+    leaveUnknown: true,
     isRunning:
       typeof opts.isRunning === 'function'
         ? opts.isRunning
@@ -339,6 +341,7 @@ function status(ctx, opts) {
     ageMs: ageMs,
     ageSeconds: Math.floor(ageMs / 1000),
     sessions: Array.isArray(rec.sessions) ? rec.sessions.length : 0,
+    asides: _journal.asidesOf(ctx, rec),
   };
 }
 

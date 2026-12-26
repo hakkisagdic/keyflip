@@ -47,7 +47,7 @@ function sleepMs(ms) {
 function sessionOf(ctx, userDataDir, deps) {
   if (typeof deps.signedIn === 'function') return !!deps.signedIn(userDataDir);
   try {
-    return !!_appauth.liveAppSession(Object.assign({}, ctx, { appDataDir: userDataDir }), {}).signedIn;
+    return !!_appauth.liveAppSession(Object.assign({}, ctx, { appDataDir: userDataDir }), { run: ctx.run }).signedIn;
   } catch {
     return false;
   }
@@ -109,13 +109,16 @@ async function handover(ctx, name, opts, deps) {
     });
   }
 
+  let aside = ''; // where the login is that the clone had: every failure from the write on names it
   // A signed-in clone needs no deep link and no login step. An unsigned one gets the account's saved
   // desktop login written into ITS data (never the main app's), while it is closed.
   if (!sessionOf(ctx, instance.userDataDir, deps)) {
     const apply = deps.applyLogin
       ? deps.applyLogin
       : function (c, n, dir) {
-          return _appauth.applyFromProfile(c, n, { instanceUserDataDir: dir });
+          // It counts as signed out, but a login that only could not be read is copied aside first.
+          const into = { instanceUserDataDir: dir };
+          return _desktoprestart.withAside(c, n, () => _appauth.applyFromProfile(c, n, into), into);
         };
     const cloneRuns = function () {
       const i = inst.getInstance(TOOL, name, ctx.instancesBase);
@@ -134,11 +137,20 @@ async function handover(ctx, name, opts, deps) {
     } finally {
       if (held) held.release();
     }
+    if (a && a.aside) {
+      aside = ' ' + _desktoprestart.asideText(a.aside, { instanceUserDataDir: instance.userDataDir }) + '.';
+      warnings.push(aside.trim());
+    }
     if (!a || a.ok === false) {
       return done(
         false,
         'apply-failed',
-        'the saved login for ' + name + ' could not be put into its window (' + ((a && a.reason) || 'failed') + ').',
+        'the saved login for ' +
+          name +
+          ' could not be put into its window (' +
+          ((a && a.reason) || 'failed') +
+          ').' +
+          aside,
         { created: created },
       );
     }
@@ -176,7 +188,8 @@ async function handover(ctx, name, opts, deps) {
   ];
   const r = run('open', args);
   if (!r || r.code !== 0) {
-    return done(false, 'open-failed', 'could not open the new window: ' + ((r && r.stderr) || 'open failed').trim(), {
+    const why = ((r && r.stderr) || 'open failed').trim();
+    return done(false, 'open-failed', 'could not open the new window: ' + why + (aside && '.' + aside), {
       created: created,
     });
   }
@@ -184,7 +197,11 @@ async function handover(ctx, name, opts, deps) {
   const msg = 'opened a second Claude window for ' + name + '; the main app was not touched.';
   _log.log('handover ' + name + ': opened (main app untouched)');
 
-  if (opts.closeOld) result.closeOld = await closeOldWhenIdle(ctx, opts, deps);
+  if (opts.closeOld)
+    // The new window is open whatever happens here, and the answer has to say so.
+    result.closeOld = await closeOldWhenIdle(ctx, opts, deps).catch(function (e) {
+      return { closed: false, reason: 'the main app could not be closed: ' + ((e && e.message) || e) };
+    });
   else warnings.push('the main app is still open on the old account; close it yourself, or re-run with --close-old.');
   return done(true, 'opened', msg, result);
 }

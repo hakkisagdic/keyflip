@@ -269,6 +269,22 @@ function setForce(ctx, id, force) {
   return writeRecord(ctx, rec);
 }
 
+// The copy of a login that the flow replaced and no account has. Written down at once, whatever becomes of the flow, and
+// relative to keyflip's folder: the record holds no path of the person's home.
+function addAside(ctx, id, dir) {
+  const rec = read(ctx, id);
+  if (!rec) return;
+  rec.asides = (rec.asides || []).concat(path.relative(ctx.configDir, dir));
+  try {
+    writeRecord(ctx, rec);
+  } catch {
+    /* the app has to be opened again all the same, and keyflip's log names the copy too */
+  }
+}
+function asidesOf(ctx, rec) {
+  return ((rec && rec.asides) || []).map((dir) => path.resolve(ctx.configDir, dir));
+}
+
 // This process is looking at the app for the next `ms`: another one must not take the flow up meanwhile.
 function watching(ctx, id, ms) {
   const rec = read(ctx, id);
@@ -313,6 +329,8 @@ export {
   read,
   advance,
   setForce,
+  addAside,
+  asidesOf,
   watching,
   watchedElsewhere,
   close,

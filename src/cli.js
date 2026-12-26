@@ -694,10 +694,13 @@ function jsonOut(obj) {
   // A Keychain read that timed out or was skipped makes the answer incomplete: say which items were not read
   // (FAB-5184). The answer itself is still delivered, with the same exit code.
   const kc = _keychainwait.report(KEYCHAIN_MARK);
-  const body =
+  let body =
     kc && obj && typeof obj === 'object' && !Array.isArray(obj) && obj.keychain === undefined
       ? Object.assign({}, obj, { keychain: kc })
       : obj;
+  // The copies of desktop logins that this run replaced, whatever became of the command.
+  const made = _desktoprestart.asidesOfRun;
+  if (made.length) body = Object.assign({}, body, { asides: [...new Set((body.asides || []).concat(made))] });
   process.stdout.write(JSON.stringify(Object.assign({ schemaVersion: JSON_SCHEMA_VERSION }, body)) + '\n');
 }
 // Where this run's Keychain records start (main() sets it; an in-process caller may run main() more than once).
@@ -10938,6 +10941,7 @@ async function cmdAgent(ctx, rest) {
           's',
       );
     if (st.waitReason) print('  waiting: ' + st.waitReason);
+    (st.asides || []).forEach((dir) => printAside(dir));
     if (st.lastError)
       print(
         '  last error: ' +
@@ -10969,6 +10973,7 @@ async function cmdAgent(ctx, rest) {
       target: target,
       dryRun: dryRun,
       onLockWait: sayLockWait,
+      onAside: printAside,
       underLock: function (flow) {
         return withLock(ctx, flow, 'claude-desktop');
       },
@@ -10993,7 +10998,7 @@ async function cmdAgent(ctx, rest) {
   }
   if (sub === 'abort') {
     const cut = rest.indexOf('--yes') !== -1 || rest.indexOf('-y') !== -1;
-    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait, cut: cut });
+    const res = await _kfrehearse.abort(ctx, { onLockWait: sayLockWait, onAside: printAside, cut: cut });
     if (JSON_MODE) {
       jsonOut(res);
       if (!res.ok) process.exitCode = 1;
@@ -11017,6 +11022,9 @@ async function cmdAgent(ctx, rest) {
     print(
       style.ok('✅') + ' aborted desktop agent flow' + (res.restored ? ' (restored ' + res.restored + ')' : '') + '.',
     );
+    // Made by another keyflip that began the flow; this run's own was printed when it was made.
+    res.asides.filter((dir) => !_desktoprestart.asidesOfRun.includes(dir)).forEach((dir) => printAside(dir));
+    if (res.notPutBack) print('  ↳ nothing was put back: the account the app was on before is not known.');
     if (res.kept) print('  ↳ the desktop app stays on ' + res.kept + ': you chose it after that switch began.');
     if (res.stillPending) print('  ↳ the requested switch to ' + res.stillPending + ' stays pending.');
     return;
@@ -18702,8 +18710,8 @@ async function cmdStatus(ctx, rest) {
 }
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
-function printAside(dir) {
-  print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir) + '.');
+function printAside(dir, opts) {
+  print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir, opts) + '.');
 }
 // opts.kept: the login the app holds was saved to its account just now (preserveOutgoingAppLogin).
 async function switchDesktopLogin(ctx, name, opts) {
@@ -18712,14 +18720,13 @@ async function switchDesktopLogin(ctx, name, opts) {
   const ask = Object.assign(guardOf(ctx), { closed: true }, opts.instanceUserDataDir ? null : { target: name });
   const put = await _guard.guarded(ctx, ask, function () {
     const apply = () => appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
-    // A clone has files of its own, and a rollback puts back what a switch replaced.
-    return opts.kept || opts.rollback || opts.instanceUserDataDir
-      ? apply()
-      : _desktoprestart.withAside(ctx, name, apply);
+    // What was saved just now is the main app's login: a clone has its own.
+    return opts.kept && !opts.instanceUserDataDir ? apply() : _desktoprestart.withAside(ctx, name, apply, opts);
   });
   let a = put.value;
   if (put.answer === 'stop') a = { ok: false, reason: put.reason };
   if (put.answer === 'ask') a = { ok: false, reason: appauth.hasProfile(ctx, name) ? 'Claude is open' : NO_APP_LOGIN };
+  if (!opts.instanceUserDataDir) _desktoprestart.loginPut(ctx, a);
   // A person switched the main app by hand: autoswitch must not undo it (desktophold.js). A rollback
   // only puts back what was there and a clone is another app, so neither sets the hold.
   if (a.ok && !opts.instanceUserDataDir && !opts.rollback)
@@ -18727,7 +18734,7 @@ async function switchDesktopLogin(ctx, name, opts) {
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
   else if (a.reason !== NO_APP_LOGIN) print('  ⚠️ desktop app NOT switched: ' + (a.reason || 'failed'));
-  if (a.aside) printAside(a.aside);
+  if (a.aside) printAside(a.aside, opts);
   return a;
 }
 
@@ -24036,6 +24043,7 @@ async function main(argv, injectedCtx) {
   const cmd = argv[0];
   const rest = argv.slice(1);
   KEYCHAIN_MARK = _keychainwait.mark();
+  _desktoprestart.asidesOfRun.length = 0;
   sayUnreadKeychainOnExit();
   // Before anything is created, opened, logged or migrated: asking for help changes nothing.
   if (helpRequested(cmd, rest)) {
@@ -24782,7 +24790,12 @@ async function cmdHandover(ctx, rest) {
   const wi = rest.indexOf('--wait');
   const wait = wi !== -1 ? parseInt(rest[wi + 1], 10) : undefined;
   if (wi !== -1 && !(wait >= 0)) return fail('--wait takes a number of seconds');
-  const res = await _handover.handover(ctx, name, { closeOld: rest.indexOf('--close-old') !== -1, waitSeconds: wait });
+  const res = await _handover.handover(
+    ctx,
+    name,
+    { closeOld: rest.indexOf('--close-old') !== -1, waitSeconds: wait },
+    { run: ctx.run },
+  );
   if (JSON_MODE) {
     jsonOut({ handover: res });
     if (!res.ok) process.exitCode = 1;

@@ -17,6 +17,7 @@ import * as _forceafter from '../forceafter.js';
 import * as _log from '../log.js';
 import * as _lock from '../lock.js';
 import * as _guard from '../desktopguard.js';
+import * as _desktoprestart from '../desktoprestart.js'; // imports this file too: use it inside functions only
 import { ownerLive } from '../lockowner.js';
 import { writeResumeRecord } from '../resumerecord.js';
 
@@ -91,6 +92,16 @@ function cfg(ctx, key, dflt) {
   } catch {
     return dflt;
   }
+}
+
+// What puts a login into the app: the caller's own, else the one every switch uses. That one keeps the login it replaces
+// first, so a caller that gives none loses nothing. opts.leaveUnknown, opts.onAside: see desktoprestart.KINDS.
+function applyOf(opts) {
+  if (typeof opts.apply === 'function') return opts.apply;
+  return function apply(ctx, target, o) {
+    const own = { leaveUnknown: opts.leaveUnknown === true, onAside: opts.onAside };
+    return _desktoprestart.KINDS.account(ctx, target, Object.assign(own, o));
+  };
 }
 
 function sleep(ms) {
@@ -262,12 +273,7 @@ async function runSteps(ctx, opts, hold) {
         };
   const quit = typeof opts.quit === 'function' ? opts.quit : function () {};
   const open = typeof opts.open === 'function' ? opts.open : function () {};
-  const apply =
-    typeof opts.apply === 'function'
-      ? opts.apply
-      : function (c, target) {
-          return _appauth.applyFromProfile(c, target);
-        };
+  const apply = applyOf(opts);
   const hasProfile =
     typeof opts.hasProfile === 'function'
       ? opts.hasProfile
@@ -459,9 +465,11 @@ async function runSteps(ctx, opts, hold) {
     }
   }
 
+  // Every ending names the copies of the logins that the flow replaced.
   async function closeFlow(result, reason, notifyMsg, closeOpts) {
-    const cleanReason = reason ? _journal.sanitizeText(reason, ctx && ctx.home) : null;
-    if (notifyMsg) await sendNotice(notifyMsg);
+    const kept = _desktoprestart.keptNote(_journal.asidesOf(ctx, _journal.read(ctx, rec.id)));
+    const cleanReason = reason ? _journal.sanitizeText(reason + kept, ctx && ctx.home) : null;
+    if (notifyMsg) await sendNotice(kept ? notifyMsg.replace(/\.?$/, '') + kept + '.' : notifyMsg);
     rec = endFlow(ctx, rec, result, Object.assign({ nowMs: now(), reason: cleanReason }, closeOpts), isRunning);
     return { result: result, step: rec.step, target: rec.target, reason: cleanReason, journal: rec };
   }
@@ -987,6 +995,7 @@ async function runSteps(ctx, opts, hold) {
     });
     if (put.answer !== 'go') return await heldBack(put);
     const applyRes = put.value;
+    if (applyRes && applyRes.aside) _journal.addAside(ctx, rec.id, applyRes.aside);
     if (applyRes && applyRes.ok === false) {
       await open();
       const failReason = applyRes.reason || 'apply failed';
@@ -1182,7 +1191,7 @@ async function runSteps(ctx, opts, hold) {
           return closeFlow(
             'stopped',
             rb.reason,
-            'Desktop switch to ' + rec.target + ' failed verification and rollback failed: ' + rb.reason,
+            'Desktop switch to ' + rec.target + ' failed verification and rollback failed: ' + rb.reason + '.',
           );
         }
         return closeFlow(
@@ -1333,12 +1342,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
         };
   const quit = typeof opts.quit === 'function' ? opts.quit : function () {};
   const open = typeof opts.open === 'function' ? opts.open : function () {};
-  const apply =
-    typeof opts.apply === 'function'
-      ? opts.apply
-      : function (c, target) {
-          return _appauth.applyFromProfile(c, target);
-        };
+  const apply = applyOf(opts);
   const detectRaw =
     typeof opts.detect === 'function'
       ? opts.detect
@@ -1397,6 +1401,8 @@ async function rollbackToPrevious(ctx, rec, opts) {
   });
   if (put.answer !== 'go') return heldBack(put);
   const rbApply = put.value;
+  const aside = (rbApply && rbApply.aside) || null; // every answer from here on names it: it may be the only copy
+  if (aside && rec.id) _journal.addAside(ctx, rec.id, aside);
   await open();
   const reopened = await pollUntil(
     function () {
@@ -1406,7 +1412,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
     pollMs,
   );
   if (rbApply && rbApply.ok === false) {
-    return { ok: false, code: 'apply-failed', reason: rbApply.reason || 'rollback apply failed' };
+    return { ok: false, code: 'apply-failed', reason: rbApply.reason || 'rollback apply failed', aside: aside };
   }
   let rawRbDet = null;
   try {
@@ -1421,9 +1427,9 @@ async function rollbackToPrevious(ctx, rec, opts) {
     ((rbDet.profile && rbDet.profile === prev) ||
       (!rbDet.profile && !rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
   if (!rbOk) {
-    return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
+    return { ok: false, code: 'verify-failed', reason: 'rollback verification failed', aside: aside };
   }
-  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened };
+  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened, aside: aside };
 }
 
 /**
@@ -1488,10 +1494,11 @@ async function abortOpen(ctx, opts) {
   }
   const rec = openList[0];
   const postSwapSteps = ['open', 'verify', 'resume', 'close'];
-  const needsRestore = Boolean(
-    rec.previous && (rec.step === 'swap' || stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1),
-  );
+  const swapped = stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1;
+  const atSwap = swapped || rec.step === 'swap';
+  const needsRestore = Boolean(rec.previous && atSwap);
   let notReopened = false;
+  const asides = () => _journal.asidesOf(ctx, _journal.read(ctx, rec.id));
   let kept = null; // the account a person chose since the flow began: it stays, only the flow ends
   if (needsRestore) {
     const rb = await rollbackToPrevious(ctx, rec, opts);
@@ -1503,8 +1510,9 @@ async function abortOpen(ctx, opts) {
         open: true,
         aborted: false,
         restored: null,
-        journal: rec,
-        reason: rb.reason,
+        journal: _journal.read(ctx, rec.id) || rec,
+        reason: rb.reason + _desktoprestart.keptNote(asides()),
+        asides: asides(),
         inTurn: rb.code === 'ask',
       };
     }
@@ -1512,6 +1520,12 @@ async function abortOpen(ctx, opts) {
   let reason = 'aborted before swap';
   if (kept) reason = 'aborted; ' + kept + ' stays: a person chose it for the desktop meanwhile';
   else if (needsRestore) reason = 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '');
+  else if (atSwap)
+    reason =
+      'aborted ' +
+      (swapped ? 'after' : 'at') +
+      ' the swap; the account before it is not known, so nothing was put back';
+  reason += _desktoprestart.keptNote(asides());
   const closed = endFlow(ctx, rec, 'aborted', { nowMs: now(), reason: reason }, isRunning);
   return {
     ok: true,
@@ -1519,6 +1533,8 @@ async function abortOpen(ctx, opts) {
     aborted: true,
     restored: needsRestore && !kept ? rec.previous : null,
     kept: kept,
+    notPutBack: atSwap && !needsRestore,
+    asides: asides(),
     journal: closed,
     reason: reason,
   };

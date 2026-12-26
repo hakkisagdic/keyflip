@@ -27,6 +27,7 @@ import * as _appsignin from './appsignin.js';
 import * as _sessionage from './sessionage.js';
 import * as _sqliteread from './sqliteread.js';
 import * as _log from './log.js';
+import { isMissing } from './readfault.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 
 const KEYS = ['oauth:tokenCache', 'oauth:tokenCacheV2'];
@@ -375,6 +376,10 @@ function cookiesLookLoggedIn(file) {
 // back to the scan only when sqlite3 cannot read the file at all (also keeps text fixtures working).
 // Never reads a cookie value.
 function jarHasSession(file, runner) {
+  return jarSession(file, runner) === true;
+}
+// The same, and null when nothing could read the file.
+function jarSession(file, runner) {
   if (!file || !fs.existsSync(file)) return false;
   let r = null;
   try {
@@ -388,7 +393,12 @@ function jarHasSession(file, runner) {
     r = null;
   }
   if (r && r.code === 0 && /^\s*\d+\s*$/.test(String(r.stdout || ''))) return parseInt(r.stdout, 10) > 0;
-  return !isCutShort(file) && cookiesLookLoggedIn(file);
+  if (isCutShort(file)) return false;
+  try {
+    return fs.readFileSync(file).includes('sessionKey');
+  } catch (e) {
+    return isMissing(e) ? false : null; // another program may hold it for a moment
+  }
 }
 
 // Is this a SQLite file that is shorter than its own header says (a write that stopped half way)? SQLite refuses such a
@@ -433,11 +443,12 @@ function signInWithoutSqlite(jar) {
   try {
     const b = fs.readFileSync(jar);
     const cols = _sqliteread.tableColumns(b, 'cookies');
-    const [host, cookie, created] = ['host_key', 'name', 'creation_utc'].map((c) => cols.indexOf(c));
+    const at = ['host_key', 'name', 'creation_utc', 'expires_utc'].map((c) => cols.indexOf(c));
+    const [host, cookie, created, expires] = at;
     const rows = _sqliteread
       .readTable(b, 'cookies')
       .filter((row) => /claude\.ai$/.test(String(row[host])) && SESSION_COOKIE_NAMES.includes(String(row[cookie])));
-    return _sessionage.newest(rows.map((row) => ({ created: row[created] })));
+    return _sessionage.newest(rows.map((row) => ({ created: row[created], expires: row[expires] })));
   } catch {
     return null;
   }
@@ -446,7 +457,7 @@ function signInWithoutSqlite(jar) {
 // The same question about the app as it is now. An app that is "already on" an account by its token may still have the
 // cookies of another then.
 function switchUnfinished(ctx) {
-  return isUnfinished(ctx, cookiesPath(ctx));
+  return isUnfinished(ctx, cookiesPath(ctx), ctx.run);
 }
 
 // Copy the live Cookies DB as consistently as possible: prefer sqlite3's online
@@ -707,6 +718,7 @@ function snapshotToProfile(ctx, name, opts) {
     ),
   );
   if (!put.ok) return { ok: false, reason: put.detail };
+  if (put.kept) clearSpentCopies(ctx, name, put.kept, opts.run);
   // Re-saving the outgoing login during a switch is not a capture (opts.preserve).
   if (!opts.preserve)
     _ledger.append(ctx, {
@@ -928,28 +940,64 @@ function liveSignInIsOlder(ctx, name) {
 }
 // When the person signed in to the session of this cookie file (ms), or null.
 function signedInAt(jar, run) {
-  const t = _sessionage.jarTimes(jar, { run: run }) || signInWithoutSqlite(jar);
+  const t = signInTimes(jar, run);
   return t && t.signedInAt ? t.signedInAt : null;
+}
+
+// The times of the sign-in in a cookie file ({ signedInAt, expiresAt }), or null.
+function signInTimes(jar, run) {
+  return _sessionage.jarTimes(jar, { run: run }) || signInWithoutSqlite(jar);
+}
+
+// Of the copies of desktop logins, those of `account` (null: nobody's) that are of no use any more go.
+function clearSpentCopies(ctx, account, last, run) {
+  _savedlogin.clearSpent(ctx, account, 'app', last, (dir) => signInTimes(path.join(dir, 'cookies'), run || ctx.run));
+}
+
+// Is what the app holds (its token keys and cookie file) saved to an account? 'whole': the very same files are.
+// 'sign-in': the same sign-in is, gone on since. Else null.
+function savedAs(ctx, tokens, jar) {
+  const bytes = fs.readFileSync(jar);
+  const at = signedInAt(jar, ctx.run);
+  let found = null;
+  for (const name of profiles.list(ctx.configDir)) {
+    const saved = profileCookiesPath(ctx, name);
+    const snap = readJSON(profilePath(ctx, name)) || {};
+    try {
+      if (KEYS.every((k) => (snap[k] || '') === (tokens[k] || '')) && bytes.equals(fs.readFileSync(saved)))
+        return 'whole';
+      if (at !== null && at === signedInAt(saved, ctx.run)) found = 'sign-in';
+    } catch {
+      /* a saved login that is not there, or cannot be read, is not shown to be this one */
+    }
+  }
+  return found;
 }
 
 // Copy the login the app holds to the kept ones (savedlogin.js): it is about to be replaced and nobody knows, or keyflip
 // never saved, whose it is. The copy stays, whatever becomes of the switch. App must be closed.
 // -> { dir } | { none: true } (no login there, or the files of two accounts that a failed switch left)
 //  | { failed: why } (it could not be kept: do not replace it)
-function setAside(ctx) {
-  if (!mayHoldLogin(ctx) || switchUnfinished(ctx)) return { none: true };
+function setAside(ctx, opts) {
+  const inst = (opts && opts.instanceUserDataDir) || null; // a clone has files of its own
+  const jar = inst ? path.join(inst, 'Cookies') : cookiesPath(ctx);
+  if (!mayHoldLogin(ctx, jar) || (!inst && switchUnfinished(ctx))) return { none: true };
   const staged = path.join(ctx.configDir, 'app', '.aside-' + process.pid);
   try {
-    copyCookieDb(cookiesPath(ctx), staged, ctx.run);
+    copyCookieDb(jar, staged, ctx.run);
     if (!jarHasSession(staged, ctx.run)) return { failed: 'its cookies could not be copied' };
-    const cfg = readJSON(configPath(ctx)) || {};
+    const cfg = readJSON(inst ? path.join(inst, 'config.json') : configPath(ctx)) || {};
     const tokens = {};
     KEYS.forEach(function (k) {
       if (typeof cfg[k] === 'string' && cfg[k]) tokens[k] = cfg[k];
     });
     const parts = { 'app.json': JSON.stringify(tokens, null, 2), cookies: fs.readFileSync(staged) };
+    const saved = savedAs(ctx, tokens, staged);
+    if (saved === 'whole') return { none: true };
     const kept = _savedlogin.keep(ctx, null, 'app', parts);
-    return kept.ok ? { dir: kept.kept } : { failed: kept.detail };
+    if (!kept.ok) return { failed: kept.detail };
+    clearSpentCopies(ctx, null, kept.kept);
+    return { dir: kept.kept, saved: saved !== null };
   } catch (e) {
     return { failed: (e && e.code) || 'error' };
   } finally {
@@ -1195,15 +1243,16 @@ function unconfirmedNote(ctx, login) {
 }
 
 // Can the app's cookie jar hold a claude.ai login? A jar that cannot be read counts as yes.
-function mayHoldLogin(ctx) {
-  const jar = cookiesPath(ctx);
+// jar: another cookie file than the main app's.
+function mayHoldLogin(ctx, jar) {
+  jar = jar || cookiesPath(ctx);
   if (!jar || !fs.existsSync(jar)) return false;
   try {
     fs.accessSync(jar, fs.constants.R_OK);
   } catch {
     return true;
   }
-  return jarHasSession(jar);
+  return jarSession(jar, ctx.run) !== false;
 }
 
 // The only saved profile of an organization: '' = none is saved, null = several are, so the organization alone names
