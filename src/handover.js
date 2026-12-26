@@ -109,6 +109,7 @@ async function handover(ctx, name, opts, deps) {
     });
   }
 
+  let aside = ''; // where the login is that the clone had: every failure from the write on names it
   // A signed-in clone needs no deep link and no login step. An unsigned one gets the account's saved
   // desktop login written into ITS data (never the main app's), while it is closed.
   if (!sessionOf(ctx, instance.userDataDir, deps)) {
@@ -136,8 +137,10 @@ async function handover(ctx, name, opts, deps) {
     } finally {
       if (held) held.release();
     }
-    const aside = a && a.aside ? _desktoprestart.asideText(a.aside, { instanceUserDataDir: instance.userDataDir }) : '';
-    if (aside) warnings.push(aside + '.');
+    if (a && a.aside) {
+      aside = ' ' + _desktoprestart.asideText(a.aside, { instanceUserDataDir: instance.userDataDir }) + '.';
+      warnings.push(aside.trim());
+    }
     if (!a || a.ok === false) {
       return done(
         false,
@@ -147,7 +150,7 @@ async function handover(ctx, name, opts, deps) {
           ' could not be put into its window (' +
           ((a && a.reason) || 'failed') +
           ').' +
-          (aside ? ' ' + aside + '.' : ''),
+          aside,
         { created: created },
       );
     }
@@ -185,7 +188,8 @@ async function handover(ctx, name, opts, deps) {
   ];
   const r = run('open', args);
   if (!r || r.code !== 0) {
-    return done(false, 'open-failed', 'could not open the new window: ' + ((r && r.stderr) || 'open failed').trim(), {
+    const why = ((r && r.stderr) || 'open failed').trim();
+    return done(false, 'open-failed', 'could not open the new window: ' + why + (aside && '.' + aside), {
       created: created,
     });
   }
@@ -193,7 +197,11 @@ async function handover(ctx, name, opts, deps) {
   const msg = 'opened a second Claude window for ' + name + '; the main app was not touched.';
   _log.log('handover ' + name + ': opened (main app untouched)');
 
-  if (opts.closeOld) result.closeOld = await closeOldWhenIdle(ctx, opts, deps);
+  if (opts.closeOld)
+    // The new window is open whatever happens here, and the answer has to say so.
+    result.closeOld = await closeOldWhenIdle(ctx, opts, deps).catch(function (e) {
+      return { closed: false, reason: 'the main app could not be closed: ' + ((e && e.message) || e) };
+    });
   else warnings.push('the main app is still open on the old account; close it yourself, or re-run with --close-old.');
   return done(true, 'opened', msg, result);
 }

@@ -172,10 +172,26 @@ test('a login that the clone still holds is copied aside before another one is p
   // It counted as signed out for a moment: another program held its cookie file.
   const w = world({ signedIn: false, instance: { userDataDir: clone } });
   delete w.deps.applyLogin;
+  // The command prints only the message of an answer that failed.
+  const failed = await hv.handover(ctx, 'beta', {}, Object.assign({}, w.deps, { run: () => ({ code: 1 }) }));
+  assert.strictEqual(failed.code, 'open-failed');
+  assert.match(failed.message, /open failed\. .*A copy of it is in \S*\.unknown/);
+
+  fs.writeFileSync(path.join(clone, 'Cookies'), 'sessionKey EXAMPLE-CLONE');
   const r = await hv.handover(ctx, 'beta', {}, w.deps);
   assert.strictEqual(r.ok, true, r.message);
   assert.strictEqual(fs.readFileSync(path.join(clone, 'Cookies'), 'utf8'), 'sessionKey EXAMPLE-BETA');
   const told = /A copy of it is in (\S*\.unknown\S*)\./.exec(r.warnings.join('\n'));
   assert.ok(told, r.warnings.join('\n'));
   assert.strictEqual(fs.readFileSync(path.join(told[1], 'cookies'), 'utf8'), 'sessionKey EXAMPLE-CLONE');
+});
+
+test('a main app that cannot be closed does not hide that the new window is open', async function () {
+  const w = world();
+  w.deps.detector.check = function () {
+    throw new Error('made up');
+  };
+  const r = await hv.handover(darwin(), 'beta', { closeOld: true }, w.deps);
+  assert.deepStrictEqual([r.ok, r.closeOld.closed], [true, false]);
+  assert.match(r.closeOld.reason, /could not be closed: made up/);
 });
