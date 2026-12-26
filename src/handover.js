@@ -115,7 +115,9 @@ async function handover(ctx, name, opts, deps) {
     const apply = deps.applyLogin
       ? deps.applyLogin
       : function (c, n, dir) {
-          return _appauth.applyFromProfile(c, n, { instanceUserDataDir: dir });
+          // It counts as signed out, but a login that only could not be read is copied aside first.
+          const into = { instanceUserDataDir: dir };
+          return _desktoprestart.withAside(c, n, () => _appauth.applyFromProfile(c, n, into), into);
         };
     const cloneRuns = function () {
       const i = inst.getInstance(TOOL, name, ctx.instancesBase);
@@ -134,11 +136,18 @@ async function handover(ctx, name, opts, deps) {
     } finally {
       if (held) held.release();
     }
+    const aside = a && a.aside ? _desktoprestart.asideText(a.aside, { instanceUserDataDir: instance.userDataDir }) : '';
+    if (aside) warnings.push(aside + '.');
     if (!a || a.ok === false) {
       return done(
         false,
         'apply-failed',
-        'the saved login for ' + name + ' could not be put into its window (' + ((a && a.reason) || 'failed') + ').',
+        'the saved login for ' +
+          name +
+          ' could not be put into its window (' +
+          ((a && a.reason) || 'failed') +
+          ').' +
+          (aside ? ' ' + aside + '.' : ''),
         { created: created },
       );
     }
