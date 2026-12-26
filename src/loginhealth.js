@@ -1246,6 +1246,9 @@ async function recaptureApp(ctx, deps) {
     const name = appauth.ownerOfLogin(ctx, det);
     if (!name)
       return { result: 'skipped', reason: name === '' ? 'no saved profile for this login' : 'ambiguous profile' };
+    // The person may have put a newer sign-in back since (`keyflip restore-capture`).
+    if (appauth.liveSignInIsOlder(ctx, name) === true)
+      return { result: 'skipped', account: name, reason: 'the saved login is from a later sign-in' };
     const cap = appauth.profileCookiesPath(ctx, name);
     try {
       if (fs.existsSync(cap) && fs.statSync(cap).mtimeMs >= jarMtime) return { result: 'unchanged', account: name };

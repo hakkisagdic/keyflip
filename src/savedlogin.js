@@ -9,9 +9,9 @@
 //   2. One that holds no sign-in (signed out, damaged, empty) is never written.
 //   3. What is there already is copied to <configDir>/kept-logins/<account>/<kind>/<stamp>/ first, and that copy is read
 //      back. When it cannot be read or cannot be copied, nothing is written.
-//   4. Kept copies are deleted only when a newer copy of the SAME login took their place (the last few of those stay), or
-//      when a person removes the account. One that may be the only copy of a login is never deleted: a person is told
-//      where it is.
+//   4. Kept copies are deleted only when a newer copy of the SAME login took their place (the last few of those stay),
+//      when the login in them has run out, or when a person removes the account. One that may be the only copy of a login
+//      that still works is never deleted: a person is told where it is.
 //   5. A command holds keyflip's lock while it writes. What runs without it (a reading) writes through renew(), which
 //      brings back no login that was removed or replaced meanwhile.
 // Every answer that is not `ok` has a `detail`, a sentence for the person: say it.
@@ -28,6 +28,8 @@ import { causeOf, isMissing } from './readfault.js';
 const ROOT = 'kept-logins';
 const NOTE = 'kept.json';
 const KEEP_RENEWED = 3;
+// A clock that is a little off must not make a login one that has run out.
+const RUN_OUT_MS = 30 * 86400000;
 // The place of the logins that nobody knows the owner of. No account can have this name.
 const NOBODY = '.unknown';
 const OWNERS = ['account', 'person'];
@@ -223,6 +225,35 @@ function clearRenewed(ctx, account, kind, last) {
   try {
     const old = list(ctx, account, kind).filter((k) => k.note && k.note.renewed === true && k.dir !== last);
     old.slice(0, Math.max(0, old.length - KEEP_RENEWED + 1)).forEach((k) => rmQuiet(k.dir));
+  } catch {
+    /* they go the next time */
+  }
+}
+
+/**
+ * Delete the kept copies that are of no use any more: the login in them has run out, or the last few copies of the same
+ * sign-in are newer. One that says nothing about its times stays.
+ * @param {any} ctx
+ * @param {string | null} account
+ * @param {string} kind
+ * @param {string | null | undefined} last  the folder of the copy made just now: it stays
+ * @param {(dir: string) => { signedInAt?: number | null, expiresAt?: number | null } | null | undefined} timesOf
+ */
+function clearSpent(ctx, account, kind, last, timesOf) {
+  try {
+    const now = Date.parse(nowIso(ctx));
+    const newer = new Map();
+    list(ctx, account, kind)
+      .filter((k) => k.note)
+      .sort((a, b) => Number(b.dir === last) - Number(a.dir === last) || (a.stamp < b.stamp ? 1 : -1))
+      .forEach(function (k) {
+        const t = timesOf(k.dir);
+        if (!t || !t.signedInAt) return;
+        const n = newer.get(t.signedInAt) || 0;
+        newer.set(t.signedInAt, n + 1);
+        const ranOut = !!t.expiresAt && t.expiresAt + RUN_OUT_MS < now;
+        if (k.dir !== last && (ranOut || n >= KEEP_RENEWED)) rmQuiet(k.dir);
+      });
   } catch {
     /* they go the next time */
   }
@@ -634,6 +665,7 @@ export {
   save,
   saveAll,
   keep,
+  clearSpent,
   tellKept,
   markOf,
   renew,

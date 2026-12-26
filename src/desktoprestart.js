@@ -72,6 +72,9 @@ const DEFAULT_CPU_BUSY_PCT = 20;
 const QUIT_RETRY_MS = 30 * 60 * 1000;
 const EPISODE_NOTIFY_FILE = '.autoswitch-notify.json';
 const EPISODE_NOTIFY_COOLDOWN_MS = 60 * 60 * 1000;
+// Claude was closed for a switch, and only then it showed that its login could not be saved.
+const CLOSED_IN_VAIN = 'closed-in-vain';
+const CLOSED_IN_VAIN_MS = 6 * 60 * 60 * 1000;
 const EPISODE_NOTIFY_RETENTION_MS = 24 * 60 * 60 * 1000;
 // "A background switch cannot be checked on this Mac" stays true until a person acts: said once a day.
 const UNCHECKED_NOTIFY_COOLDOWN_MS = EPISODE_NOTIFY_RETENTION_MS;
@@ -732,11 +735,11 @@ function keepLogin(ctx, name) {
 
 // Run put() (it writes the login of `target`) where no saved account is known to own the login the app holds: that one is
 // copied aside first, and put() does not run when it cannot be. The copy stays, also when the switch fails.
-// -> put()'s answer, with { aside: folder } when the app does not hold that login any more: it was replaced, or put()
-// stopped halfway.
-function withAside(ctx, target, put) {
+// -> put()'s answer, with { aside: folder } when the app does not hold that login any more (it was replaced, or put()
+// stopped halfway) and no account has the same sign-in. opts.instanceUserDataDir: the login of that clone.
+function withAside(ctx, target, put, opts) {
   if (_appauth.savedLoginProblem(ctx, target)) return put(); // it writes nothing then, and says why
-  const left = _appauth.setAside(ctx);
+  const left = _appauth.setAside(ctx, opts);
   if (left.failed)
     return {
       ok: false,
@@ -747,7 +750,7 @@ function withAside(ctx, target, put) {
         '), so the app was not switched',
     };
   const r = put();
-  if (!left.dir) return r;
+  if (!left.dir || left.saved) return r;
   const what = r.ok
     ? 'that ' + target + ' replaced in the app'
     : 'the app had before a switch to ' + target + ' failed';
@@ -756,7 +759,9 @@ function withAside(ctx, target, put) {
 }
 
 // What a person is told about it.
-function asideText(dir) {
+function asideText(dir, opts) {
+  if (opts && opts.instanceUserDataDir)
+    return 'the login this clone had was saved to no account. A copy of it is in ' + dir;
   return (
     'the login the app had was saved to no account. A copy of it is in ' +
     dir +
@@ -767,7 +772,8 @@ function asideText(dir) {
 // What a restart is FOR. Only `account` restarts exist: Claude Desktop never uses a gateway.
 //   account -> the desktop login of profile `target`. The outgoing login is saved first; when that cannot be
 //   done nothing is written ({ ok: false, outgoingUnsaved: true }). opts.rollback puts back the login a
-//   failed switch replaced: that switch already saved the outgoing one, so an unidentified login does not stop it.
+//   failed switch replaced: that switch saved the outgoing one, so an unidentified login does not stop it. A person may
+//   have signed in since, so what cannot be saved to its account is copied aside there too.
 //   opts.leaveUnknown (the menu, where a person picks): it does not stop it either. A login that goes on without an
 //   account of its own is copied aside first; the answer has the folder ({ ok: true, aside }) and opts.onAside gets it.
 const KINDS = {
@@ -779,17 +785,13 @@ const KINDS = {
     const why = opts.rollback ? null : stopFor(ctx, out, opts);
     if (why && !opts.leaveUnknown)
       return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
-    if (out.known && out.profile && out.profile !== target) {
+    // The login of the target itself too: the person may have signed in to it by hand after a switch that failed (the
+    // cookie is only on disk now that the app is closed), or the app renewed the one it has.
+    if (out.known && out.profile) {
       const lost = keepLogin(ctx, out.profile);
-      if (lost && !opts.rollback) return lost; // a rollback has saved it already
+      if (!lost) return _appauth.applyFromProfile(ctx, target);
+      if (!opts.rollback) return lost;
     }
-    // The person may have signed in to the target by hand after a switch that failed; the cookie is only on disk now that
-    // the app is closed. Or the app renewed the one it has.
-    if (out.known && out.profile === target && !opts.rollback) {
-      const lost = keepLogin(ctx, target);
-      if (lost) return lost;
-    }
-    if (opts.rollback || (out.known && out.profile)) return _appauth.applyFromProfile(ctx, target);
     const put = withAside(ctx, target, () => _appauth.applyFromProfile(ctx, target));
     if (put.aside && typeof opts.onAside === 'function') opts.onAside(put.aside);
     return put;
@@ -799,7 +801,7 @@ const KINDS = {
 // Asked while the app is still open, so a switch that cannot save the outgoing login, or has no usable one to put in its
 // place, never closes it.
 // -> the reason, or null when the switch may go on.
-function outgoingBlock(ctx, rec, kinds, applyOpts) {
+function outgoingBlock(ctx, rec, kinds, applyOpts, now) {
   if (kinds.account !== KINDS.account) return null; // an injected apply has its own rules
   const a = rec.actions.find(function (x) {
     return x.kind === 'account';
@@ -808,14 +810,30 @@ function outgoingBlock(ctx, rec, kinds, applyOpts) {
   const problem = _appauth.savedLoginProblem(ctx, a.target);
   if (problem) return problem;
   const why = stopFor(ctx, outgoingLogin(ctx, applyOpts), applyOpts);
-  return why ? unsavedReason(ctx, a.target, why, applyOpts) : null;
+  if (why) return unsavedReason(ctx, a.target, why, applyOpts);
+  // Only a closed Claude shows whether its login can be saved. When it could not, an automatic switch does not close it
+  // again and again for the same answer.
+  const last = _desktophold.isAutomatic(a) ? readEpisodeNotifies(ctx)[CLOSED_IN_VAIN] : undefined;
+  return last !== undefined && now >= last && now - last < CLOSED_IN_VAIN_MS
+    ? "the desktop app's current login could not be saved when Claude was closed for a switch, so Claude is not closed " +
+        'for one again within ' +
+        CLOSED_IN_VAIN_MS / 3600000 +
+        ' hours. To switch now, run `keyflip ' +
+        a.target +
+        ' --only app`'
+    : null;
 }
 
 // Drop a request whose outgoing login cannot be saved and say why: the keyflip log, the ledger and, for a switch
-// nobody is waiting for at a terminal, one notification per target and episode.
-async function refuseUnsaved(ctx, rec, reason, notify, applyOpts, now) {
+// nobody is waiting for at a terminal, one notification per target and episode. closed: Claude was closed for it.
+async function refuseUnsaved(ctx, rec, reason, notify, applyOpts, now, closed) {
   const a = accountActionOf(rec);
   const target = (a && a.target) || '';
+  if (closed) {
+    const map = readEpisodeNotifies(ctx);
+    map[CLOSED_IN_VAIN] = now;
+    writeEpisodeNotifies(ctx, map, now);
+  }
   clearPending(ctx, rec);
   _log.log('desktop: not switched to ' + target + ': ' + reason);
   _ledger.append(ctx, {
@@ -1669,7 +1687,7 @@ async function processPendingAgent(ctx, deps) {
         now,
       );
     }
-    const blocked = outgoingBlock(ctx, rec, kinds, applyOpts);
+    const blocked = outgoingBlock(ctx, rec, kinds, applyOpts, now);
     if (blocked) return await refuseUnsaved(ctx, rec, blocked, notify, applyOpts, now);
   }
 
@@ -1681,9 +1699,9 @@ async function processPendingAgent(ctx, deps) {
   const carried = asked && asked.target === target ? rec : null;
   const acctAction = carried ? asked : null;
   const byPerson = !!acctAction && !_desktophold.isAutomatic(acctAction);
-  const refused = function (why) {
+  const refused = function (why, closed) {
     const a = acctAction || { kind: 'account', target: target, reason: 'autoswitch' };
-    return refuseUnsaved(ctx, { since: carried && carried.since, actions: [a] }, why, notify, applyOpts, now);
+    return refuseUnsaved(ctx, { since: carried && carried.since, actions: [a] }, why, notify, applyOpts, now, closed);
   };
 
   // Never quit Claude for a switch whose result this pass cannot check. outgoingBlock already refused the request
@@ -1849,7 +1867,7 @@ async function processPendingAgent(ctx, deps) {
     if (carried && !keep) clearPending(ctx, carried);
     if (!keep) _forceafter.forget(ctx, out.journal.id);
   }
-  if (out && out.outgoingUnsaved) return Object.assign(await refused(out.reason), { flowTarget: out.target });
+  if (out && out.outgoingUnsaved) return Object.assign(await refused(out.reason, true), { flowTarget: out.target });
   const mapped = mapAgentOutcome(out, rec);
   if (out && out.result === 'quit-failed') {
     const failedTarget = out.target || target;
@@ -2029,7 +2047,7 @@ async function processPendingFollow(ctx, deps, after) {
     }
     return { state: 'disabled', pending: rec };
   }
-  const blocked = outgoingBlock(ctx, rec, kinds, applyOpts);
+  const blocked = outgoingBlock(ctx, rec, kinds, applyOpts, now);
   if (blocked) return await refuseUnsaved(ctx, rec, blocked, notify, applyOpts, now);
   // It refused to quit recently: do not ask again (and do not notify again) before QUIT_RETRY_MS.
   if (rec.quitFailedAt && now - rec.quitFailedAt < (deps.quitRetryMs !== undefined ? deps.quitRetryMs : QUIT_RETRY_MS))
@@ -2228,7 +2246,7 @@ async function processPendingFollow(ctx, deps, after) {
     }
   }
   if (put.answer !== 'go') return heldBack(ctx, rec, put, now);
-  if (a && a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now);
+  if (a && a.outgoingUnsaved) return await refuseUnsaved(ctx, rec, a.reason, notify, applyOpts, now, true);
   if (!swapped) {
     await notify(
       'desktop-restart',

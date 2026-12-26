@@ -18702,8 +18702,8 @@ async function cmdStatus(ctx, rest) {
 }
 
 const NO_APP_LOGIN = 'no saved desktop login for this profile';
-function printAside(dir) {
-  print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir) + '.');
+function printAside(dir, opts) {
+  print('  ' + style.warn('⚠') + ' ' + _desktoprestart.asideText(dir, opts) + '.');
 }
 // opts.kept: the login the app holds was saved to its account just now (preserveOutgoingAppLogin).
 async function switchDesktopLogin(ctx, name, opts) {
@@ -18712,10 +18712,8 @@ async function switchDesktopLogin(ctx, name, opts) {
   const ask = Object.assign(guardOf(ctx), { closed: true }, opts.instanceUserDataDir ? null : { target: name });
   const put = await _guard.guarded(ctx, ask, function () {
     const apply = () => appauth.applyFromProfile(ctx, name, { instanceUserDataDir: opts.instanceUserDataDir });
-    // A clone has files of its own, and a rollback puts back what a switch replaced.
-    return opts.kept || opts.rollback || opts.instanceUserDataDir
-      ? apply()
-      : _desktoprestart.withAside(ctx, name, apply);
+    // What was saved just now is the main app's login: a clone has its own.
+    return opts.kept && !opts.instanceUserDataDir ? apply() : _desktoprestart.withAside(ctx, name, apply, opts);
   });
   let a = put.value;
   if (put.answer === 'stop') a = { ok: false, reason: put.reason };
@@ -18727,7 +18725,7 @@ async function switchDesktopLogin(ctx, name, opts) {
   if (a.ok)
     print('  ↳ switched the Claude desktop-app login' + (opts.instanceUserDataDir ? ' into instance' : '') + '.');
   else if (a.reason !== NO_APP_LOGIN) print('  ⚠️ desktop app NOT switched: ' + (a.reason || 'failed'));
-  if (a.aside) printAside(a.aside);
+  if (a.aside) printAside(a.aside, opts);
   return a;
 }
 

@@ -247,6 +247,9 @@ test('a rollback puts the previous login back without writing the unidentified o
   assert.strictEqual(r.ok, true, r.reason);
   assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
   ['a', 'b'].forEach((n) => assert.deepStrictEqual(s.saved(n), untouched(n)));
+  // A person may have signed in after the switch: this can be the only copy.
+  assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }]);
+  assert.match(r.aside, /\.unknown/);
 });
 
 test('keyflip_switch for all surfaces says so when the app account could not be confirmed', async function (t) {
@@ -292,8 +295,12 @@ function onTarget(t, live, saved) {
   s.ctx.run = function (cmd, args) {
     const file = cmd === 'sqlite3' && args[0] === '-separator' && /^file:(.*)\?mode=ro$/.exec(args[2]);
     if (!file) return own(cmd, args);
-    const made = /made=(\d+)/.exec(fs.readFileSync(file[1], 'utf8'));
-    return { code: 0, stdout: made ? (Number(made[1]) + 11644473600000) * 1000 + '\t0\n' : '', stderr: '' };
+    const text = fs.readFileSync(file[1], 'utf8');
+    const at = (word) => {
+      const m = new RegExp(word + '=(\\d+)').exec(text);
+      return m ? (Number(m[1]) + 11644473600000) * 1000 : 0;
+    };
+    return { code: 0, stdout: at('made') ? at('made') + '\t' + at('until') + '\n' : '', stderr: '' };
   };
   const jar = (ms) => 'sessionKey EXAMPLE made=' + ms;
   fs.writeFileSync(path.join(s.ctx.appDataDir, 'Cookies'), jar(live));
@@ -589,4 +596,111 @@ test('a saved login without a token is no login to switch to', function (t) {
   assert.strictEqual(appauth.savedLoginProblem(s.ctx, 'c'), null);
   fs.writeFileSync(appauth.profilePath(s.ctx, 'c'), '{}');
   assert.match(appauth.savedLoginProblem(s.ctx, 'c'), /was empty/);
+});
+
+test('the command copies the login that a rollback replaces, unless an account has it', async function (t) {
+  claudeIs(t, 'stopped');
+  const back = async function (s) {
+    let printed = '';
+    const out = t.mock.method(process.stdout, 'write', (x) => ((printed += x), true));
+    const r = await cli.switchDesktopLogin(s.ctx, 'c', { rollback: true }).finally(() => out.mock.restore());
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(s.appToken(), SAVED_TOKEN.c);
+    return printed;
+  };
+  const s = setup(t, { running: false });
+  assert.match(await back(s), /saved to no account. A copy of it is in .*\.unknown/);
+  assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }]);
+
+  // What the failed switch put there, as it was saved.
+  const same = setup(t, { running: false });
+  assert.strictEqual(appauth.applyFromProfile(same.ctx, 'a').ok, true);
+  assert.doesNotMatch(await back(same), /saved to no account/);
+  assert.deepStrictEqual(asides(same.ctx), []);
+
+  // A saved login of another account that cannot be read stands in nobody's way.
+  const odd = setup(t, { running: false });
+  fs.rmSync(appauth.profileCookiesPath(odd.ctx, 'a'));
+  fs.mkdirSync(appauth.profileCookiesPath(odd.ctx, 'a'));
+  assert.match(await back(odd), /saved to no account/);
+
+  // The same sign-in, gone on since: kept, and nothing to tell a person.
+  const later = onTarget(t, THEN, THEN);
+  assert.doesNotMatch(await back(later), /saved to no account/);
+  assert.deepStrictEqual(asides(later.ctx), [{ token: later.liveToken, cookies: later.jar(THEN) }]);
+});
+
+test('a rollback copies aside a login that cannot be written to its account', function (t) {
+  const s = setup(t, { key: true, running: false });
+  const saved = appauth.profilePath(s.ctx, 'b');
+  fs.rmSync(saved);
+  fs.mkdirSync(path.join(saved, 'x'), { recursive: true });
+  const r = dr.KINDS.account(s.ctx, 'c', { rollback: true });
+  assert.strictEqual(r.ok, true, r.reason);
+  assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }]);
+});
+
+test('a login that only a clone had is copied aside before a switch into the clone', async function (t) {
+  const s = setup(t, { key: true });
+  const clone = path.join(s.ctx.home, 'clone');
+  fs.mkdirSync(clone);
+  const put = (cookies) => {
+    fs.writeFileSync(path.join(clone, 'config.json'), JSON.stringify({ 'oauth:tokenCacheV2': 'EXAMPLE-CLONE' }));
+    fs.writeFileSync(path.join(clone, 'Cookies'), cookies);
+  };
+  const into = async function (kept) {
+    let printed = '';
+    const out = t.mock.method(process.stdout, 'write', (x) => ((printed += x), true));
+    const opts = { instanceUserDataDir: clone, kept: kept };
+    const r = await cli.switchDesktopLogin(s.ctx, 'c', opts).finally(() => out.mock.restore());
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(fs.readFileSync(path.join(clone, 'Cookies'), 'utf8'), 'sessionKey EXAMPLE-SAVED-c');
+    return printed;
+  };
+  put('sessionKey EXAMPLE-CLONE');
+  assert.match(await into(true), /this clone had was saved to no account. A copy of it is in .*\.unknown/);
+  const copy = [{ token: 'EXAMPLE-CLONE', cookies: 'sessionKey EXAMPLE-CLONE' }];
+  assert.deepStrictEqual(asides(s.ctx), copy);
+  assert.doesNotMatch(await into(true), /no account/, 'it holds the saved login of c now');
+  put('signed out');
+  assert.doesNotMatch(await into(false), /no account/);
+  assert.deepStrictEqual(asides(s.ctx), copy);
+  assert.strictEqual(s.appToken(), s.liveToken, 'the main app keeps its login');
+});
+
+test('a cookie file that another program holds for a moment may hold a login', function (t) {
+  const s = setup(t);
+  const jar = appauth.cookiesPath(s.ctx);
+  const own = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', function (file) {
+    if (file === jar) throw Object.assign(new Error('made up'), { code: 'EBUSY' });
+    return own.apply(fs, arguments);
+  });
+  assert.strictEqual(appauth.mayHoldLogin(s.ctx), true);
+  assert.strictEqual(appauth.jarHasSession(jar), false);
+  fs.readFileSync.mock.restore();
+  fs.writeFileSync(jar, 'signed out');
+  assert.strictEqual(appauth.mayHoldLogin(s.ctx), false);
+});
+
+test('copies of a sign-in that ran out, and all but the last few of one sign-in, are cleared away', function (t) {
+  const s = onTarget(t, THEN, THEN);
+  const DAY = 24 * HOUR;
+  s.ctx.now = () => new Date(THEN + 100 * DAY).toISOString();
+  const jars = [
+    s.jar(THEN + 1) + ' until=' + (THEN + 60 * DAY),
+    s.jar(THEN + 2) + ' until=' + (THEN + 80 * DAY), // only just: the clock may be off
+    s.jar(THEN + 3), // says nothing about its end
+  ].concat([1, 2, 3, 4, 5].map((n) => s.jar(THEN + 4) + ' n=' + n));
+  jars.forEach((j) => assert.ok(savedlogin.keep(s.ctx, null, 'app', { 'app.json': '{}', cookies: j }).ok));
+  fs.writeFileSync(path.join(s.ctx.appDataDir, 'Cookies'), s.jar(THEN + 9));
+  assert.ok(appauth.setAside(s.ctx).dir);
+  const left = asides(s.ctx).map((a) => a.cookies);
+  assert.deepStrictEqual(
+    left.sort(),
+    jars
+      .slice(1, 3)
+      .concat(jars.slice(5), s.jar(THEN + 9))
+      .sort(),
+  );
 });

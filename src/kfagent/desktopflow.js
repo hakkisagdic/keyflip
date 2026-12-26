@@ -1198,7 +1198,8 @@ async function runSteps(ctx, opts, hold) {
           rec.target +
           ' landed on wrong account; rolled back to ' +
           rb.restored +
-          (rb.reopened ? '.' : ', but ' + NOT_REOPENED + '.'),
+          (rb.reopened ? '.' : ', but ' + NOT_REOPENED + '.') +
+          keptNote(rb),
       );
     }
 
@@ -1312,6 +1313,11 @@ function addCut(ctx, id, working) {
   });
 }
 
+// The login that the way back replaced, when no account has it.
+function keptNote(rb) {
+  return rb.aside ? ' The login the app had was saved to no account; a copy of it is in ' + rb.aside + '.' : '';
+}
+
 /**
  * Restore the previous Desktop login stored in a flow journal: quit if running,
  * apply previous profile while closed, reopen, and verify the restored login.
@@ -1423,7 +1429,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
   if (!rbOk) {
     return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
   }
-  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened };
+  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened, aside: (rbApply && rbApply.aside) || null };
 }
 
 /**
@@ -1492,10 +1498,12 @@ async function abortOpen(ctx, opts) {
     rec.previous && (rec.step === 'swap' || stepDone(rec, 'swap') || postSwapSteps.indexOf(rec.step) !== -1),
   );
   let notReopened = false;
+  let note = '';
   let kept = null; // the account a person chose since the flow began: it stays, only the flow ends
   if (needsRestore) {
     const rb = await rollbackToPrevious(ctx, rec, opts);
     notReopened = !!rb.ok && !rb.reopened;
+    note = keptNote(rb).replace(/^ (.*)\.$/, '; $1');
     kept = rb.code === 'stop' ? rb.chosen : null;
     if (!rb.ok && !kept) {
       return {
@@ -1511,7 +1519,7 @@ async function abortOpen(ctx, opts) {
   }
   let reason = 'aborted before swap';
   if (kept) reason = 'aborted; ' + kept + ' stays: a person chose it for the desktop meanwhile';
-  else if (needsRestore) reason = 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '');
+  else if (needsRestore) reason = 'aborted; restored ' + rec.previous + (notReopened ? '; ' + NOT_REOPENED : '') + note;
   const closed = endFlow(ctx, rec, 'aborted', { nowMs: now(), reason: reason }, isRunning);
   return {
     ok: true,

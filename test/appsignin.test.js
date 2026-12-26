@@ -666,6 +666,17 @@ test('the copy made while the app is closed is dropped when a switch changed the
   assert.strictEqual(m.saved('acct-b'), jar(NOW - 3600e3));
 });
 
+test('the re-capture of a closed app leaves a saved sign-in that is newer than the one of the app', async function (t) {
+  const m = mac(t, Object.assign({}, byHand, { live: NOW - 23 * DAY }));
+  fs.utimesSync(m.live, NOW / 1000, NOW / 1000); // the app renewed its file; the person put the newer sign-in back
+  const pass = () =>
+    loginhealth.recaptureApp(m.ctx, { isAppRunning: () => false, now: NOW, readSafeStorage: async () => KEY });
+  const r = await pass();
+  assert.deepStrictEqual([r.result, r.account], ['skipped', 'acct-a'], JSON.stringify(r));
+  assert.match(r.reason, /later sign-in/);
+  assert.strictEqual(m.saved('acct-a'), jar(NOW - 22 * DAY));
+});
+
 test('Ctrl+C does not cut a saved desktop login in half', { skip: process.platform === 'win32' }, function (t) {
   const m = mac(t, Object.assign({}, byHand, { app: 'acct-b', live: NOW }));
   const file = path.join(m.ctx.home, 'save.mjs');
