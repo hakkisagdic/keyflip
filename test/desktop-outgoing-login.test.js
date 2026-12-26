@@ -642,6 +642,7 @@ test('a rollback copies aside a login that cannot be written to its account', fu
 });
 
 test('a login that only a clone had is copied aside before a switch into the clone', async function (t) {
+  claudeIs(t, 'stopped');
   const s = setup(t, { key: true });
   const clone = path.join(s.ctx.home, 'clone');
   fs.mkdirSync(clone);
@@ -709,4 +710,25 @@ test('copies of a sign-in that ran out, and all but the last few of one sign-in,
 test('the kept copies of logins stay out of the history of keyflip and of what it hands out', function () {
   assert.ok(secretpaths.SECRET_DIRS.includes(savedlogin.ROOT));
   assert.ok(secretpaths.gitignoreLines().some((l) => l.includes(savedlogin.ROOT)));
+});
+
+test('a copy that ran out takes the place of no copy that still works', function (t) {
+  const s = onTarget(t, THEN, THEN);
+  const DAY = 24 * HOUR;
+  const end = (n) => ' until=' + (THEN + n * DAY);
+  // One sign-in: two copies whose cookie still works, then two newer ones whose cookie does not, as after a change of the clock.
+  const jars = [200, 201, 60, 61].map((n) => s.jar(THEN + 1) + end(n));
+  let at = THEN + 50 * DAY;
+  s.ctx.now = () => new Date((at += 1000)).toISOString();
+  jars.forEach((j) => assert.ok(savedlogin.keep(s.ctx, null, 'app', { 'app.json': '{}', cookies: j }).ok));
+  at = THEN + 100 * DAY;
+  const now = s.jar(THEN + 1) + end(202);
+  fs.writeFileSync(path.join(s.ctx.appDataDir, 'Cookies'), now);
+  assert.ok(appauth.setAside(s.ctx).dir);
+  assert.deepStrictEqual(
+    asides(s.ctx)
+      .map((a) => a.cookies)
+      .sort(),
+    jars.slice(0, 2).concat(now).sort(),
+  );
 });

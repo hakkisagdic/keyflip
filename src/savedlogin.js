@@ -232,7 +232,7 @@ function clearRenewed(ctx, account, kind, last) {
 
 /**
  * Delete the kept copies that are of no use any more: the login in them has run out, or the last few copies of the same
- * sign-in are newer. One that says nothing about its times stays.
+ * sign-in are newer. One that ran out takes the place of none of those few. One that says nothing about its times stays.
  * @param {any} ctx
  * @param {string | null} account
  * @param {string} kind
@@ -249,9 +249,9 @@ function clearSpent(ctx, account, kind, last, timesOf) {
       .forEach(function (k) {
         const t = timesOf(k.dir);
         if (!t || !t.signedInAt) return;
-        const n = newer.get(t.signedInAt) || 0;
-        newer.set(t.signedInAt, n + 1);
         const ranOut = !!t.expiresAt && t.expiresAt + RUN_OUT_MS < now;
+        const n = newer.get(t.signedInAt) || 0;
+        if (!ranOut) newer.set(t.signedInAt, n + 1);
         if (k.dir !== last && (ranOut || n >= KEEP_RENEWED)) rmQuiet(k.dir);
       });
   } catch {
