@@ -520,10 +520,16 @@ test('FAB-3513: the agy step switches only under the lock, and what it read befo
     ['agy-switch-pending', 'the keychain gave no answer'],
   );
   assert.deepStrictEqual(surfacesteps.readPending(s.ctx), since);
-  // After a day the quota is read again first: the account that was spent has some, so nothing moves.
+  // The clock was put back since: a date that lies ahead says nothing, so the quota is read again here too.
+  const pendingFile = path.join(s.ctx.configDir, 'surfaces', 'antigravity', 'pending.json');
+  const waiting = fs.readFileSync(pendingFile, 'utf8');
   silent = null;
   s.kc.adapter.read = speak;
   s.fresh.push(s.toks.tokA);
+  assert.strictEqual((await s.tick(-HOUR)).event, 'below');
+  assert.strictEqual(surfacesteps.readPending(s.ctx), null);
+  fs.writeFileSync(pendingFile, waiting);
+  // After a day the quota is read again first: the account that was spent has some, so nothing moves.
   assert.strictEqual((await s.tick(24 * HOUR)).event, 'below');
   assert.strictEqual(s.kc.state.current, s.toks.tokA);
   assert.strictEqual(surfacesteps.readPending(s.ctx), null);

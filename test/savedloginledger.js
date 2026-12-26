@@ -8,7 +8,7 @@ export const AROUND = {
   'accountdir.js': { syncBack: 1 },
   'browser.js': { saveSession: 2, forgetAccount: 1 },
   'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
-  'cli.js': { cmdAddToken: 1, wipeKeyflipData: 3 },
+  'cli.js': { cmdAddToken: 1, wipeKeyflipData: 2 },
   'clisurfaces.js': { capture: 2, removeAccount: 1 },
   'codex.js': { refreshLive: 3, capture: 2, removeCapture: 1, switchTo: 3 },
   'commandcode.js': { capture: 2, removeAccount: 1 },
