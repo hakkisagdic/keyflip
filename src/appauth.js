@@ -457,7 +457,7 @@ function signInWithoutSqlite(jar) {
 // The same question about the app as it is now. An app that is "already on" an account by its token may still have the
 // cookies of another then.
 function switchUnfinished(ctx) {
-  return isUnfinished(ctx, cookiesPath(ctx));
+  return isUnfinished(ctx, cookiesPath(ctx), ctx.run);
 }
 
 // Copy the live Cookies DB as consistently as possible: prefer sqlite3's online
@@ -718,7 +718,7 @@ function snapshotToProfile(ctx, name, opts) {
     ),
   );
   if (!put.ok) return { ok: false, reason: put.detail };
-  if (put.kept) clearSpentCopies(ctx, name, put.kept);
+  if (put.kept) clearSpentCopies(ctx, name, put.kept, opts.run);
   // Re-saving the outgoing login during a switch is not a capture (opts.preserve).
   if (!opts.preserve)
     _ledger.append(ctx, {
@@ -950,8 +950,8 @@ function signInTimes(jar, run) {
 }
 
 // Of the copies of desktop logins, those of `account` (null: nobody's) that are of no use any more go.
-function clearSpentCopies(ctx, account, last) {
-  _savedlogin.clearSpent(ctx, account, 'app', last, (dir) => signInTimes(path.join(dir, 'cookies'), ctx.run));
+function clearSpentCopies(ctx, account, last, run) {
+  _savedlogin.clearSpent(ctx, account, 'app', last, (dir) => signInTimes(path.join(dir, 'cookies'), run || ctx.run));
 }
 
 // Is what the app holds (its token keys and cookie file) saved to an account? 'whole': the very same files are.
