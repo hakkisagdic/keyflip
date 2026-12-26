@@ -10969,6 +10969,7 @@ async function cmdAgent(ctx, rest) {
       target: target,
       dryRun: dryRun,
       onLockWait: sayLockWait,
+      onAside: (dir) => printAside(dir),
       underLock: function (flow) {
         return withLock(ctx, flow, 'claude-desktop');
       },
@@ -11017,6 +11018,7 @@ async function cmdAgent(ctx, rest) {
     print(
       style.ok('✅') + ' aborted desktop agent flow' + (res.restored ? ' (restored ' + res.restored + ')' : '') + '.',
     );
+    if (res.aside) printAside(res.aside);
     if (res.kept) print('  ↳ the desktop app stays on ' + res.kept + ': you chose it after that switch began.');
     if (res.stillPending) print('  ↳ the requested switch to ' + res.stillPending + ' stays pending.');
     return;

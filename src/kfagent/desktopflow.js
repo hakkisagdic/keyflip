@@ -17,6 +17,7 @@ import * as _forceafter from '../forceafter.js';
 import * as _log from '../log.js';
 import * as _lock from '../lock.js';
 import * as _guard from '../desktopguard.js';
+import * as _desktoprestart from '../desktoprestart.js'; // imports this file too: use it inside functions only
 import { ownerLive } from '../lockowner.js';
 import { writeResumeRecord } from '../resumerecord.js';
 
@@ -91,6 +92,16 @@ function cfg(ctx, key, dflt) {
   } catch {
     return dflt;
   }
+}
+
+// What puts a login into the app: the caller's own, else the one every switch uses. That one keeps the login it replaces
+// first, so a caller that gives none loses nothing. opts.leaveUnknown, opts.onAside: see desktoprestart.KINDS.
+function applyOf(opts) {
+  if (typeof opts.apply === 'function') return opts.apply;
+  return function apply(ctx, target, o) {
+    const own = { leaveUnknown: opts.leaveUnknown === true, onAside: opts.onAside };
+    return _desktoprestart.KINDS.account(ctx, target, Object.assign(own, o));
+  };
 }
 
 function sleep(ms) {
@@ -262,12 +273,7 @@ async function runSteps(ctx, opts, hold) {
         };
   const quit = typeof opts.quit === 'function' ? opts.quit : function () {};
   const open = typeof opts.open === 'function' ? opts.open : function () {};
-  const apply =
-    typeof opts.apply === 'function'
-      ? opts.apply
-      : function (c, target) {
-          return _appauth.applyFromProfile(c, target);
-        };
+  const apply = applyOf(opts);
   const hasProfile =
     typeof opts.hasProfile === 'function'
       ? opts.hasProfile
@@ -1182,13 +1188,21 @@ async function runSteps(ctx, opts, hold) {
           return closeFlow(
             'stopped',
             rb.reason,
-            'Desktop switch to ' + rec.target + ' failed verification and rollback failed: ' + rb.reason,
+            'Desktop switch to ' +
+              rec.target +
+              ' failed verification and rollback failed: ' +
+              rb.reason +
+              '.' +
+              keptNote(rb),
           );
         }
         return closeFlow(
           'stopped',
           'rollback verification failed',
-          'Desktop switch to ' + rec.target + ' failed verification; rollback account unconfirmed (stopped).',
+          'Desktop switch to ' +
+            rec.target +
+            ' failed verification; rollback account unconfirmed (stopped).' +
+            keptNote(rb),
         );
       }
       return closeFlow(
@@ -1313,7 +1327,7 @@ function addCut(ctx, id, working) {
   });
 }
 
-// The login that the way back replaced, when no account has it.
+// The login that the way back replaced, when no account has it. Said also when the way back failed after that.
 function keptNote(rb) {
   return rb.aside ? ' The login the app had was saved to no account; a copy of it is in ' + rb.aside + '.' : '';
 }
@@ -1339,12 +1353,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
         };
   const quit = typeof opts.quit === 'function' ? opts.quit : function () {};
   const open = typeof opts.open === 'function' ? opts.open : function () {};
-  const apply =
-    typeof opts.apply === 'function'
-      ? opts.apply
-      : function (c, target) {
-          return _appauth.applyFromProfile(c, target);
-        };
+  const apply = applyOf(opts);
   const detectRaw =
     typeof opts.detect === 'function'
       ? opts.detect
@@ -1403,6 +1412,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
   });
   if (put.answer !== 'go') return heldBack(put);
   const rbApply = put.value;
+  const aside = (rbApply && rbApply.aside) || null; // every answer from here on names it: it may be the only copy
   await open();
   const reopened = await pollUntil(
     function () {
@@ -1412,7 +1422,7 @@ async function rollbackToPrevious(ctx, rec, opts) {
     pollMs,
   );
   if (rbApply && rbApply.ok === false) {
-    return { ok: false, code: 'apply-failed', reason: rbApply.reason || 'rollback apply failed' };
+    return { ok: false, code: 'apply-failed', reason: rbApply.reason || 'rollback apply failed', aside: aside };
   }
   let rawRbDet = null;
   try {
@@ -1427,9 +1437,9 @@ async function rollbackToPrevious(ctx, rec, opts) {
     ((rbDet.profile && rbDet.profile === prev) ||
       (!rbDet.profile && !rbDet.exact && rec.previousOrg && rbDet.org === rec.previousOrg));
   if (!rbOk) {
-    return { ok: false, code: 'verify-failed', reason: 'rollback verification failed' };
+    return { ok: false, code: 'verify-failed', reason: 'rollback verification failed', aside: aside };
   }
-  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened, aside: (rbApply && rbApply.aside) || null };
+  return { ok: true, restored: prev, detected: rbDet, reopened: !!reopened, aside: aside };
 }
 
 /**
@@ -1499,11 +1509,13 @@ async function abortOpen(ctx, opts) {
   );
   let notReopened = false;
   let note = '';
+  let aside = null; // the copy of the login that the way back replaced
   let kept = null; // the account a person chose since the flow began: it stays, only the flow ends
   if (needsRestore) {
     const rb = await rollbackToPrevious(ctx, rec, opts);
     notReopened = !!rb.ok && !rb.reopened;
     note = keptNote(rb).replace(/^ (.*)\.$/, '; $1');
+    aside = rb.aside || null;
     kept = rb.code === 'stop' ? rb.chosen : null;
     if (!rb.ok && !kept) {
       return {
@@ -1512,7 +1524,8 @@ async function abortOpen(ctx, opts) {
         aborted: false,
         restored: null,
         journal: rec,
-        reason: rb.reason,
+        reason: rb.reason + note,
+        aside: aside,
         inTurn: rb.code === 'ask',
       };
     }
@@ -1527,6 +1540,7 @@ async function abortOpen(ctx, opts) {
     aborted: true,
     restored: needsRestore && !kept ? rec.previous : null,
     kept: kept,
+    aside: aside,
     journal: closed,
     reason: reason,
   };

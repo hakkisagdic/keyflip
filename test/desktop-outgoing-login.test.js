@@ -713,6 +713,114 @@ test('the kept copies of logins stay out of the history of keyflip and of what i
   assert.ok(secretpaths.gitignoreLines().some((l) => l.includes(savedlogin.ROOT)));
 });
 
+// ---- `keyflip agent rehearse` and `keyflip agent abort`, as a person gives them ----
+
+// Runs the command. Its waits (up to half an hour) are over at once. -> { out, err }: what it printed
+async function command(t, s, args) {
+  const wait = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, _ms, ...more) => wait(fn, 0, ...more));
+  const said = { out: '', err: '' };
+  Object.entries({ out: process.stdout, err: process.stderr }).forEach(function ([to, stream]) {
+    const write = stream.write; // what is no text is the test runner's own
+    t.mock.method(stream, 'write', (x, ...more) =>
+      typeof x === 'string' ? ((said[to] += x), true) : write.call(stream, x, ...more),
+    );
+  });
+  const code = process.exitCode;
+  try {
+    await cli.main(args, s.ctx);
+  } finally {
+    t.mock.restoreAll();
+    process.exitCode = code;
+  }
+  return said;
+}
+const TOLD = /saved to no account\W+a copy of it is in \S*\.unknown/i;
+// A flow that put b in the place of c and was cut before it could look at the app.
+function cutFlow(s) {
+  const flow = journal.open(s.ctx, { target: 'b', nowMs: Date.now() });
+  ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open'].forEach((step, i, all) =>
+    journal.advance(s.ctx, flow.id, step, { status: 'done', nextStep: all[i + 1] || 'verify', previous: 'c' }),
+  );
+}
+
+test('`keyflip agent rehearse` keeps the login it replaces and says where', async function (t) {
+  claudeIs(t, 'stopped');
+  const locked = setup(t);
+  const said = await command(t, locked, ['agent', 'rehearse', '--to', 'c']);
+  assert.strictEqual(locked.appToken(), SAVED_TOKEN.c, said.err);
+  assert.deepStrictEqual(asides(locked.ctx), [{ token: locked.liveToken, cookies: LIVE_COOKIES }]);
+  assert.match(said.out, TOLD);
+  assert.deepStrictEqual(locked.asked, [], 'no Keychain dialog');
+
+  const json = setup(t);
+  const r = JSON.parse((await command(t, json, ['agent', 'rehearse', '--to', 'c', '--json'])).out);
+  assert.match(r.asides.join(), /^\S*\.unknown\S*$/);
+
+  const known = setup(t, { key: true });
+  assert.doesNotMatch((await command(t, known, ['agent', 'rehearse', '--to', 'c'])).out, TOLD);
+  assert.strictEqual(known.appToken(), SAVED_TOKEN.c);
+  assert.deepStrictEqual(known.saved('b'), { token: known.liveToken, cookies: LIVE_COOKIES });
+  assert.deepStrictEqual(asides(known.ctx), []);
+});
+
+test('`keyflip agent rehearse` replaces no login that cannot be copied', async function (t) {
+  claudeIs(t, 'stopped');
+  const s = setup(t);
+  fs.writeFileSync(path.join(s.ctx.configDir, 'kept-logins'), '');
+  const said = await command(t, s, ['agent', 'rehearse', '--to', 'c']);
+  assert.match(said.out + said.err, /could not be copied aside/);
+  assert.strictEqual(s.appToken(), s.liveToken);
+});
+
+test('`keyflip agent abort` keeps the login it replaces and says where', async function (t) {
+  claudeIs(t, 'stopped');
+  for (const args of [[], ['--json']]) {
+    const s = setup(t);
+    cutFlow(s);
+    const said = await command(t, s, ['agent', 'abort'].concat(args));
+    assert.strictEqual(s.appToken(), SAVED_TOKEN.c, said.err);
+    assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }]);
+    if (args.length) assert.match(JSON.parse(said.out).aside, /\.unknown/);
+    else assert.match(said.out + said.err, TOLD);
+  }
+});
+
+test('a flow whose caller names no way to write the login leaves one that nobody can name', async function (t) {
+  const s = setup(t);
+  const r = await flow.runTick(s.ctx, Object.assign({ target: 'c' }, s.deps));
+  assert.deepStrictEqual([r.result, r.outgoingUnsaved, s.appToken()], ['apply-failed', true, s.liveToken]);
+});
+
+test('a way back that fails after it replaced the login names the copy too', async function (t) {
+  const apply = {
+    'apply-failed': (c, n, o) => withHalfSwitch(c, () => dr.KINDS.account(c, n, o)),
+    'verify-failed': undefined,
+  };
+  for (const code of Object.keys(apply)) {
+    const s = setup(t, { running: false });
+    const opts = Object.assign({}, s.deps, { apply: apply[code], detect: () => null });
+    const r = await flow.rollbackToPrevious(s.ctx, { previous: 'c' }, opts);
+    assert.deepStrictEqual([r.ok, r.code], [false, code], r.reason);
+    assert.match(String(r.aside), /\.unknown/, code);
+    assert.deepStrictEqual(asides(s.ctx), [{ token: s.liveToken, cookies: LIVE_COOKIES }], code);
+
+    // The same way back at the end of a switch that came up on another account: a person signed in there meanwhile.
+    const own = setup(t);
+    let looks = 0;
+    const out = await flow.runTick(
+      own.ctx,
+      Object.assign({}, own.deps, {
+        target: 'c',
+        apply: (c, n, o) => (o ? (apply[code] || dr.KINDS.account)(c, n, o) : { ok: true }),
+        detect: () => [{ profile: 'a' }, { profile: 'b' }][looks++] || null,
+      }),
+    );
+    assert.strictEqual(out.result, 'stopped', out.reason);
+    assert.match(own.notices.join('\n'), TOLD, code);
+  }
+});
+
 test('an automatic switch closes Claude again once another login is in the app', async function (t) {
   claudeIs(t, 'stopped');
   const ways = {
