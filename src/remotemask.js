@@ -465,6 +465,11 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
+    const json = k === 'content' && v.format === 'json' ? jsonOf(v[k]) : null;
+    if (json) {
+      out[name] = asJson(redactResult(json, depth + 1, undefined, room));
+      continue;
+    }
     const field = secret
       ? key
       : values || (isOne && k === 'value')
@@ -477,6 +482,29 @@ function redactResult(v, depth, key, room, before, program, spans) {
     out[name] = redactResult(v[k], depth + 1, field, room, undefined, entry && k !== entry ? entry : command);
   }
   return out;
+}
+
+// A chat that a tool gives as JSON text (`{ format: 'json', content: '{ … }' }`) is masked as the value it encodes. The
+// rules for free text take the number behind `"redactedSecrets":` or a quote at the end of a value, and nobody can parse
+// what is left. -> the value, or null for text that is no whole JSON object: that is masked like any text.
+function jsonOf(s) {
+  if (typeof s !== 'string' || !/^\s*\{/.test(s)) return null;
+  try {
+    return JSON.parse(s);
+  } catch {
+    return null;
+  }
+}
+const asJson = (v) => JSON.stringify(v, null, 2) + '\n';
+
+// maskStart() for such a text. What is longer than `max` is cut like any text, and is no JSON then.
+function maskJson(s, max, open) {
+  const v = jsonOf(s);
+  if (!v) return maskStart(s, max, true);
+  const room = newRoom(max + MARGIN, open);
+  const all = asJson(redactResult(v, 0, undefined, room));
+  const cut = room.cut || all.length > max;
+  return { text: cut ? all.slice(0, cutAt(all, max)) : all, cut: cut };
 }
 
 // The text block of a tool result is its structuredContent as JSON. It is masked as the value it encodes: in the
@@ -546,4 +574,4 @@ function redactResponse(r, total, open) {
   return out;
 }
 
-export { maskRemote, maskTitle, maskStart, cutShown, keyHeads, partOf, redactResponse, MAX_ANSWER, CUT };
+export { maskRemote, maskTitle, maskStart, maskJson, cutShown, keyHeads, partOf, redactResponse, MAX_ANSWER, CUT };

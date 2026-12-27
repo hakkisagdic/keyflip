@@ -320,6 +320,33 @@ test('remote MCP tools: keyflip_conv_show masks a message before it makes a form
   }
 });
 
+test('remote MCP tools: a chat asked for as JSON can be parsed, and holds no secret', async function (t) {
+  const ctx = mkctx(t);
+  const texts = [
+    'zebra, nothing to hide',
+    'zebra\npassword = "FAKEkiraz agaci mango" and "the rest"',
+    'zebra `mysql -u root -p"FAKEkiraz" db` \\ "now"',
+    'zebra {"password": "FAKEkiraz", "port": 5432}',
+    'zebra\n{\n  "password": "FAKEkiraz"\n}\nmail owner@example.com',
+  ];
+  texts.forEach((text, i) => writeChat(ctx, i + 1, text));
+  writeChat(ctx, 9, 'zebra password: FAKEkiraz '.repeat(2000));
+  await buildIndex(ctx);
+  for (const [i, text] of texts.entries()) {
+    const r = await call(ctx, 'keyflip_conv_show', { id: sidOf(i + 1), format: 'json' }, true);
+    assert.ok(!/FAKEkiraz|agaci|mango|owner@/.test(r.content), text);
+    const chat = JSON.parse(r.content);
+    assert.equal(r.truncated, false);
+    assert.equal(typeof chat.redactedSecrets, 'number');
+    assert.ok(chat.conversation.id.endsWith(sidOf(i + 1)));
+    assert.ok(chat.conversation.messages[0].text.includes('zebra'), text);
+    assert.deepEqual(chat.conversation.counts, r.counts);
+  }
+  const long = await call(ctx, 'keyflip_conv_show', { id: sidOf(9), format: 'json', max_chars: 5000 }, true);
+  assert.equal(long.truncated, true);
+  assert.ok(long.content.length < 5100 && !long.content.includes('FAKEkiraz'));
+});
+
 test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {
   const ctx = mkctx(t);
   writeChat(ctx, 1, 'release notes and a longer text, password: FAKEkiraz');
