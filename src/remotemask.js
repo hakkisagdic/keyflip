@@ -82,18 +82,63 @@ function maskEmails(s) {
 
 // One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
 // would take ids that later calls need. `before`: the pieces of a command line in front of it.
-function maskRemote(s, prose, before) {
+// `spans`: what the pieces of a list around it give away in this one.
+function maskRemote(s, prose, before, spans) {
   let out = redact(s);
   const free = prose || /\s/.test(out);
-  // First, while a value is whole: a rule that knows only its look can take a part of it.
-  out = _commandmask.maskCommands(out);
   if (free) out = _convmask.maskConvOutput(out).text;
   else out = _secretscan.maskSecrets(out).text;
   // Text can hold a secret of no known shape (`password: kiraz`, also in one line of a log or an error), so it gets the
   // rules for text that leaves the machine as well.
   if (free || before || NAMED_WORD.test(out))
     out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
+  // The rules for command lines read the text as it was written, and only add to what the others hid. Masked first, their
+  // values could be what another rule needs to see (`-u KEY:unused`); read last, half of a value could be gone.
+  out = hideSpans(s, out, _commandmask.commandSpans(s).concat(spans || []));
   return maskHalves(maskEmails(out));
+}
+
+// Hide the places `spans` of `full` in `masked`, which is `full` masked by other rules. What stands between two marks is
+// found again in `full`. Nothing but `masked` is ever returned, so a place found wrong hides too little, never less than
+// before.
+function hideSpans(full, masked, spans) {
+  if (!spans.length) return masked;
+  let lost = false;
+  const all = spans.slice().sort((a, b) => a.start - b.start);
+  let out = '';
+  let at = 0; // where to look on in `full`
+  let next = 0; // the first span that does not end before the text looked at
+  let until = 0; // the end of the last span that was marked
+  const show = function (text) {
+    const found = text ? full.indexOf(text, at) : -1;
+    if (found === -1) {
+      if (/[\p{L}\p{N}]/u.test(text)) lost = true;
+      out += text;
+      return;
+    }
+    let from = found;
+    at = found + text.length;
+    while (next < all.length && all[next].end <= from) next++;
+    for (let i = next; i < all.length && all[i].start < at; i++) {
+      const sp = all[i];
+      if (sp.end <= from) continue;
+      const start = Math.max(from, sp.start);
+      out += full.slice(from, start);
+      if (sp.start >= until) out += _secretscan.SECRET_MARKER;
+      until = Math.max(until, sp.end);
+      from = Math.min(at, Math.max(from, sp.end));
+      if (sp.end <= at) next = i + 1;
+    }
+    out += full.slice(from, at);
+  };
+  let last = 0;
+  for (const m of masked.matchAll(MARK)) {
+    show(masked.slice(last, m.index));
+    out += m[0];
+    last = m.index + m[0].length;
+  }
+  show(masked.slice(last));
+  return lost ? _commandmask.maskCommands(out) : out; // another rule rewrote a word (`bearer X` to `Bearer …`)
 }
 
 // What a rule wants in front of the long part of a key, one for each alternative: `gh[pousr]_` for
@@ -259,12 +304,12 @@ function partOf(full, masked, from, to) {
 }
 
 // The start of a text, masked, at most `max` characters of it. -> { text, cut }
-function maskStart(s, max, prose, before) {
+function maskStart(s, max, prose, before, spans) {
   if (s.length <= max + MARGIN) {
-    const all = maskRemote(s, prose, before);
+    const all = maskRemote(s, prose, before, spans);
     return all.length <= max ? { text: all, cut: false } : { text: all.slice(0, max), cut: true };
   }
-  const out = maskRemote(s.slice(0, max + MARGIN), prose, before);
+  const out = maskRemote(s.slice(0, max + MARGIN), prose, before, spans);
   return { text: out.slice(0, Math.max(0, Math.min(max, out.length - MARGIN))), cut: true };
 }
 
@@ -274,12 +319,13 @@ function newRoom(max) {
 }
 
 // `program`: the command that the pieces of a list belong to, when it stands in a field of its own.
-function redactResult(v, depth, key, room, before, program) {
+// `spans`: see maskRemote().
+function redactResult(v, depth, key, room, before, program, spans) {
   const secret = key !== undefined && isSecretField(key);
   room.left -= VALUE_COST;
   if (typeof v === 'string') {
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
-    const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before);
+    const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before, spans);
     // A cut (here, or before in a tool) can leave half an emoji, and a strict JSON reader refuses the whole answer for it.
     const text = (r.cut || key === undefined ? r.text : maskCutEnd(key, v, r.text)).toWellFormed();
     room.left -= text.length;
@@ -299,15 +345,16 @@ function redactResult(v, depth, key, room, before, program) {
         break;
       }
       const lead = argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined;
-      let item = v[i];
+      const item = v[i];
+      let given;
       if (command && typeof item === 'string' && item.length < 100000) {
         // The program stands first, the option right before its value.
         const pieces = i > 12 ? v.slice(0, 4).concat(v.slice(i - 8, i)) : v.slice(0, i);
         if (program) pieces.unshift(program);
         const strings = pieces.filter((x) => typeof x === 'string').map((x) => x.slice(0, 200));
-        item = _commandmask.maskPiece(item, strings);
+        given = _commandmask.pieceSpans(item, strings);
       }
-      list.push(redactResult(item, depth + 1, key, room, lead));
+      list.push(redactResult(item, depth + 1, key, room, lead, undefined, given));
     }
     return list;
   }

@@ -311,6 +311,66 @@ test('a long value goes to its end, and a masked text has nothing left to mask',
   }
 });
 
+test('the name before a password is masked with it: it can be a key, and the password only a word that fills its place', function () {
+  const key = 'xK9vQ2mT7pLw4RzB8nHc';
+  for (const user of [FAKE, key])
+    for (const fill of ['unused', 'none', 'x', 'ignored', 'anything', 'oauth2'])
+      for (const start of [
+        'curl -u ',
+        'curl --user ',
+        'curl --user=',
+        'curl -sSu ',
+        'tool -u ',
+        'http -a ',
+        'ab -A ',
+      ]) {
+        const line = start + user + ':' + fill + ' https://h/';
+        assert.ok(!shown(line).includes(user), line + ' -> ' + shown(line));
+      }
+});
+
+test('a value that is masked by another rule stays masked, whatever stands around it', function () {
+  const key = 'ks_FAKEfake0123456789abcdEF';
+  for (const line of [
+    'curl -u §:unused h',
+    "curl -u '§:two words' h",
+    'lftp -u §,x h',
+    'tool --token "a § b"',
+    'X_KEY=§;Y=1',
+  ])
+    assert.ok(!shown(line.replace('§', key)).includes(key), line);
+});
+
+test('a secret that the older rules know stays masked beside one that a name gives away, also in a list', function () {
+  const key = 'ks_FAKEfake0123456789abcdEF';
+  assert.ok(!JSON.stringify(shown(['{"id":"' + key + '","DB_PASSWORD":"two words"}'], 'args')).includes(key));
+  for (const next of ['login me password §', 'echo § | docker login --password-stdin', 'şifre: §']) {
+    const out = shown(['bash', '-c', fill('export X_TOKEN=elma\n' + next)], 'command');
+    assert.ok(!JSON.stringify(out).includes(FAKE), JSON.stringify(out));
+  }
+  const list = shown(['bash', '-c', 'export X_TOKEN=elma\nnpm run build'], 'command');
+  assert.strictEqual(list[2], 'export X_TOKEN=' + SECRET_MARKER + '\nnpm run build');
+});
+
+test('a value of several words goes to its end, however it is quoted and however long it is', function () {
+  const long = 'two words of text '.repeat(40);
+  for (const line of [
+    'bash -c "mysql --password \\"elma §\\" db"',
+    "tool --password $'elma §'",
+    'tool --token elma\\ §',
+    "tool --token 'elma §",
+    "sshpass -p 'elma'\\''armut §'",
+    'DB_PASSWORD: |\n  elma\n  §\nz: 1',
+    'docker run -e \'GCP_CREDENTIALS={"type": "' + long + '", "k": "§"}\' img',
+    'export "X_KEY=' + long + '§"',
+    'tool --token “' + long + '§”',
+    'tool --token ab"' + long + '§"',
+  ])
+    assert.ok(!shown(fill(line)).includes(FAKE), line.slice(0, 80) + ' -> ' + shown(fill(line)).slice(0, 300));
+  const list = shown(['curl', '-H', 'X-Service-Key: ' + long + FAKE], 'args');
+  assert.ok(!JSON.stringify(list).includes(FAKE));
+});
+
 test('long texts made of names, quotes and options take linear time', function () {
   const parts = [
     'X_KEY=',
@@ -337,5 +397,19 @@ test('long texts made of names, quotes and options take linear time', function (
     maskCommands(s);
     const seconds = (process.cpuUsage().user - start) / 1e6;
     assert.ok(seconds < 15, part + ' took ' + seconds + ' s'); // a second or two; quadratic is minutes
+  }
+});
+
+test('a line without a break is not read again from every place in it', function () {
+  // A few hundredths of a second each; a place that reads ahead took a second.
+  for (const part of ['-u=,', 'curl -u=,', '-b a=', "'key=", '--user=,', 'htpasswd -b -']) {
+    const s = part.repeat(Math.ceil(80000 / part.length));
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const start = process.cpuUsage().user;
+      maskCommands(s);
+      best = Math.min(best, (process.cpuUsage().user - start) / 1e6);
+    }
+    assert.ok(best < 0.6, part + ' took ' + best + ' s');
   }
 });

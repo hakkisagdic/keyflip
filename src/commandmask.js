@@ -100,11 +100,30 @@ const at = (re, s, i) => {
 };
 // The longest value that is taken whole, and how much of it is looked at to tell what it is.
 const MAX_VALUE = 40000;
-const LOOK = 1000;
+const LOOK = 300;
+const PLAIN_LOOK = 80; // of `sort_key=V`, which goes only when it looks like a key
+const PAIR_LOOK = 4000; // of `user:V`, where the sign between the two is looked for
+// The next line break is asked for again and again from places of one long line, so the last answer is kept.
+let line = { s: '', from: 0, to: -1 };
 const lineEnd = (s, i, max) => {
-  const nl = s.slice(i, i + (max || MAX_VALUE)).search(/[\r\n]/);
-  return nl === -1 ? Math.min(s.length, i + (max || MAX_VALUE)) : i + nl;
+  if (line.s !== s || i < line.from || i > line.to) {
+    BREAK_RE.lastIndex = i;
+    const m = BREAK_RE.exec(s);
+    line = { s: s, from: i, to: m ? m.index : s.length };
+  }
+  return Math.min(line.to, i + (max || MAX_VALUE));
 };
+const BREAK_RE = /[\r\n]/g;
+// So is the place of the next `”`, `’` and `»`.
+let curls = { s: '' };
+function curlyEnd(s, quote, i) {
+  if (curls.s !== s) curls = { s: s };
+  const last = curls[quote];
+  if (last && i >= last.from && i <= last.to) return last.to;
+  const to = s.indexOf(quote, i);
+  curls[quote] = { from: i, to: to === -1 ? s.length : to };
+  return curls[quote].to;
+}
 
 // Where a quoted piece that was opened by `open` ends: the index of its closing quote, or -1. `eol`: where to stop.
 function closing(s, from, open, eol) {
@@ -116,7 +135,7 @@ function closing(s, from, open, eol) {
     while (i - n > from && s[i - n - 1] === '\\') n++;
     if (n <= slashes) return i - n;
     // `\"` goes on, but a shell knows no escape in '…': there it is the end when no other quote follows.
-    if (quote === "'" && open === "'" && !s.slice(i + 1, eol).includes(quote)) return i;
+    if (quote === "'" && open === "'" && s.lastIndexOf(quote, eol - 1) <= i) return i;
   }
   return -1;
 }
@@ -133,8 +152,8 @@ function wordAt(s, from, stop, size) {
   const eol = lineEnd(s, from, size);
   const curly = '“‘«'.indexOf(s[from] || ' ');
   if (curly !== -1) {
-    const end = s.slice(from, eol).indexOf('”’»'[curly]);
-    if (end !== -1) return { start: from + 1, end: from + end, quote: s[from] };
+    const end = curlyEnd(s, '”’»'[curly], from);
+    if (end < eol) return { start: from + 1, end: end, quote: s[from] };
   }
   const first = at(QUOTE_RE, s, from);
   let i = from;
@@ -270,7 +289,8 @@ function namedValues(s, found) {
     if (dash && dash !== '/') {
       // Chat programs write `--` as one long dash. In a sentence that is a dash too, so the name must look like an option.
       if (!dash.startsWith('-') && !name.includes('-') && s[end] !== '=') continue;
-      option(s, name, end, add);
+      const read = option(s, name, end, add);
+      if (read > done) done = read;
       continue;
     }
     if (dash === '/') {
@@ -303,9 +323,13 @@ function value(s, from, named, add, stop, open) {
     return end > from ? { start: from, end: end, quote: open || '' } : wordAt(s, from, stop, size);
   };
   // Its beginning tells what it is. Only a value that goes is read to its end, so many long ones cost no more than one.
-  let w = read(LOOK);
+  const look = named.plain ? PLAIN_LOOK : LOOK;
+  let w = read(look);
+  const more = lineEnd(s, from, MAX_VALUE) > from + look;
+  // The quote that it began with is not closed yet: all of this is in it.
+  if (open && more && !w.quote) w = { start: from, end: from + look, quote: open };
   if (!isSecretValue(s, w, named)) return;
-  if (w.end - from >= LOOK / 2) w = read(MAX_VALUE);
+  if (more) w = read(MAX_VALUE);
   add(w.start, w.end);
 }
 
@@ -408,24 +432,26 @@ function slashesBefore(s, i) {
 // ---- 4. places that a program knows ------------------------------------------------------------------------------
 
 /**
- * `user:V` after `-u`. With no password, or a placeholder for one, the name is the secret (`-u sk_…:`).
+ * `user:V` after `-u`. With no password, or a placeholder for one, the name alone is the secret (`-u sk_…:`).
  * @param {string} s @param {number} from @param {(a: number, b: number) => void} add
  * @param {string} sign - What divides the two.
  * @param {boolean} [sure] - The program is one that takes a password here.
+ * @returns {number} where the word ends: no other place begins inside it.
  */
 function userPass(s, from, add, sign, sure) {
-  const w = wordAt(s, from, undefined, LOOK * 4);
+  const w = wordAt(s, from, undefined, PAIR_LOOK);
   const v = s.slice(w.start, w.end);
   const cut = v.indexOf(sign);
-  if (cut === -1 || /^\w+:\/\//.test(v)) return;
+  if (cut === -1 || /^\w+:\/\//.test(v)) return w.end;
   const user = v.slice(0, cut);
   const pass = v.slice(cut + 1);
   // `-u 1000:1000`, `-u node:node`: a user and a group
-  if (!sure && (/^\d*$/.test(pass) || pass === user || /^[\\/]/.test(pass))) return;
+  if (!sure && (/^\d*$/.test(pass) || pass === user || /^[\\/]/.test(pass))) return w.end;
   const isRef = (x) => isBlank(x) || isEnvRefOrEmpty(x) || isRefs(x) || EXPANDS_RE.test(x);
-  if (/^(?:|x|X|x-oauth-basic|x-token-auth|api_token)$/.test(pass)) {
-    if (!isRef(user)) add(w.start, w.start + cut);
-  } else if (!isRef(pass)) add(w.start + cut + 1, w.end);
+  if (isRef(user)) {
+    if (!isRef(pass)) add(w.start + cut + 1, w.end);
+  } else if (!isRef(pass) || !/[$%{<`(]/.test(pass)) add(w.start, w.end); // the name can be a key: `-u KEY:unused`
+  return w.end;
 }
 
 const LOGIN =
@@ -480,19 +506,21 @@ function programPlaces(s, add) {
   const password = secretName('password', true);
   for (const p of PROGRAMS) {
     let done = 0;
+    let read = 0;
     for (const m of s.matchAll(p.program)) {
       if (m.index < done) continue;
       const from = m.index + m[0].length;
       done = commandEnd(s, from);
       for (const f of s.slice(from - 1, done).matchAll(p.flag)) {
         const end = from - 1 + f.index + f[0].length;
+        if (end < read) continue;
         const gap = s[end] === '=' ? '=' : at(GAP_RE, s, end);
         if ((p.glued && gap) || (!gap && at(CLOSES_RE, s, end))) continue;
         const word = end + gap.length;
         if (gap && gap !== '=' && (/^(?:-[-\w]|[<>|&])/.test(s.slice(word, word + 2)) || isProse(s, word))) continue;
         const next = gap ? s.slice(word, word + 80) : '';
         if (PORTS_RE.test(next) || (p.not && p.not.test(next))) continue;
-        if (p.pair) userPass(s, word, add, p.pair, true);
+        if (p.pair) read = userPass(s, word, add, p.pair, true);
         else value(s, word, password, add);
       }
     }
@@ -513,7 +541,7 @@ const COOKIE_RE = new RegExp(
 );
 const USER_RE = new RegExp('(?<![\\w-])-u(?:=|' + PIECE + '|[ \\t]+)', 'g'); // of any program
 const OTHER_PLACES = [
-  /\bhtpasswd[ \t]+-[a-zA-Z]*b[a-zA-Z]*[ \t]+(?:-\S+[ \t]+)*(?:[^\s-]\S*[ \t]+){1,2}(?=\S+[ \t]*(?:$|[\n;|&]))/g,
+  /\bhtpasswd[ \t]+-[a-zA-Z]{0,8}b[a-zA-Z]{0,8}[ \t]+(?:-\S{1,40}[ \t]+){0,6}(?:[^\s-]\S{0,200}[ \t]+){1,2}(?=\S{1,200}[ \t]*(?:$|[\n;|&]))/g,
   /\bgh[ \t]+secret[ \t]+set\b[^\n;|&]{0,200}?[ \t](?:--body(?:=|[ \t]+)|-b(?:=|[ \t]*))/g,
   /\bvault[ \t]+login[ \t]+(?![-\w]*=|-)/g,
   /\bConvertTo-SecureString[ \t]+(?:-(?:String|AsPlainText|Force)[ \t]+)*(?!-)/gi,
@@ -544,12 +572,14 @@ function otherPlaces(s, found) {
   }
   done = 0;
   for (const m of s.matchAll(COOKIE_RE)) {
-    const w = wordAt(s, m.index + m[0].length, undefined, LOOK * 4);
+    if (m.index < done) continue;
+    const w = wordAt(s, m.index + m[0].length, undefined, PAIR_LOOK);
+    done = w.end;
     const cut = s.indexOf('=', w.start) + 1;
-    if (m.index >= done && isSecretValue(s, { start: cut, end: w.end, quote: w.quote }, secretName('token', true)))
-      add(cut, w.end);
+    if (isSecretValue(s, { start: cut, end: w.end, quote: w.quote }, secretName('token', true))) found(cut, w.end);
   }
-  for (const m of s.matchAll(USER_RE)) userPass(s, m.index + m[0].length, add, ':');
+  done = 0;
+  for (const m of s.matchAll(USER_RE)) if (m.index >= done) done = userPass(s, m.index + m[0].length, found, ':');
   for (const re of OTHER_PLACES)
     for (const m of s.matchAll(re)) {
       const from = m.index + m[0].length;
@@ -574,6 +604,8 @@ function commandSpans(text) {
   namedValues(s, add);
   programPlaces(s, add);
   otherPlaces(s, add);
+  line = { s: '', from: 0, to: -1 }; // the text is not kept
+  curls = { s: '' };
   found.sort((a, b) => a.start - b.start || b.end - a.end);
   const out = [];
   for (const f of found) {
@@ -604,24 +636,23 @@ function maskCommands(text) {
 }
 
 /**
- * Mask one piece of a command line that is kept as a list (`["tool", "--token", "V"]`).
+ * What the pieces before it say about one piece of a command line that is kept as a list (`["tool", "--token", "V"]`).
+ * What a piece says itself (`sh -c '…'`) is not in it: see commandSpans().
  * @param {string} piece - The piece.
  * @param {string[]} lead - The pieces before it.
- * @returns {string}
+ * @returns {{ start: number, end: number }[]}
  */
-function maskPiece(piece, lead) {
-  const own = maskCommands(piece); // a piece can be a command line itself: `sh -c '…'`
-  // Read as a list of quoted texts. A quote, a backslash or a line break in a piece would end it, so each stands as one
-  // other character: only where the secret is matters here.
-  const plain = (p) => p.replace(/["\\\r\n]/g, '\u0001');
+function pieceSpans(piece, lead) {
+  // Read as a list of quoted texts. A quote or a backslash in a piece would end it, and a line break the line, so each
+  // stands as one other character: only where the secret is matters here.
+  const plain = (p) => p.replace(/["\\]/g, '\u0001').replace(/[\r\n]/g, ' ');
   const before = lead.map((p) => '"' + plain(p) + '", ').join('') + '"';
-  const spans = commandSpans(before + plain(own) + '"')
+  return commandSpans(before + plain(piece) + '"')
     .filter((sp) => sp.end > before.length)
     .map((sp) => ({
       start: Math.max(0, sp.start - before.length),
-      end: Math.min(own.length, sp.end - before.length),
+      end: Math.min(piece.length, sp.end - before.length),
     }));
-  return maskSpans(own, spans);
 }
 
-export { maskCommands, maskPiece, commandSpans, secretName };
+export { maskCommands, pieceSpans, commandSpans, secretName };
