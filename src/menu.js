@@ -116,16 +116,20 @@ async function switchDesktopSilent(ctx, name, choice) {
 const OPEN_QUESTION = '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ';
 
 // The account that the CLI is on already: the switch decides which of its logins stays, and Claude is not closed for it.
+// Whoever held the lock until now may have moved the CLI: then this is an ordinary switch, with its question (`other`).
 // -> false: the menu goes on
-async function stayOn(ctx, name, p) {
+async function stayOn(ctx, name, p, other) {
   const who = profiles.email(ctx.configDir, name) || name;
+  let left = false;
   await withLock(ctx, p, function () {
+    left = !core.isActive(ctx, name);
+    if (left) return;
     const did = core.performSwitch(ctx, name);
     if (did.note) p('  ⚠️ ' + did.note);
     if (did.cli && !did.already) p('  ✅ The CLI uses the saved login of ' + who + ' now.');
     else p("  '" + who + "' is already active.");
   });
-  return false;
+  return left ? other() : false;
 }
 
 // The switch of both modes. `askYes(question)` -> did the person agree? -> did something move?
@@ -703,7 +707,8 @@ async function runMenuLine(ctx, io) {
         }
         let did = false;
         try {
-          did = core.isActive(ctx, name) ? await stayOn(ctx, name, p) : await switchInteractive(ctx, name, p, rl);
+          const change = () => switchInteractive(ctx, name, p, rl);
+          did = core.isActive(ctx, name) ? await stayOn(ctx, name, p, change) : await change();
         } catch (err) {
           p('  ❌ ' + (err && err.message ? err.message : err));
         }
@@ -828,7 +833,8 @@ function runMenuKeys(ctx, io) {
         write(m + '\n');
       };
       try {
-        ok = e.active ? await stayOn(ctx, e.name, p) : await switchAccount(ctx, e.name, p, askYesNoKey);
+        const change = () => switchAccount(ctx, e.name, p, askYesNoKey);
+        ok = e.active ? await stayOn(ctx, e.name, p, change) : await change();
       } catch (err) {
         p('  ❌ ' + (err && err.message ? err.message : err));
       }

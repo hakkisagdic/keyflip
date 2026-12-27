@@ -68,14 +68,10 @@ class HybridStore {
       /* already gone */
     }
   }
-  // The file copy to prefer over the Keychain, or null when no fault left a newer one behind.
+  // The file copy to prefer over the Keychain, or null when no fault left a newer one behind. Throws when it cannot be
+  // read: what the Keychain has is older then.
   _newerFileCopy(name) {
-    if (!this._hasNewer(name)) return null;
-    try {
-      return this.file.getProfile(name);
-    } catch {
-      return null;
-    }
+    return this._hasNewer(name) ? this.file.getProfile(name) : null;
   }
   getLive() {
     return registerSecret(this.kc.getLive());
@@ -98,12 +94,7 @@ class HybridStore {
     }
     try {
       const v = this.kc.getProfile(name);
-      if (v !== null) return registerSecret(v);
-      try {
-        return registerSecret(this.file.getProfile(name));
-      } catch {
-        return null;
-      }
+      return registerSecret(v !== null ? v : this.file.getProfile(name));
     } catch (e) {
       if (e && e.code === 'EKEYCHAIN') {
         this._fault(e);

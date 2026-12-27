@@ -19,6 +19,7 @@
 import fs from 'fs';
 import path from 'path';
 import * as backuprotate from './backuprotate.js';
+import * as loginwrite from './loginwrite.js';
 import * as savedlogin from './savedlogin.js';
 import { isMissing, unreadable } from './readfault.js';
 
@@ -341,45 +342,67 @@ function backupCli(ctx, account, blob, opts) {
 // A login that is not known to belong to `account`, kept once: a set that already holds it is used again.
 // -> { dir, isNew }; dir is null when it could not be written.
 function keepUnconfirmed(ctx, account, blob) {
-  const had = list(ctx, account, 'cli').find(function (b) {
-    try {
-      return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === blob;
-    } catch {
-      return false;
-    }
-  });
+  const had = setWith(ctx, account, blob);
   if (had) return { dir: had.dir, isNew: false };
   return { dir: backupCli(ctx, account, blob, { unconfirmed: true }), isNew: true };
 }
 
+function holdsCli(b, blob) {
+  try {
+    return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === blob;
+  } catch {
+    return false;
+  }
+}
+
+// The backup of `account` that holds this CLI login, or undefined.
+function setWith(ctx, account, blob) {
+  return list(ctx, account, 'cli').find((b) => holdsCli(b, blob));
+}
+
+// Is `blob` what a plain `restore-capture` would put back now? -> the folder, or null. An older set is not enough: the
+// login that was replaced last is the one to offer.
+function newestIs(ctx, account, blob) {
+  const b = pick(ctx, account, 'cli');
+  return b && holdsCli(b, blob) ? b.dir : null;
+}
+
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,
-// then write. Returns { ok, saved, refused?, why?, reason?, backup? }. Never throws for a refusal.
+// then write (loginwrite.js). Returns { ok, saved, refused?, why?, reason?, backup? }. Never throws for a refusal.
 // why: 'no-renew', 'unreadable' (what is saved now may be the better one) or 'no-backup' (it could not be copied).
 function saveCli(ctx, account, blob) {
-  const refuse = (why, reason) => ({ ok: false, saved: false, refused: true, why: why, reason: reason });
-  let prev = null;
   try {
-    prev = ctx.store.getProfile(account);
+    const r = loginwrite.writeSaved(ctx, account, blob, { check: (prev) => cliVerdict(prev, blob) });
+    return { ok: true, saved: true, backup: r.backup };
   } catch (e) {
-    return refuse('unreadable', 'the saved login could not be read (' + ((e && e.message) || e) + ')');
+    if (!e || e.code !== 'EKEEPLOGIN') throw e;
+    return { ok: false, saved: false, refused: true, why: e.why, reason: e.message };
   }
-  const v = cliVerdict(prev, blob);
-  if (!v.ok) return refuse('no-renew', v.reason);
-  let dir = null;
-  if (prev && prev !== blob) {
-    let code = '';
-    try {
-      dir = backupCli(ctx, account, prev);
-    } catch (e) {
-      code = ' (' + ((e && e.code) || 'error') + ')';
-    }
-    if (!dir) return refuse('no-backup', 'the login saved before could not be copied to the backups' + code);
-  }
-  ctx.store.setProfile(account, blob);
-  return { ok: true, saved: true, backup: dir };
 }
 
 // ---- restore -------------------------------------------------------------------------------------
+
+// Copy the files a restore is about to replace, all of them or none. A path that cannot be looked at counts as there.
+// -> why they could not be copied, or null
+function keepFiles(ctx, account, surface, files) {
+  const there = {};
+  Object.keys(files).forEach(function (name) {
+    try {
+      fs.lstatSync(files[name]);
+    } catch (e) {
+      if (isMissing(e)) return;
+    }
+    there[name] = { from: files[name] };
+  });
+  if (!Object.keys(there).length) return null;
+  let code = '';
+  try {
+    if (backup(ctx, account, surface, there, { whole: true })) return null;
+  } catch (e) {
+    code = ' (' + ((e && e.code) || 'error') + ')';
+  }
+  return 'what is saved now could not be copied to the backups' + code + '; nothing was changed';
+}
 
 function restore(ctx, account, surface, opts) {
   opts = opts || {};
@@ -405,9 +428,12 @@ function restore(ctx, account, surface, opts) {
     try {
       return fs.readFileSync(p);
     } catch (e) {
+      if (!isMissing(e)) damaged = path.basename(p) + ' of backup ' + b.stamp + ' could not be read' + codeText(e);
       return null;
     }
   }
+  let damaged = null; // a set that is put back in part would mix two logins
+  const codeText = (e) => ' (' + ((e && e.code) || 'error') + ')';
   function writePrivate(dest, buf) {
     mkdirPrivate(path.dirname(dest));
     fs.writeFileSync(dest, buf, { mode: 0o600 });
@@ -417,11 +443,13 @@ function restore(ctx, account, surface, opts) {
     const f = appFiles(ctx, account);
     const cfgBuf = readMaybe(path.join(b.dir, 'app.json'));
     const ckBuf = readMaybe(path.join(b.dir, 'cookies'));
+    if (damaged) return { ok: false, reason: damaged };
     if (ckBuf && !hasSessionCookie(ckBuf))
       return { ok: false, reason: 'backup ' + b.stamp + ' has no sessionKey cookie; not restoring it' };
     if (!cfgBuf && !ckBuf) return { ok: false, reason: 'backup is empty' };
     // Keep what is there now: a restore is itself an overwrite.
-    backupApp(ctx, account);
+    const lost = keepFiles(ctx, account, 'app', f);
+    if (lost) return { ok: false, reason: lost };
     let n = 0;
     if (cfgBuf) {
       writePrivate(f['app.json'], cfgBuf);
@@ -435,18 +463,16 @@ function restore(ctx, account, surface, opts) {
   }
   if (surface === 'cli') {
     const raw = readMaybe(path.join(b.dir, 'cli.json'));
-    if (!raw) return { ok: false, reason: 'backup ' + b.stamp + ' has no CLI credential' };
+    if (!raw) return { ok: false, reason: damaged || 'backup ' + b.stamp + ' has no CLI credential' };
     const blob = raw.toString('utf8');
     const o = parseOauth(blob);
     if (!o) return { ok: false, reason: 'backup ' + b.stamp + ' is not a Claude credential' };
-    let cur = null;
     try {
-      cur = ctx.store.getProfile(account);
+      loginwrite.writeSaved(ctx, account, blob);
     } catch (e) {
-      cur = null;
+      if (!e || e.code !== 'EKEEPLOGIN') throw e;
+      return { ok: false, reason: e.message + '; nothing was changed' };
     }
-    if (cur && cur !== blob) backupCli(ctx, account, cur);
-    ctx.store.setProfile(account, blob);
     // Claude rotates refresh tokens: an older backup may hold one the server already replaced.
     const nowMs = Date.parse(nowIso(ctx));
     const expired = typeof o.expiresAt === 'number' && o.expiresAt <= nowMs;
@@ -482,8 +508,11 @@ function restore(ctx, account, surface, opts) {
       ok: false,
       reason: skipped.length ? 'backup has no sessionKey cookie for ' + skipped.join(', ') : 'backup is empty',
     };
+  for (const p of picked) {
+    const lost = keepFiles(ctx, account, 'browser', { [p.id + '.sql']: browserFile(ctx, account, p.id) });
+    if (lost) return { ok: false, reason: lost };
+  }
   picked.forEach(function (p) {
-    backupBrowser(ctx, account, p.id);
     writePrivate(browserFile(ctx, account, p.id), p.buf);
   });
   return { ok: true, surface: surface, stamp: b.stamp, files: picked.length };
@@ -505,6 +534,8 @@ export {
   backupBrowserLogin,
   backupCli,
   keepUnconfirmed,
+  setWith,
+  newestIs,
   saveCli,
   forgetAccount,
   list,

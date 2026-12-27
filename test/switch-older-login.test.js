@@ -17,7 +17,7 @@ import * as menu from '../src/menu.js';
 import * as profiles from '../src/profiles.js';
 import * as session from '../src/session.js';
 import { main } from '../src/cli.js';
-import { makeCtx, writeClaude } from './helpers.js';
+import { makeCtx, slow, writeClaude } from './helpers.js';
 
 const HOUR = 3600000;
 const NOW = Date.now();
@@ -397,17 +397,17 @@ test('the same e-mail in two organizations: the login goes to the one it belongs
 });
 
 test('when nobody can tell which of the two it is, it is saved under neither name', async function () {
-  for (const [label, server] of [
-    [who('work')], // no organization
-    [{ emailAddress: 'work@example.com' }],
-    [inOrg('org-c')], // a third one
-    [who('work'), 'org-c'],
+  for (const [label, server, shown] of [
+    [who('work'), undefined, ['org-a']], // no organization: the likely one is shown as active
+    [{ emailAddress: 'work@example.com' }, undefined, ['org-a']],
+    [inOrg('org-c'), undefined, []], // a third one
+    [who('work'), 'org-c', []],
   ])
     for (const target of ['org-a', 'home']) {
       const ctx = twoOrgs(label);
       ctx.fetch = says(who('work'), { uuid: server });
       if (server) await core.prepareSwitch(ctx);
-      assert.deepStrictEqual(active(ctx), []);
+      assert.deepStrictEqual(active(ctx), shown);
       assert.match(core.performSwitch(ctx, target).note, /not certain that it belongs to org-a or org-b.*kept in the/);
       for (const n of ['org-a', 'org-b', 'home']) assert.strictEqual(ctx.store.getProfile(n), login(n, 4));
       assert.deepStrictEqual(profiles.list(ctx.configDir), ['home', 'org-a', 'org-b']);
@@ -482,10 +482,22 @@ test('the account of the label has a new e-mail: a switch to it saves the live l
   assert.strictEqual(ctx.store.getProfile('work'), login('renewed by claude', 9));
 });
 
-test('a live login that cannot be read does not stop the switch', function () {
+test('a live login that cannot be read stops the switch, and nothing is changed', function () {
   const ctx = workIsLive();
+  const label = fs.readFileSync(ctx.claudeConfigPath, 'utf8');
+  const read = ctx.store.getLive;
   ctx.store.getLive = () => {
     throw Object.assign(new Error('locked'), { code: 'EKEYCHAIN' });
   };
-  for (const name of ['work', 'home']) assert.deepStrictEqual(core.performSwitch(ctx, name), { cli: true });
+  for (const name of ['work', 'home']) {
+    const t = Date.now();
+    assert.throws(() => core.performSwitch(ctx, name), {
+      code: 'EKEEPLOGIN',
+      message: /stopped before any login was replaced: .*could not be read \(locked\)\. Unlock the login keychain/,
+    });
+    assert.ok(Date.now() - t < 1000 * slow());
+  }
+  ctx.store.getLive = read;
+  assert.strictEqual(ctx.store.getLive(), login('work', 4));
+  assert.strictEqual(fs.readFileSync(ctx.claudeConfigPath, 'utf8'), label);
 });

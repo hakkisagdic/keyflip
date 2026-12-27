@@ -1,0 +1,504 @@
+// One rule for every write over a Claude login (src/loginwrite.js): read what is there, copy it when nobody else has it,
+// then write; and which saved account a login belongs to.
+import './setup.js';
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
+import { fileURLToPath } from 'url';
+import * as capturekeep from '../src/capturekeep.js';
+import * as core from '../src/core.js';
+import * as identity from '../src/identity.js';
+import * as lock from '../src/lock.js';
+import * as loginmod from '../src/login.js';
+import * as mcp from '../src/mcp.js';
+import * as menu from '../src/menu.js';
+import * as oauth from '../src/oauth.js';
+import * as policy from '../src/policy.js';
+import * as profiles from '../src/profiles.js';
+import * as session from '../src/session.js';
+import * as transfer from '../src/transfer.js';
+import * as tui from '../src/tui.js';
+import { FileStore, HybridStore } from '../src/stores/index.js';
+import { main } from '../src/cli.js';
+import { makeCtx, tmpdir, writeClaude } from './helpers.js';
+
+process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+const HOUR = 3600000;
+const NOW = Date.now();
+const blob = (o) => JSON.stringify({ claudeAiOauth: o });
+const login = (n, hours) =>
+  blob({ accessToken: 'AT-FAKE-' + n, refreshToken: 'RT-FAKE-' + n, expiresAt: NOW + hours * HOUR });
+const who = (n, org) =>
+  Object.assign({ accountUuid: 'uuid-' + n, emailAddress: n + '@example.com' }, org ? { organizationUuid: org } : {});
+const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function save(ctx, name, acct, saved) {
+  profiles.write(ctx.configDir, { name: name, email: acct.emailAddress, oauthAccount: acct, userID: name });
+  if (saved) ctx.store.setProfile(name, saved);
+}
+function workIsLive() {
+  const ctx = makeCtx();
+  for (const n of ['home', 'work']) save(ctx, n, who(n), login(n, 4));
+  core.performSwitch(ctx, 'work');
+  return ctx;
+}
+const kept = (ctx, n) =>
+  capturekeep.list(ctx, n, 'cli').map((b) => fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8'));
+const noBackups = (ctx) => {
+  fs.rmSync(capturekeep.rootDir(ctx), { recursive: true, force: true });
+  fs.writeFileSync(capturekeep.rootDir(ctx), 'no folder can be made here');
+};
+const locked = () => Object.assign(new Error('the Keychain did not answer'), { code: 'EKEYCHAIN' });
+// `name` cannot be read until the returned function is called.
+function unreadable(ctx, name) {
+  const read = ctx.store.getProfile;
+  ctx.store.getProfile = function (n) {
+    if (n === name) throw locked();
+    return read.call(this, n);
+  };
+  return () => (ctx.store.getProfile = read);
+}
+// -> { out, err, code } of a command
+async function cli(args, ctx) {
+  const own = { out: process.stdout.write, err: process.stderr.write, code: process.exitCode };
+  const said = { out: '', err: '' };
+  for (const k of ['out', 'err'])
+    process[k === 'out' ? 'stdout' : 'stderr'].write = function (s) {
+      if (typeof s !== 'string') return own[k].apply(this, arguments); // the test runner's own
+      said[k] += s;
+      return true;
+    };
+  process.exitCode = 0;
+  try {
+    await main(args, ctx);
+    return Object.assign(said, { code: process.exitCode || 0 });
+  } finally {
+    process.stdout.write = own.out;
+    process.stderr.write = own.err;
+    process.exitCode = own.code;
+  }
+}
+
+// ---- the one place ----
+
+test('a Claude login is written in src/loginwrite.js only', function () {
+  const src = fileURLToPath(new URL('../src/', import.meta.url));
+  // Not a Claude login (keys), the stores themselves, and the rollback of a switch: file -> how many writes.
+  const allowed = {
+    'loginwrite.js': 2,
+    'core.js': 1, // the rollback in applyProfile
+    'cli.js': 1, // the key of `keyflip credits`
+    'failover.js': 1,
+    'kiroapikey.js': 1,
+    'provider.js': 2,
+    [path.join('stores', 'index.js')]: 3,
+  };
+  const found = {};
+  for (const f of fs.readdirSync(src, { recursive: true }))
+    if (/\.js$/.test(f)) {
+      const n = (fs.readFileSync(path.join(src, f), 'utf8').match(/\.(?:setProfile|setLive)\(/g) || []).length;
+      if (n) found[f] = n;
+    }
+  assert.deepStrictEqual(found, allowed);
+  assert.match(fs.readFileSync(path.join(src, 'core.js'), 'utf8'), /ctx\.store\.setLive\(prevBlob\)/);
+  assert.match(fs.readFileSync(path.join(src, 'cli.js'), 'utf8'), /store\.setProfile\(A\.KEY_PROFILE, key\)/);
+});
+
+test('a login that became live after the switch looked is copied before it is replaced', function () {
+  const ctx = workIsLive();
+  ctx.store.setLive(login('renewed just now', 9));
+  core.applyProfile(ctx, 'home');
+  assert.strictEqual(ctx.store.getLive(), login('home', 4));
+  const all = kept(ctx, 'home').concat(kept(ctx, 'work'));
+  assert.deepStrictEqual(all, [login('renewed just now', 9)]);
+  // Saved under its account already: no copy.
+  core.applyProfile(ctx, 'work');
+  assert.strictEqual(kept(ctx, 'home').concat(kept(ctx, 'work')).length, 1);
+  noBackups(ctx);
+  ctx.store.setLive(login('another', 9));
+  assert.throws(() => core.applyProfile(ctx, 'home'), { code: 'EKEEPLOGIN' });
+  assert.strictEqual(ctx.store.getLive(), login('another', 9));
+});
+
+test('an ordinary switch there and back makes no copy', function () {
+  const ctx = workIsLive();
+  for (const n of ['home', 'work', 'home']) assert.deepStrictEqual(core.performSwitch(ctx, n), { cli: true });
+  assert.strictEqual(fs.existsSync(capturekeep.rootDir(ctx)), false);
+});
+
+test('a live login that lacks only the refresh token of the saved one is not copied', function () {
+  const ctx = workIsLive();
+  ctx.store.setLive(blob({ accessToken: 'AT-FAKE-work', expiresAt: NOW + 4 * HOUR }));
+  core.performSwitch(ctx, 'home');
+  assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+  assert.deepStrictEqual(kept(ctx, 'work'), []);
+});
+
+// ---- the stores: "missing" and "cannot be read" ----
+
+test('a login file that is there and cannot be read is an error, a missing one is not', function () {
+  const home = tmpdir();
+  const opts = { credsFilePath: path.join(home, 'live.json'), profileCredDir: path.join(home, 'creds') };
+  const file = new FileStore(opts);
+  assert.deepStrictEqual([file.getLive(), file.getProfile('a')], [null, null]);
+  fs.mkdirSync(path.join(home, 'live.json')); // a folder cannot be read as a file
+  fs.mkdirSync(path.join(home, 'creds', 'a.cred'), { recursive: true });
+  assert.throws(() => file.getLive(), { code: 'UNREADABLE' });
+  assert.throws(() => file.getProfile('a'), { code: 'UNREADABLE' });
+  const none = { getProfile: () => null };
+  const hybrid = new HybridStore(none, file);
+  assert.strictEqual(hybrid.getProfile('b'), null);
+  assert.throws(() => hybrid.getProfile('a'), { code: 'UNREADABLE' });
+  fs.writeFileSync(path.join(home, 'creds', 'a.newer'), 'x'); // the file copy is the newer one: not the Keychain's
+  assert.throws(() => new HybridStore({ getProfile: () => 'old' }, file).getProfile('a'), { code: 'UNREADABLE' });
+});
+
+test('a live login that cannot be read at first is read once more', function () {
+  const ctx = workIsLive();
+  const read = ctx.store.getLive;
+  const live = login('renewed by claude', 9);
+  ctx.store.setLive(live);
+  let failed = 0;
+  ctx.store.getLive = function () {
+    if (/keepOutgoing/.test(new Error().stack) && !failed++) throw locked();
+    return read.call(this);
+  };
+  const wait = Atomics.wait;
+  let waited = 0;
+  Atomics.wait = function (a, i, v, ms) {
+    waited += ms;
+    return 'timed-out';
+  };
+  try {
+    core.performSwitch(ctx, 'home');
+  } finally {
+    Atomics.wait = wait;
+  }
+  assert.ok(failed > 1);
+  assert.ok(waited > 0 && waited <= 1000, 'one second in all: ' + waited);
+  assert.strictEqual(ctx.store.getProfile('work'), live);
+});
+
+// ---- the other ways to write ----
+
+test('import --force writes nothing at all when one saved login cannot be read or copied', function () {
+  const accounts = ['home', 'work'].map((n) => ({
+    name: n,
+    email: n + '@example.com',
+    oauthAccount: who(n),
+    cliCredentials: login(n + ' imported', 9),
+  }));
+  const envelope = { format: transfer.FORMAT, version: transfer.VERSION, accounts: accounts };
+  for (const how of ['unreadable', 'no copy']) {
+    const ctx = workIsLive();
+    let undo = () => {};
+    if (how === 'unreadable') undo = unreadable(ctx, 'work');
+    else noBackups(ctx);
+    assert.throws(() => transfer.applyImport(ctx, envelope, { force: true }), { code: 'EKEEPLOGIN' });
+    undo();
+    for (const n of ['home', 'work']) assert.strictEqual(ctx.store.getProfile(n), login(n, 4), how);
+  }
+});
+
+test('add --token --force keeps the login it replaces, also of another account, or stops', async function () {
+  const ctx = workIsLive();
+  const raw = path.join(ctx.home, 'raw.json');
+  fs.writeFileSync(raw, login('raw', 9));
+  const args = ['add', 'home', '--token', raw, '--email', 'other@example.com', '--force'];
+  noBackups(ctx);
+  const r = await cli(args, ctx);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /could not be copied to the backups/);
+  assert.strictEqual(ctx.store.getProfile('home'), login('home', 4));
+  assert.strictEqual(profiles.email(ctx.configDir, 'home'), 'home@example.com');
+  fs.rmSync(capturekeep.rootDir(ctx));
+  assert.strictEqual((await cli(args, ctx)).code, 0);
+  assert.strictEqual(ctx.store.getProfile('home'), login('raw', 9));
+  assert.deepStrictEqual(kept(ctx, 'home'), [login('home', 4)]);
+  assert.strictEqual(capturekeep.pick(ctx, 'home', 'cli'), null, "it is the other account's: only --from offers it");
+});
+
+test('restore-capture writes nothing over a login that cannot be read or copied', function () {
+  const ctx = workIsLive();
+  capturekeep.backupCli(ctx, 'work', login('older', 1));
+  const undo = unreadable(ctx, 'work');
+  const r = capturekeep.restore(ctx, 'work', 'cli');
+  undo();
+  assert.deepStrictEqual([r.ok, ctx.store.getProfile('work')], [false, login('work', 4)]);
+  const put = (p, s) => (fs.mkdirSync(path.dirname(p), { recursive: true }), fs.writeFileSync(p, s));
+  const app = path.join(ctx.configDir, 'app', 'work.json');
+  const cookies = path.join(ctx.configDir, 'app', 'work.cookies');
+  const sql = path.join(ctx.configDir, 'browser-sessions', 'work__chrome.sql');
+  for (const p of [app, cookies, sql]) put(p, 'sessionKey older');
+  capturekeep.backupApp(ctx, 'work');
+  capturekeep.backupBrowser(ctx, 'work', 'chrome');
+  for (const p of [app, cookies, sql]) put(p, 'sessionKey now');
+  const own = fs.mkdirSync;
+  fs.mkdirSync = function (p) {
+    if (String(p).startsWith(capturekeep.rootDir(ctx))) throw Object.assign(new Error('full'), { code: 'ENOSPC' });
+    return own.apply(fs, arguments);
+  };
+  try {
+    for (const surface of ['cli', 'app', 'browser']) {
+      const s = capturekeep.restore(ctx, 'work', surface);
+      assert.strictEqual(s.ok, false, surface);
+      assert.match(s.reason, /could not be copied to the backups \(ENOSPC\)/);
+    }
+  } finally {
+    fs.mkdirSync = own;
+  }
+  for (const p of [app, cookies, sql]) assert.strictEqual(fs.readFileSync(p, 'utf8'), 'sessionKey now');
+  assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+  // One half that cannot be copied is no copy.
+  fs.rmSync(cookies);
+  fs.mkdirSync(cookies);
+  assert.strictEqual(capturekeep.restore(ctx, 'work', 'app').ok, false);
+  assert.strictEqual(fs.readFileSync(app, 'utf8'), 'sessionKey now');
+});
+
+test('login --long-lived does not write over a login it cannot read, and says so', async function () {
+  const minted = blob({ accessToken: 'AT-FAKE-year', expiresAt: NOW + 8760 * HOUR, scopes: ['user:inference'] });
+  const mint = async () => ({ email: 'work@example.com', org: null, expiresAt: '2027-01-01', blob: minted });
+  const ctx = workIsLive();
+  const undo = unreadable(ctx, 'work');
+  const r = await loginmod.performLongLived(ctx, { name: 'work', mint: mint });
+  undo();
+  assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+  assert.strictEqual(ctx.store.getProfile('longlived__work'), minted);
+  assert.strictEqual(r.replacedProfile, false);
+  assert.match(r.problems.join(), /could not be read/);
+  // The one-year token of before cannot be read: the new one is not lost.
+  const other = workIsLive();
+  const back = unreadable(other, 'longlived__work');
+  await assert.rejects(loginmod.performLongLived(other, { name: 'work', mint: mint }), /kept in the backups/);
+  back();
+  assert.strictEqual(other.store.getProfile('longlived__work'), null);
+  assert.deepStrictEqual(kept(other, 'work'), [minted]);
+});
+
+// ---- a renewal: the new login is the one that must not be lost ----
+
+test('a login that a session renewed and that cannot be saved goes to the backups, and the person is told', function () {
+  const ctx = workIsLive();
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  fs.writeFileSync(path.join(dir, '.credentials.json'), login('renewed', 9));
+  const write = ctx.store.setProfile;
+  ctx.store.setProfile = () => {
+    throw locked();
+  };
+  const r = session.endSession(ctx, 'work');
+  ctx.store.setProfile = write;
+  assert.strictEqual(r.result, 'error');
+  assert.match(String(r.note), /could not be saved.*kept in the backups/s);
+  assert.deepStrictEqual(kept(ctx, 'work'), [login('renewed', 9)]);
+});
+
+test('so does one that keyflip renewed; the spent one gets no copy', async function () {
+  for (const works of [true, false]) {
+    const ctx = workIsLive();
+    ctx.store.setProfile('home', login('home', -1));
+    const write = ctx.store.setProfile;
+    ctx.store.setProfile = function (n, b) {
+      if (!works && /NEW/.test(b)) throw locked();
+      return write.call(this, n, b);
+    };
+    const said = [];
+    const r = await oauth.refreshAccount(ctx, 'home', {
+      lockHeld: true,
+      sleep: async () => {},
+      notify: (p) => said.push(p.message),
+      run: () => ({ code: 0, stdout: '', stderr: '' }),
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ access_token: 'AT-FAKE-NEW', refresh_token: 'RT-FAKE-NEW', expires_in: 3600 }),
+        text: async () => '',
+      }),
+    });
+    assert.strictEqual(r.status, works ? 'refreshed' : 'persist-failed');
+    const copies = kept(ctx, 'home');
+    if (works) assert.deepStrictEqual(copies, []);
+    else {
+      assert.strictEqual(copies.length, 1);
+      assert.match(copies[0], /RT-FAKE-NEW/);
+      assert.match(said.join(), /keyflip restore-capture home --surface cli/);
+    }
+  }
+});
+
+// ---- which saved account it is ----
+
+const active = (ctx) =>
+  core
+    .listProfiles(ctx)
+    .filter((e) => e.active)
+    .map((e) => e.name);
+
+test('one account under two names is no doubt: the name that holds the login, else the first one', function () {
+  for (const orgs of [
+    ['org', 'org'],
+    [null, 'org'],
+    [null, null],
+  ]) {
+    const ctx = makeCtx();
+    save(ctx, 'a', who('work', orgs[0]), login('a', 4));
+    save(ctx, 'b', who('work', orgs[1]), login('b', 4));
+    save(ctx, 'c', who('home'), login('c', 4));
+    writeClaude(ctx, { oauthAccount: who('work') });
+    ctx.store.setLive(login('b', 4));
+    assert.deepStrictEqual(active(ctx), ['b']);
+    ctx.store.setLive(login('renewed', 9));
+    assert.deepStrictEqual(active(ctx), ['a']);
+    assert.deepStrictEqual(core.performSwitch(ctx, 'c'), { cli: true });
+    assert.strictEqual(ctx.store.getProfile('a'), login('renewed', 9));
+    assert.strictEqual(ctx.store.getProfile('b'), login('b', 4));
+  }
+});
+
+test('the account server names an account that has two names: neither holds a wrong login', async function () {
+  const ctx = makeCtx();
+  for (const n of ['a', 'b']) save(ctx, n, who('work'), login(n, 4));
+  writeClaude(ctx, { oauthAccount: who('work') });
+  ctx.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ account: { uuid: 'uuid-work', email: 'work@example.com' } }),
+  });
+  ctx.store.setLive(login('b', 4));
+  assert.strictEqual((await core.prepareSwitch(ctx)).name, 'b');
+  assert.strictEqual(identity.wrongOwnerOf(ctx, 'b'), null);
+});
+
+test('names that share only the e-mail: one is shown as active, the login is saved under none', function () {
+  const ctx = makeCtx();
+  for (const n of ['a', 'b']) save(ctx, n, { emailAddress: 'work@example.com' }, login(n, 4));
+  save(ctx, 'c', who('home'), login('c', 4));
+  writeClaude(ctx, { oauthAccount: { emailAddress: 'work@example.com' } });
+  ctx.store.setLive(login('live', 9));
+  const id = identity.liveSync(ctx);
+  assert.deepStrictEqual([id.name, id.likely, id.among], [null, 'a', ['a', 'b']]);
+  assert.deepStrictEqual(active(ctx), ['a']);
+  assert.match(core.performSwitch(ctx, 'c').note, /not certain that it belongs to a or b/);
+  for (const n of ['a', 'b']) assert.strictEqual(ctx.store.getProfile(n), login(n, 4));
+  assert.deepStrictEqual(kept(ctx, 'a'), [login('live', 9)]);
+});
+
+test('keyflip add saves a login under its own organization, or asks which account it is', async function () {
+  const make = (label) => {
+    const ctx = makeCtx();
+    for (const n of ['org-a', 'org-b']) save(ctx, n, who('work', n), login(n, 4));
+    writeClaude(ctx, { oauthAccount: label });
+    ctx.store.setLive(login('live', 9));
+    return ctx;
+  };
+  const saved = (ctx) => profiles.list(ctx.configDir).filter((n) => ctx.store.getProfile(n) === login('live', 9));
+  let ctx = make(who('work', 'org-b'));
+  assert.strictEqual(core.addCurrent(ctx).name, 'org-b');
+  assert.deepStrictEqual(saved(ctx), ['org-b']);
+  // No organization: it can be either of them.
+  ctx = make(who('work'));
+  assert.throws(() => core.addCurrent(ctx), /org-a or org-b/);
+  assert.throws(() => core.addCurrent(ctx, 'new'), /org-a or org-b/);
+  const r = await cli(['add'], ctx);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /org-a or org-b/);
+  assert.deepStrictEqual(saved(ctx), []);
+  assert.strictEqual(core.addCurrent(ctx, 'org-b').name, 'org-b');
+  assert.deepStrictEqual(saved(ctx), ['org-b']);
+  // A third organization is a new account.
+  ctx = make(who('work', 'org-c'));
+  assert.throws(() => core.addCurrent(ctx, 'org-a'), /already exists/);
+  const name = core.addCurrent(ctx).name;
+  assert.deepStrictEqual(saved(ctx), [name]);
+  assert.strictEqual(profiles.list(ctx.configDir).length, 3);
+});
+
+// ---- the switch to the account that is live already ----
+
+test('keyflip <the live account>: a login that cannot be kept stops the command with exit code 1', async function () {
+  const ctx = workIsLive();
+  ctx.store.setLive(login('renewed by claude', 9));
+  noBackups(ctx);
+  for (const args of [['work'], ['work', '--only', 'cli']]) {
+    const r = await cli(args, ctx);
+    assert.strictEqual(r.code, 1, args.join(' '));
+    assert.match(r.err, /could not be copied to the backups/);
+    assert.doesNotMatch(r.out, /already/);
+  }
+});
+
+test('keyflip <the live account> with Claude open and only the CLI login behind is not refused', async function () {
+  const ctx = workIsLive();
+  ctx.store.setLive(login('renewed by claude', 9));
+  process.env.KEYFLIP_TEST_CLAUDE = 'running';
+  try {
+    const r = await cli(['work'], ctx);
+    assert.strictEqual(r.code, 0, r.err);
+    assert.match(r.out, /already active/);
+  } finally {
+    process.env.KEYFLIP_TEST_CLAUDE = 'stopped';
+  }
+  assert.strictEqual(ctx.store.getProfile('work'), login('renewed by claude', 9));
+});
+
+const mcpSwitch = (ctx) =>
+  mcp.TOOLS.find((x) => x.name === 'keyflip_switch').run(ctx, { name: 'work', surface: 'cli', confirm: true }, {});
+
+test('MCP: the policy and an error stop the switch to the live account too; a login put back is a switch', async function () {
+  let ctx = workIsLive();
+  ctx.store.setLive(login('renewed by claude', 9));
+  policy.addRule(ctx, { match: { cwdPrefix: process.cwd() }, deny: { accounts: ['work'] } });
+  await assert.rejects(mcpSwitch(ctx), { code: 'POLICY_DENIED' });
+  assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+
+  ctx = workIsLive();
+  ctx.store.setLive(login('renewed by claude', 9));
+  noBackups(ctx);
+  await assert.rejects(mcpSwitch(ctx), { code: 'EKEEPLOGIN' });
+
+  ctx = workIsLive();
+  assert.ok((await mcpSwitch(ctx)).alreadyActive);
+  ctx.store.setProfile('work', login('renewed', 9));
+  const r = await mcpSwitch(ctx);
+  assert.deepStrictEqual([r.cliSwitched, r.switched && r.switched.name], [true, 'work']);
+  assert.strictEqual(ctx.store.getLive(), login('renewed', 9));
+});
+
+test('the menu: the account is not the live one any more when the lock is free, so it is an ordinary switch', async function () {
+  const ctx = workIsLive();
+  const l = await lock.acquire(ctx.configDir);
+  const input = new PassThrough();
+  let out = '';
+  const done = menu.runMenuLine(ctx, { input: input, out: { write: (s) => ((out += s), true) } });
+  input.write('2\n');
+  await nap(150);
+  core.performSwitch(ctx, 'home');
+  l.release();
+  for (let i = 0; i < 300 && !/Switched|CLI uses|already active/.test(out); i++) await nap(10);
+  input.end('q\n');
+  await done;
+  assert.match(out, /Switched .*to: work@example.com/);
+  assert.strictEqual(ctx.store.getLive(), login('work', 4));
+});
+
+test('the panel shows the result of a switch in 80 columns, also with a note', async function () {
+  const ctx = workIsLive();
+  const input = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() {}, resume() {}, pause() {} });
+  let out = '';
+  const note = 'the live login was not saved: it is not certain that it belongs to one or another of them; it is kept';
+  const done = tui.run(ctx, {
+    input: input,
+    output: { columns: 80, rows: 24, write: (s) => ((out += s), true) },
+    onSwitch: async () => ({ cli: true, note: note }),
+  });
+  input.emit('keypress', '1', { name: '1' });
+  input.emit('keypress', '\r', { name: 'return' });
+  for (let i = 0; i < 100 && !/not certain/.test(out); i++) await nap(5);
+  input.emit('keypress', 'q', { name: 'q' });
+  await done;
+  assert.match(out, /Switched to home/);
+  assert.match(out, /⚠ the live login was not saved/);
+});

@@ -76,6 +76,18 @@ function clip(s, width) {
   const a = Array.from(String(s));
   return a.length <= width ? String(s) : a.slice(0, width).join('');
 }
+// Whole words, at most `width` in a line.
+function wrap(s, width) {
+  const lines = [''];
+  String(s)
+    .split(/\s+/)
+    .forEach(function (w) {
+      const longer = (lines[lines.length - 1] + ' ' + w).trim();
+      if (Array.from(longer).length <= width) lines[lines.length - 1] = longer;
+      else lines.push(w);
+    });
+  return lines.filter(Boolean);
+}
 function padEnd(s, width) {
   const n = Array.from(String(s)).length;
   return n >= width ? String(s) : s + ' '.repeat(width - n);
@@ -256,6 +268,7 @@ function reducer(state, key) {
   const s = Object.assign({}, state);
   s.pending = null; // effects are consumed each tick
   s.message = null; // transient
+  s.note = null;
   return state && state.filtering ? reduceFilter(s, key) : reduceNormal(s, key);
 }
 function reduceNormal(s, key) {
@@ -411,7 +424,9 @@ function render(state, dims) {
     if (state.view === 'accounts') push(body, fleetSummaryLine(state), 'dim');
   }
 
+  // The result first; a note of the switch below it, in as many lines as it needs.
   if (state.message) push(foot, state.message, 'dim');
+  if (state.note) wrap(state.note, width).forEach((l) => push(foot, l, 'dim'));
   push(foot, footerLine(state), 'dim');
 
   return assemble(body, foot, width, height, color);
@@ -642,6 +657,7 @@ function run(ctx, opts) {
       disp.pending = null;
       disp.quit = false;
       disp.message = state.message;
+      disp.note = state.note;
       return disp;
     };
 
@@ -688,9 +704,10 @@ function run(ctx, opts) {
             state.message =
               '✅ Switched the CLI to ' + eff.name + '; the desktop app: keyflip ' + eff.name + ' --only app';
           else state.message = '✅ Switched to ' + eff.name;
-          if (did && did.note) state.message = '⚠ ' + did.note + ' · ' + state.message;
+          if (did && did.note) state.note = '⚠ ' + did.note;
         } catch (e) {
-          state.message = '❌ ' + ((e && e.message) || e);
+          state.message = '❌ ' + eff.name + ': not switched';
+          state.note = (e && e.message) || String(e);
         }
       } else if (eff.type === 'refresh') {
         state.message = 'Refreshing…';

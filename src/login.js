@@ -13,6 +13,8 @@ import * as _profiles from './profiles.js';
 import * as _core from './core.js';
 import * as _longtoken from './longtoken.js';
 import * as _dupcred from './dupcred.js';
+import * as _identity from './identity.js';
+import * as _loginwrite from './loginwrite.js';
 import * as _oauth from './oauth.js';
 import * as _claudesources from './claudesources.js';
 import * as _usage from './usage.js';
@@ -171,8 +173,6 @@ async function performLogin(ctx, opts) {
   const cp = _cp;
   const exec = _exec;
   const claude = _claude;
-  const profiles = _profiles;
-  const core = _core;
 
   // Also says before the browser opens when a name and an --email do not belong together.
   const want = expectedEmail(ctx, opts);
@@ -246,6 +246,8 @@ function captureFromIso(ctx, isoDir, env, opts) {
   }
   const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
   let existing = named && want ? named : null;
+  // The same e-mail can be saved for two organizations.
+  if (em && !existing) existing = _identity.whichSaved(ctx, { emailAddress: em, organizationUuid: org }).name;
   if (em && !existing)
     profiles.list(ctx.configDir).forEach(function (n) {
       if (!existing && (profiles.email(ctx.configDir, n) || '').toLowerCase() === em.toLowerCase()) existing = n;
@@ -260,7 +262,7 @@ function captureFromIso(ctx, isoDir, env, opts) {
     e.code = 'name-taken';
     throw e;
   }
-  ctx.store.setProfile(finalName, blob);
+  _loginwrite.writeSaved(ctx, finalName, blob, { keepNew: true });
   const oa = {};
   if (org) oa.organizationUuid = org;
   if (em) oa.emailAddress = em;
@@ -416,7 +418,8 @@ function openUrl(ctx, url, run) {
 //     that only looks at the normal slot then sees a working CLI credential.
 //   * If this account is the one the machine is on and its live credential is dead, the live item is
 //     replaced too, so the CLI works right now without a switch.
-// Resolves { name, email, expiresAt, status:'added'|'updated', replacedProfile, replacedLive }.
+// Resolves { name, email, expiresAt, status:'added'|'updated', replacedProfile, replacedLive, problems }.
+// problems: a login that was not replaced because it could not be read or copied, one line each.
 // opts: { name, email, open(url), print(url), mint (test seam), now }
 async function performLongLived(ctx, opts) {
   opts = opts || {};
@@ -478,12 +481,25 @@ async function performLongLived(ctx, opts) {
     }
   }
   const status = meta ? 'updated' : 'added';
-  ctx.store.setProfile(longtoken.storeName(name), res.blob);
+  _loginwrite.writeSaved(ctx, name, res.blob, { slot: longtoken.storeName(name), keepNew: true });
+  const problems = [];
+  // The one-year token is saved by now, so a login that has to stay is told and stops nothing else.
+  const replace = function (what, write) {
+    try {
+      write();
+      return true;
+    } catch (e) {
+      if (!e || e.code !== 'EKEEPLOGIN') throw e;
+      problems.push(what + ' was not replaced: ' + e.message);
+      return false;
+    }
+  };
   let cur = null;
+  let unread = false;
   try {
     cur = ctx.store.getProfile(name);
   } catch (e) {
-    cur = null;
+    unread = true; // it is not known whether it still works
   }
   // The saved profile is replaced when it cannot be used any more, and also when it is a copy of
   // another account's token (duplicate credential): kept, it would still be the one a switch writes.
@@ -496,11 +512,9 @@ async function performLongLived(ctx, opts) {
       dupProfile = false;
     }
   }
-  const replacedProfile = !cur || longtoken.isDead(cur, now) || dupProfile;
-  if (replacedProfile) {
-    ctx.store.setProfile(name, res.blob);
-    clearLoginFailure(ctx, name);
-  }
+  let replacedProfile = unread || !cur || longtoken.isDead(cur, now) || dupProfile;
+  if (replacedProfile) replacedProfile = replace('its normal login', () => _loginwrite.writeSaved(ctx, name, res.blob));
+  if (replacedProfile) clearLoginFailure(ctx, name);
   if (!meta) {
     const oa = {};
     if (res.org) oa.organizationUuid = res.org;
@@ -516,16 +530,12 @@ async function performLongLived(ctx, opts) {
   let replacedLive = false;
   const liveEmail = core.currentEmail(ctx);
   if (res.email && liveEmail && liveEmail.toLowerCase() === res.email.toLowerCase()) {
-    let live = null;
-    try {
-      live = ctx.store.getLive();
-    } catch (e) {
-      live = undefined; // locked: do not touch what we cannot read
-    }
-    if (live !== undefined && (!live || longtoken.isDead(live, now))) {
-      ctx.store.setLive(res.blob);
+    replace('the login that is live', function () {
+      const live = _loginwrite.readLive(ctx);
+      if (live && !longtoken.isDead(live, now)) return;
+      _loginwrite.writeLive(ctx, name, res.blob, name);
       replacedLive = true;
-    }
+    });
   }
   return {
     name: name,
@@ -534,6 +544,7 @@ async function performLongLived(ctx, opts) {
     status: status,
     replacedProfile: replacedProfile,
     replacedLive: replacedLive,
+    problems: problems,
   };
 }
 

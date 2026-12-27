@@ -99,6 +99,7 @@ import * as _kiroapikey from './kiroapikey.js';
 import * as _kiroexec from './kiroexec.js';
 import * as _loginhealth from './loginhealth.js';
 import * as _capturekeep from './capturekeep.js';
+import * as _loginwrite from './loginwrite.js';
 import * as _antigravity from './antigravity.js';
 import * as _qoder from './qoder.js';
 import * as _commandcode from './commandcode.js';
@@ -736,6 +737,14 @@ function fail(msg, extra) {
 function failUsage(msg) {
   fail(msg);
   process.exitCode = 2;
+}
+
+// Accounts of a bundle that stay as they are because their saved login could not be read or copied (migrate.js).
+function sayRefused(accounts) {
+  (accounts.refused || []).forEach(function (m) {
+    print('  ' + style.warn('⚠') + ' ' + m);
+    process.exitCode = 1;
+  });
 }
 
 // True/false when readable; null when the keychain is locked/unavailable.
@@ -1657,6 +1666,8 @@ async function cmdSwitch(ctx, rest, held) {
   // Did claude.ai accept the saved desktop sign-in after the app was opened with it? null = not checked. A switch
   // is only called one once this is known.
   let signedIn = null;
+  // The account was live already, and its saved login took the place of the live one (stayCli).
+  let cliTook = false;
   async function checkSignIn(appl) {
     if (!appReopened || !appl || !appl.ok || instanceUserDataDir) return;
     if (!(await waitForOpen(ctx))) {
@@ -1717,7 +1728,8 @@ async function cmdSwitch(ctx, rest, held) {
     print(style.ok('✅') + ' Switched the desktop app to: ' + (em || name) + stays);
   }
 
-  async function switchAppViaAgent() {
+  // `first`: what has to be done for the CLI once the questions are answered; false stops the switch.
+  async function switchAppViaAgent(first) {
     const appRunning = appctl.isDesktopAppRunning(ctx.platform);
     if (appRunning) {
       if (!appctl.canManageApp(ctx.platform))
@@ -1731,8 +1743,10 @@ async function cmdSwitch(ctx, rest, held) {
           return;
         }
       }
-      print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
     }
+    if (first && !(await first())) return;
+    if (appRunning)
+      print('Switching the desktop app through the agent (waits for a quiet moment, then quits Claude)...');
     const out = await unlocked(function () {
       return _desktoprestart.switchViaAgent(ctx, name, {
         keyMemo: appKey,
@@ -1769,7 +1783,12 @@ async function cmdSwitch(ctx, rest, held) {
     }
     const why = out.reason || out.state;
     const wereCut = out.cutSessions ? out.cutSessions + ' working session(s) had been cut.' : '';
-    const unchanged = wereCut ? ' No login was changed, but ' + wereCut : ' Nothing was changed.';
+    const none = cliTook
+      ? ' Only the CLI login was changed'
+      : wereCut
+        ? ' No login was changed'
+        : ' Nothing was changed';
+    const unchanged = none + (wereCut ? ', but ' + wereCut : '.');
     if (out.state === 'deferred')
       return fail(
         'The desktop switch is still waiting (' +
@@ -1812,12 +1831,12 @@ async function cmdSwitch(ctx, rest, held) {
 
   // The desktop-app-only move (the CLI is left where it is). Used when the CLI is already on the
   // target, and for `--only app`.
-  async function switchAppOnly() {
+  async function switchAppOnly(first) {
     warnOldAppSignIn();
     // The main app goes through the journaled desktop agent (notice -> turn edge -> quit -> swap -> open ->
     // verify -> resume), whose quit answers Claude's own confirmation. A clone (`--instance`) is a separate
     // app with its own files and keeps the direct path below.
-    if (!instanceUserDataDir) return await switchAppViaAgent();
+    if (!instanceUserDataDir) return await switchAppViaAgent(first);
     // Closing Claude for a login that is refused afterwards interrupts work for nothing.
     const unusable = appauth.savedLoginProblem(ctx, name);
     if (unusable) return fail('the desktop app was not switched, nothing was changed: ' + unusable + '.');
@@ -1836,6 +1855,7 @@ async function cmdSwitch(ctx, rest, held) {
           return;
         }
       }
+      if (first && !(await first())) return;
       gq = await gateBeforeQuit(ctx, 'claude-desktop', name);
       if (!gq.ok) return fail('the desktop app was not switched: ' + gq.reason);
       // This path has no question, so nothing may be cut on it.
@@ -1861,7 +1881,7 @@ async function cmdSwitch(ctx, rest, held) {
       if (appctl.isDesktopAppRunning(ctx.platform)) {
         return fail('Claude Desktop did not close, so nothing was changed — quit it with Cmd+Q and re-run.');
       }
-    }
+    } else if (first && !(await first())) return;
     const kept = preserveOutgoingAppLogin(ctx, appKey);
     const lagApp = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
     const lagCons = consolidateAndReport(ctx);
@@ -1904,26 +1924,51 @@ async function cmdSwitch(ctx, rest, held) {
     if (did.note) print('  ' + style.warn('⚠') + ' ' + did.note);
     return did;
   }
-  // The CLI is on this account already: of its two logins, the live and the saved one, the switch keeps the better one.
-  if (core.isActive(ctx, name)) {
+  // Policy engine: block a switch this directory isn't allowed to use (no-op until rules exist).
+  // -> true: it is blocked, and that is said
+  function policyStops() {
+    if (force) return false;
     try {
-      const did = moveCli();
-      if (did.cli && !did.already) print('  ↳ the CLI uses the saved login of this account now.');
+      _policy.enforce(ctx, { cwd: process.cwd(), account: name });
+      return false;
     } catch (e) {
-      print('  ' + style.warn('⚠') + ' the CLI login was left as it is: ' + ((e && e.message) || e));
+      if (!e || e.code !== 'POLICY_DENIED') throw e;
+      fail(e.message + '  (override with --force)');
+      return true;
+    }
+  }
+  // The CLI is on this account already: of its two logins, the live and the saved one, the switch keeps the better one.
+  // -> false: it failed, that is said, and nothing else is switched
+  async function stayCli() {
+    if (policyStops()) return false;
+    try {
+      if (core.savedTakesOver(ctx, name)) await refreshIfNeeded();
+      const did = moveCli();
+      cliTook = did.cli && !did.already;
+      if (cliTook) print('  ↳ the CLI uses the saved login of this account now.');
+      return true;
+    } catch (e) {
+      fail('the CLI login was left as it is, and nothing else was switched: ' + ((e && e.message) || e));
+      return false;
     }
   }
 
   // --only cli (optionally with browser): the CLI credential moves in place; the desktop app is
   // neither closed nor re-logged.
   const onlyCli = !!(surfaces.only && surfaces.cli && !surfaces.app);
-  if (onlyCli && core.isActive(ctx, name)) {
+  const stays = core.isActive(ctx, name); // asked once: the CLI login moves once in a run
+  if (onlyCli && stays) {
+    if (!(await stayCli())) return;
     print("The CLI is already on '" + em + "'.");
     const res = surfaces.browser ? await browserLeg() : null;
-    jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
+    jsonOut({
+      alreadyActive: { name: name, email: em },
+      cliSwitched: cliTook || undefined,
+      browser: browserJson(res),
+    });
     return;
   }
-  if (core.isActive(ctx, name) && !onlyCli) {
+  if (stays) {
     // "Already active" has to mean EVERY surface. The desktop app keeps its own
     // independent login, so a hand sign-in inside the app moves only the app while
     // the CLI still reads as active — that is a real pending switch, not a no-op. Same for the
@@ -1933,6 +1978,7 @@ async function cmdSwitch(ctx, rest, held) {
     const unconfirmed = appRead.note;
     const half = appNow === name && appauth.switchUnfinished(ctx);
     if (!instanceUserDataDir && (appNow === null || (appNow === name && !half) || !appSaved)) {
+      if (!(await stayCli())) return;
       const both = appIsOn(name);
       staysHere();
       print("'" + em + "' is already active" + (both ? ' (CLI + desktop app).' : ' (CLI).'));
@@ -1950,6 +1996,7 @@ async function cmdSwitch(ctx, rest, held) {
       const res = surfaces.browser ? await browserLeg() : null;
       jsonOut({
         alreadyActive: { name: name, email: em },
+        cliSwitched: cliTook || undefined,
         desktopApp: unknown ? 'unknown, left alone: ' + unconfirmed : undefined,
         browser: browserJson(res),
       });
@@ -1966,17 +2013,9 @@ async function cmdSwitch(ctx, rest, held) {
             (unconfirmed ? ' (' + unconfirmed + ')' : '') +
             ' — switching the app login.',
     );
-    return await switchAppOnly();
+    return await switchAppOnly(stayCli);
   }
-  // Policy engine: block a switch this directory isn't allowed to use (no-op until rules exist).
-  if (!force) {
-    try {
-      _policy.enforce(ctx, { cwd: process.cwd(), account: name });
-    } catch (e) {
-      if (e && e.code === 'POLICY_DENIED') return fail(e.message + '  (override with --force)');
-      throw e;
-    }
-  }
+  if (policyStops()) return;
   if (!held) {
     logmod.log('switch requested -> ' + name);
     warnOldAppSignIn();
@@ -2019,7 +2058,9 @@ async function cmdSwitch(ctx, rest, held) {
       print('  ⚠️ the saved token is expiring and could not be refreshed — you may be asked to log in.');
     else if (r.status === 'persist-failed') {
       print('  ⚠️ token refreshed but could NOT be saved — the stored refresh token is now STALE.');
-      print("     Log into this account once and run 'keyflip add' to repair it.");
+      if (r.kept)
+        print('     The new login is kept in the backups: keyflip restore-capture ' + name + ' --surface cli');
+      else print("     Log into this account once and run 'keyflip add' to repair it.");
     }
     logmod.log('oauth refresh: ' + r.status);
   }
@@ -7675,6 +7716,7 @@ async function cmdMigrate(ctx, rest) {
       return;
     }
     if (backup && backup.dir) print(style.dim('  safety copy of the files this import could touch: ' + backup.dir));
+    sayRefused(res.accounts);
     const tx = res.transcripts;
     print(style.ok('✅') + ' merged this machine with the bundle:');
     print(
@@ -7888,6 +7930,7 @@ async function cmdMigrate(ctx, rest) {
     }
     // Clean up the downloaded temp file after successful apply
     if (pulled._tmpPath) migrate.cleanupPullTemp(pulled._tmpPath);
+    sayRefused(res.accounts);
     const tx = res.transcripts;
     print(
       style.ok('✅') +
@@ -8307,6 +8350,7 @@ async function cmdTransfer(ctx, rest) {
     } catch (e) {
       /* one-shot delete is best-effort; the relay TTL sweeps it otherwise */
     }
+    sayRefused(res.accounts);
     const tx = res.transcripts;
     print(
       style.ok('✅') +
@@ -8411,6 +8455,7 @@ async function cmdTransfer(ctx, rest) {
     } catch (e) {
       return fail(e.message);
     }
+    sayRefused(res.accounts);
     const tx = res.transcripts;
     print(
       style.ok('✅') +
@@ -11200,11 +11245,11 @@ function cmdStatusline(ctx, rest) {
       id = null;
     }
     const byToken = !!(id && id.source && id.source !== 'label');
-    let name = byToken ? id.name || null : null;
+    let name = byToken ? id.name || id.likely || null : null;
     let email = byToken ? id.email || (name ? profiles.email(ctx.configDir, name) : null) : null;
     if (!email) {
       email = (id && id.labelEmail) || core.currentEmail(ctx) || null;
-      name = (id && id.labelName) || null;
+      name = (id && (id.labelName || id.likely)) || null;
     }
     let prov = null;
     try {
@@ -18398,14 +18443,16 @@ async function cmdAddToken(ctx, rest, dryRun) {
       return;
     }
   }
-  // A new login of the same account: the one it replaces is kept, and so is what else is known of the account.
+  // The login it replaces is kept (marked, when it may be another account's). A new login of the same account keeps what
+  // else is known of the account.
   const old = profiles.read(ctx.configDir, name);
   const same = !!(old && email && String(old.email || '').toLowerCase() === email.toLowerCase());
-  if (same) {
-    const prev = ctx.store.getProfile(name);
-    if (prev && prev !== raw.trim()) _capturekeep.backupCli(ctx, name, prev);
+  try {
+    _loginwrite.writeSaved(ctx, name, raw.trim(), { unconfirmed: !same });
+  } catch (e) {
+    if (!e || e.code !== 'EKEEPLOGIN') throw e;
+    return fail('nothing was imported: ' + e.message);
   }
-  ctx.store.setProfile(name, raw.trim());
   profiles.write(
     ctx.configDir,
     Object.assign(same ? old : { email: email || '', oauthAccount: email ? { emailAddress: email } : {}, userID: '' }, {
@@ -18583,7 +18630,8 @@ async function cmdStatus(ctx, rest) {
       staleSt = null;
     }
   }
-  const tokInfo = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+  const cliName = (id && (id.name || id.likely)) || null;
+  const tokInfo = oauth.tokenStatusForAccount(ctx, cliName, { isLive: true });
   // Headroom of the app's own account vs. the threshold autoswitch moves it at (the detection above is reused).
   let desktopSurface = null;
   if (ctx.appDataDir) {
@@ -18608,7 +18656,7 @@ async function cmdStatus(ctx, rest) {
     cli: cliEmail
       ? {
           email: cliEmail,
-          name: (id && id.name) || null,
+          name: cliName,
           identitySource: (id && id.source) || null,
           identityVerified: !!(id && id.verified),
           labelEmail: (id && id.labelEmail) || null,
@@ -19267,11 +19315,13 @@ async function cmdAdd(ctx, rest) {
   }
 
   let cliRes = null,
-    cliErr = null;
+    cliErr = null,
+    cliRefused = false; // there is a login, and it could not be saved
   try {
     cliRes = core.addCurrent(ctx, nameArg);
   } catch (e) {
     cliErr = (e && e.message) || String(e);
+    cliRefused = !!e && ['ECAPTUREREFUSED', 'UNREADABLE', 'EKEYCHAIN'].indexOf(e.code) !== -1;
   }
   if (cliRes) {
     print(
@@ -19299,6 +19349,8 @@ async function cmdAdd(ctx, rest) {
   } else if (appRes.slotMismatch) {
     print(style.warn('⚠') + ' Desktop app login NOT saved: ' + appRes.reason);
   }
+  if (cliRefused) fail('CLI login NOT saved: ' + cliErr);
+  if (cliRefused && !appRes.ok) return;
 
   if (!cliRes && !appRes.ok) {
     if (appRes.slotMismatch) return fail('Desktop app login not saved: ' + appRes.reason);
@@ -19364,6 +19416,7 @@ async function cmdLoginLongLived(ctx, name, email) {
           ' — nothing was saved.\nFix: run it again and open the URL it prints in a private window signed in as the right account.',
       );
     if (e.code === 'timeout') return fail('no authorization arrived within 10 minutes — nothing was saved.');
+    if (e.code === 'EKEEPLOGIN') return fail('the one-year token was not saved: ' + e.message);
     return fail(e.message + ' — nothing was saved.');
   }
   logmod.log('login --long-lived ' + res.status + ' ' + res.name);
@@ -19378,7 +19431,7 @@ async function cmdLoginLongLived(ctx, name, email) {
       '.',
   );
   if (res.replacedProfile) print('   its normal login was dead, so switches now hand the CLI this token.');
-  else print('   its normal login still works; this token takes over when that one dies.');
+  else if (!res.problems.length) print('   its normal login still works; this token takes over when that one dies.');
   if (res.replacedLive) print('   this is the account the machine is on — the CLI uses it right now.');
   print(
     style.dim(
@@ -19388,7 +19441,8 @@ async function cmdLoginLongLived(ctx, name, email) {
     ),
   );
   print(style.dim('   check it any time: keyflip verify ' + res.name));
-  return 0;
+  res.problems.forEach((m) => fail(m));
+  return res.problems.length ? 1 : 0;
 }
 
 // `keyflip login [name] [--email x] [--console] [--sso]` — sign in to an account
@@ -19493,6 +19547,7 @@ function captureLive(ctx, captured) {
       }
     } catch (e) {
       logmod.log('setup: cli capture failed: ' + (e && e.message));
+      print('  ' + style.warn('⚠') + ' the CLI login was not saved: ' + ((e && e.message) || e));
     }
   }
   if (ctx.appDataDir) {
@@ -22324,7 +22379,8 @@ async function cmdRefresh(ctx, rest) {
     }
     if (r.status === 'persist-failed') {
       return (
-        'persist-failed — refreshed but NOT saved; stored refresh token is now STALE — run: keyflip login ' + r.account
+        'persist-failed — refreshed but NOT saved; stored refresh token is now STALE — run: ' +
+        (r.kept ? 'keyflip restore-capture ' + r.account + ' --surface cli' : 'keyflip login ' + r.account)
       );
     }
     return 'skipped — no credential stored for this account';

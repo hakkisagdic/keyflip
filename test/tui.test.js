@@ -398,7 +398,7 @@ test('run: the switch line names only what moved (FAB-4800)', async function () 
     [{ cli: true }, 'Switched the CLI to bob; the desktop app: keyflip bob --only app'],
     [{ cli: false }, 'bob has no saved CLI login: nothing was switched'],
     [{ cli: true, already: true }, "'bob' is already active."],
-    [{ cli: true, note: 'not saved: EXAMPLE' }, '⚠ not saved: EXAMPLE · ✅ Switched the CLI to bob'],
+    [{ cli: true, note: 'not saved: EXAMPLE' }, 'Switched the CLI to bob; the desktop app: keyflip bob --only app'],
   ]) {
     const ctx = makeCtx();
     writeProfile(ctx, 'alice', 'alice@x.com');
@@ -415,6 +415,7 @@ test('run: the switch line names only what moved (FAB-4800)', async function () 
     input.emit('keypress', 'q', { name: 'q' });
     await done;
     assert.ok(out.data.includes(line), line);
+    if (did.note) assert.ok(out.data.includes('⚠ ' + did.note), 'on a line of its own');
     assert.ok(!out.data.includes('Switched to bob'));
   }
 });
