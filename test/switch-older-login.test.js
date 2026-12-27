@@ -148,6 +148,7 @@ test("a saved login that is another account's is replaced by the live one, howev
   // `home` has a newer one since, so only the account server's word tells whose this is.
   const other = workIsLive();
   other.store.setProfile('work', home);
+  other.store.setProfile('home', login('home, renewed', 9));
   const email = 'home@example.com';
   other.store.setLive(home);
   other.fetch = async () => ({ status: 200, ok: true, json: async () => ({ account: { uuid: 'uuid-home', email } }) });
