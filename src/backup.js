@@ -33,7 +33,7 @@ const SKIP_AT_TOP = [
 // volatile too: restoring a stale one would replay a restart or re-engage a paid API. So is the account a person
 // chose for the desktop app (desktophold.js): a restore moves no login, so that choice must not go back either.
 const VOLATILE_FILE =
-  /^\.lock|\.json\.lock$|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^desktop-manual\.json$|^desktop-resume\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
+  /^\.lock|\.json\.lock$|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^\.live-account-\w+\.json$|^desktop-manual\.json$|^desktop-resume\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
 function skipFile(name) {
   return VOLATILE_FILE.test(name) || secretpaths.isSecretFile(name);
 }

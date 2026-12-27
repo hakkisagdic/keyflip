@@ -40,7 +40,7 @@ async function accounts(ctx, deps) {
   let cli;
   try {
     const id = await _identity.resolveLive(ctx, { network: false });
-    cli = (id && id.name) || null;
+    cli = (id && (id.name || id.likely)) || null;
   } catch {
     cli = null;
   }

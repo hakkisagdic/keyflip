@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { atomicWrite } from '../fsutil.js';
 import { registerSecret } from '../redact.js';
-import { isMissing } from '../readfault.js';
+import { isMissing, unreadable } from '../readfault.js';
 
 class FileStore {
   constructor(opts) {
@@ -15,11 +15,13 @@ class FileStore {
     this.type = 'file';
   }
 
+  // null: there is none. One that is there and cannot be read is an error, as in the Keychain store.
   _read(p) {
     try {
       return registerSecret(fs.readFileSync(p, 'utf8'));
-    } catch {
-      return null;
+    } catch (e) {
+      if (isMissing(e)) return null;
+      throw unreadable('the login', p, e);
     }
   }
 
