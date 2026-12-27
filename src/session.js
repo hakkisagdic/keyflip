@@ -19,6 +19,7 @@ import path from 'path';
 import crypto from 'crypto';
 import * as profiles from './profiles.js';
 import * as _capturekeep from './capturekeep.js';
+import * as _loginwrite from './loginwrite.js';
 import * as claudeCfg from './claude.js';
 import { atomicWrite } from './fsutil.js';
 import { safeCause } from './redact.js';
@@ -409,11 +410,16 @@ function saveBack(ctx, name, dir, read, opts) {
   try {
     prev = ctx.store.getProfile(name);
   } catch (e) {
-    // It may be the newer one: nothing is written over a login that cannot be read.
-    return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
+    // It may be the newer one: nothing is written over a login that cannot be read. A renewed one is kept meanwhile.
+    const why = String((e && e.message) || e);
+    const out = { account: name, result: 'error', error: why.slice(0, 120) };
+    if (isKnown(dir, cur)) return out;
+    const kept = _loginwrite.keptText(name, _loginwrite.keepNew(ctx, name, cur));
+    return Object.assign(out, { unsaved: 'the saved login could not be read (' + why + '); ' + kept });
   }
   if (cur === prev) return { account: name, result: 'same' };
-  if (prev && !longtoken.parseBlob(prev)) prev = null; // damaged: there is no login to lose
+  const damaged = prev && !longtoken.parseBlob(prev) ? prev : undefined; // there is no login to lose
+  if (damaged) prev = null;
   const known = isKnown(dir, cur);
   // Known already: whoever changed the saved login since then (a restore, a new sign-in) meant to.
   if (prev && known && opts && opts.onlyNew) return { account: name, result: 'known' };
@@ -439,18 +445,14 @@ function saveBack(ctx, name, dir, read, opts) {
     }
   }
   if (!_capturekeep.cliVerdict(prev, cur).ok) return { account: name, result: 'refused' };
-  const theirs = !!(opts && opts.keep) && !derived; // saved by somebody while the session ran
-  if (
-    prev &&
-    (nameless || upgrade || theirs || otherOrg(ctx, name, dir)) &&
-    !keepCopy(() => _capturekeep.backupCli(ctx, name, prev))
-  )
-    return { account: name, result: 'error', error: 'the login it replaces could not be kept' };
+  // The login that this one was made from is spent. Every other one gets a copy before it gives way.
+  const spent = derived && !(nameless || upgrade || otherOrg(ctx, name, dir));
   try {
-    ctx.store.setProfile(name, cur);
+    _loginwrite.writeSaved(ctx, name, cur, { madeFrom: spent ? prev : damaged, keepNew: true });
     return { account: name, result: 'saved' };
   } catch (e) {
-    return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
+    const why = String((e && e.message) || e);
+    return { account: name, result: 'error', error: why.slice(0, 120), unsaved: why };
   }
 }
 
@@ -530,6 +532,12 @@ function endSession(ctx, name, opts) {
     } catch {
       /* it is looked at again the next time */
     }
+  if (r.unsaved)
+    return {
+      result: r.result,
+      note: "the login that the session of '" + name + "' renewed could not be saved: " + r.unsaved,
+      keepFailed: false,
+    };
   const foreign = r.result === 'wrong-account';
   if (!foreign && r.result !== 'unverified') return done(r.result);
   let changed = !!blob;

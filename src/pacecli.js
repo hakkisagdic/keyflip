@@ -91,7 +91,7 @@ async function sessionAccount(ctx, env) {
   try {
     const identity = await import('./identity.js');
     const id = await identity.resolveLive(ctx, { network: false });
-    return (id && id.name) || null;
+    return (id && (id.name || id.likely)) || null;
   } catch {
     return null;
   }

@@ -40,6 +40,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     '.failover-env.json',
     '.keyflip-gateway.json',
     '.live-since.json',
+    // which saved account is in this machine's live place (src/identity.js noteLabel)
+    '.live-account-*.json',
     // #36/#40: a schedule receipt describes the launchd/cron job on THIS machine. Versioned, it
     // follows the repo to a second machine (`migrate`) or comes back from `restore`, and doctor —
     // which reads the receipt as "the schedule keyflip agreed to" — reports a nightly job that does

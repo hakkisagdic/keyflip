@@ -501,7 +501,8 @@ const TOOLS = [
         id = null;
       }
       const email = (id && id.email) || core.currentEmail(ctx) || null;
-      const tok = oauth.tokenStatusForAccount(ctx, (id && id.name) || null, { isLive: true });
+      const shown = (id && (id.name || id.likely)) || null;
+      const tok = oauth.tokenStatusForAccount(ctx, shown, { isLive: true });
       const mode = readStaleMode(ctx);
       const tracker = (deps && deps.staleTracker) || getDefaultTracker(mode === 'off');
       const mcpServer = tracker.status(mode);
@@ -509,7 +510,7 @@ const TOOLS = [
         cli: email
           ? {
               email: email,
-              name: (id && id.name) || null,
+              name: shown,
               identitySource: (id && id.source) || null,
               identityVerified: !!(id && id.verified),
               labelEmail: (id && id.labelEmail) || null,
@@ -951,6 +952,7 @@ const TOOLS = [
       let name;
       let em;
       let cliDone;
+      let cliNote; // what the person has to know about the CLI login
       let did = { cli: false };
       let desktopRestart = null;
       let appAsked = false;
@@ -981,8 +983,20 @@ const TOOLS = [
         // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
         const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
         cliDone = surface === 'app' || cliOn;
-        if (cliDone && appOn) {
+        if (!(cliDone && surface === 'app' && appOn)) _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
+        // Of the two logins of the account, the live and the saved one, the switch keeps the better one.
+        if (cliOn && surface !== 'app') {
+          const r = core.performSwitch(ctx, name);
+          cliNote = r.note;
+          if (r.cli && !r.already) {
+            did = r;
+            cliNote = cliNote || 'the CLI uses the saved login of this account now';
+            logmod.log('mcp switch -> ' + name);
+          }
+        }
+        if (cliDone && appOn && !did.cli) {
           const same = { alreadyActive: { name: name, email: em, surface: surface } };
+          if (cliNote) Object.assign(same, { cliNote: cliNote });
           // An agent can ask this every hour, so it is no choice of the person (that would hold the app here for ever).
           if (wantApp && appState.on)
             return Object.assign(same, {
@@ -1000,15 +1014,15 @@ const TOOLS = [
               ' --only app',
           });
         }
-        _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
         if (!cliDone) {
           did = core.performSwitch(ctx, name);
+          cliNote = did.note;
           logmod.log('mcp switch -> ' + name);
         }
         // P5: the desktop app keeps its old login until it restarts. Record the follow-up; the
         // autoswitch service takes it when Desktop is idle (never from here — this call may be
         // running inside Desktop).
-        if (wantApp) {
+        if (wantApp && !(cliDone && appOn)) {
           try {
             // surface=app is a promise to move the APP, so it must not be retargeted to the CLI account.
             const action = { kind: 'account', target: name, email: em || null, reason: 'keyflip_switch' };
@@ -1045,7 +1059,7 @@ const TOOLS = [
       // actually holds. Structural only — verify.js never returns a credential value.
       let verified = null;
       try {
-        if (cliDone) throw new Error('the CLI credential was not touched');
+        if (cliDone && !did.cli) throw new Error('the CLI credential was not touched');
         const r = await verifymod.verifyAccount(ctx, name, {
           liveAccount: name,
           currentEmail: function (c) {
@@ -1176,6 +1190,7 @@ const TOOLS = [
         // Nothing is called switched when the CLI did not move and no desktop switch was recorded.
         switched: did.cli || appAsked ? { name: name, email: em || null } : null,
         cliSwitched: did.cli,
+        cliNote: cliNote,
         surface: surface,
         verified: verified,
         cliEmailAfterSwitch: cliEmail,
@@ -1792,7 +1807,11 @@ const TOOLS = [
         _policy.enforce(ctx, { cwd: process.cwd(), account: target.name }); // org policy applies to rotation too
         const did = core.performSwitch(ctx, target.name);
         logmod.log('mcp next -> ' + target.name);
-        return { switched: { name: target.name, email: target.email || null }, cliSwitched: did.cli };
+        return {
+          switched: { name: target.name, email: target.email || null },
+          cliSwitched: did.cli,
+          cliNote: did.note,
+        };
       } finally {
         l.release();
       }

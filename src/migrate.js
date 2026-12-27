@@ -538,6 +538,8 @@ function applyBundle(ctx, bundle, opts) {
           accounts.skipped.push.apply(accounts.skipped, r.skipped);
         } catch (e2) {
           accounts.skipped.push((a && a.name) || '(invalid account)');
+          // Not "there already": its saved login could not be read or copied.
+          if (e2 && e2.code === 'EKEEPLOGIN') (accounts.refused = accounts.refused || []).push(e2.message);
         }
       });
     }

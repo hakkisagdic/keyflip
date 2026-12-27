@@ -6,18 +6,17 @@
 // { file: { function: number of writes } }
 export const AROUND = {
   'browser.js': { saveSession: 2, forgetAccount: 1 },
-  'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
-  'cli.js': { cmdAddToken: 1, wipeKeyflipData: 2 },
+  'capturekeep.js': { backup: 4, forgetAccount: 2, restore: 1 },
+  'cli.js': { wipeKeyflipData: 2 },
   'clisurfaces.js': { capture: 2, removeAccount: 1 },
   'codex.js': { refreshLive: 3, capture: 2, removeCapture: 1, switchTo: 3 },
   'commandcode.js': { capture: 2, removeAccount: 1 },
-  'core.js': { refreshCurrent: 1, removeProfile: 2, forgetKeychainLogins: 1 },
+  'core.js': { removeProfile: 2, forgetKeychainLogins: 1 },
   'kiroapikey.js': { addByValue: 1, removeKey: 2 },
-  'login.js': { performLogin: 1, captureFromIso: 1, performLoginManual: 1, performLongLived: 2 },
-  'oauth.js': { refreshOneInternal: 1 },
+  // The one write of a Claude login; it reads and copies what is there first (test/loginwrite.test.js).
+  'loginwrite.js': { writeSaved: 1 },
   'qoder.js': { capture: 2, removeCapture: 1 },
-  'session.js': { saveBack: 1, endSession: 1 },
-  'transfer.js': { applyImport: 1 },
+  'session.js': { endSession: 1 },
   'stores/file.js': { '(top)': 3 },
   'stores/index.js': { '(top)': 7 },
 };
@@ -96,7 +95,6 @@ export const OTHER = {
   },
   'kiroapikey.js': { writeMeta: 1, readOwnedKey: 2 },
   'loginhealth.js': { writeJson: 2 },
-  'oauth.js': { writeRefreshState: 1 },
   'provider.js': { add: 2, fork: 3, remove: 3, use: 2, useOfficial: 2, speedtest: 2 },
   'qoder.js': { switchTo: 2 },
   'refresh.js': { saveMetrics: 1, refreshAntigravity: 1, extractClaudeSession: 5, tick: 2 },

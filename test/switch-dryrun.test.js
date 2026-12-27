@@ -237,7 +237,7 @@ test('--only picks the surfaces a switch moves, and rejects anything it does not
   // …and saying it again is a no-op that says so.
   const again = run(home, ['bob', '--only', 'cli']);
   assert.strictEqual(again.status, 0, again.stderr);
-  assert.match(again.stdout, /The CLI is already on 'bob@example\.com'/);
+  assert.equal(again.stdout.split("The CLI is already on 'bob@example.com'").length, 2, 'said once');
 
   // --only browser with no Chromium jar on this (temp) HOME: explicit, non-zero, nothing written.
   const b4 = snapshotTree(home);

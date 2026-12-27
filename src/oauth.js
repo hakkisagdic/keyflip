@@ -15,6 +15,7 @@ import * as lock from './lock.js';
 import * as config from './config.js';
 import * as notify from './notify.js';
 import * as logmod from './log.js';
+import * as loginwrite from './loginwrite.js';
 
 const OAUTH_TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
 const OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'; // Claude Code's public client id
@@ -328,7 +329,7 @@ function defaultSleep(ms) {
   });
 }
 
-function alertMessageFor(account, resultKind, errCode) {
+function alertMessageFor(account, resultKind, errCode, kept) {
   if (resultKind === 'recovered') {
     return 'keyflip: ' + account + ' token refresh recovered';
   }
@@ -338,12 +339,13 @@ function alertMessageFor(account, resultKind, errCode) {
       : resultKind === 'persist-failed'
         ? 'could not save refreshed token'
         : errCode || 'transient error';
+  if (kept) return 'keyflip: ' + account + ': ' + detail + '; ' + loginwrite.keptText(account, kept);
   return 'keyflip: ' + account + ' token could not be refreshed (' + detail + ') — run: keyflip login ' + account;
 }
 
 async function emitRefreshAlert(ctx, account, resultKind, errCode, httpStatus, opts) {
   opts = opts || {};
-  const msg = alertMessageFor(account, resultKind, errCode);
+  const msg = alertMessageFor(account, resultKind, errCode, opts.kept);
   logmod.log(
     'oauth refresh alert ' + account + ': ' + resultKind + (httpStatus != null ? ' httpStatus=' + httpStatus : ''),
   );
@@ -586,15 +588,15 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
     // 5. Perform refresh with up to 2 within-run retries on transient failures.
     const sleep = opts.sleep || defaultSleep;
     const retryDelays = Array.isArray(opts.retryDelaysMs) ? opts.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS;
-    // Save a login and read it back (retry up to 3 times). -> null, or the error.
-    const saveVerified = async function (blob) {
+    // Save a login and read it back (retry up to 3 times). madeFrom: the spent one it replaces. -> null, or the error.
+    const saveVerified = async function (blob, madeFrom) {
       let saveErr = null;
       for (let w = 0; w <= 3; w++) {
         if (w > 0) {
           await sleep(opts.persistRetryDelayMs !== undefined ? opts.persistRetryDelayMs : 25 * w);
         }
         try {
-          ctx.store.setProfile(name, blob);
+          loginwrite.writeSaved(ctx, name, blob, { madeFrom: madeFrom });
           if (ctx.store.getProfile(name) === blob) return null;
           saveErr = new Error('read-back verification mismatch');
         } catch (e) {
@@ -644,8 +646,9 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
         freshOauth && freshOauth.accessToken,
       ];
       // 6. Save atomically and verify with read-back.
-      const persistErr = await saveVerified(res.blob);
+      const persistErr = await saveVerified(res.blob, blob2);
       if (persistErr) {
+        const kept = loginwrite.keepNew(ctx, name, res.blob); // the old one is spent: this is the only good login
         const fails = ((prev && prev.consecutiveFailures) || 0) + 1;
         const errClean = sanitizeError(persistErr.message || 'persist_failed', secretsToRedact);
         const alertKey = 'persist-failed:' + String(ea2);
@@ -664,12 +667,14 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
         state._dirty = true;
         logmod.log('oauth refresh ' + name + ': persist-failed httpStatus=' + (res.httpStatus || 200));
         if (shouldAlert) {
-          await emitRefreshAlert(ctx, name, 'persist-failed', errClean, res.httpStatus || 200, opts);
+          const o = Object.assign({}, opts, { kept: kept });
+          await emitRefreshAlert(ctx, name, 'persist-failed', errClean, res.httpStatus || 200, o);
         }
         return {
           account: name,
           status: 'persist-failed',
           result: 'persist-failed',
+          kept: !!kept,
           error: errClean,
           httpStatus: res.httpStatus || 200,
           expiresAt: ea2,

@@ -182,6 +182,19 @@ test('menu: [a] does not save another account than the one it showed', async fun
   assert.strictEqual(core.resolveProfile(ctx, 'new-name'), null);
 });
 
+test('a switch that stops before it moves a login opens the Claude it has closed', async function (t) {
+  await claude(t, 'open');
+  const ctx = accounts(t);
+  const live = JSON.stringify({ claudeAiOauth: { accessToken: 'made-up-EXAMPLE', refreshToken: 'made-up-EXAMPLE' } });
+  ctx.store.setLive(live);
+  fs.writeFileSync(path.join(ctx.configDir, 'capture-backups'), 'no folder can be made here');
+  t.after(() => (process.exitCode = 0));
+  await main(['acct-a', '--restart', '--no-verify'], ctx);
+  assert.strictEqual(process.exitCode, 1);
+  assert.strictEqual(platform.isDesktopAppRunning('darwin'), true);
+  assert.deepStrictEqual([cli(ctx), app(ctx), ctx.store.getLive()], ['acct-b', 'acct-b', live]);
+});
+
 // ---- (a) MCP ----
 
 const tool = (name) => mcp.TOOLS.find((x) => x.name === name);

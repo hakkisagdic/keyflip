@@ -3,7 +3,7 @@
 // is written 0600 and callers must warn). Desktop-app logins are intentionally
 // EXCLUDED: they're encrypted with a machine-specific safeStorage key and cannot
 // work on another machine (re-run `keyflip add` there instead).
-import * as _capturekeep from './capturekeep.js';
+import * as _loginwrite from './loginwrite.js';
 import * as profiles from './profiles.js';
 import { safeCause } from './redact.js';
 
@@ -73,15 +73,27 @@ function applyImport(ctx, envelope, opts) {
 
   const imported = [];
   const skipped = [];
-  envelope.accounts.forEach(function (a) {
-    if (profiles.exists(ctx.configDir, a.name) && !opts.force) {
-      skipped.push(a.name);
-      return;
+  const chosen = envelope.accounts.filter(function (a) {
+    const taken = profiles.exists(ctx.configDir, a.name) && !opts.force;
+    if (taken) skipped.push(a.name);
+    return !taken;
+  });
+  // The one it replaces can be the newer one: a session or a job that uses it does not write it back over this one.
+  // All of them are read, and copied, before the first is replaced. The login of another account is marked as such.
+  const how = (a) => ({
+    unconfirmed: profiles.sameEmail(profiles.email(ctx.configDir, a.name), a.email) === false,
+  });
+  chosen.forEach(function (a) {
+    try {
+      _loginwrite.makeRoom(ctx, a.name, a.cliCredentials, how(a));
+    } catch (e) {
+      const err = new Error("nothing was imported: '" + a.name + "': " + e.message, { cause: safeCause(e) });
+      err.code = e.code;
+      throw err;
     }
-    // The one it replaces can be the newer one: a session or a job that uses it does not write it back over this one.
-    const prev = ctx.store.getProfile(a.name);
-    if (prev && prev !== a.cliCredentials) _capturekeep.backupCli(ctx, a.name, prev);
-    ctx.store.setProfile(a.name, a.cliCredentials);
+  });
+  chosen.forEach(function (a) {
+    _loginwrite.writeSaved(ctx, a.name, a.cliCredentials, how(a));
     profiles.write(ctx.configDir, {
       name: a.name,
       email: a.email || '',

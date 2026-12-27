@@ -639,7 +639,7 @@ function limitHitFor(ctx, rawName, deps, nowMs) {
     if (!hit) return null;
     if (typeof deps.limitHit !== 'function') {
       const live = _identity.liveSync(ctx);
-      if (!live || live.name !== rawName) return null;
+      if (!live || (live.name || live.likely) !== rawName) return null;
     }
     return hit;
   } catch {

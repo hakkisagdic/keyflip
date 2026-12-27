@@ -316,24 +316,29 @@ async function mint(opts) {
 
 // What the CLI should actually be handed for <name>: its normal login while that is alive or
 // refreshable, the one-year token when the normal login is dead. Returns { blob, source } with
-// source 'profile' | 'long-lived' | 'none'. Never throws (a locked store reads as "nothing extra").
+// source 'profile' | 'long-lived' | 'none'. Never throws (a locked store reads as "nothing extra"); fault: the error of a
+// read that failed, when the login it hid would have come first.
 function pick(store, name, nowMs) {
   let blob = null,
-    ll = null;
+    ll = null,
+    fault = null,
+    llFault = null;
   try {
     blob = store.getProfile(name);
   } catch (e) {
-    blob = null;
+    fault = e;
   }
   try {
     ll = store.getProfile(storeName(name));
   } catch (e) {
-    ll = null;
+    llFault = e;
   }
   const llOk = !!ll && isUsable(ll, nowMs);
   if (blob && !isDead(blob, nowMs)) return { blob: blob, source: 'profile', fallback: llOk };
-  if (llOk) return { blob: ll, source: 'long-lived', fallback: true };
-  return { blob: blob, source: blob ? 'profile' : 'none', fallback: false };
+  fault = fault || llFault;
+  const hidden = fault ? { fault: fault } : {};
+  if (llOk) return Object.assign({ blob: ll, source: 'long-lived', fallback: true }, hidden);
+  return Object.assign({ blob: blob, source: blob ? 'profile' : 'none', fallback: false }, hidden);
 }
 
 // The usable one-year access token saved for <name>, or null. For the process environment of a job only:
