@@ -7,13 +7,15 @@ import { isMachineText } from './convmine.js';
 // A command that a person typed at the prompt (`! ls`), its output, or that of a command of the app itself (`/cost`).
 const SHELL_TEXT = /<(?:bash-(?:input|stdout|stderr)|local-command-(?:stdout|stderr)|user_shell_command)\b/i;
 const TOOL_TEXT =
-  /^(?:\[?tool(?:[ _-]?(?:result|output|response|call|use)\b[^\n:\]]{0,80})?\]?\s*:|\[tool[ _-](?:result|output|response|call|use)\b|<(?:skill[\s>]|channel source=)|[A-Z]\w+(?::[\w.:-]+)? hook (?:feedback|blocking error|additional context|error|success|stopped|cancelled)\b[^\n:]{0,80}:)/i;
+  /^(?:\[?tool(?:[ _-]?(?:result|output|response|call|use)s?\b(?:\s*(?:[(#`'"]|(?:for|of|from|id)\b)[^\n:\]]{0,80})?)?\]?\s*:|\[tool[ _-](?:result|output|response|call|use)\b|\[[a-z][\w-]*(?: for [^\n]{0,2000})?\] Result:|<(?:skill[\s>]|channel source=)|(?:(?:Pre|Post)ToolUse\w*|SessionStart|SessionEnd|(?:Subagent)?(?:Stop|Start)\w*|UserPrompt\w*|Notification|(?:Pre|Post)Compact|PermissionRequest|[A-Z][A-Za-z]+:[\w.-]+) hook (?:feedback|blocking error|additional context|error|success|stopped|cancelled)\b[^\n:]{0,80}:)/i;
 // What an app puts around the words of a person: `<ide_selection>…</ide_selection>`. HTML has no `_` in its names, and a
-// `-` only in custom elements, so a block with one is taken for an app's. Of the names that are known to be an app's the
-// end can be missing too (cut off, or left out): `git checkout <branch-name>` is no block.
+// `-` only in custom elements, so a block with one is taken for an app's. Where the end is missing (cut off, or left out)
+// the block goes to the end of the text, but `git checkout <branch-name>` is no block: a name that is not known to be an
+// app's needs a long text behind it.
 const TAG_RE = /<(\/?)(?=([a-z][\w-]*))\2([^<>]*)>/gi; // the name is read once: a long one is not tried at every length
 const APP_TAG =
-  /^(?:system-reminder|new-diagnostics|ide_\w+|terminal_output|ephemeral_message|bash-\w+|local-command-\w+|user_shell_command|command-(?:name|message|args)|task-notification|subagent_notification|environment_context|user_instructions|additional_data|attached_files|code_selection|persisted-output|tool_\w+|function_\w+)$/i;
+  /^(?:system-reminder|new-diagnostics|ide_\w+|terminal_output|ephemeral_message|bash-\w+|local-command-\w+|user_shell_command|command-(?:name|message|args)|task-notification|subagent_notification|environment_(?:context|details)|user_instructions|additional_data|attached_files|code_selection|persisted-output|[a-z-]+-hook|(?:tool|function)[-_](?:calls?|use|results?|outputs?|response|input|error)\w*)$/i;
+const LONG_REST = 2000;
 const PERSON_TAG = /^(?:user_query|pasted_content)$/i;
 const IDE_CONTEXT_RE =
   /^# (?:Context from my IDE setup|Files mentioned by the user)[\s\S]*?(?:(?=\n#+ My request for)|$)/i;
@@ -26,38 +28,33 @@ const note = (n) => '[tool content, ' + n + ' characters, not sent to a remote c
 // Did a tool, or the app itself, write this message?
 const isToolText = (text) => SHELL_TEXT.test(text) || TOOL_TEXT.test(text.trimStart()) || isMachineText(text);
 
-// The blocks that an app put into a text: [[from, to], …].
+// The blocks that an app put into a text: [[from, to], …]. A block can hold one of the same name.
 function appBlocks(text) {
-  const tags = [...text.matchAll(TAG_RE)].filter((t) => /[-_]/.test(t[2]) && !PERSON_TAG.test(t[2]));
-  /** @type {Map<string, number[]>} */
-  const ends = new Map(); // where each name is closed, the last one first
-  for (const t of tags.slice().reverse()) {
-    const name = t[2].toLowerCase();
-    if (!t[1]) continue;
-    if (!ends.has(name)) ends.set(name, []);
-    ends.get(name)?.push(t.index + t[0].length);
-  }
   /** @type {[number, number][]} */
   const out = [];
-  let covered = 0;
-  for (const t of tags) {
-    if (t.index < covered) continue;
+  /** @type {Map<string, { open: number[], last: number, seen: boolean }>} */
+  const names = new Map();
+  for (const t of text.matchAll(TAG_RE)) {
     const name = t[2].toLowerCase();
-    let to = 0;
-    if (t[1]) {
-      // Its beginning was cut off.
-      if (APP_TAG.test(name)) {
-        to = t.index + t[0].length;
-        out.length = 0;
-        out.push([0, to]);
-      }
-    } else if (!t[3].endsWith('/')) {
-      const closed = ends.get(name) || [];
-      while (closed.length && closed[closed.length - 1] <= t.index) closed.pop();
-      to = closed.length ? closed[closed.length - 1] : APP_TAG.test(name) ? text.length : 0;
-      if (to) out.push([t.index, to]);
+    if (!/[-_]/.test(name) || PERSON_TAG.test(name)) continue;
+    let n = names.get(name);
+    if (!n) names.set(name, (n = { open: [], last: 0, seen: false }));
+    const end = t.index + t[0].length;
+    if (!t[1]) {
+      if (!t[3].endsWith('/')) n.open.push(t.index);
+      n.seen = true;
+      continue;
     }
-    covered = Math.max(covered, to);
+    n.last = end;
+    const from = n.open.pop();
+    if (from !== undefined) out.push([from, end]);
+    else if (n.seen || APP_TAG.test(name)) out.push([0, end]); // its beginning was cut off
+  }
+  for (const [name, n] of names) {
+    const from = n.open[0];
+    if (from === undefined) continue;
+    if (APP_TAG.test(name) || text.length - from > LONG_REST) out.push([from, text.length]);
+    else if (n.last > from) out.push([from, n.last]);
   }
   return out;
 }
@@ -122,6 +119,18 @@ const ownText = (m) =>
     .replace(FILLED, ' ')
     .trim();
 
+// Do the words of a title stand in what people and models wrote in a chat?
+function isBacked(title, messages) {
+  let words = new Set(title.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu));
+  for (const m of messages) {
+    if (!words.size) break;
+    if (!m || !m.text) continue;
+    const text = ownText(m).toLowerCase();
+    words = new Set([...words].filter((w) => !text.includes(w)));
+  }
+  return !words.size;
+}
+
 // Is a title or a preview made of this message made of what a tool or an app wrote?
 const isToolTitle = (m, text) => toolRanges(m, String(text || '')).length > 0;
 
@@ -138,7 +147,7 @@ const FAILED =
 // An error as a remote client gets it: what keyflip says of it, without what a program printed.
 function errorText(text) {
   const line = text.trimStart().split(/[\r\n]/, 1)[0];
-  const m = FAILED.exec(line);
+  const m = FAILED.exec(line.slice(0, 2 * MAX_ERROR));
   const end = Math.min(m ? m.index + m[0].length - 1 : line.length, MAX_ERROR);
   if (end >= text.trim().length) return text;
   return line.slice(0, end).toWellFormed() + ' (the rest is not sent to a remote client)';
@@ -162,6 +171,7 @@ export {
   isToolText,
   isToolTitle,
   ownText,
+  isBacked,
   toolRanges,
   filled,
   showNotes,

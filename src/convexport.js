@@ -140,7 +140,10 @@ function redactConversation(conv, opts) {
     if (m.images && m.images.length) out.images = m.images;
     return out;
   });
-  return { conv: Object.assign({}, conv, { title: titleRes.text, messages: messages }), redacted: count };
+  return {
+    conv: Object.assign({}, conv, { title: titleRes.text, remoteTitle: undefined, messages: messages }),
+    redacted: count,
+  };
 }
 
 function yaml(v) {

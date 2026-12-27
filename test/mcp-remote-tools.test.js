@@ -8,6 +8,7 @@ import path from 'path';
 import { makeCtx } from './helpers.js';
 import { ALL_LINES, FAKE } from './commandlines.js';
 import * as convindex from '../src/convindex.js';
+import * as conversations from '../src/conversations.js';
 import * as logmod from '../src/log.js';
 import * as threads from '../src/threads.js';
 import * as runner from '../src/runner.js';
@@ -397,6 +398,11 @@ test('messageText(): what a tool or an app wrote in a message is a note', functi
     ['<ide_selection>§</ide_selection> please go', / please go$/],
     ['please go <system-reminder>§', /^please go /],
     ['§</new-diagnostics> please go', / please go$/],
+    ['please go <user-prompt-submit-hook>§', /^please go /],
+    ['please go <tool-output>§', /^please go /],
+    ['please go <some_new_tag>§ ' + 'x '.repeat(1500), /^please go /],
+    ['a <my_tag><my_tag>x</my_tag> §</my_tag> b', /^a \[.*\] b$/],
+    ['a <my_tag>x</my_tag> §</my_tag> b', / b$/],
     ['a <terminal_output>§</terminal_output> b <EPHEMERAL_MESSAGE>§</EPHEMERAL_MESSAGE> c', /^a \[.*\] b \[.*\] c$/],
     ['# Context from my IDE setup:\n\n## Active selection\n§\n\n## My request for Codex:\nplease go', /\nplease go$/],
   ]) {
@@ -410,6 +416,7 @@ test('messageText(): what a tool or an app wrote in a message is a note', functi
     'SessionEnd hook feedback:\n§',
     '<skill>\n<name>x</name>\n§</skill>',
     '<channel source="x">§</channel>',
+    "[execute_command for 'x'] Result:\n§",
   ])
     assert.match(show(text), NOTE, text);
   // What looks like a tag in the words of a person hides nothing.
@@ -419,7 +426,11 @@ test('messageText(): what a tool or an app wrote in a message is a note', functi
     'git checkout <branch-name> says no',
     'I closed </my-component> but it still breaks',
     'Our Notify hook feedback is annoying',
-    'tool use in this repository is slow',
+    'Git hook error: husky not found, how do I fix it?',
+    'My hook success rate: 50%',
+    'tool use in CI: how do I turn it off?',
+    'Tool response times are bad: why?',
+    'call <function_name> with x and y',
     '<skills are missing>',
   ])
     assert.strictEqual(show(text), text);
@@ -437,6 +448,7 @@ test('the parts of a long text are found in one pass', function () {
     '<a-b>'.repeat(50000) + '</a-b>'.repeat(50000),
     '<ide_x>'.repeat(50000) + '</ide_y>'.repeat(50000),
     '<a_'.repeat(200000),
+    'could not extract '.repeat(15000),
     'x failed: ' + 'a-'.repeat(200000) + '!',
   ]) {
     const from = process.hrtime.bigint();
@@ -473,6 +485,10 @@ const SMUGGLED = [
   ['a message of a tool', [['user', '§', { message: { role: 'tool', content: '§' } }]]],
   ['a value that looks like a key, in front', [['user', '<bash-stdout>AKIA' + 'Q7RT'.repeat(4) + ' §</bash-stdout>']]],
   ['a sign that no title keeps, in front', [['user', '<bash-stdout>\u001b[31m\u200b §</bash-stdout>']]],
+  [
+    'a block that was cut',
+    [['user', 'please go <user-prompt-submit-hook>§ ' + 'some words '.repeat(20000) + '</user-prompt-submit-hook>']],
+  ],
   ['a hook with a long name', [['user', 'PostToolUseFailure:mcp__a__b hook error: §']]],
   ['a long selection', [['user', 'please go <ide_selection>' + '§ zebra '.repeat(900) + '</ide_selection>']]],
 ];
@@ -542,6 +558,7 @@ test('remote MCP tools: the words given to a sub-agent and the names of exported
       .map((x) => JSON.stringify({ ...x, ...row, timestamp: '2026-01-01T10:00:00.000Z' }))
       .join('\n') + '\n',
   );
+  put(sub.replace(/jsonl$/, 'meta.json'), { title: 'Rotate ' + FAKE });
   await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
   const text = async (name, args) => JSON.stringify(await call(ctx, name, args));
   const found = await text('keyflip_conv_search', { ...lexical, query: 'zebra helper' });
@@ -555,6 +572,40 @@ test('remote MCP tools: the words given to a sub-agent and the names of exported
     assert.ok(!wire.includes('"isError":true'), wire);
     assert.ok(!wire.includes(FAKE), around(wire, FAKE));
   }
+  // Nor can a client try out what a hidden title begins with.
+  for (const id of [FAKE.slice(0, 6), 'Rotate'])
+    assert.match(
+      await text('keyflip_conv_export', { id: id, out: out, confirm: true, force: true }),
+      /no conversation/,
+    );
+  const tried = { all: true, search: FAKE.slice(0, 6), out: out, confirm: true, force: true };
+  assert.match(await text('keyflip_conv_export', tried), /no conversations match/);
+});
+
+test('a title that the app gave is replaced only when it can be made of what the app put into the chat', function () {
+  const chat = (title, said, surface) => {
+    const conv = conversations.withFallbackTitle(
+      conversations.makeConv({
+        id: 'x:1',
+        app: 'kiro',
+        surface: surface,
+        title: title,
+        messages: [
+          { role: 'user', text: said },
+          { role: 'assistant', text: 'the melon is ripe' },
+        ],
+      }),
+      'x',
+    );
+    return conv.remoteTitle;
+  };
+  assert.strictEqual(chat('kiraz selected', '<ide_selection>kiraz selected</ide_selection> go on then'), 'go on then');
+  assert.strictEqual(chat('go on kiraz…', 'go on <ide_selection>kiraz selected</ide_selection>'), 'go on');
+  assert.strictEqual(chat('kiraz', '<local-command-stdout>kiraz</local-command-stdout>'), '');
+  assert.strictEqual(chat('kiraz', 'go <system-reminder>kiraz</system-reminder>on then'), 'go on then');
+  assert.strictEqual(chat('run kiraz', 'run kiraz', 'subagent'), '');
+  assert.strictEqual(chat('A ripe melon', '<ide_selection>kiraz selected</ide_selection> go on'), undefined);
+  assert.strictEqual(chat('Fruit', 'is it a melon?'), undefined);
 });
 
 test('the index follows when the same words come from someone else', async function (t) {
@@ -655,6 +706,8 @@ test('remote MCP tools: a hook and a setting tell no more than the rest', async 
     { key: 'permissions', value: { allow: rules } },
     { key: 'env', value: { REGION: FAKE } },
     { key: 'env.REGION', value: FAKE },
+    { key: 'mcpServers.x.env.REGION', value: FAKE },
+    { allow: ['mcp__db__query(' + FAKE + ')'] },
   ])
     assert.ok(!answerOf(v).includes(FAKE), answerOf(v));
   assert.match(answerOf({ allow: rules }), /Bash\(mysql .*WebFetch/);

@@ -138,14 +138,16 @@ A tool outside the set is missing from `tools/list` and a call to it answers `un
 it gets the name and how long the text was: `[tool content, 1234 characters, not sent to a remote client]`. This holds for
 
 - the output of a tool, also of a command typed at the prompt (`! ls`), in `keyflip_conv_show`, `keyflip_conv_search`,
-  `keyflip_conv_context` and the timeline of `keyflip_threads`; a chat that begins with one gets no title or preview from it;
+  `keyflip_conv_context` and the timeline of `keyflip_threads`; a chat that begins with one gets its title from what
+  the person wrote, or none, and `keyflip_conv_export` names its file so;
 - what an app puts around the words of a person: a selected text or an open file of the editor (`<ide_selection>`), reminders,
   the output that a command file or a hook brings in. The words of the person stay;
+- what a sub-agent was told to do, for a tool started it. Its answers stay;
 - pictures: only their label is sent;
 - the result and the error of a job (`keyflip_jobs`), and every field named like an output (`stdout`, `stderr`, `output`,
   `tool_input`, `diff`, ...);
 - errors: the client gets what keyflip says of a failure, one line of at most 300 characters, not what a program printed;
-- a field that holds a command line (`command`, `cmd`, `args`, `argv`, `entrypoint`, also as a list): the client gets the
+- a field that holds a command line (`command`, `cmd`, `args`, `argv`, `entrypoint`, also as a list), and a permission rule of Claude Code: the client gets the
   program and what is known to be harmless: one-letter options, a short list of long ones, a method after `-X`, a number
   after `--port`. Commands of keyflip itself are shown whole. Of `env` and `headers` only the names are shown;
 - the tools that answer with nothing else (`TOOL_CONTENT` in `src/mcpexpose.js`: `keyflip_conv_writes`, `keyflip_conv_image`,

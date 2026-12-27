@@ -27,7 +27,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
-import { isToolText, isToolTitle, ownText } from './remoteview.js';
+import { isToolText, isToolTitle, ownText, isBacked } from './remoteview.js';
 import * as _config from './config.js';
 import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
@@ -191,22 +191,31 @@ function convHash(messages) {
 const toolMark = (m) =>
   m.fromTool === true || /tool|function|system|developer/i.test(String(m.role)) ? { fromTool: true } : {};
 
+// The chats with a message that an app put something into: also when that is dropped or taken out here, an app can have
+// made the title of it.
+const withAppText = new WeakSet();
+
 function makeConv(fields) {
   const maxMessages = fields.maxMessages > 0 ? fields.maxMessages : MAX_MESSAGES;
   const maxTextBytes = fields.maxTextBytes > 0 ? fields.maxTextBytes : MAX_TEXT_BYTES;
   let capped = !!fields.capped;
   const messages = [];
   let textBytes = 0;
+  let hasAppText = fields.surface === 'subagent';
   for (const m of fields.messages || []) {
     if (!m) continue;
     let item = m;
     if (m.role === 'user') {
-      const text = cleanMessage(stripHarness(m.text));
+      const said = stripHarness(m.text);
+      if (!hasAppText && said !== String(m.text || '').trim()) hasAppText = true;
+      const text = cleanMessage(said);
       if (!text) continue;
       item = { role: m.role, text: text, ts: m.ts || null, tools: m.tools || [] };
       if (m.machine === true) item.machine = true;
       // Asked before the tags of a shell go. A remote client does not get such a text (src/remoteview.js).
-      if (m.fromTool === true || isToolText(String(m.text || ''))) item.fromTool = true;
+      // The words that a sub-agent gets are what the tool that started it was given.
+      if (m.fromTool === true || fields.surface === 'subagent' || isToolText(String(m.text || '')))
+        item.fromTool = true;
       if (m.images && m.images.length) item.images = m.images;
     } else if (typeof m.text === 'string' && m.text.length > MAX_MESSAGE_CHARS) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
@@ -242,6 +251,7 @@ function makeConv(fields) {
   if (fields.parentId) out.parentId = safeStr(String(fields.parentId), 200);
   if (capped) out.capped = true;
   if (fields.warnings && fields.warnings.length) out.warnings = fields.warnings;
+  if (hasAppText) withAppText.add(out);
   return out;
 }
 
@@ -525,15 +535,15 @@ function plainTitle(text) {
   return oneLine(_secretscan.maskSecrets(start, { marker: _secretscan.SECRET_MARKER }).text, 100) || '';
 }
 
-// `remoteTitle`: set when the title is made of what a tool or the app wrote; a remote client gets this one instead, made of
-// what a person wrote in the chat ('' when that is nothing). `from`: the message the title was taken from.
+// `remoteTitle`: set when the title can be made of what a tool or the app wrote; a remote client gets this one instead, made
+// of what a person wrote in the chat ('' when that is nothing). `from`: the message the title was taken from; without it the
+// app gave the title, and in a chat that an app put something into it counts only when the words stand in the rest too.
 function markTitle(conv, from) {
-  const head = plainTitle(conv.title).slice(0, 40);
   const isTool = from
     ? isToolTitle(from, from.text)
     : isToolTitle({ role: 'user' }, conv.title) ||
-      (head.length > 7 &&
-        conv.messages.some((m) => m && m.text && plainTitle(m.text).startsWith(head) && isToolTitle(m, m.text)));
+      (!isBacked(conv.title.replaceAll(_secretscan.SECRET_MARKER, ''), conv.messages) &&
+        (withAppText.has(conv) || conv.messages.some((m) => m && m.role !== 'assistant' && isToolTitle(m, m.text))));
   if (!isTool) return conv;
   const own = conv.messages
     .filter((m) => m && m.role === 'user' && m.text)
@@ -619,8 +629,6 @@ function parseClaudeLocal(text, src, opts) {
     })
     .map((m) => {
       const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [], ...toolMark(m) };
-      // The first words of a sub-agent are what the tool that started it was given.
-      if (isSubagent && m.role === 'user') item.fromTool = true;
       if (m.images && m.images.length) item.images = m.images;
       return item;
     })
@@ -2528,4 +2536,5 @@ export {
   forEachLine,
   isInjected,
   makeConv,
+  withFallbackTitle,
 };

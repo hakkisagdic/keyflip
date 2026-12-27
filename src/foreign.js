@@ -560,10 +560,11 @@ function roleOf(j) {
 // Is this the message of a tool, by the role, the type or the call it names, or by a block in it?
 const SPEAKERS =
   /^(?:user|human|person|assistant|ai|bot|model|agent|message|text|chat|prompt|request|response|answer|\d|.*(?:claude|gemini|copilot|gpt|qwen|grok|cursor|codex|kiro).*)$/i;
+const isSpeaker = (name) => name.length < 80 && SPEAKERS.test(name);
 const TOOLISH = /tool|function|command|exec|shell|result|output|observation/i;
 function isToolRecord(j) {
   const names = [j.role, j.type].filter((x) => typeof x === 'string' || typeof x === 'number').map(String);
-  if (names.some((x) => TOOLISH.test(x)) || (names.length && !SPEAKERS.test(names[0]))) return true;
+  if (names.some((x) => TOOLISH.test(x)) || (names.length && !isSpeaker(names[0]))) return true;
   if (j.tool_call_id || j.toolCallId || j.call_id || j.tool_use_id) return true;
   return (
     Array.isArray(j.content) &&

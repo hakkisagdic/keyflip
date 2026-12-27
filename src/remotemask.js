@@ -392,7 +392,7 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (!room.open) v = _remoteview.fieldText(key, v);
     // A rule of Claude Code: `Bash(npm run test)`
     const rule = key !== undefined && RULE_FIELD.test(key) ? /^(\w+\()([\s\S]+)(\))$/.exec(v) : null;
-    if (rule) v = rule[1] + _commandmask.maskLine(rule[2], true) + rule[3];
+    if (rule) v = rule[1] + _commandmask.maskLine(rule[2], /^(?:Bash|PowerShell)\($/.test(rule[1])) + rule[3];
     if (key !== undefined && LINE_FIELD.test(key) && !ownCommand(v))
       v = _commandmask.maskLine(v, PROGRAM_FIRST.test(key));
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
@@ -447,7 +447,7 @@ function redactResult(v, depth, key, room, before, program, spans) {
   const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
   // { key: 'statusLine.command', value: 'mysql -p…' }
   const last = typeof label === 'string' ? label.slice(label.lastIndexOf('.') + 1) : '';
-  const isOne = typeof label === 'string' && /^(?:env|headers)\./.test(label); // { key: 'env.REGION', value: … }
+  const isOne = typeof label === 'string' && /(?:^|\.)(?:env|headers)\.[^.]+$/.test(label); // { key: 'env.REGION', value: … }
   // { command: 'mysql', args: [ … ] }
   const command = [v.command, v.cmd].find((x) => typeof x === 'string');
   // { Entrypoint: […], Cmd: […] }: the second holds only words of the first

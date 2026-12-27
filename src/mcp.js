@@ -408,6 +408,15 @@ function convForRemote(conv, cap, toolContent) {
     cut: messages.length < (conv.messages || []).length,
   };
 }
+// The list of conversations as a remote client gets it: `q` and `cwd` look at what it is shown.
+function remoteCatalog(ctx, f, noTools) {
+  const cat = _convindex.catalog(ctx, Object.assign({}, f, { q: null, cwd: null, noTools: noTools }));
+  const holds = (shown, wanted) => !wanted || shown.toLowerCase().includes(wanted.toLowerCase());
+  cat.conversations = cat.conversations.filter(
+    (r) => holds(_remotemask.maskTitle(r.title || ''), f.q) && holds(_remotemask.maskRemote(r.cwd || ''), f.cwd),
+  );
+  return cat;
+}
 // A conversation under the title that a remote client gets.
 const remotelyTitled = (conv) =>
   conv.remoteTitle === undefined ? conv : Object.assign({}, conv, { title: conv.remoteTitle || '(untitled)' });
@@ -2132,21 +2141,7 @@ const TOOLS = [
     run: async function (ctx, args, deps) {
       const f = convFilters(args);
       const remote = !!(deps && deps.remote);
-      const cat = _convindex.catalog(
-        ctx,
-        remote ? Object.assign({}, f, { q: null, cwd: null, noTools: !deps.toolContent }) : f,
-      );
-      if (remote) {
-        const holds = function (shown, wanted) {
-          return !wanted || shown.toLowerCase().indexOf(wanted.toLowerCase()) !== -1;
-        };
-        cat.conversations = cat.conversations.filter(function (r) {
-          return (
-            (!f.q || holds(_remotemask.maskTitle(r.title || ''), f.q)) &&
-            (!f.cwd || holds(_remotemask.maskRemote(r.cwd || ''), f.cwd))
-          );
-        });
-      }
+      const cat = remote ? remoteCatalog(ctx, f, !deps.toolContent) : _convindex.catalog(ctx, f);
       const limit = Math.max(1, Math.min(500, Number(args && args.limit) || 20));
       return {
         indexed: cat.indexed,
@@ -2853,7 +2848,10 @@ const TOOLS = [
     run: async function (ctx, args, deps) {
       needConfirm(args);
       // The title names the file, and the answer names that.
-      const titled = deps && deps.remote && !deps.toolContent ? remotelyTitled : (c) => c;
+      const remote = !!(deps && deps.remote);
+      const noTools = remote && !deps.toolContent;
+      const titled = noTools ? remotelyTitled : (c) => c;
+      const list = (f) => (remote ? remoteCatalog(ctx, f, noTools) : _convindex.catalog(ctx, f)).conversations;
       const opts = {
         redact: args.redact !== false,
         force: !!args.force,
@@ -2867,7 +2865,7 @@ const TOOLS = [
       if (args.target) {
         if (!args.id) throw new Error('target bundles need one conversation: pass id');
         if (!out) throw new Error('target bundles need a destination folder: pass out');
-        const conv = titled(convByRef(ctx, String(args.id)));
+        const conv = titled(convByRef(ctx, String(args.id), undefined, remote, noTools));
         return _convexport.writeBundle(conv, String(args.target), Object.assign({}, opts, { out: out }));
       }
 
@@ -2877,7 +2875,7 @@ const TOOLS = [
 
       if (args.obsidian) {
         if (!out) throw new Error('Obsidian export needs a vault folder: pass out');
-        const rows = _convindex.catalog(ctx, f).conversations;
+        const rows = list(f);
         const slice = rows.slice(offset, offset + cap);
         if (!slice.length) throw new Error('no conversations match those filters');
         const srcs = _conversations.discover(ctx, {});
@@ -2899,6 +2897,8 @@ const TOOLS = [
           }
         }
         const report = _convexport.obsidianExport(ctx, loadRows(), Object.assign({}, opts, { out: out }));
+        // The name of an older note is made of an older title.
+        if (noTools) report.stale = report.stale.map((x) => ({ reason: x.reason }));
         return Object.assign({}, report, {
           total: rows.length,
           exported: slice.length,
@@ -2908,13 +2908,13 @@ const TOOLS = [
       }
 
       if (args.id) {
-        const conv = titled(convByRef(ctx, String(args.id)));
+        const conv = titled(convByRef(ctx, String(args.id), undefined, remote, noTools));
         return _convexport.exportOne(conv, Object.assign({}, opts, { out: out, format: format }));
       }
 
       if (!args.all) throw new Error('choose one: id (one conversation), all:true (bulk), obsidian:true, or target');
       const dest = out || _path.join(process.cwd(), 'keyflip-conversations');
-      const rows = _convindex.catalog(ctx, f).conversations;
+      const rows = list(f);
       const slice = rows.slice(offset, offset + cap);
       if (!slice.length) throw new Error('no conversations match those filters');
       const srcs = _conversations.discover(ctx, {});
