@@ -147,9 +147,10 @@ it gets the name and how long the text was: `[tool content, 1234 characters, not
 - the result and the error of a job (`keyflip_jobs`), and every field named like an output (`stdout`, `stderr`, `output`,
   `tool_input`, `diff`, ...);
 - errors: the client gets what keyflip says of a failure, one line of at most 300 characters, not what a program printed;
-- a field that holds a command line (`command`, `cmd`, `args`, `argv`, `entrypoint`, also as a list), and a permission rule of Claude Code: the client gets the
-  program and what is known to be harmless: one-letter options, a short list of long ones, a method after `-X`, a number
-  after `--port`. Commands of keyflip itself are shown whole. Of `env` and `headers` only the names are shown;
+- a field that holds a command line (`command`, `cmd`, `args`, `argv`, `entrypoint`, also as a list), and a permission
+  rule of Claude Code: the client gets the program and what is known to be harmless: one-letter options, a short list of
+  long ones, a method after `-X`, a number after `--port`. Commands of keyflip itself are shown whole. Of `env` and
+  `headers` only the names are shown;
 - the tools that answer with nothing else (`TOOL_CONTENT` in `src/mcpexpose.js`: `keyflip_conv_writes`, `keyflip_conv_image`,
   `keyflip_sessions`, `keyflip_sessions_export`, `keyflip_foreign_export`, `keyflip_handoff`, `keyflip_chat`,
   `keyflip_rules_show`, `keyflip_rules_emit`, `keyflip_context_read`, `keyflip_job_run`, `keyflip_fanout`,
