@@ -16,6 +16,7 @@
 // .claude.json, .credentials.json) are deliberately NOT shared.
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import * as profiles from './profiles.js';
 import * as _capturekeep from './capturekeep.js';
 import * as claudeCfg from './claude.js';
@@ -168,7 +169,8 @@ function prepareSession(ctx, name, opts) {
   const dir = sessionDir(ctx, name);
   // What the last session left in the folder and nothing saved yet (it was killed, or started by `launch-cmd`).
   if (fs.existsSync(dir)) {
-    const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
+    const same = sameAccount(ctx, name, identityOf(dir));
+    const foreign = same === false || (same === null && !!ownerOf(ctx, identityOf(dir)));
     if (foreign && identity.parallelSession(ctx, name))
       throw new Error(
         "a parallel session of '" + name + "' is running and was signed in to another account; end that session first",
@@ -190,6 +192,7 @@ function prepareSession(ctx, name, opts) {
 
   fs.mkdirSync(dir, { recursive: true });
   atomicWrite(path.join(dir, '.credentials.json'), blob, 0o600);
+  noteKnown(dir, blob, true);
 
   // Minimal .claude.json so the session skips onboarding and knows its account.
   const meta = profiles.read(ctx.configDir, name) || {};
@@ -270,7 +273,11 @@ function launchCommand(ctx, name, opts) {
   }
   let dir = surfaceProfileDir(ctx, spec.id, name);
   if (opts.prepare && spec.id === 'claude') {
-    dir = prepareSession(ctx, name, { share: opts.share !== false, shareHistory: !!opts.shareHistory });
+    dir = prepareSession(ctx, name, {
+      share: opts.share !== false,
+      shareHistory: !!opts.shareHistory,
+      onNote: opts.onNote,
+    });
   }
   const unsetList = spec.unsetVars.slice();
   const setPairs = [{ key: spec.configEnv, value: dir }];
@@ -365,8 +372,8 @@ function isOthersAfterRemoval(ctx, name, dir) {
 // After Claude renewed the login inside `dir`, keep the saved login of `name` current. Only this account's own saved
 // login is ever written: the directory must be signed in to that account, and only a newer credential that can still
 // renew replaces it. read(): the directory's credential, or null.
-// opts.nameless: see below. opts.atStart: before a session starts.
-// opts.overOneYear: a full login made in the directory also replaces a saved one-year token, which expires later.
+// opts.nameless: see below. opts.atStart: before a session starts. opts.known: see isKnown().
+// opts.overOneYear: a full login that the session made also replaces the one-year token it began with, which expires later.
 function saveBack(ctx, name, dir, read, opts) {
   let same = sameAccount(ctx, name, identityOf(dir));
   // Nobody knows whose login `name` is. Not saving a renewal would leave it with a spent one, so it is saved unless it is
@@ -385,23 +392,68 @@ function saveBack(ctx, name, dir, read, opts) {
     return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
   }
   if (cur === prev) return { account: name, result: 'same' };
-  // Before a session starts, the login in its folder can be an old one: a saved one that does not say how long it lasts
-  // was imported and is not known to be older.
-  if (opts && opts.atStart && prev && !expiresOf(prev)) return { account: name, result: 'saved-is-newer' };
+  // Known already: whoever changed the saved login since then (a restore, a new sign-in) meant to.
+  if (opts && opts.known && prev) return { account: name, result: 'known' };
+  // Did the session begin with the login that is saved now? Then what it holds was made from that one, and is newer.
+  const began = knownIn(dir).find((h) => h.startsWith(BEGAN));
+  const derived = !!prev && began === BEGAN + hashOf(prev);
+  const atStart = !!(opts && opts.atStart);
   const upgrade =
     !!(opts && opts.overOneYear) &&
+    derived &&
     longtoken.isLongLived(prev) &&
     !longtoken.isLongLived(cur) &&
     longtoken.isUsable(cur);
-  if (prev && !upgrade && expiresOf(cur) <= expiresOf(prev)) return { account: name, result: 'saved-is-newer' };
+  if (prev && !upgrade && !(derived && !longtoken.isLongLived(prev))) {
+    // A session that was killed: somebody saved another login since it began. Or it is not known what it began with, and
+    // the saved one, which does not say how long it lasts, was imported.
+    const changed = atStart && (began ? !derived : !expiresOf(prev));
+    if (changed || expiresOf(cur) <= expiresOf(prev)) {
+      if (atStart && !_capturekeep.keepUnconfirmed(ctx, name, cur).dir)
+        return { account: name, result: 'error', error: 'the login in the folder could not be kept' };
+      return { account: name, result: 'saved-is-newer' };
+    }
+  }
   if (!_capturekeep.cliVerdict(prev, cur).ok) return { account: name, result: 'refused' };
-  if (nameless && prev && !_capturekeep.backupCli(ctx, name, prev))
+  // The one that is replaced is kept where a person may have put it there.
+  if (prev && (nameless || atStart || upgrade) && !_capturekeep.backupCli(ctx, name, prev))
     return { account: name, result: 'error', error: 'the login it replaces could not be kept' };
   try {
     ctx.store.setProfile(name, cur);
     return { account: name, result: 'saved' };
   } catch (e) {
     return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
+  }
+}
+
+// keyflip notes which logins it put in a session's folder, and which it found there and dealt with. Those are never saved
+// again: only a login that the session made since then is new. The notes are hashes, no logins.
+const KNOWN_LOGINS = '.keyflip-login';
+const BEGAN = 'began ';
+const hashOf = (blob) => crypto.createHash('sha256').update(blob).digest('hex');
+function knownIn(dir) {
+  try {
+    return fs.readFileSync(path.join(dir, KNOWN_LOGINS), 'utf8').split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+// `began`: the session goes on from this login. It stands first, marked.
+function noteKnown(dir, blob, began) {
+  const hash = hashOf(blob);
+  const old = knownIn(dir);
+  const first = began ? BEGAN + hash : old.find((h) => h.startsWith(BEGAN));
+  const others = [hash].concat(old.map((h) => h.replace(BEGAN, ''))).filter((h, n, all) => all.indexOf(h) === n);
+  const lines = (first ? [first] : []).concat(others.filter((h) => BEGAN + h !== first)).slice(0, 10);
+  atomicWrite(path.join(dir, KNOWN_LOGINS), lines.join('\n') + '\n', 0o600);
+}
+const isKnown = (dir, blob) => !!blob && knownIn(dir).some((h) => h.replace(BEGAN, '') === hashOf(blob));
+// The login in `file` could not be deleted with its account: it is not saved as the next account of that name.
+function neverSave(dir, file) {
+  try {
+    noteKnown(dir, fs.readFileSync(file, 'utf8'));
+  } catch {
+    /* the file is named to the person */
   }
 }
 
@@ -414,7 +466,15 @@ function endSession(ctx, name, opts) {
   const dir = sessionDir(ctx, name);
   if (!profiles.exists(ctx.configDir, name)) {
     // Removed meanwhile: nothing brings its login back, and the one the session wrote since then goes too.
-    if (!isOthersAfterRemoval(ctx, name, dir)) fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
+    const file = path.join(dir, '.credentials.json');
+    try {
+      if (!isOthersAfterRemoval(ctx, name, dir)) fs.rmSync(file, { force: true });
+    } catch (e) {
+      const why = (e && e.code) || 'error';
+      neverSave(dir, file);
+      const note = "'" + name + "' was removed, but its login in " + file + ' could not be deleted (' + why + ')';
+      return { result: 'removed', note: note, keepFailed: false };
+    }
     return done('removed');
   }
   let blob = null;
@@ -430,8 +490,17 @@ function endSession(ctx, name, opts) {
   const r = saveBack(ctx, name, dir, () => blob, {
     nameless: true,
     atStart: !!(opts && opts.atStart),
-    overOneYear: !(opts && opts.atStart),
+    overOneYear: true,
+    known: isKnown(dir, blob),
   });
+  // At the start the folder is written over next, and noted then; a run cut before that finds the login again.
+  const saved = r.result === 'saved';
+  if (blob && (saved || (!(opts && opts.atStart) && r.result !== 'error' && r.result !== 'unverified')))
+    try {
+      noteKnown(dir, blob, saved);
+    } catch {
+      /* it is looked at again the next time */
+    }
   const foreign = r.result === 'wrong-account';
   if (!foreign && r.result !== 'unverified') return done(r.result);
   let changed = !!blob;
@@ -543,6 +612,8 @@ export {
   identityOf,
   sameAccount,
   sameIdentity,
+  savedIdentity,
+  neverSave,
   isOthersAfterRemoval,
   sessionDir,
   surfaceProfileDir,

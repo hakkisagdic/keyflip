@@ -262,6 +262,63 @@ test("the removed account's own login goes also from a folder that names another
   assert.ok(!fs.existsSync(path.join(ses, '.credentials.json')));
 });
 
+test('a login file that cannot be deleted is named, and the removal goes on to its end', function (t) {
+  for (const other of [false, true]) {
+    const ctx = makeCtx();
+    save(ctx, 'work');
+    const own = accountdir.prepare(ctx, 'work', {}).dir;
+    const ses = session.prepareSession(ctx, 'work', { share: false });
+    const id = { accountUuid: 'uuid-other', emailAddress: 'other@example.com' };
+    if (other) fs.writeFileSync(path.join(ses, '.claude.json'), JSON.stringify({ oauthAccount: id }));
+    const rmSync = fs.rmSync;
+    const mock = t.mock.method(fs, 'rmSync', function (p, o) {
+      if (String(p).endsWith('.credentials.json')) throw Object.assign(new Error('no'), { code: 'EACCES' });
+      return rmSync(p, o);
+    });
+    const stays = core.removeProfile(ctx, 'work').stays;
+    assert.deepStrictEqual(
+      stays.map((s) => s.path),
+      [own, ses].map((d) => path.join(d, '.credentials.json')),
+    );
+    assert.match(stays[1].why, /EACCES/);
+    assert.strictEqual(ctx.store.getProfile('work'), null);
+    assert.ok(!profiles.exists(ctx.configDir, 'work'));
+    if (!other) assert.match(session.endSession(ctx, 'work').note, /could not be deleted \(EACCES\)/);
+    mock.mock.restore();
+  }
+});
+
+test('a login file that could not be deleted is not saved as the next account of that name', function (t) {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const ses = session.prepareSession(ctx, 'work', { share: false });
+  fs.writeFileSync(path.join(ses, '.credentials.json'), blob('renewed')); // by a session that was killed
+  const mock = t.mock.method(fs, 'rmSync', function () {
+    throw Object.assign(new Error('no'), { code: 'EPERM' });
+  });
+  core.removeProfile(ctx, 'work');
+  mock.mock.restore();
+  assert.ok(fs.existsSync(path.join(ses, '.credentials.json')));
+  profiles.write(ctx.configDir, { name: 'work', email: '' });
+  ctx.store.setProfile('work', blob('second'));
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.strictEqual(ctx.store.getProfile('work'), blob('second'));
+});
+
+test('an account known by its e-mail only: a folder of another account keeps its login', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  profiles.write(ctx.configDir, { name: 'work', email: 'work@example.com', oauthAccount: {} });
+  const ses = session.prepareSession(ctx, 'work', { share: false });
+  fs.writeFileSync(path.join(ses, '.credentials.json'), blob('other'));
+  fs.writeFileSync(path.join(ses, '.claude.json'), '{"oauthAccount":{"emailAddress":"other@example.com"}}');
+  assert.deepStrictEqual(
+    core.removeProfile(ctx, 'work').stays.map((s) => s.path),
+    [ses],
+  );
+  assert.strictEqual(fs.readFileSync(path.join(ses, '.credentials.json'), 'utf8'), blob('other'));
+});
+
 test('an account of the same name removed earlier does not speak for this one', function () {
   const ctx = makeCtx();
   save(ctx, 'work');

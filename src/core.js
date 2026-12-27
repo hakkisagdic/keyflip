@@ -13,6 +13,7 @@ import * as _livesince from './livesince.js';
 import * as _capturekeep from './capturekeep.js';
 import * as _ledger from './ledger.js';
 import * as _accountdir from './accountdir.js';
+import * as _session from './session.js';
 import * as _browser from './browser.js';
 import * as _sync from './sync.js';
 import * as _importbackup from './importbackup.js';
@@ -570,7 +571,7 @@ function removeProfile(ctx, name) {
   // The job directories first: while the record is there, accountdir.syncBack saves the login it finds in one.
   const inDirs = _accountdir.forget(ctx, name, {
     run: /** @type {any} */ (ctx).run,
-    oauthAccount: meta && meta.oauthAccount,
+    oauthAccount: _session.savedIdentity(ctx, name),
     login: savedLoginOf(ctx, name),
   });
   const copies = [].concat(

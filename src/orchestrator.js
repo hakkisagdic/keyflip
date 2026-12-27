@@ -240,7 +240,9 @@ async function selectAccount(ctx, spec, opts) {
 function runAs(ctx, name, prompt, cwd, opts) {
   opts = opts || {};
   const runner = opts.run || execRun;
-  const dir = session.prepareSession(ctx, name, { share: true });
+  // What a person should know of the logins in the session's folder (session.endSession).
+  const tell = opts.onNote || function () {};
+  const dir = session.prepareSession(ctx, name, { share: true, onNote: tell });
   const se = session.sessionEnv(ctx, dir, opts.env || process.env);
   const bin = ctx.claudeBin || 'claude';
   const input = opts.input != null ? String(opts.input) : '';
@@ -259,7 +261,8 @@ function runAs(ctx, name, prompt, cwd, opts) {
   }
   // If claude rotated the token in-session, persist it back so the profile never goes stale.
   try {
-    session.syncBack(ctx, name);
+    const note = session.endSession(ctx, name).note;
+    if (note) tell(note);
   } catch (e) {
     /* best effort */
   }
@@ -294,15 +297,17 @@ async function runJob(ctx, job, opts) {
   if (!pol.allowed) return finish(ctx, job, { status: 'error', account: name, error: 'policy denied: ' + pol.reason });
 
   applyPatch(ctx, job, { status: 'running', account: name }); // persist RUNNING before we spawn
+  const notes = [];
+  const onNote = (n) => notes.push(n);
+  const end = (patch) => finish(ctx, job, Object.assign(patch, notes.length ? { note: notes.join('\n') } : {}));
   let res;
   try {
-    res = runAs(ctx, name, job.prompt, job.cwd, Object.assign({}, opts, { mcp: job.mcp }));
+    res = runAs(ctx, name, job.prompt, job.cwd, Object.assign({}, opts, { mcp: job.mcp, onNote: onNote }));
   } catch (e) {
-    return finish(ctx, job, { status: 'error', account: name, error: (e && e.message) || 'run failed' });
+    return end({ status: 'error', account: name, error: (e && e.message) || 'run failed' });
   }
-  if (!res || res.code !== 0)
-    return finish(ctx, job, { status: 'error', account: name, error: cap(runResultError(res)) });
-  return finish(ctx, job, { status: 'done', account: name, result: cap(res.stdout || '') });
+  if (!res || res.code !== 0) return end({ status: 'error', account: name, error: cap(runResultError(res)) });
+  return end({ status: 'done', account: name, result: cap(res.stdout || '') });
 }
 
 // Run the next QUEUED job. Returns the finished job, or null when the queue is empty.
@@ -334,7 +339,8 @@ async function fanOut(ctx, prompt, accountNames, opts) {
       continue;
     }
     try {
-      const res = runAs(ctx, name, prompt, cwd, opts);
+      const onNote = (n) => (entry.note = entry.note ? entry.note + '\n' + n : n);
+      const res = runAs(ctx, name, prompt, cwd, Object.assign({}, opts, { onNote: onNote }));
       if (!res || res.code !== 0) entry.error = cap(runResultError(res));
       else entry.result = cap(res.stdout || '');
     } catch (e) {

@@ -548,15 +548,18 @@ function forgetDir(ctx, dir, opts, mark) {
   const stays = [];
   const file = path.join(dir, '.credentials.json');
   const own = !!(opts && opts.login) && sharesToken(file, opts.login); // on macOS the file can be older than the identity
-  if (own) fs.rmSync(file, { force: true });
-  if (sameIdentity(opts && opts.oauthAccount, identityOf(dir)) === false)
-    return fs.existsSync(file) || !noKeychainCopy(ctx, dir, opts)
-      ? [{ path: dir, why: 'it was signed in to another account, so its login was left' }]
-      : [];
-  try {
-    fs.rmSync(file, { force: true });
-  } catch (e) {
-    stays.push({ path: file, why: 'could not be removed (' + ((e && e.code) || 'error') + ')' });
+  const others = sameIdentity(opts && opts.oauthAccount, identityOf(dir)) === false;
+  if (own || !others)
+    try {
+      fs.rmSync(file, { force: true });
+    } catch (e) {
+      session.neverSave(dir, file);
+      stays.push({ path: file, why: 'could not be removed (' + ((e && e.code) || 'error') + ')' });
+    }
+  if (others) {
+    if ((!own && fs.existsSync(file)) || !noKeychainCopy(ctx, dir, opts))
+      stays.push({ path: dir, why: 'it was signed in to another account, so its login was left' });
+    return stays;
   }
   const removed = hasKeychainConsent(ctx, opts) && removeKeychainCopy(ctx, dir, opts);
   if (!removed && !noKeychainCopy(ctx, dir, opts))

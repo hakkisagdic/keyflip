@@ -6199,8 +6199,8 @@ const TOOLS = [
       const cwd = row.cwd && fs.existsSync(row.cwd) ? row.cwd : process.cwd();
       const sc = sessions.sendCommand(row, String(args.message), { fork: !!args.fork });
       let env = process.env,
-        resolved = null,
-        note = null;
+        resolved = null;
+      const notes = []; // what a person should know of the logins in the session's folder
       if (args.account) {
         resolved = core.resolveProfile(ctx, String(args.account));
         if (!resolved) throw new Error("no such account: '" + args.account + "'");
@@ -6208,7 +6208,11 @@ const TOOLS = [
         const l = await lock.acquire(ctx.configDir);
         let dir;
         try {
-          dir = session.prepareSession(ctx, resolved, { share: true, shareHistory: true });
+          dir = session.prepareSession(ctx, resolved, {
+            share: true,
+            shareHistory: true,
+            onNote: (n) => notes.push(n),
+          });
         } finally {
           l.release();
         }
@@ -6223,13 +6227,15 @@ const TOOLS = [
       if (resolved) {
         const l2 = await lock.acquire(ctx.configDir);
         try {
-          note = _session.endSession(ctx, resolved).note;
+          const ended = _session.endSession(ctx, resolved).note;
+          if (ended) notes.push(ended);
         } catch (e) {
           /* best-effort */
         } finally {
           l2.release();
         }
       }
+      const note = notes.join('\n');
       if (r.status !== 0)
         throw new Error(
           'claude exited ' +

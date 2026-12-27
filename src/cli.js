@@ -4364,6 +4364,7 @@ async function cmdRunJob(ctx, rest) {
     return fail(e.message);
   }
   const done = await orchestrator.runJob(ctx, job, { strategy: strategy });
+  if (!JSON_MODE) saySessionNote(done.note);
   if (JSON_MODE) {
     jsonOut({ job: done });
     return;
@@ -4413,6 +4414,7 @@ async function cmdJobs(ctx, rest) {
       print('no queued jobs.');
       return;
     }
+    saySessionNote(done.note);
     if (done.status === 'done') {
       print(style.ok('✅') + ' ran ' + done.id.slice(0, 8) + ' on ' + done.account);
       print(done.result || '');
@@ -4463,6 +4465,7 @@ async function cmdFanout(ctx, rest) {
   results.forEach(function (r) {
     print(style.bold('── ' + r.account + ' ──'));
     print(r.error ? style.err('error: ' + r.error) : r.result || '');
+    saySessionNote(r.note);
   });
 }
 
@@ -23930,7 +23933,7 @@ function cmdToggleEnabled(ctx, rest, enabled) {
   );
 }
 
-function cmdLaunchCmd(ctx, rest) {
+async function cmdLaunchCmd(ctx, rest) {
   const positional = [];
   let surfaceId = 'claude';
   let shell = null;
@@ -23963,12 +23966,15 @@ function cmdLaunchCmd(ctx, rest) {
     );
   const resolved = core.resolveProfile(ctx, arg) || arg;
   let out;
-  try {
-    out = session.launchCommand(ctx, resolved, {
+  const build = () =>
+    session.launchCommand(ctx, resolved, {
       surface: surfaceId,
       args: extraArgs,
       prepare: prepare,
+      onNote: saySessionNote,
     });
+  try {
+    out = prepare ? await withLock(ctx, build) : build(); // --prepare can save a login that the last session left
   } catch (e) {
     return fail(e && e.message ? e.message : String(e));
   }

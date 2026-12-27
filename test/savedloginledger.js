@@ -100,7 +100,7 @@ export const OTHER = {
   'provider.js': { add: 2, fork: 3, remove: 3, use: 2, useOfficial: 2, speedtest: 2 },
   'qoder.js': { switchTo: 2 },
   'refresh.js': { saveMetrics: 1, refreshAntigravity: 1, extractClaudeSession: 5, tick: 2 },
-  'session.js': { writeManifest: 1, syncShared: 2, prepareSession: 1 },
+  'session.js': { noteKnown: 1, writeManifest: 1, syncShared: 2, prepareSession: 1 },
   'surfacesteps.js': { writePending: 1, clearPending: 1, skippedForConsent: 1 },
   'toolusage.js': { writeCache: 1 },
   'verify.js': { sessionCookieInfo: 2 },
