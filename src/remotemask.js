@@ -5,6 +5,7 @@ import * as _commandmask from './commandmask.js';
 import * as _convmask from './convmask.js';
 import * as _outboundmask from './outboundmask.js';
 import * as _pii from './pii.js';
+import * as _remoteview from './remoteview.js';
 import * as _secretscan from './secretscan.js';
 import { redact, KEY_RULES } from './redact.js';
 
@@ -37,10 +38,14 @@ function isSecretField(key) {
 const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
 // Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
 // (`--password`, `kiraz`).
-const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
+const ARGV_FIELD = /^(?:args|argv|arguments|entry_?point|(?:cmd|command)_?line)$|(?:^|[a-z]_?)(?:cmd|command|helper)$/i; // `headersHelper` too
+// Fields that hold the variables of a program or the headers of a request: only the names are shown.
+const VALUES_FIELD = /^(?:env|environment|(?:http_?)?headers)$/i;
 // The same in one text.
-const LINE_FIELD = /^(?:cmd|command|args|argv)$/;
-const PROGRAM_FIRST = /^(?:cmd|command|argv)$/;
+const LINE_FIELD = ARGV_FIELD;
+const ENTRY_FIELD = /^entry_?point$/i;
+const PROGRAM_FIRST = /^(?!arg(?:s|uments)$)/i; // of these
+
 // A list with an option or a variable in it (`--x`, `X=1`) is a command line too, whatever its field is called.
 const OPTION = /^(?:--?[A-Za-z]|[A-Z_][A-Z0-9_]*=)/;
 // One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
@@ -90,8 +95,7 @@ function maskEmails(s) {
 // One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
 // would take ids that later calls need. `before`: the pieces of a command line in front of it.
 // `spans`: what the pieces of a list around it give away in this one. `cutEnd`: its last word can be half a value.
-// `stored`: see commandSpans().
-function maskRemote(s, prose, before, spans, cutEnd, stored) {
+function maskRemote(s, prose, before, spans, cutEnd) {
   let out = redact(s);
   const free = prose || /\s/.test(out);
   if (free) out = _convmask.maskConvOutput(out).text;
@@ -104,7 +108,7 @@ function maskRemote(s, prose, before, spans, cutEnd, stored) {
   // values could be what another rule needs to see (`-u KEY:unused`); read last, half of a value could be gone.
   out = maskHalves(maskEmails(out));
   if (cutEnd && !out.endsWith(_secretscan.SECRET_MARKER)) out = maskHalves(out + '…').slice(0, -1);
-  return hideSpans(s, out, _commandmask.commandSpans(s, stored).concat(spans || []));
+  return hideSpans(s, out, _commandmask.commandSpans(s).concat(spans || []));
 }
 
 // Hide the places `spans` of `full` in `masked`, which is `full` masked by other rules. What stands between two marks is
@@ -351,9 +355,10 @@ function maskStart(s, max, prose, before, spans, cutEnd) {
 // A piece of a command line as the ones after it see it: what it begins with, and the option it ends with.
 const ends = (x) => (x.length > 130 ? x.slice(0, 30) + ' ' + x.slice(-100) : x);
 
-// `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already }
-function newRoom(max) {
-  return { left: max, cut: false, names: new Map() };
+// `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already,
+// open: what tools were given and printed is sent too (src/remoteview.js) }
+function newRoom(max, open) {
+  return { left: max, cut: false, names: new Map(), open: open === true };
 }
 
 // A field that holds a command line, whole or in pieces: only the program and what is harmless in it is shown. What
@@ -371,12 +376,19 @@ function closedList(v, key, program) {
   });
 }
 
+// A program and its words, whatever the list is called: `['mysql', '-u', 'root']`.
+const isCommandLine = (v) =>
+  v.length > 1 &&
+  v.every((x) => typeof x === 'string' || typeof x === 'number') &&
+  _commandmask.isProgram(String(v[0]));
+
 // `program`: the command that the pieces of a list belong to, when it stands in a field of its own.
 // `spans`: see maskRemote().
 function redactResult(v, depth, key, room, before, program, spans) {
   const secret = key !== undefined && isSecretField(key);
   room.left -= VALUE_COST;
   if (typeof v === 'string') {
+    if (!room.open) v = _remoteview.fieldText(key, v);
     if (key !== undefined && LINE_FIELD.test(key) && !ownCommand(v))
       v = _commandmask.maskLine(v, PROGRAM_FIRST.test(key));
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
@@ -392,8 +404,8 @@ function redactResult(v, depth, key, room, before, program, spans) {
   if (!v || typeof v !== 'object') return v;
   if (depth > 64) return null; // nothing leaves unread
   if (Array.isArray(v)) {
-    if (key !== undefined && ARGV_FIELD.test(key)) v = closedList(v, key, program);
     const command = v.some((x) => typeof x === 'string' && OPTION.test(x));
+    if (key !== undefined && (ARGV_FIELD.test(key) || (command && isCommandLine(v)))) v = closedList(v, key, program);
     const list = [];
     for (let i = 0; i < v.length; i++) {
       if (room.left <= 0) {
@@ -424,11 +436,15 @@ function redactResult(v, depth, key, room, before, program, spans) {
     return list;
   }
   const out = {};
+  // { env: { NAME: … } }: any of these can be a secret, whatever its name is.
+  const values = key !== undefined && VALUES_FIELD.test(key);
   // { name: 'STRIPE_KEY', value: … }
   const label = typeof v.name === 'string' ? v.name : v.key;
   const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
   // { command: 'mysql', args: [ … ] }
   const command = [v.command, v.cmd].find((x) => typeof x === 'string');
+  // { Entrypoint: […], Cmd: […] }: the second holds only words of the first
+  const entry = Object.keys(v).find((k) => ENTRY_FIELD.test(k) && v[k] && v[k].length);
   for (const k of Object.keys(v)) {
     if (room.left <= 0) {
       room.cut = true;
@@ -439,8 +455,8 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
-    const field = secret ? key : named && k === 'value' ? label : k; // `password: { value: … }`: all of it is the secret
-    out[name] = redactResult(v[k], depth + 1, field, room, undefined, command);
+    const field = secret ? key : values ? 'password' : named && k === 'value' ? label : k; // `password: { value: … }`: all of it is the secret
+    out[name] = redactResult(v[k], depth + 1, field, room, undefined, entry && k !== entry ? entry : command);
   }
   return out;
 }
@@ -470,12 +486,12 @@ function redactObject(v, room) {
 
 // Mask secrets and e-mail addresses in what a tool RETURNED (content, structuredContent, every string of an error), and
 // cut it at MAX_ANSWER characters. The tool list is left alone, so tools/list stays byte-identical to stdio. `total`:
-// { left } for the answers of one batch, which share that size; each gets at least room for an error.
-function redactResponse(r, total) {
+// { left } for the answers of one batch, which share that size; each gets at least room for an error. `open`: see newRoom().
+function redactResponse(r, total, open) {
   if (!r || typeof r !== 'object') return r;
   const limit = total ? Math.max(2000, total.left) : MAX_ANSWER;
-  const room = newRoom(limit);
-  const blocks = newRoom(limit); // the content blocks that are no copy of structuredContent
+  const room = newRoom(limit, open);
+  const blocks = newRoom(limit, open); // the content blocks that are no copy of structuredContent
   const out = Object.assign({}, r);
   const res = out.result;
   if (res && typeof res === 'object' && (res.content || res.structuredContent)) {
@@ -483,11 +499,13 @@ function redactResponse(r, total) {
     const rest = Object.assign({}, res);
     delete rest.content;
     delete rest.structuredContent;
-    const masked = redactResult(rest, 0, undefined, newRoom(limit));
+    const masked = redactResult(rest, 0, undefined, newRoom(limit, open));
     // mcp.js sends the same answer in both forms: it is masked once.
     const same = sc && typeof sc === 'object' ? JSON.stringify(sc, null, 2) : null;
     if (sc !== undefined) masked.structuredContent = redactObject(sc, room);
     const block = function (c) {
+      if (res.isError && !open && c && typeof c.text === 'string')
+        c = Object.assign({}, c, { text: _remoteview.errorText(c.text) });
       if (same !== null && c && c.type === 'text' && c.text === same)
         return Object.assign({}, c, { text: JSON.stringify(masked.structuredContent, null, 2) });
       return redactContent(c, blocks);
@@ -497,7 +515,15 @@ function redactResponse(r, total) {
     out.result = masked;
   }
   // Every string of an error (message, data, anything nested), not only its message.
-  if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0, undefined, room);
+  if (out.error && typeof out.error === 'object') {
+    const message = !open && typeof out.error.message === 'string' ? _remoteview.errorText(out.error.message) : null;
+    out.error = redactResult(
+      message === null ? out.error : Object.assign({}, out.error, { message: message }),
+      0,
+      undefined,
+      room,
+    );
+  }
   if (total) total.left -= 2 * limit - room.left - blocks.left;
   return out;
 }

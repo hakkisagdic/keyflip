@@ -198,6 +198,7 @@ function makeConv(fields) {
       const text = cleanMessage(stripHarness(m.text));
       if (!text) continue;
       item = { role: m.role, text: text, ts: m.ts || null, tools: m.tools || [] };
+      if (m.machine === true || SHELL_TURN.test(m.text)) item.machine = true;
       if (m.images && m.images.length) item.images = m.images;
     } else if (typeof m.text === 'string' && m.text.length > MAX_MESSAGE_CHARS) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
@@ -430,6 +431,8 @@ function isInjected(text) {
 // plumbing, worktree notices. They are not conversation, they dominate real transcripts
 // (2,800 of 6,699 user turns on this machine), and indexing them buries actual prompts.
 // Whole-turn noise is dropped; wrappers around real user text are stripped and the rest kept.
+// What stands in these was typed for a shell, or printed by one: a message with it is a tool's (`machine`), not the person's.
+const SHELL_TURN = /<(?:bash-(?:input|stdout|stderr)|local-command-stdout|user_shell_command)\b/i;
 const NOISE_TURN = [
   /^<task-notification>/i,
   /^<cross-session-message>/i,
@@ -489,7 +492,7 @@ function titleCandidate(messages) {
   let long = null;
   let first = null;
   for (const m of messages) {
-    if (!m || m.role !== 'user' || !m.text) continue;
+    if (!m || m.role !== 'user' || !m.text || m.machine) continue;
     const t = m.text.trim();
     if (!first) first = t;
     if (t.length < 12 || /^[[<#]/.test(t) || /^this session is being continued/i.test(t)) continue;

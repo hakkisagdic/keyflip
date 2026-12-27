@@ -32,6 +32,7 @@ import { makeEmbedLink, FastPathDue } from './embedlink.js';
 import * as _secretscan from './secretscan.js';
 import { maskOutbound } from './outboundmask.js';
 import { cutShown, maskTitle, partOf } from './remotemask.js';
+import * as _remoteview from './remoteview.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
 import * as _convmask from './convmask.js';
@@ -66,10 +67,12 @@ const ID_SCHEME = 2;
 // Bump when the way text is cut into chunks changes. The reuse paths compare mtime/size, so
 // without this an unchanged transcript would keep serving chunks cut by the old rules.
 // 2: whole turns (question + its answer) instead of ~1400-char windows.
+// 3: the output of a command that a person ran from the prompt (`! ls`) is labelled as a tool's. A remote client gets
+//    text only from rows of this scheme, because in an older one nothing tells the two apart (src/remoteview.js).
 // Not bumped for the tool-output cap below: a tool payload only exists in a Cursor message, and
 // the flag changes that conversation's hash, so those sources re-chunk on their own — bumping
 // here would re-parse all 142 MB of this machine's transcripts to change nothing.
-const CHUNK_SCHEME = 2;
+const CHUNK_SCHEME = 3;
 // FAB-2914 D1: a row read while the image store was open (its images are in `<configDir>/images`).
 const IMAGE_SCHEME = 2;
 const INDEX_DIR = 'conv-index';
@@ -1382,7 +1385,10 @@ function chunkBody(m, maskFn) {
   if (!raw) return { text: '', masked: false, modelMasked: false, secretsMasked: 0 };
   const maskedRes = maskFn ? maskFn(raw) : { text: raw, count: 0 };
   const secRes = maskMainSecrets(maskedRes.text);
-  const body = secRes.text;
+  // A tool can print the label of a message (`User: `) too. Without the empty line before it, it opens none, so what
+  // follows a real label is known to be someone's words (src/remoteview.js).
+  const isTool = m.machine === true || _convmine.isMachineText(raw);
+  const body = isTool ? secRes.text.replace(/\n+(?=\n(?:User|Assistant): )/g, '') : secRes.text;
   const masked = maskedRes.count > 0;
   const modelMasked = (maskedRes.modelCount || 0) > 0;
   const secretsMasked = secRes.count || 0;
@@ -2963,6 +2969,13 @@ function loadFromIndex(ctx, id, opts) {
     e.code = 'CONV_NOT_FOUND';
     throw e;
   }
+  // For a remote client: the messages without what tools wrote.
+  const noTools = !!(opts && opts.noTools);
+  if (noTools && row.chunkScheme !== CHUNK_SCHEME) {
+    const e = new Error('the source file is gone, and its index row is of an older keyflip: read it on the machine');
+    e.code = 'CONV_SOURCE_GONE';
+    throw e;
+  }
   const chunks = readChunks(chunkPath(ctx, id));
   if (!chunks.length) {
     const e = new Error('the source file is gone and the index holds no text for ' + id);
@@ -3006,6 +3019,7 @@ function loadFromIndex(ctx, id, opts) {
         role = m[1] === 'User' ? 'user' : 'assistant';
         text = m[2];
       }
+      if (noTools && (!m || _remoteview.isToolText(text))) text = _remoteview.note(text.length);
       const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
       const imgs = imagesOf(text);
       if (imgs.length) msg.images = imgs;
@@ -5526,6 +5540,7 @@ async function buildRun(ctx, opts, box) {
             had,
             {
               scheme: ID_SCHEME,
+              chunkScheme: CHUNK_SCHEME,
               mtimeMs: src.mtimeMs,
               size: src.size,
               path: src.path,
@@ -8642,6 +8657,8 @@ function catalog(ctx, opts) {
       .filter((id) => !isForgotten(id, forgotten))
       .map((id) => meta.sources[id])
       .map(stripInternal)
+      // For a remote client: the title of an older row can be the first line of an output. See CHUNK_SCHEME.
+      .map((s) => (opts.noTools && s.chunkScheme !== CHUNK_SCHEME ? Object.assign({}, s, { title: null }) : s))
       .filter((s) => !(opts.excludeSubagents && s.surface === 'subagent'))
       .filter((s) => matchesApps(s, opts.apps))
       .filter((s) => !opts.sinceMs || Date.parse(s.updatedAt || '') >= opts.sinceMs)
@@ -9533,7 +9550,8 @@ function makeSnippet(text, terms) {
 // The title of a hit, masked. For a remote client its end is masked before another mask makes the title shorter.
 function shownTitle(src, opts) {
   const masked = _convmask.maskConvOutput(src.title || '');
-  return opts.maskText ? { text: maskTitle(src.title || ''), count: masked.count } : masked;
+  if (!opts.maskText) return masked;
+  return isShown(src, opts) ? { text: maskTitle(src.title || ''), count: masked.count } : { text: null, count: 0 };
 }
 
 // Same text, another conversation: the duplicate is dropped from the page, so keep a pointer
@@ -9605,7 +9623,8 @@ const MAX_UNSHOWN = 200;
 // For a remote client (opts.maskText): the part [from, to) of chunk `i`, masked. A long turn is stored as overlapping pieces,
 // and one can hold half a value, or a value without the word that names it. So the pieces around it are put together,
 // masked as one text, and the part is taken out of that.
-function shownPart(chunks, i, from, to, maskText) {
+function shownPart(chunks, i, from, to, opts) {
+  const maskText = opts.maskText;
   const textOf = (k) => String(chunks[k].text || '');
   const seamAt = (k) => {
     if (k < 1 || k >= chunks.length) return null;
@@ -9613,6 +9632,9 @@ function shownPart(chunks, i, from, to, maskText) {
     if (s) return s;
     return chunks[k].ih && chunks[k].ih === chunks[k - 1].ih ? { body: 0, exact: false } : null;
   };
+  // The pieces are matched by what they hold, and shown without what tools wrote.
+  const views = opts.toolContent ? null : toollessTexts(chunks, seamAt);
+  const viewOf = (k) => (views ? views[k] : textOf(k));
   const own = textOf(i);
   const here = seamAt(i);
   const body = here ? here.body : 0;
@@ -9625,20 +9647,20 @@ function shownPart(chunks, i, from, to, maskText) {
     const until = Math.min(to, end);
     if (from < until)
       out = textOf(first).startsWith(own.slice(0, end))
-        ? partOf(textOf(first), maskText(textOf(first)), from, until)
-        : maskText(own.slice(from, until));
-    out += own.slice(Math.max(from, end), Math.min(to, body));
+        ? partOf(viewOf(first), maskText(viewOf(first)), from, until)
+        : maskText(viewOf(i).slice(from, until));
+    out += viewOf(i).slice(Math.max(from, end), Math.min(to, body));
     if (to <= body) return out;
   }
   let a = i;
   for (let s = here; s && s.exact && i - a < SHOWN_SPAN; s = seamAt(a)) a--;
-  let full = textOf(a);
+  let full = viewOf(a);
   let at = body; // where the own text of chunk `i` starts in `full`
   for (let k = a + 1; k <= i + SHOWN_SPAN; k++) {
     const s = seamAt(k);
     if (!s || !s.exact) break;
     if (k === i) at = full.length - CHUNK_OVERLAP;
-    full += textOf(k).slice(s.body + CHUNK_OVERLAP);
+    full += viewOf(k).slice(s.body + CHUNK_OVERLAP);
   }
   let part = partOf(full, maskText(full), at + Math.max(from, body) - body, at + to - body);
   // Where a piece cannot be put together with its neighbour, the word at the cut is left out.
@@ -9650,11 +9672,31 @@ function shownPart(chunks, i, from, to, maskText) {
 }
 
 // hitText() for a remote client.
-function shownText(chunks, i, opts) {
-  if (!opts.mine) return shownPart(chunks, i, 0, String(chunks[i].text || '').length, opts.maskText);
-  const part = (k, from, to) => (k === i ? shownPart(chunks, k, from, to, opts.maskText) : '');
+function filledText(chunks, i, opts) {
+  if (!opts.mine) return shownPart(chunks, i, 0, String(chunks[i].text || '').length, opts);
+  const part = (k, from, to) => (k === i ? shownPart(chunks, k, from, to, opts) : '');
   return _convmine.ownerTexts(chunks, CHUNK_OVERLAP, part)[i];
 }
+
+const shownText = (chunks, i, opts) => _remoteview.showNotes(filledText(chunks, i, opts));
+
+// The chunks of a conversation without what tools wrote; one search asks for them again for each of its hits.
+const toolless = new WeakMap();
+function toollessTexts(chunks, seamAt) {
+  let texts = toolless.get(chunks);
+  if (!texts) toolless.set(chunks, (texts = _remoteview.chunkTexts(chunks, seamAt, CHUNK_OVERLAP)));
+  return texts;
+}
+
+// Has a chunk something to show besides what tools wrote?
+const hasShown = (text) =>
+  !!text
+    .replaceAll(_remoteview.FILL, '')
+    .replace(/^(?:User|Assistant):/, '')
+    .trim();
+
+// May a remote client get text of this row? See CHUNK_SCHEME.
+const isShown = (src, opts) => !opts.maskText || !!opts.toolContent || (src && src.chunkScheme === CHUNK_SCHEME);
 
 // The [term, count] pairs that `text` holds, and its length in words.
 function termsIn(text, tf) {
@@ -9669,7 +9711,7 @@ function termsIn(text, tf) {
 // a chunk hardly gains by it: the reading ends when a full page scores at least as well as the next chunk did unmasked.
 // -> { scored, partial }; `partial`: MAX_UNSHOWN ended the reading before that. How common a word is (`df`) still counts
 // the unmasked text, so the order can tell that a guessed word is there (docs/REMOTE-MCP.md says so).
-function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
+function rescoreShown(scored, sources, chunksOf, scoreOf, opts, page, cap) {
   const out = [];
   let left = page + MAX_UNSHOWN;
   let partial = false;
@@ -9699,13 +9741,20 @@ function rescoreShown(scored, chunksOf, scoreOf, opts, page, cap) {
       partial = true;
       break;
     }
+    if (!isShown(sources[h.id], opts)) continue;
     const chunks = chunksOf(h.id);
     if (!chunks[h.chunk]) continue;
     left--;
-    const text = shownText(chunks, h.chunk, opts);
-    const seen = termsIn(text, h.tf);
+    const text = filledText(chunks, h.chunk, opts);
+    const seen = termsIn(text, h.tf); // without the words of the notes
     if (!seen.tf.length) continue;
-    out.push({ id: h.id, chunk: h.chunk, score: scoreOf(seen.tf, seen.len), text: text, hash: chunks[h.chunk].h });
+    out.push({
+      id: h.id,
+      chunk: h.chunk,
+      score: scoreOf(seen.tf, seen.len),
+      text: _remoteview.showNotes(text),
+      hash: chunks[h.chunk].h,
+    });
   }
   return { scored: out.sort((a, b) => b.score - a.score), partial: partial };
 }
@@ -9985,7 +10034,7 @@ function lexical(ctx, query, opts) {
   };
   let partial = false; // a remote client is told when not every match was read
   if (opts.maskText) {
-    const read = rescoreShown(scored, chunksOf, scoreOf, opts, page, cap);
+    const read = rescoreShown(scored, meta.sources, chunksOf, scoreOf, opts, page, cap);
     scored = read.scored;
     partial = read.partial || mineUnread > 0;
   }
@@ -10738,7 +10787,7 @@ async function semantic(ctx, query, opts) {
   for (const h of scored) {
     if (hits.length >= page) break;
     const used = seen[h.id] || 0;
-    if (used >= cap) continue;
+    if (used >= cap || !isShown(meta.sources[h.id], opts)) continue;
     let chunks = chunkCache.get(h.id);
     if (!chunks) {
       chunks = readChunks(chunkPath(ctx, h.id));
@@ -10748,6 +10797,8 @@ async function semantic(ctx, query, opts) {
     if (!c) continue;
     const shown = hitText(chunks, h.i, opts, ownCache, h.id);
     if (!shown) continue;
+    const away = opts.maskText ? filledText(chunks, h.i, opts) : '';
+    if (opts.maskText && !hasShown(away)) continue;
     const twin = c.h && seenHash.get(c.h);
     if (twin) {
       foldTwin(twin, h.id);
@@ -10776,7 +10827,7 @@ async function semantic(ctx, query, opts) {
       score: h.score,
       chunkHash: c.h || null,
       alsoIn: [],
-      snippet: makeSnippet(opts.maskText ? shownText(chunks, h.i, opts) : maskedBody.text, needlesForQuery),
+      snippet: makeSnippet(opts.maskText ? _remoteview.showNotes(away) : maskedBody.text, needlesForQuery),
     };
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
@@ -11062,7 +11113,7 @@ function expandHit(ctx, hit, opts) {
   const raw = hit.layer === 'raw';
   const lctx = raw ? rawCtx(ctx) : ctx;
   const meta = opts && opts._read ? searchMeta(lctx, opts._read) : readMeta(lctx);
-  if (!meta || !meta.sources[hit.id]) return null;
+  if (!meta || !meta.sources[hit.id] || !isShown(meta.sources[hit.id], opts || {})) return null;
   const chunks = readChunks(chunkPath(lctx, hit.id));
   const span = Math.max(0, Number(opts && opts.expand) || 0);
   let from = Math.max(0, hit.chunk - span);
@@ -11078,7 +11129,11 @@ function expandHit(ctx, hit, opts) {
   for (let i = from; i <= to; i++) {
     const mr = _convmask.maskConvOutput(chunks[i].text);
     maskedCount += mr.count;
-    parts.push(opts && opts.maskText ? shownText(chunks, i, { maskText: opts.maskText }) : mr.text);
+    parts.push(
+      opts && opts.maskText
+        ? shownText(chunks, i, { maskText: opts.maskText, toolContent: opts.toolContent })
+        : mr.text,
+    );
   }
   const src = meta.sources[hit.id];
   const titleRes = shownTitle(src, opts || {});
@@ -11118,7 +11173,13 @@ function contextPack(ctx, query, hits, opts) {
   let n = 0;
   const reads = searchReads(null); // one copy of the index list for all hits
   for (const hit of hits) {
-    const ex = expandHit(ctx, hit, { expand: expand, stats: stats, _read: reads, maskText: opts.maskText });
+    const ex = expandHit(ctx, hit, {
+      expand: expand,
+      stats: stats,
+      _read: reads,
+      maskText: opts.maskText,
+      toolContent: opts.toolContent,
+    });
     if (!ex) continue;
     const s = ex.source;
     const appLabel = s.app + (s.surface === 'subagent' ? ' (subagent)' : '');

@@ -17,7 +17,8 @@
 //     waiting room (MAX_LOGINS_WAITING) is full, and a refusal there is not counted as a failure.
 //   * Exposure: only the tools in the resolved --tools set (src/mcpexpose.js); `redact:false` is refused
 //     and every string in a result has its secrets and e-mail addresses masked before it leaves (src/remotemask.js),
-//     which also bounds the size of an answer.
+//     which also bounds the size of an answer. What tools were given and what they printed is not sent at all, unless the
+//     server was started with --tool-content (src/remoteview.js).
 //   * Audit: time, client id and tool name of every call go to keyflip's action log — never arguments. What a stranger
 //     can cause (registrations, refused logins) is written a few times an hour and counted beyond that.
 import http from 'http';
@@ -402,6 +403,7 @@ function start(ctx, opts) {
   const callOpts = {
     allowedTools: opts.allowedTools,
     remote: true,
+    toolContent: opts.toolContent === true,
     staleTracker: opts.staleTracker || _mcpstale.createTracker({ disabled: staleMode === 'off' }),
   };
   let chain = Promise.resolve();
@@ -837,11 +839,11 @@ function start(ctx, opts) {
     if (Array.isArray(result)) {
       const total = { left: MAX_ANSWER };
       for (let i = 0; i < result.length; i++) {
-        result[i] = redactResponse(result[i], total);
+        result[i] = redactResponse(result[i], total, callOpts.toolContent);
         // Masking takes the CPU: other requests get their turn between two answers.
         await new Promise(setImmediate);
       }
-    } else result = redactResponse(result);
+    } else result = redactResponse(result, undefined, callOpts.toolContent);
     const accept = String(req.headers.accept || '');
     if (accept.indexOf('text/event-stream') !== -1 && accept.indexOf('application/json') === -1) {
       res.writeHead(200, baseHeaders(Object.assign({ 'Content-Type': 'text/event-stream' }, extra)));

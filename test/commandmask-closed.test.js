@@ -6,14 +6,28 @@ import assert from 'node:assert';
 import { maskCommands } from '../src/commandmask.js';
 import { cutShown, maskRemote, maskTitle, partOf, redactResponse } from '../src/remotemask.js';
 import { SECRET_MARKER } from '../src/secretscan.js';
+import { messageText } from '../src/remoteview.js';
+import { ALL_LINES, FAKE } from './commandlines.js';
 
-const FAKE = 'kirazagaci';
 const T = String.raw;
 const answer = (v) => redactResponse({ result: { structuredContent: v } }).result.structuredContent;
-// As a text, as a note, as the text a mask is asked for alone, and in the middle of a message.
+// In what a tool printed, and in a field that holds a command.
 const hidden = function (text) {
   const line = text.replaceAll('§', FAKE);
   assert.ok(line.includes(FAKE), 'no secret in: ' + text);
+  for (const out of [
+    answer({ stdout: line }).stdout,
+    answer({ command: line }).command,
+    messageText({ text: line, machine: true }),
+    messageText({ text: '<bash-stdout>' + line + '</bash-stdout>' }),
+  ])
+    assert.ok(!out.includes(FAKE), text + ' -> ' + out);
+};
+// Also where a person or a model wrote it: as a text, as a note, as the text a mask is asked for alone, and in the middle
+// of a message.
+const hiddenInText = function (text) {
+  hidden(text);
+  const line = text.replaceAll('§', FAKE);
   for (const out of [
     answer({ content: line }).content,
     answer({ note: line }).note,
@@ -32,11 +46,11 @@ const hiddenIn = function (list) {
 
 test('a value that ends in backslashes ends at its quote, and the next one is read as a value', function () {
   for (const end of ['\\\\', '\\\\\\\\']) {
-    hidden('{"DB_PASSWORD":"elma' + end + '","API_TOKEN":"§"}');
-    hidden('tool --password "elma' + end + '" --token "§ §"');
+    hiddenInText('{"DB_PASSWORD":"elma' + end + '","API_TOKEN":"§"}');
+    hiddenInText('tool --password "elma' + end + '" --token "§ §"');
   }
-  hidden(T`{\"DB_PASSWORD\":\"elma\\\\\",\"API_TOKEN\":\"§ §\"}`);
-  hidden(T`tool --password "elma\" § §"`);
+  hiddenInText(T`{\"DB_PASSWORD\":\"elma\\\\\",\"API_TOKEN\":\"§ §\"}`);
+  hiddenInText(T`tool --password "elma\" § §"`);
 });
 
 test('an option and its value in one quoted piece: the value goes to the quote', function () {
@@ -51,8 +65,8 @@ test('an option and its value in one quoted piece: the value goes to the quote',
 });
 
 test('a block of YAML goes on behind an empty line', function () {
-  hidden('data:\n  SOMETHING_KEY: |\n    elma\n\n    §\n  \n    §\nkind: x');
-  hidden('SOMETHING_KEY: |-\n  elma\r\n\r\n  §\r\nkind: x');
+  hiddenInText('data:\n  SOMETHING_KEY: |\n    elma\n\n    §\n  \n    §\nkind: x');
+  hiddenInText('SOMETHING_KEY: |-\n  elma\r\n\r\n  §\r\nkind: x');
   assert.strictEqual(
     maskCommands('SOMETHING_KEY: |\n  elma\n\n  armut\n\nkind: x'),
     'SOMETHING_KEY: |\n  ' + SECRET_MARKER + '\n\nkind: x',
@@ -127,10 +141,10 @@ test('a sign that ends a command ends none inside a piece of a list', function (
 
 test('an empty value does not take the next option for its own', function () {
   for (const quote of ["'", '"']) {
-    hidden('curl -H $X-Api-Key: $ -H $Service-Key: §$ h'.replaceAll('$', quote));
-    hidden('tool -H $X-Api-Key: $ -H $Service-Key: §$ h'.replaceAll('$', quote));
-    hidden('tool --token $$ --signing-key $§ §$'.replaceAll('$', quote));
-    hidden('export $X_KEY=$ $Y_KEY=§ §$'.replaceAll('$', quote));
+    hiddenInText('curl -H $X-Api-Key: $ -H $Service-Key: §$ h'.replaceAll('$', quote));
+    hiddenInText('tool -H $X-Api-Key: $ -H $Service-Key: §$ h'.replaceAll('$', quote));
+    hiddenInText('tool --token $$ --signing-key $§ §$'.replaceAll('$', quote));
+    hiddenInText('export $X_KEY=$ $Y_KEY=§ §$'.replaceAll('$', quote));
   }
 });
 
@@ -153,18 +167,12 @@ test('of a command that can take a secret, the program and what is harmless is s
   const R = SECRET_MARKER;
   for (const [line, out] of [
     ['curl -sS -X POST -d a=1 https://h/x', `curl -sS -X POST -d ${R}`],
-    ['curl --silent --max-time 20 https://h/x | jq .', `curl --silent --max-time 20 ${R} | jq .`],
+    ['curl --silent --max-time 20 https://h/x | jq .', `curl --silent --max-time 20 ${R}`],
     ['mysql -h db -P 3306 -u root shop < dump.sql', `mysql -h ${R} -P ${R} -u ${R}`],
-    ['run `mysql -u root -p` for a prompt', `run \`mysql -u ${R} -p\` for a prompt`],
-    [
-      'docker login ghcr.io -u me --password-stdin && docker ps',
-      `docker login ${R} -u ${R} --password-stdin && docker ps`,
-    ],
-    ['echo "curl -u a:b h" done', `echo "curl -u ${R}" done`],
-    ['["mysql","-u","root","db"], x', `["mysql","-u","${R}","${R}"], x`],
-    ['curl -u a:b \\\n  -d x h\nnext line', `curl -u ${R} \\\n  -d ${R}\nnext line`],
+    ['docker login ghcr.io -u me --password-stdin && docker ps', `docker ${R} -u ${R} --password-stdin ${R}`],
+    ['curl -u a:b \\\n  -d x h\nnext line', `curl -u ${R}\n  -d ${R}`],
   ])
-    assert.strictEqual(maskRemote(line, true), out);
+    assert.strictEqual(answer({ command: line }).command, out);
   assert.deepStrictEqual(answer({ cmd: ['docker', 'run', '--rm', '-p', '8080:80', '--name', 'x', 'img'] }).cmd, [
     'docker',
     R,
@@ -180,7 +188,7 @@ test('of a command that can take a secret, the program and what is harmless is s
     assert.strictEqual(answer({ command: line }).command, line);
 });
 
-test('a configuration in a text: the pieces of a command go, whatever the program is and wherever it is named', function () {
+test('a configuration: the pieces of a command go, whatever the program is and wherever it is named', function () {
   for (const text of [
     '{\n  "command": "redis-cli",\n  "args": ["-a", "§"]\n}',
     '{\n  "args": [\n    "-p§"\n  ],\n  "command": "mysql"\n}',
@@ -191,11 +199,18 @@ test('a configuration in a text: the pieces of a command go, whatever the progra
     'args = ["one", "§"]',
   ])
     hidden(text);
-  const text = '{"command": "npx", "args": ["-y", "x"], "env": {"PORT": "80"}}';
-  assert.strictEqual(
-    maskRemote(text, true),
-    '{"command": "npx", "args": ["-y", "' + SECRET_MARKER + '"], "env": {"PORT": "80"}}',
-  );
+  // The same as fields of an answer, whatever the case of their names
+  for (const value of [
+    { entrypoint: ['unknown', 'one', FAKE] },
+    { Entrypoint: 'unknown ' + FAKE, Cmd: [FAKE] },
+    { Command: 'unknown ' + FAKE },
+    { Args: ['one', FAKE], Argv: ['one', FAKE] },
+    { commandLine: 'unknown ' + FAKE, command_line: 'unknown ' + FAKE },
+  ]) {
+    assert.ok(!JSON.stringify(answer(value)).includes(FAKE), JSON.stringify(answer(value)));
+    const text = redactResponse({ result: { content: [{ type: 'text', text: JSON.stringify(value) }] } });
+    assert.ok(!JSON.stringify(text).includes(FAKE), JSON.stringify(text));
+  }
 });
 
 test('a list with other brackets in it, a chain of calls, and a text in two pieces', function () {

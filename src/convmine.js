@@ -37,6 +37,9 @@ function stripReminders(text) {
     .trim();
 }
 
+// Did a host app, a hook or a tool write this message, whoever's role it stands in?
+const isMachineText = (text) => MACHINE_TURN.some((re) => re.test(String(text || '').trimStart()));
+
 function speakerOf(label, rest) {
   if (label !== 'User') return 'assistant';
   const s = rest.trimStart();
@@ -151,4 +154,4 @@ function typedText(text) {
   return speakerOf('User', s) === 'machine' ? '' : stripReminders(s);
 }
 
-export { seam, ownerTexts, joinPieces, typedText };
+export { seam, ownerTexts, joinPieces, typedText, isMachineText, stripReminders };

@@ -29,6 +29,7 @@ import * as config from './config.js';
 import * as vcs from './vcs.js';
 import { safeCause } from './redact.js';
 import { cutShown } from './remotemask.js';
+import { messageText } from './remoteview.js';
 
 const SCHEMA_VERSION = 1;
 const DIR_NAME = 'threads';
@@ -719,7 +720,7 @@ function timeline(ctx, thread, opts) {
         // between two decisions it did not follow.
         ts: m.ts || null,
         role: m.role,
-        text: m.text,
+        text: opts.maskText && !opts.toolContent ? messageText(m) : m.text,
         tools: m.tools,
         from: { kind: r.kind, id: r.id, label: r.label || r.id.slice(0, 8), account: r.account || null },
         file: r.file,

@@ -6,9 +6,9 @@ import assert from 'node:assert';
 import { maskRemote, maskTitle, partOf, redactResponse } from '../src/remotemask.js';
 import { maskCommands } from '../src/commandmask.js';
 import { SECRET_MARKER } from '../src/secretscan.js';
+import { messageText } from '../src/remoteview.js';
+import { FAKE, SECRET_LINES } from './commandlines.js';
 
-const FAKE = 'kirazagaci';
-const T = String.raw;
 const fill = (line) => line.replaceAll('§', FAKE);
 
 // What a remote client gets for this value of a field.
@@ -17,160 +17,14 @@ const shown = (value, field) =>
     field || 'content'
   ];
 
-const SECRET_LINES = {
-  options: [
-    'tool --access-token § --host h',
-    'tool --client-secret=§',
-    'tool --clientSecret §',
-    'tool -accesstoken §',
-    'tool --access-token:§',
-    'tool --db-password §',
-    'tool --db-passwd §',
-    'tool --db-pwd §',
-    'tool --storepass §',
-    'tool --signing-key §',
-    'tool --credential §',
-    'tool --basic-auth me:§',
-    'tool --bearer §',
-    'tool --session-cookie §',
-    'tool --pin §',
-    'tool --app-private §',
-    'tool --signature=§',
-    'tool --access-token \\\n    § next',
-    'tool --access-token `\n  § next',
-    'a chat program wrote it as —access-token §',
-    'Connect-Thing -ApiKey §',
-    'net use x /password:§',
-    'xfreerdp /u:me /p:§ /v:h',
-    'java -Dapp.key=§ -jar a.jar',
-  ],
-  quoted: [
-    "tool --access-token '§ §'",
-    'tool --access-token="§ §"',
-    "tool --access-token $'§\\nV'",
-    'tool --access-token $"§ §"',
-    'tool --access-token ab"§ §"cd',
-    "tool --access-token 'a'\\''§'",
-    'tool --access-token §\\ §',
-    'tool --access-token “§ §”',
-    'tool --access-token "§ §', // the quote was cut off
-    'bash -c "tool --access-token §"',
-    'bash -c "tool --access-token \'§ §\'"',
-  ],
-  users: [
-    'curl -u user:§ https://h/',
-    'curl -uuser:§ https://h/',
-    'curl -sSu user:§ https://h/',
-    "curl -u 'user:§ §' https://h/",
-    'curl --user=user:§ https://h/',
-    'curl -U me:§ --proxy-user me:§ https://h/',
-    'curl -X POST \\\n  -u \\\n  user:§ https://h/',
-    'curl -u §: https://h/', // the key is the user's name
-    'curl -u §:x-oauth-basic https://h/',
-    'other -u user:§',
-    'http -a me:§ GET h',
-    'smbclient //h/s -U me%§',
-    'lftp -u me,§ h',
-    'requests.get(u, auth=("me", "§"))',
-  ],
-  'options of one letter': [
-    'mysql -u root -p§ db',
-    "mysql -u root -p'§ §' db",
-    'mysqldump -u root -p §',
-    'mariadb-dump -p§ db',
-    'mongosh -u a -p §',
-    'sshpass -p § ssh h',
-    'sshpass -p§ ssh h',
-    'sudo docker login -u me -p § r.example',
-    'docker login -u me -p§ r.example',
-    'helm registry login r.example -u me -p §',
-    'az login --service-principal -u a -p §',
-    'redis-cli -h h -a § ping',
-    'sqlcmd -S s -U u -P §',
-    'ldapsearch -x -D cn=a -w §',
-    'unzip -P § a.zip',
-    '7z x -p§ a.7z',
-    'openssl enc -k §',
-    'ssh-keygen -t ed25519 -N § -f x',
-    'security add-generic-password -a a -s s -w §',
-    'plink -pw § h',
-    'htpasswd -b file me §',
-    'vault login §',
-    'gh secret set X_KEY --body §',
-    'gh secret set X_KEY -b§',
-    'ConvertTo-SecureString -AsPlainText "§" -Force',
-    'AZURE_STORAGE_KEY=§',
-  ],
-  headers: [
-    'curl -H "Authorization: Bearer §" h',
-    'curl -H "Authorization: Token § §" h',
-    "curl -H 'X-Service-Key: §' h",
-    "curl -H'X-Auth: §' h",
-    'curl --header "X-Session: § §" h',
-    'curl -b "a=1; sid=§" h',
-    'curl --cookie sid=§ h',
-  ],
-  addresses: [
-    'psql postgresql://app:§@db/x',
-    'psql "postgresql://h/x?user=u&password=§"',
-    'psql "host=h user=u password=§"',
-    'GET https://h/x?key=§&page=1',
-    'GET https://h/x?page=1&sig=§',
-  ],
-  variables: [
-    'SOMETHING_KEY=§ node x.js',
-    'export SOMETHING_KEY=§',
-    'SOMETHING_KEY="§ §" run',
-    "export SOMETHING_KEY=$'§'",
-    'SMTP_PASS=§ run',
-    'APP_CREDENTIALS=§ run',
-    'APP_AUTH=§ run',
-    'STRIPE_KEY_LIVE=§',
-    'STRIPE_KEY_2=§',
-    'stripe_key=§ run',
-    'docker run -e SOMETHING_KEY=§ img',
-    'docker run -e "SOMETHING_KEY=§ §" img',
-    'set SOMETHING_KEY=§',
-    'setx SOMETHING_KEY §',
-    'set -x SOMETHING_KEY §',
-    'ENV SOMETHING_KEY §',
-    'npm config set //r.example/:_authToken §',
-    'aws configure set aws_secret_access_key §',
-    'echo ${SOMETHING_KEY:-§}',
-    '$env:SOMETHING_KEY="§"',
-    "$env:SOMETHING_KEY = '§ §'",
-    'Set-Item env:SOMETHING_KEY §',
-    '[Environment]::SetEnvironmentVariable("SOMETHING_KEY", "§", "User")',
-    'os.environ["SOMETHING_KEY"] = "§"',
-    "process.env.SOMETHING_KEY = '§';",
-    'SOMETHING_KEY = §',
-  ],
-  'in JSON and YAML': [
-    'run ["tool","--access-token","§","x"]',
-    "Popen(['curl', '-u', 'me:§', u])",
-    '["docker","login","-p","§"]',
-    '["mysql","-p§"]',
-    '["env","SOMETHING_KEY=§ §","x"]',
-    '[\n  "tool",\n  "--access-token",\n  "§"\n]',
-    T`run [\"tool\",\"--access-token\",\"§\"]`,
-    T`{\"command\":\"tool --access-token '§ §'\"}`,
-    T`{\\\"SOMETHING_KEY\\\":\\\"§\\\"}`,
-    T`first\nSOMETHING_KEY=§\nlast`,
-    '{"env":{"SOMETHING_KEY":"§"}}',
-    '{"name":"SOMETHING_KEY","value":"§"}',
-    'env:\n  - name: SOMETHING_KEY\n    value: §\n',
-    'env:\n  SOMETHING_KEY: §\n',
-    'data:\n  SOMETHING_KEY: |\n    §\n    §\nkind: x',
-    'args:\n  - --access-token\n  - §\n',
-    'args: [--access-token, §, x]',
-  ],
-};
-
 for (const [name, lines] of Object.entries(SECRET_LINES))
   test('a remote client does not get the secret of a command line: ' + name, function () {
     for (const line of lines) {
       const text = fill(line);
       assert.ok(text.includes(FAKE), 'the table has no secret in: ' + line);
+      for (const out of [shown(text, 'stdout'), shown(text, 'command'), messageText({ text: text, machine: true })])
+        assert.ok(!out.includes(FAKE), line + ' -> ' + out);
+      if (name === 'places that only the program knows') continue;
       // as a message of a conversation, in the middle of one, and in a field of another kind
       for (const out of [shown(text), shown('I ran this:\n\n' + text + '\n\nand it worked'), shown(text, 'note')])
         assert.ok(!out.includes(FAKE), line + ' -> ' + out);
@@ -214,11 +68,13 @@ test('a command line kept as a list is read as one, whatever its field is called
       assert.ok(!JSON.stringify(out).includes(FAKE), field + ': ' + JSON.stringify(out));
       assert.strictEqual(out[0], list[0], 'the program stays');
     }
-  assert.deepStrictEqual(shown({ STRIPE_KEY: FAKE, SORT_KEY: 'name', PORT: '80' }, 'env'), {
+  assert.deepStrictEqual(shown({ STRIPE_KEY: FAKE, OTHER: FAKE, REF: '$X', PORT: 80 }, 'env'), {
     STRIPE_KEY: '«keyflip_redacted»',
-    SORT_KEY: 'name',
-    PORT: '80',
+    OTHER: '«keyflip_redacted»',
+    REF: '$X',
+    PORT: 80,
   });
+  assert.deepStrictEqual(shown({ SORT_KEY: 'name', PORT: '80' }, 'settings'), { SORT_KEY: 'name', PORT: '80' });
   for (const at of ['name', 'key'])
     assert.ok(!JSON.stringify(shown([{ [at]: 'STRIPE_KEY', value: FAKE }], 'env')).includes(FAKE));
   // The program in a field of its own
@@ -303,15 +159,7 @@ test('the name before a password is masked with it: it can be a key, and the pas
   const key = 'xK9vQ2mT7pLw4RzB8nHc';
   for (const user of [FAKE, key])
     for (const fill of ['unused', 'none', 'x', 'ignored', 'anything', 'oauth2'])
-      for (const start of [
-        'curl -u ',
-        'curl --user ',
-        'curl --user=',
-        'curl -sSu ',
-        'tool -u ',
-        'http -a ',
-        'ab -A ',
-      ]) {
+      for (const start of ['curl -u ', 'curl --user ', 'curl --user=', 'tool -u ']) {
         const line = start + user + ':' + fill + ' https://h/';
         assert.ok(!shown(line).includes(user), line + ' -> ' + shown(line));
       }
@@ -349,7 +197,6 @@ test('a value of several words goes to its end, however it is quoted and however
     "tool --password $'elma §'",
     'tool --token elma\\ §',
     "tool --token 'elma §",
-    "sshpass -p 'elma'\\''armut §'",
     'DB_PASSWORD: |\n  elma\n  §\nz: 1',
     'docker run -e \'GCP_CREDENTIALS={"type": "' + long + '", "k": "§"}\' img',
     'export "X_KEY=' + long + '§"',
@@ -494,16 +341,4 @@ test('pieces of a list: also after a cut preview, behind a long piece, and with 
   }
   const name = 'STRIPE' + '_1234567'.repeat(30) + '_KEY';
   assert.ok(!JSON.stringify(redactResponse({ result: { structuredContent: { [name]: FAKE } } })).includes(FAKE));
-});
-
-test('a quoted value at a place that a program knows goes also when it begins like a sentence', function () {
-  for (const line of [
-    "mysql -p 'a § b'",
-    "docker login -u bob -p 'for §' r",
-    "vault login 'a §'",
-    "gh secret set A --body 'for §'",
-  ])
-    assert.ok(!maskCommands(line.replace('§', FAKE)).includes(FAKE), line);
-  const prose = 'use `mysql -p` for a prompt';
-  assert.strictEqual(maskCommands(prose), prose);
 });
