@@ -465,9 +465,14 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
-    const json = k === 'content' && v.format === 'json' ? jsonOf(v[k]) : null;
+    const json = !secret && !values && k === 'content' && v.format === 'json' ? jsonOf(v[k]) : null;
     if (json) {
-      out[name] = asJson(redactResult(json, depth + 1, undefined, room));
+      // Its quotes and indents are characters of this answer too.
+      const max = Math.max(0, room.left);
+      const text = asJson(redactResult(json, depth + 1, undefined, room));
+      room.left = Math.min(room.left, Math.max(0, max - text.length));
+      if (text.length > max) room.cut = true;
+      out[name] = text.length > max ? text.slice(0, cutAt(text, max)) + CUT : text;
       continue;
     }
     const field = secret

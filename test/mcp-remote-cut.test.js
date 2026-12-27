@@ -16,7 +16,7 @@ import * as _mcpstale from '../src/mcpstale.js';
 import { seam } from '../src/convmine.js';
 import { cutText } from '../src/transcript.js';
 import * as convwrites from '../src/convwrites.js';
-import { cutShown, keyHeads, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
+import { MAX_ANSWER, cutShown, keyHeads, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
 
 // The mask knows the first value by the `@` behind it, and the second one by a word far in front of it.
 const LOGIN = 'https://user:FAKEkirazagaci@host.example/';
@@ -345,6 +345,23 @@ test('remote MCP tools: a chat asked for as JSON can be parsed, and holds no sec
   const long = await call(ctx, 'keyflip_conv_show', { id: sidOf(9), format: 'json', max_chars: 5000 }, true);
   assert.equal(long.truncated, true);
   assert.ok(long.content.length < 5100 && !long.content.includes('FAKEkiraz'));
+});
+
+test('remote MCP tools: JSON text in an answer keeps the size limit, and a secret field stays hidden', function () {
+  const answer = (sc) => _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: sc } }).result;
+  for (const field of ['env', 'headers', 'password']) {
+    const sc = { [field]: { format: 'json', content: '{"note":"FAKEkiraz"}' } };
+    assert.ok(!JSON.stringify(answer(sc)).includes('FAKEkiraz'), field);
+  }
+  const messages = Array.from({ length: 5000 }, () => ({ role: 'user', text: '"\\'.repeat(50) }));
+  const small = answer({
+    format: 'json',
+    content: JSON.stringify({ messages: messages.slice(0, 9) }),
+  }).structuredContent;
+  assert.deepEqual(JSON.parse(small.content).messages, messages.slice(0, 9));
+  const big = answer({ format: 'json', content: JSON.stringify({ messages: messages }) }).structuredContent;
+  assert.ok(big.content.length < MAX_ANSWER + 100, String(big.content.length));
+  assert.ok(big.answerTruncated);
 });
 
 test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {
