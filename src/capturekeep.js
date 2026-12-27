@@ -261,6 +261,8 @@ function forgetAccount(ctx, account) {
   } catch (e) {
     failed(app, 'read', e);
   }
+  // A name that is no valid account name (a copied `work 2.json`) has no folder of its own: it maps to another account's.
+  if (safeSegment(account) !== account) return stays;
   SURFACES.forEach(function (s) {
     const base = surfaceDir(ctx, account, s);
     try {
@@ -334,6 +336,20 @@ function backupCli(ctx, account, blob, opts) {
   files[UNCONFIRMED] = 'It is not known that this login belongs to the account.\n';
   files['cli.json'] = blob;
   return backup(ctx, account, 'cli', files, { whole: true });
+}
+
+// A login that is not known to belong to `account`, kept once: a set that already holds it is used again.
+// -> { dir, isNew }; dir is null when it could not be written.
+function keepUnconfirmed(ctx, account, blob) {
+  const had = list(ctx, account, 'cli').find(function (b) {
+    try {
+      return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === blob;
+    } catch {
+      return false;
+    }
+  });
+  if (had) return { dir: had.dir, isNew: false };
+  return { dir: backupCli(ctx, account, blob, { unconfirmed: true }), isNew: true };
 }
 
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,
@@ -478,6 +494,7 @@ export {
   backupBrowser,
   backupBrowserLogin,
   backupCli,
+  keepUnconfirmed,
   saveCli,
   forgetAccount,
   list,

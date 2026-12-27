@@ -369,6 +369,7 @@ function info(store, name, nowMs) {
 }
 
 export {
+  parseBlob,
   AUTHORIZE_URL,
   SUCCESS_URL,
   SCOPE,

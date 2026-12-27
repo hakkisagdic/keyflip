@@ -68,8 +68,8 @@ function copyOver(src, dest) {
   }
 }
 
-// skip: names left out at the top level, besides what is never copied. inner: srcDir is not the top level.
-function copyInto(srcDir, destDir, skip, inner) {
+// skip: names left out at the top level, besides what is never copied. top: the folder at the top that srcDir is in.
+function copyInto(srcDir, destDir, skip, top) {
   let entries = [];
   try {
     entries = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -81,10 +81,10 @@ function copyInto(srcDir, destDir, skip, inner) {
     if (skip && skip.indexOf(ent.name) !== -1) return;
     if (ent.isDirectory()) {
       if (secretpaths.SECRET_DIRS.indexOf(ent.name) !== -1) return;
-      if (!inner && SKIP_AT_TOP.indexOf(ent.name) !== -1) return;
-      n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name), [], true);
+      if (!top && SKIP_AT_TOP.indexOf(ent.name) !== -1) return;
+      n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name), [], top || ent.name);
     } else if (ent.isFile()) {
-      if (skipFile(ent.name)) return;
+      if (skipFile(ent.name) || secretpaths.isLoginNote(top, ent.name)) return;
       fs.mkdirSync(destDir, { recursive: true });
       copyOver(path.join(srcDir, ent.name), path.join(destDir, ent.name));
       n++;

@@ -5,7 +5,6 @@
 
 // { file: { function: number of writes } }
 export const AROUND = {
-  'accountdir.js': { syncBack: 1 },
   'browser.js': { saveSession: 2, forgetAccount: 1 },
   'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
   'cli.js': { cmdAddToken: 1, wipeKeyflipData: 2 },
@@ -17,14 +16,13 @@ export const AROUND = {
   'login.js': { performLogin: 1, captureFromIso: 1, performLoginManual: 1, performLongLived: 2 },
   'oauth.js': { refreshOneInternal: 1 },
   'qoder.js': { capture: 2, removeCapture: 1 },
-  'session.js': { syncBack: 2 },
+  'session.js': { saveBack: 1, endSession: 1 },
   'transfer.js': { applyImport: 1 },
   'stores/file.js': { '(top)': 3 },
   'stores/index.js': { '(top)': 7 },
 };
 
 export const OTHER = {
-  'accountdir.js': { prepare: 3, forgetDir: 2 },
   'antigravity.js': { writeActive: 1, writeLastUsage: 1, capture: 2 },
   'appauth.js': {
     copyCookieDb: 2,
@@ -102,7 +100,7 @@ export const OTHER = {
   'provider.js': { add: 2, fork: 3, remove: 3, use: 2, useOfficial: 2, speedtest: 2 },
   'qoder.js': { switchTo: 2 },
   'refresh.js': { saveMetrics: 1, refreshAntigravity: 1, extractClaudeSession: 5, tick: 2 },
-  'session.js': { writeManifest: 1, syncShared: 2, prepareSession: 1 },
+  'session.js': { noteKnown: 1, writeManifest: 1, syncShared: 2, prepareSession: 1 },
   'surfacesteps.js': { writePending: 1, clearPending: 1, skippedForConsent: 1 },
   'toolusage.js': { writeCache: 1 },
   'verify.js': { sessionCookieInfo: 2 },

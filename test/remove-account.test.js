@@ -224,6 +224,126 @@ function cli(ctx, args) {
   return spawnSync(process.execPath, [BIN].concat(args), { env: env, encoding: 'utf8' });
 }
 
+test('a folder that was signed in to another account keeps that login and is named', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const own = accountdir.prepare(ctx, 'work', {}).dir;
+  const ses = session.prepareSession(ctx, 'work', { share: false });
+  const other = { accountUuid: 'uuid-other', emailAddress: 'other@example.com' };
+  [own, ses].forEach(function (dir) {
+    fs.writeFileSync(path.join(dir, '.credentials.json'), blob('other'));
+    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: other }));
+  });
+  const stays = core.removeProfile(ctx, 'work').stays;
+  assert.deepStrictEqual(
+    stays.map((s) => s.path),
+    [own, ses],
+  );
+  assert.match(stays[1].why, /signed in to another account/);
+  [own, ses].forEach((dir) => {
+    assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('other'));
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')).oauthAccount, other);
+  });
+  // Nor does it go afterwards, when the session ends or the background service passes.
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'removed');
+  assert.deepStrictEqual(accountdir.syncBackAll(ctx), [{ account: 'work', result: 'wrong-account' }]);
+  [own, ses].forEach(function (dir) {
+    assert.strictEqual(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'), blob('other'));
+  });
+});
+
+test("the removed account's own login goes also from a folder that names another account", function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const ses = session.prepareSession(ctx, 'work', { share: false });
+  const other = { accountUuid: 'uuid-other', emailAddress: 'other@example.com' };
+  fs.writeFileSync(path.join(ses, '.claude.json'), JSON.stringify({ oauthAccount: other }));
+  assert.deepStrictEqual(core.removeProfile(ctx, 'work').stays, []);
+  assert.ok(!fs.existsSync(path.join(ses, '.credentials.json')));
+});
+
+test('a login file that cannot be deleted is named, and the removal goes on to its end', function (t) {
+  for (const other of [false, true]) {
+    const ctx = makeCtx();
+    save(ctx, 'work');
+    const own = accountdir.prepare(ctx, 'work', {}).dir;
+    const ses = session.prepareSession(ctx, 'work', { share: false });
+    const id = { accountUuid: 'uuid-other', emailAddress: 'other@example.com' };
+    if (other) fs.writeFileSync(path.join(ses, '.claude.json'), JSON.stringify({ oauthAccount: id }));
+    const rmSync = fs.rmSync;
+    const mock = t.mock.method(fs, 'rmSync', function (p, o) {
+      if (String(p).endsWith('.credentials.json')) throw Object.assign(new Error('no'), { code: 'EACCES' });
+      return rmSync(p, o);
+    });
+    const stays = core.removeProfile(ctx, 'work').stays;
+    assert.deepStrictEqual(
+      stays.map((s) => s.path),
+      [own, ses].map((d) => path.join(d, '.credentials.json')),
+    );
+    assert.match(stays[1].why, /EACCES/);
+    assert.strictEqual(ctx.store.getProfile('work'), null);
+    assert.ok(!profiles.exists(ctx.configDir, 'work'));
+    if (!other) assert.match(session.endSession(ctx, 'work').note, /could not be deleted \(EACCES\)/);
+    mock.mock.restore();
+  }
+});
+
+test('a login file that could not be deleted is not saved as the next account of that name', function (t) {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  const ses = session.prepareSession(ctx, 'work', { share: false });
+  fs.writeFileSync(path.join(ses, '.credentials.json'), blob('renewed')); // by a session that was killed
+  const mock = t.mock.method(fs, 'rmSync', function () {
+    throw Object.assign(new Error('no'), { code: 'EPERM' });
+  });
+  core.removeProfile(ctx, 'work');
+  mock.mock.restore();
+  assert.ok(fs.existsSync(path.join(ses, '.credentials.json')));
+  profiles.write(ctx.configDir, { name: 'work', email: '' });
+  ctx.store.setProfile('work', blob('second'));
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.strictEqual(ctx.store.getProfile('work'), blob('second'));
+});
+
+test('an account known by its e-mail only: a folder of another account keeps its login', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  profiles.write(ctx.configDir, { name: 'work', email: 'work@example.com', oauthAccount: {} });
+  const ses = session.prepareSession(ctx, 'work', { share: false });
+  fs.writeFileSync(path.join(ses, '.credentials.json'), blob('other'));
+  fs.writeFileSync(path.join(ses, '.claude.json'), '{"oauthAccount":{"emailAddress":"other@example.com"}}');
+  assert.deepStrictEqual(
+    core.removeProfile(ctx, 'work').stays.map((s) => s.path),
+    [ses],
+  );
+  assert.strictEqual(fs.readFileSync(path.join(ses, '.credentials.json'), 'utf8'), blob('other'));
+});
+
+test('an account of the same name removed earlier does not speak for this one', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work');
+  core.removeProfile(ctx, 'work');
+  profiles.write(ctx.configDir, { name: 'work', email: '' });
+  ctx.store.setProfile('work', blob('second'));
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  core.removeProfile(ctx, 'work');
+  fs.writeFileSync(path.join(dir, '.credentials.json'), blob('second renewed'));
+  const second = { accountUuid: 'uuid-second', emailAddress: 'second@example.com' };
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: second }));
+  session.endSession(ctx, 'work');
+  assert.ok(!fs.existsSync(path.join(dir, '.credentials.json')));
+});
+
+test('a copied metadata file does not cost the backups of the account its name maps to', function () {
+  const ctx = makeCtx();
+  save(ctx, 'work_2');
+  save(ctx, 'work 2');
+  const kept = 'capture-backups/work_2/cli/2026-12-01T10-00-00-000Z/cli.json';
+  put(ctx, kept);
+  core.removeProfile(ctx, 'work 2');
+  assert.ok(fs.existsSync(path.join(ctx.configDir, kept)));
+});
+
 test('the command says what stays, and does not take the login from under a parallel session', async function () {
   const ctx = makeCtx();
   save(ctx, 'work');
