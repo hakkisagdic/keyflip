@@ -417,6 +417,76 @@ test('keyflip add saves a login under its own organization, or asks which accoun
   assert.strictEqual(profiles.list(ctx.configDir).length, 3);
 });
 
+// a was saved by an older keyflip, which did not keep the organization; b has the same account id in org-b.
+test('an account saved without its organization never takes the login of another one', async function () {
+  const make = () => {
+    const ctx = makeCtx();
+    save(ctx, 'a', who('work'), login('a', 4));
+    save(ctx, 'b', who('work', 'org-b'), login('b', 4));
+    save(ctx, 'c', who('home', 'org-c'), login('c', 4));
+    return ctx;
+  };
+  const server = (ctx, org) => {
+    const said = { account: { uuid: 'uuid-work', email: 'work@example.com' }, organization: { uuid: org } };
+    ctx.fetch = async () => ({ ok: true, status: 200, json: async () => said });
+    return core.prepareSwitch(ctx);
+  };
+  const names = (ctx) => profiles.list(ctx.configDir).join(' ');
+  // Claude renewed the login of b. Every way that saves it finds b, and a switch to a puts the login of a in place.
+  const renewed = login('b-renewed', 9);
+  for (const save of [
+    (ctx) => core.performSwitch(ctx, 'a'),
+    (ctx) => core.performSwitch(ctx, 'c'),
+    (ctx) => core.addCurrent(ctx),
+  ]) {
+    const ctx = make();
+    core.performSwitch(ctx, 'b');
+    ctx.store.setLive(renewed);
+    assert.strictEqual((await server(ctx, 'org-b')).name, 'b');
+    save(ctx);
+    assert.deepStrictEqual(both(ctx), [login('a', 4), renewed]);
+    assert.strictEqual(profiles.read(ctx.configDir, 'a').oauthAccount.organizationUuid, undefined);
+    assert.strictEqual(names(ctx), 'a b c');
+  }
+  let ctx = make();
+  core.performSwitch(ctx, 'b');
+  ctx.store.setLive(renewed);
+  await server(ctx, 'org-b');
+  core.performSwitch(ctx, 'a');
+  assert.strictEqual(ctx.store.getLive(), login('a', 4));
+  // A sign-in and a one-year token for org-b go there too.
+  ctx = make();
+  assert.strictEqual(signIn(ctx, 'org-b'), 'b');
+  assert.strictEqual(ctx.store.getProfile('a'), login('a', 4));
+  const year = blob({ accessToken: 'AT-FAKE-year', expiresAt: NOW + 8000 * HOUR, scopes: ['user:inference'] });
+  const mint = async () => ({ email: 'work@example.com', org: 'org-b', expiresAt: '2027-12-01', blob: year });
+  assert.strictEqual((await loginmod.performLongLived(make(), { mint: mint })).name, 'b');
+  ctx = make();
+  const isB = { code: 'name-taken', message: /belongs to the saved account 'b', not to 'a'; nothing was saved/ };
+  await assert.rejects(loginmod.performLongLived(ctx, { name: 'a', mint: mint }), isB);
+  assert.throws(() => signIn(ctx, 'org-b', { name: 'a' }), isB);
+  assert.ok(!ctx.store.getProfile(longtoken.storeName('a')));
+  assert.strictEqual((await loginmod.performLongLived(ctx, { name: 'b', mint: mint })).name, 'b');
+  // Another organization: it is a, or an account that is not saved. The person says which, and a switch keeps a copy.
+  ctx = make();
+  assert.throws(() => signIn(ctx, 'org-d'), { code: 'name-needed' });
+  assert.strictEqual(signIn(ctx, 'org-d', { name: 'a' }), 'a');
+  ctx = make();
+  ctx.store.setLive(login('d', 9));
+  writeClaude(ctx, { oauthAccount: who('work', 'org-d') });
+  await server(ctx, 'org-d');
+  assert.throws(() => core.addCurrent(ctx), /name it, for example: keyflip add a$/);
+  assert.match(core.performSwitch(ctx, 'c').note, /not certain that it belongs to a;/);
+  assert.deepStrictEqual(both(ctx), [login('a', 4), login('b', 4)]);
+  assert.deepStrictEqual(kept(ctx, 'a'), [login('d', 9)]);
+  // Its own login says that it is a: the organization is kept from then on.
+  ctx = make();
+  core.performSwitch(ctx, 'a');
+  assert.strictEqual((await server(ctx, 'org-a')).name, 'a');
+  core.performSwitch(ctx, 'c');
+  assert.strictEqual(profiles.read(ctx.configDir, 'a').oauthAccount.organizationUuid, 'org-a');
+});
+
 // The same person in two organizations: a and b, saved under those names.
 function twoOrgs() {
   const ctx = makeCtx();
@@ -450,6 +520,7 @@ test('a sign-in is saved under its own organization, never under the first accou
   assert.throws(() => signIn(ctx, null), { code: 'name-needed', message: /a, b\. Nothing was saved/ });
   for (const name of ['a', 'b'])
     assert.throws(() => signIn(ctx, name === 'a' ? 'org-b' : 'org-a', { name: name }), { code: 'name-taken' });
+  assert.throws(() => signIn(ctx, 'org-c', { name: 'a' }), { message: /is saved for another organization/ });
   assert.deepStrictEqual(both(ctx), [login('a', 4), login('b', 4)]);
   assert.strictEqual(signIn(ctx, null, { name: 'b' }), 'b');
   assert.strictEqual(ctx.store.getProfile('a'), login('a', 4));

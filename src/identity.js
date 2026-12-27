@@ -129,11 +129,13 @@ function accountInfo(prev, sure, label) {
   return { oauthAccount: Object.assign({}, given(prev), other ? null : l, said), byLabel: !!label && !other };
 }
 
-// Which saved account is `acct` (an oauthAccount: a label, or what the profile endpoint said)? By the account id, with the
-// organization id when both sides have one; then by the e-mail in any letter case, unless an id says otherwise. One
-// person can have the same e-mail, and the same account id, in two organizations.
-// Two saved names of one account (the same account id, organizations that do not differ; or the same e-mail in the same
-// organization) are no doubt: the one that holds the live login (live: its fingerprints) is meant, else the first.
+// Which saved account is `acct` (an oauthAccount: a label, or what the profile endpoint said)? The one saved with its
+// organization id (without one, when acct names none: such a label comes from that saved account); else by the account id,
+// then by the e-mail in any letter case, unless an id says otherwise. One person can have the same e-mail, and the same
+// account id, in two organizations: an account saved without its organization is not certain when it can just as well be
+// one of the others.
+// Two saved names of one account (the same account id, or the same e-mail, and the same organization, or none beside the
+// same account id) are no doubt: the one that holds the live login (live: its fingerprints) is meant, else the first.
 // -> { name, among, fits, likely, same }: name is null when none is certain. Then among names the saved accounts that come
 // near, fits says whether it can be one of them (false: an id says that it is none), and likely is the first of those it
 // can be: good enough to show an account as the active one, never to save a login there. same: all names of that account.
@@ -156,25 +158,24 @@ function whichSaved(ctx, acct, live) {
       };
     })
     .filter((s) => s.byId || s.byEmail);
+  const canBe = (s, t) => !differ(s.uuid, t.uuid) && !differ(s.org, t.org);
   const oneAccount = (s, t) =>
-    !differ(s.uuid, t.uuid) &&
-    !differ(s.org, t.org) &&
-    ((!!s.uuid && s.uuid === t.uuid) || (!!s.org && s.org === t.org && profiles.sameEmail(s.email, t.email) === true));
+    canBe(s, t) &&
+    !s.org === !t.org &&
+    ((!!s.uuid && s.uuid === t.uuid) || (!!s.org && profiles.sameEmail(s.email, t.email) === true));
   const allOne = (list) => list.every((s, i) => list.slice(i + 1).every((t) => oneAccount(s, t)));
   const fits = near.filter((s) => !s.other);
-  let hits = fits.filter((s) => s.byId);
-  // Beside another account with the same e-mail, the e-mail alone says nothing.
-  if (!hits.length) hits = allOne(near) ? fits : fits.filter((s) => s.byOrg);
+  const others = near.filter((s) => s.other);
+  let hits = fits.filter((s) => s.byOrg || (s.byId && !s.org && !a.organizationUuid));
+  if (!hits.length) hits = fits.filter((s) => !others.some((t) => canBe(s, t)));
+  if (hits.some((s) => s.byId)) hits = hits.filter((s) => s.byId);
   let same = [];
   if (hits.length > 1 && allOne(hits)) {
     same = hits.map((s) => s.name);
     const meant = holdersOf(ctx, live || {}, same)[0] || same[0];
     hits = hits.filter((s) => s.name === meant);
   }
-  for (const by of ['byOrg', 'byEmail']) {
-    const closer = hits.filter((s) => s[by]);
-    if (hits.length > 1 && closer.length) hits = closer;
-  }
+  if (hits.length > 1 && hits.some((s) => s.byEmail)) hits = hits.filter((s) => s.byEmail);
   if (hits.length === 1) return { name: hits[0].name, among: [], fits: true, likely: hits[0].name, same: same };
   return {
     name: null,

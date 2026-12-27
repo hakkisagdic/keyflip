@@ -233,6 +233,21 @@ function whichOfThem(email, names) {
   return e;
 }
 
+// Can the sign-in (saved: savedForLogin's answer for it) be the account saved as `name`?
+const canBeThat = (saved, name) => (saved.fits ? saved.among : []).concat(saved.same, saved.name || []).includes(name);
+
+function notThatOne(saved, name, email) {
+  const e = /** @type {any} */ (
+    new Error(
+      saved.name
+        ? `this login belongs to the saved account '${saved.name}', not to '${name}'; nothing was saved. Use the name '${saved.name}'`
+        : `'${name}' is saved for another organization of ${email}; nothing was saved. Give this login its own name`,
+    )
+  );
+  e.code = 'name-taken';
+  return e;
+}
+
 // Read the credential an isolated `claude auth login` just wrote, resolve the real
 // identity (guard against the browser-session mismatch), and save it as a profile.
 // Throws Error with `.code` on failure. Shared by the auto and manual login paths.
@@ -268,20 +283,7 @@ function captureFromIso(ctx, isoDir, env, opts) {
   const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
   // The same e-mail can be saved for two organizations.
   const saved = savedForLogin(ctx, em, org);
-  const canBe = (saved.fits ? saved.among : []).concat(saved.same, saved.name || []);
-  if (named && want && canBe.indexOf(named) === -1) {
-    const e = /** @type {any} */ (
-      new Error(
-        "'" +
-          named +
-          "' is saved for another organization of " +
-          em +
-          '; nothing was saved. Give this login its own name',
-      )
-    );
-    e.code = 'name-taken';
-    throw e;
-  }
+  if (named && want && !canBeThat(saved, named)) throw notThatOne(saved, named, em);
   const existing = named && want ? named : saved.name;
   if (!existing && saved.fits && !opts.name) throw whichOfThem(em, saved.among);
   const finalName = existing || opts.name || (em ? core.freeName(ctx, em) : core.autoName(ctx, ''));
@@ -488,6 +490,9 @@ async function performLongLived(ctx, opts) {
     now: now,
   });
   if (meta) meta = profiles.read(ctx.configDir, name); // the click takes minutes: the account may be removed by now
+  // An account saved without its organization: the token can be of another saved one.
+  const whose = meta && metaEmail && !org && res.org ? savedForLogin(ctx, metaEmail, res.org) : null;
+  if (whose && !canBeThat(whose, name)) throw notThatOne(whose, name, metaEmail);
   // No profile matched up front (bare `--long-lived` or a new name): the token says who it is.
   if (!meta) {
     const em = res.email || '';
