@@ -3,7 +3,7 @@
 import './setup.js';
 import test from 'node:test';
 import assert from 'node:assert';
-import { redactResponse } from '../src/remotemask.js';
+import { maskRemote, maskTitle, partOf, redactResponse } from '../src/remotemask.js';
 import { maskCommands } from '../src/commandmask.js';
 import { SECRET_MARKER } from '../src/secretscan.js';
 
@@ -412,4 +412,105 @@ test('a line without a break is not read again from every place in it', function
     }
     assert.ok(best < 0.6, part + ' took ' + best + ' s');
   }
+});
+
+test('the options of every program: a value that holds the option again and again is read once', function () {
+  const places = [
+    ['curl -u', 'a:'],
+    ['http -a', 'a:'],
+    ['ab -A', 'a:'],
+    ['lftp -u', 'a,'],
+    ['smbclient -U', 'a%'],
+    ['mysql -p', 'a'],
+    ['mongodump -p', 'a'],
+    ['sshpass -p', 'a'],
+    ['docker login -p', 'a'],
+    ['7z -p', 'a'],
+    ['redis-cli -a', 'a'],
+    ['sqlcmd -P', 'a'],
+    ['ldapsearch -w', 'a'],
+    ['ssh-keygen -N', 'a'],
+    ['openssl -k', 'a'],
+    ['security -w', 'a'],
+    ['htpasswd -b f u', ' a'],
+    ['gh secret set X -b', 'a'],
+    ['tool --password=', 'a'],
+    ['curl -H "X-Api-Key: ', 'a'],
+    ['curl -b ', 'a='],
+  ];
+  for (const [place, value] of places) {
+    const flag = place.slice(place.lastIndexOf(' '));
+    // the option repeated inside its own value, and the whole command inside it
+    for (const part of [
+      flag.trim() + value,
+      '"' + flag.trim() + value,
+      '\\"' + place + value + '"',
+      '"' + place + value,
+    ]) {
+      const s = place + value + part.repeat(Math.ceil(60000 / part.length));
+      let best = Infinity;
+      for (let i = 0; i < 3 && best > 0.1; i++) {
+        const start = process.cpuUsage().user;
+        maskCommands(s);
+        best = Math.min(best, (process.cpuUsage().user - start) / 1e6);
+      }
+      assert.ok(best < 0.4, place + ' … ' + part + ' took ' + best + ' s');
+    }
+  }
+});
+
+test('more shapes that were read again and again: a quote that does not close, a block, a long name, a list', function () {
+  const slashes = '\\'.repeat(9);
+  const answer = (v) => redactResponse({ result: { structuredContent: v } });
+  const shapes = {
+    'a quote that does not close': () => maskRemote(('X_KEY=a' + slashes + '"b ').repeat(4000)),
+    'many of them in one word': () => maskRemote('--token a' + (slashes + '"a').repeat(7000)),
+    'a block that is no secret': () => maskRemote('  X_KEY: |\n  {a}\n'.repeat(4500)),
+    'a long name of a list': () => answer({ ['A_'.repeat(20000)]: Array(2000).fill(1) }),
+  };
+  for (const [what, run] of Object.entries(shapes)) {
+    let best = Infinity;
+    for (let i = 0; i < 3 && best > 0.1; i++) {
+      const start = process.cpuUsage().user;
+      run();
+      best = Math.min(best, (process.cpuUsage().user - start) / 1e6);
+    }
+    assert.ok(best < 0.35, what + ' took ' + best + ' s'); // 0.03 to 0.07 s; it was 0.5 to 1.8 s
+  }
+});
+
+test('half of a key before a cut goes also where a rule for command lines marks what stands before it', function () {
+  assert.ok(!maskRemote('X_KEY=Bearer &' + FAKE + '… and more', true).includes(FAKE));
+  for (const title of ['X_KEY=Bearer &' + FAKE, '?key=Bearer \\' + FAKE]) {
+    assert.ok(!maskTitle(title).includes(FAKE), maskTitle(title));
+    const shown = redactResponse({ result: { structuredContent: { title: title } } });
+    assert.ok(!JSON.stringify(shown).includes(FAKE), JSON.stringify(shown));
+  }
+});
+
+test('pieces of a list: also after a cut preview, behind a long piece, and with a long name', function () {
+  const mail = 'mail to ali@example.com now and then more, nothing else';
+  partOf(mail, maskRemote(mail, true), 0, 5);
+  for (const items of [
+    ['curl', '-u', 'ali@example.com:' + FAKE],
+    ['tool', '--password', 'ali@example.com:' + FAKE],
+    ['--v', 'curl https://x.example/' + 'b'.repeat(120) + ' --token', FAKE],
+  ]) {
+    const shown = JSON.stringify(redactResponse({ result: { structuredContent: { items: items } } }));
+    assert.ok(!shown.includes(FAKE), shown);
+  }
+  const name = 'STRIPE' + '_1234567'.repeat(30) + '_KEY';
+  assert.ok(!JSON.stringify(redactResponse({ result: { structuredContent: { [name]: FAKE } } })).includes(FAKE));
+});
+
+test('a quoted value at a place that a program knows goes also when it begins like a sentence', function () {
+  for (const line of [
+    "mysql -p 'a § b'",
+    "docker login -u bob -p 'for §' r",
+    "vault login 'a §'",
+    "gh secret set A --body 'for §'",
+  ])
+    assert.ok(!maskCommands(line.replace('§', FAKE)).includes(FAKE), line);
+  const prose = 'use mysql -p for a prompt';
+  assert.strictEqual(maskCommands(prose), prose);
 });

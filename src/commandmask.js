@@ -103,6 +103,9 @@ const MAX_VALUE = 40000;
 const LOOK = 300;
 const PLAIN_LOOK = 80; // of `sort_key=V`, which goes only when it looks like a key
 const PAIR_LOOK = 4000; // of `user:V`, where the sign between the two is looked for
+// How much more all the values of one text may read together. No part of a text is a value many times over, unless it was
+// made for that: then what is left of a line goes without being read.
+let toRead = 0;
 // The next line break is asked for again and again from places of one long line, so the last answer is kept.
 let line = { s: '', from: 0, to: -1 };
 const lineEnd = (s, i, max) => {
@@ -129,14 +132,16 @@ function curlyEnd(s, quote, i) {
 function closing(s, from, open, eol) {
   const quote = open[open.length - 1];
   const slashes = open.replace(/[^\\]/g, '').length;
+  const last = quote === "'" && open === "'" ? s.slice(from, eol).lastIndexOf(quote) + from : eol;
   for (let i = from; i < eol; i++) {
     if (s[i] !== quote) continue;
     let n = 0;
     while (i - n > from && s[i - n - 1] === '\\') n++;
     if (n <= slashes) return i - n;
     // `\"` goes on, but a shell knows no escape in '…': there it is the end when no other quote follows.
-    if (quote === "'" && open === "'" && s.lastIndexOf(quote, eol - 1) <= i) return i;
+    if (i >= last) return i;
   }
+  toRead -= eol - from; // the next quote may look as far again
   return -1;
 }
 
@@ -179,7 +184,7 @@ function wordAt(s, from, stop, size) {
     }
     // A quote inside a word opens a piece of it, or closes what the whole command stands in (`"tool --token V"`).
     if (/[\s,:}\])]/.test(s[i + open.length] || ' ')) break;
-    const end = closing(s, i + open.length, open, eol);
+    const end = toRead > 0 ? closing(s, i + open.length, open, eol) : -1;
     i = end === -1 ? i + open.length : end + open.replace('$', '').length;
   }
   return { start: from, end: Math.min(i, max), quote: '' };
@@ -329,7 +334,10 @@ function value(s, from, named, add, stop, open) {
   // The quote that it began with is not closed yet: all of this is in it.
   if (open && more && !w.quote) w = { start: from, end: from + look, quote: open };
   if (!isSecretValue(s, w, named)) return;
-  if (more) w = read(MAX_VALUE);
+  if (more) {
+    w = toRead > 0 ? read(MAX_VALUE) : { start: w.start, end: lineEnd(s, from, MAX_VALUE), quote: w.quote };
+    toRead -= w.end - from;
+  }
   add(w.start, w.end);
 }
 
@@ -353,6 +361,8 @@ function option(s, name, end, add) {
 }
 
 const isProse = (s, from) => PROSE_WORDS.has(bare(at(/\S{1,40}/y, s, from)).toLowerCase());
+// The same for a place that a program knows: `-p 'for …'` is no sentence.
+const isWord = (s, from) => !at(QUOTE_RE, s, from) && isProse(s, from);
 
 function assignment(s, name, named, start, end, add) {
   const caps = /^[A-Z_][A-Z0-9_]*$/.test(name);
@@ -379,10 +389,15 @@ function assignment(s, name, named, start, end, add) {
   if (block) {
     let to = from + block[0].length - block[1].length;
     const first = to;
-    while (s.startsWith(block[1], to) && to - first < MAX_VALUE)
-      to = Math.min(s.length, s.indexOf('\n', to) + 1 || s.length);
+    const go = (max) => {
+      while (s.startsWith(block[1], to) && to - first < max)
+        to = Math.min(s.length, s.indexOf('\n', to) + 1 || s.length);
+    };
+    go(LOOK);
     const w = { start: first + block[1].length, end: to, quote: '|' };
-    if (isSecretValue(s, w, named)) add(w.start, s[to - 1] === '\n' ? to - 1 : to);
+    if (!isSecretValue(s, w, named)) return;
+    go(MAX_VALUE);
+    add(w.start, s[to - 1] === '\n' ? to - 1 : to);
     return;
   }
   const quoted = at(QUOTE_RE, s, from) !== '';
@@ -506,7 +521,11 @@ function programPlaces(s, add) {
   const password = secretName('password', true);
   for (const p of PROGRAMS) {
     let done = 0;
-    let read = 0;
+    let read = 0; // an option inside a value that goes is gone with it
+    const take = (start, end) => {
+      add(start, end);
+      read = Math.max(read, end);
+    };
     for (const m of s.matchAll(p.program)) {
       if (m.index < done) continue;
       const from = m.index + m[0].length;
@@ -517,11 +536,11 @@ function programPlaces(s, add) {
         const gap = s[end] === '=' ? '=' : at(GAP_RE, s, end);
         if ((p.glued && gap) || (!gap && at(CLOSES_RE, s, end))) continue;
         const word = end + gap.length;
-        if (gap && gap !== '=' && (/^(?:-[-\w]|[<>|&])/.test(s.slice(word, word + 2)) || isProse(s, word))) continue;
+        if (gap && gap !== '=' && (/^(?:-[-\w]|[<>|&])/.test(s.slice(word, word + 2)) || isWord(s, word))) continue;
         const next = gap ? s.slice(word, word + 80) : '';
         if (PORTS_RE.test(next) || (p.not && p.not.test(next))) continue;
-        if (p.pair) read = userPass(s, word, add, p.pair, true);
-        else value(s, word, password, add);
+        if (p.pair) read = Math.max(read, userPass(s, word, add, p.pair, true));
+        else value(s, word, password, take);
       }
     }
   }
@@ -580,11 +599,13 @@ function otherPlaces(s, found) {
   }
   done = 0;
   for (const m of s.matchAll(USER_RE)) if (m.index >= done) done = userPass(s, m.index + m[0].length, found, ':');
-  for (const re of OTHER_PLACES)
+  for (const re of OTHER_PLACES) {
+    done = 0;
     for (const m of s.matchAll(re)) {
       const from = m.index + m[0].length;
-      if (!isProse(s, from)) value(s, from, secretName('password', true), add);
+      if (from >= done && !isWord(s, from)) value(s, from, secretName('password', true), add);
     }
+  }
 }
 
 // ---- 5. masking --------------------------------------------------------------------------------------------------
@@ -601,6 +622,7 @@ function commandSpans(text) {
   const add = (start, end) => {
     if (end > start && !isBlank(s.slice(start, end))) found.push({ start: start, end: end });
   };
+  toRead = 20 * s.length;
   namedValues(s, add);
   programPlaces(s, add);
   otherPlaces(s, add);

@@ -29,7 +29,8 @@ const SECRET_FIELD =
 // So does a variable of an environment: `{ env: { STRIPE_KEY: … } }`.
 function isSecretField(key) {
   if (SECRET_FIELD.test(key)) return true;
-  const named = /^[A-Z][A-Z0-9_]*$/.test(key) ? _commandmask.secretName(key, false) : null;
+  const end = key.length > 200 ? key.slice(-200).replace(/^[^A-Z]+/, '') : key; // a list asks this for each of its items
+  const named = /^[A-Z][A-Z0-9_]*$/.test(end) ? _commandmask.secretName(end, false) : null;
   return named !== null && !named.plain;
 }
 // Fields that hold what a person or a model wrote. Their text gets the rules for free text also when it is one word.
@@ -62,6 +63,8 @@ const RULES = _outboundmask.KEY_RULES.concat(
 const HALF_KEY = new RegExp('(?:' + RULES.flatMap(keyHeads).join('|') + ')' + RUN_CHAR.source + '+$');
 // How much text before the last word is looked at with it: a name and its `:` or `=`, or `Bearer `.
 const HEAD_CHARS = 120;
+// How many characters hideSpans() looks through for texts that are not there: about a tenth of a second.
+const MAX_SEARCH = 2e8;
 // How far around a cut cutShown() looks. The rules for free text find the sign of a value within a few hundred characters.
 const CUT_MARGIN = 2000;
 // What a mask leaves in place of a value (`o…@example.com` for an address).
@@ -82,8 +85,8 @@ function maskEmails(s) {
 
 // One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
 // would take ids that later calls need. `before`: the pieces of a command line in front of it.
-// `spans`: what the pieces of a list around it give away in this one.
-function maskRemote(s, prose, before, spans) {
+// `spans`: what the pieces of a list around it give away in this one. `cutEnd`: its last word can be half a value.
+function maskRemote(s, prose, before, spans, cutEnd) {
   let out = redact(s);
   const free = prose || /\s/.test(out);
   if (free) out = _convmask.maskConvOutput(out).text;
@@ -94,8 +97,9 @@ function maskRemote(s, prose, before, spans) {
     out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
   // The rules for command lines read the text as it was written, and only add to what the others hid. Masked first, their
   // values could be what another rule needs to see (`-u KEY:unused`); read last, half of a value could be gone.
-  out = hideSpans(s, out, _commandmask.commandSpans(s).concat(spans || []));
-  return maskHalves(maskEmails(out));
+  out = maskHalves(maskEmails(out));
+  if (cutEnd && !out.endsWith(_secretscan.SECRET_MARKER)) out = maskHalves(out + '…').slice(0, -1);
+  return hideSpans(s, out, _commandmask.commandSpans(s).concat(spans || []));
 }
 
 // Hide the places `spans` of `full` in `masked`, which is `full` masked by other rules. What stands between two marks is
@@ -104,14 +108,16 @@ function maskRemote(s, prose, before, spans) {
 function hideSpans(full, masked, spans) {
   if (!spans.length) return masked;
   let lost = false;
+  let search = MAX_SEARCH;
   const all = spans.slice().sort((a, b) => a.start - b.start);
   let out = '';
   let at = 0; // where to look on in `full`
   let next = 0; // the first span that does not end before the text looked at
   let until = 0; // the end of the last span that was marked
   const show = function (text) {
-    const found = text ? full.indexOf(text, at) : -1;
+    const found = text && search > 0 ? full.indexOf(text, at) : -1;
     if (found === -1) {
+      search -= full.length - at;
       if (/[\p{L}\p{N}]/u.test(text)) lost = true;
       out += text;
       return;
@@ -193,16 +199,12 @@ function maskHalves(s) {
   return maskHalfKeys(out).replace(HALF_START, '$1' + _secretscan.SECRET_MARKER);
 }
 
-// The masked text `out` of a field that may be stored cut (CUT_FIELD): its last word can be half a value too.
-function maskCutEnd(key, s, out) {
-  if (!Object.hasOwn(CUT_FIELD, key) || s.length < CUT_FIELD[key]) return out;
-  if (out.endsWith(_secretscan.SECRET_MARKER)) return out; // masked already
-  return maskHalves(out + '…').slice(0, -1);
-}
+// Can `s` be a text that was stored cut, in the field `key`?
+const mayBeCut = (key, s) => key !== undefined && Object.hasOwn(CUT_FIELD, key) && s.length >= CUT_FIELD[key];
 
 // A title as it is shown. A search in titles looks at this.
 function maskTitle(s) {
-  return maskCutEnd('title', s, maskRemote(s, true));
+  return maskRemote(s, true, undefined, undefined, true);
 }
 
 // The values that a mask took out of `full`: [{ from, to, mark }], where `mark` stands in `masked` instead. What stands
@@ -282,9 +284,10 @@ function partOf(full, masked, from, to) {
   let end = masked.length;
   let at = 0; // where to look on in `full`
   let last = 0; // the end of the piece found before, in `masked`
+  const mark = new RegExp(MARK); // its own: `lastIndex` stays behind, and matchAll() would begin there
   for (let next = 0; ;) {
-    MARK.lastIndex = next;
-    const m = MARK.exec(masked);
+    mark.lastIndex = next;
+    const m = mark.exec(masked);
     const stop = m ? m.index : masked.length;
     const found = stop > next ? full.indexOf(masked.slice(next, stop), at) : -1;
     if (found !== -1) {
@@ -304,14 +307,17 @@ function partOf(full, masked, from, to) {
 }
 
 // The start of a text, masked, at most `max` characters of it. -> { text, cut }
-function maskStart(s, max, prose, before, spans) {
+function maskStart(s, max, prose, before, spans, cutEnd) {
   if (s.length <= max + MARGIN) {
-    const all = maskRemote(s, prose, before, spans);
+    const all = maskRemote(s, prose, before, spans, cutEnd);
     return all.length <= max ? { text: all, cut: false } : { text: all.slice(0, max), cut: true };
   }
   const out = maskRemote(s.slice(0, max + MARGIN), prose, before, spans);
   return { text: out.slice(0, Math.max(0, Math.min(max, out.length - MARGIN))), cut: true };
 }
+
+// A piece of a command line as the ones after it see it: what it begins with, and the option it ends with.
+const ends = (x) => (x.length > 130 ? x.slice(0, 30) + ' ' + x.slice(-100) : x);
 
 // `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already }
 function newRoom(max) {
@@ -325,9 +331,10 @@ function redactResult(v, depth, key, room, before, program, spans) {
   room.left -= VALUE_COST;
   if (typeof v === 'string') {
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
-    const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before, spans);
+    const prose = key !== undefined && PROSE_FIELD.test(key);
+    const r = maskStart(v, Math.max(0, room.left), prose, before, spans, mayBeCut(key, v));
     // A cut (here, or before in a tool) can leave half an emoji, and a strict JSON reader refuses the whole answer for it.
-    const text = (r.cut || key === undefined ? r.text : maskCutEnd(key, v, r.text)).toWellFormed();
+    const text = r.text.toWellFormed();
     room.left -= text.length;
     if (!r.cut) return text;
     room.cut = true;
@@ -351,7 +358,7 @@ function redactResult(v, depth, key, room, before, program, spans) {
         // The program stands first, the option right before its value.
         const pieces = i > 12 ? v.slice(0, 4).concat(v.slice(i - 8, i)) : v.slice(0, i);
         if (program) pieces.unshift(program);
-        const strings = pieces.filter((x) => typeof x === 'string').map((x) => x.slice(0, 200));
+        const strings = pieces.filter((x) => typeof x === 'string').map(ends);
         given = _commandmask.pieceSpans(item, strings);
       }
       list.push(redactResult(item, depth + 1, key, room, lead, undefined, given));
