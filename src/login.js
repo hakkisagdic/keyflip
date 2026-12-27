@@ -294,8 +294,7 @@ function captureFromIso(ctx, isoDir, env, opts) {
   }
   _loginwrite.writeSaved(ctx, finalName, blob, { keepNew: true });
   const prev = (existing && profiles.read(ctx.configDir, existing)) || {};
-  const before = prev.oauthAccount || {};
-  const next = {
+  profiles.write(ctx.configDir, {
     name: finalName,
     email: em || '',
     // The sign-in does not name the account id; the saved one stays.
@@ -303,10 +302,7 @@ function captureFromIso(ctx, isoDir, env, opts) {
     userID: '',
     savedAt: ctx.now(),
     viaLogin: true,
-  };
-  // The live login's label can be older than this organization: identity.whichSaved has to know.
-  if (org && before.accountUuid && (!before.organizationUuid || prev.orgByLogin)) next.orgByLogin = true;
-  profiles.write(ctx.configDir, next);
+  });
   clearLoginFailure(ctx, finalName);
   return { status: existing ? 'refreshed' : 'captured', name: finalName, email: em || null };
 }

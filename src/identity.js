@@ -35,6 +35,7 @@ const PROFILE_SCOPE = 'user:profile';
 const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
 const CACHE_FILE = '.identity-cache.json';
 const CACHE_MAX = 64;
+const LABEL_KEY = 'label'; // in the same file: for which account keyflip wrote ~/.claude.json
 const MISS_TTL_MS = 10 * 60 * 1000; // re-ask the endpoint about an unknown token at most this often
 
 let VERSION = '0.0.0';
@@ -96,6 +97,7 @@ function writeCache(ctx, c) {
   keys.slice(0, CACHE_MAX).forEach(function (k) {
     out[k] = c[k];
   });
+  if (c[LABEL_KEY]) out[LABEL_KEY] = c[LABEL_KEY];
   try {
     atomicWrite(cachePath(ctx), JSON.stringify(out), 0o600);
   } catch (e) {
@@ -130,16 +132,18 @@ function accountInfo(prev, sure, label) {
 }
 
 // Which saved account is `acct` (an oauthAccount: a label, or what the profile endpoint said)? The one saved with its
-// organization id (when acct names none: one that had none when such a label was written, so also one that got it from a
-// later sign-in, orgByLogin); else by the account id, then by the e-mail in any letter case, unless an id says otherwise. One person can have the same e-mail, and the same
+// organization id (without one, when acct names none: such a label comes from that saved account); else by the account id,
+// then by the e-mail in any letter case, unless an id says otherwise. One person can have the same e-mail, and the same
 // account id, in two organizations: an account saved without its organization is not certain when it can just as well be
 // one of the others.
 // Two saved names of one account (the same account id, or the same e-mail, and the same organization, or none beside the
 // same account id) are no doubt: the one that holds the live login (live: its fingerprints) is meant, else the first.
+// noted: what noteLabel wrote down for a label without an organization ({ name }, or { gone: true } after that account was
+// removed). It says which of them is meant, or that none is.
 // -> { name, among, fits, likely, same }: name is null when none is certain. Then among names the saved accounts that come
 // near, fits says whether it can be one of them (false: an id says that it is none), and likely is the first of those it
 // can be: good enough to show an account as the active one, never to save a login there. same: all names of that account.
-function whichSaved(ctx, acct, live) {
+function whichSaved(ctx, acct, live, noted) {
   const a = acct || {};
   const near = profiles
     .list(ctx.configDir)
@@ -150,7 +154,6 @@ function whichSaved(ctx, acct, live) {
         name: n,
         uuid: o.accountUuid,
         org: o.organizationUuid,
-        bare: !o.organizationUuid || !!meta.orgByLogin,
         email: meta.email || o.emailAddress,
         byId: !!a.accountUuid && o.accountUuid === a.accountUuid,
         byEmail: profiles.sameEmail(meta.email || o.emailAddress, a.emailAddress) === true,
@@ -167,13 +170,16 @@ function whichSaved(ctx, acct, live) {
   const allOne = (list) => list.every((s, i) => list.slice(i + 1).every((t) => oneAccount(s, t)));
   const fits = near.filter((s) => !s.other);
   const others = near.filter((s) => s.other);
-  let hits = fits.filter((s) => s.byOrg || (s.byId && s.bare && !a.organizationUuid));
+  let hits = fits.filter((s) => s.byOrg || (s.byId && !s.org && !a.organizationUuid));
   if (!hits.length) hits = fits.filter((s) => !others.some((t) => canBe(s, t)));
   if (hits.some((s) => s.byId)) hits = hits.filter((s) => s.byId);
+  const own = noted && fits.find((s) => s.name === noted.name);
+  if (own) hits = hits.includes(own) ? hits.filter((s) => s === own || oneAccount(s, own)) : [own];
+  else if (noted && noted.gone) hits = [];
   let same = [];
   if (hits.length > 1 && allOne(hits)) {
     same = hits.map((s) => s.name);
-    const meant = holdersOf(ctx, live || {}, same)[0] || same[0];
+    const meant = holdersOf(ctx, live || {}, same)[0] || (own ? own.name : same[0]);
     hits = hits.filter((s) => s.name === meant);
   }
   if (hits.length > 1 && hits.some((s) => s.byEmail)) hits = hits.filter((s) => s.byEmail);
@@ -190,7 +196,25 @@ function whichSaved(ctx, acct, live) {
 // The label's view: ~/.claude.json's email and the saved profile it names. live: the fingerprints of the live login.
 function labelOf(ctx, live) {
   const acc = claude.currentAccount(claude.readConfig(ctx.claudeConfigPath));
-  return Object.assign({ email: (acc && acc.email) || null }, whichSaved(ctx, acc && acc.oauthAccount, live));
+  const o = acc && acc.oauthAccount;
+  const noted = o && !o.organizationUuid ? readCache(ctx)[LABEL_KEY] : null;
+  return Object.assign({ email: (acc && acc.email) || null }, whichSaved(ctx, o, live, noted));
+}
+
+// The live place belongs to the saved account `name` from now on: a switch put it there, or it was saved under that name.
+// Two organizations of one person can be saved without the organization; then ~/.claude.json reads the same for both.
+function noteLabel(ctx, name) {
+  const cache = readCache(ctx);
+  cache[LABEL_KEY] = { name: name, at: Date.now() };
+  writeCache(ctx, cache);
+}
+
+// `name` was removed. When the live place was its own, what is there belongs to no saved account.
+function forgetLabel(ctx, name) {
+  const cache = readCache(ctx);
+  if (!cache[LABEL_KEY] || cache[LABEL_KEY].name !== name) return;
+  cache[LABEL_KEY] = { gone: true, at: Date.now() };
+  writeCache(ctx, cache);
 }
 
 // Saved profiles whose stored credential (the normal login or its one-year token) carries the live
@@ -502,6 +526,7 @@ function repairPointer(ctx, name) {
   if (meta.userID) cfg.userID = meta.userID;
   else delete cfg.userID; // never leave the other account's userID beside this one's identity
   claude.writeConfig(ctx.claudeConfigPath, cfg);
+  noteLabel(ctx, name);
   return { name: name, email: meta.email || null };
 }
 
@@ -772,6 +797,8 @@ export {
   fingerprints,
   fetchProfile,
   labelOf,
+  noteLabel,
+  forgetLabel,
   PROFILE_URL,
   PROFILE_SCOPE,
   CACHE_FILE,

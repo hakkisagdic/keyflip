@@ -205,6 +205,7 @@ function saveAs(ctx, name, why, id) {
   if (typeof prev.tier === 'string') nextMeta.tier = prev.tier;
   else if (tomb && typeof tomb.tier === 'string') nextMeta.tier = tomb.tier;
   profiles.write(ctx.configDir, nextMeta);
+  if (why !== 'preserve') _identity.noteLabel(ctx, name);
   // A capture is one ledger event; re-saving the outgoing account's rotated token during a switch is not.
   if (why !== 'preserve')
     _ledger.append(ctx, { kind: 'account.capture', tool: 'claude', surface: 'cli', account: name, result: 'ok' });
@@ -401,6 +402,7 @@ function applyProfile(ctx, name, owner) {
     err.code = (e && /** @type {any} */ (e).code) || 'ESWITCH';
     throw err;
   }
+  _identity.noteLabel(ctx, name);
   // Claude Code reads the Keychain before the credentials file — after a file
   // write, clear any stale Keychain copy so it can't resurrect the old account.
   try {
@@ -711,6 +713,7 @@ function removeProfile(ctx, name) {
   }
   const gone = ctx.store.delProfile(name);
   profiles.remove(ctx.configDir, name);
+  _identity.forgetLabel(ctx, name);
   return {
     stays: [].concat(
       gone === false ? storeCopies(ctx, name) : [],

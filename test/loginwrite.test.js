@@ -487,31 +487,52 @@ test('an account saved without its organization never takes the login of another
   assert.strictEqual(profiles.read(ctx.configDir, 'a').oauthAccount.organizationUuid, 'org-a');
 });
 
-test('an account that got its organization from a sign-in still counts for a label without one', function () {
-  // Two organizations of one person, both saved by an old version that did not keep the organization.
-  const make = (names) => {
+test('two organizations of one person, both saved without it: keyflip knows for which one it wrote the label', async function () {
+  // Nobody can be asked: the account server does not answer, and ~/.claude.json reads the same for both.
+  const renewed = login('renewed', 9);
+  const make = (...steps) => {
     const ctx = makeCtx();
-    for (const n of names) save(ctx, n, who('work'), login(n, 4));
+    for (const n of ['a', 'old']) save(ctx, n, who('work'), login(n, 4));
     save(ctx, 'c', who('home', 'org-c'), login('c', 4));
-    core.performSwitch(ctx, 'a');
-    ctx.store.setLive(login('a-renewed', 9));
-    assert.strictEqual(signIn(ctx, 'org-a', { name: 'a' }), 'a');
+    for (const step of steps) step(ctx);
     return ctx;
   };
-  const signedIn = make(['a']).store.getProfile('a');
+  const to = (name) => (ctx) => core.performSwitch(ctx, name);
+  const signInTo = (name) => (ctx) => assert.strictEqual(signIn(ctx, 'org-' + name, { name: name }), name);
+  const add = (name) => (ctx) => assert.strictEqual(core.addCurrent(ctx, name).name, name || 'old');
+  const renew = (ctx) => ctx.store.setLive(renewed);
+  const has = (ctx, name) => ctx.store.getProfile(name);
+  // The login that Claude renewed goes back to the account it is of, the other one is not touched.
   for (const next of ['old', 'c']) {
-    const ctx = make(['a', 'old']);
-    const did = core.performSwitch(ctx, next);
-    // The live login is of a or of old: it is copied, and the person is told.
-    assert.match(did.note, /not certain/);
-    assert.deepStrictEqual([ctx.store.getProfile('a'), ctx.store.getProfile('old')], [signedIn, login('old', 4)]);
-    assert.strictEqual(ctx.store.getLive(), login(next, 4));
-    assert.ok(['a', 'old'].some((n) => kept(ctx, n).includes(login('a-renewed', 9))));
+    for (const way of [
+      [to('a'), renew],
+      [to('a'), signInTo('a'), renew],
+      [to('a'), signInTo('a'), add('a'), renew],
+      [to('c'), signInTo('a'), to('a'), renew],
+    ]) {
+      const ctx = make(...way);
+      const said = core.performSwitch(ctx, next);
+      assert.ok(!said.note, said.note);
+      assert.deepStrictEqual([has(ctx, 'a'), has(ctx, 'old')], [renewed, login('old', 4)]);
+      assert.strictEqual(ctx.store.getLive(), login(next, 4));
+    }
   }
-  // Alone it is certain, and the next switch keeps what Claude renewed.
-  const ctx = make(['a']);
-  core.performSwitch(ctx, 'c');
-  assert.ok([login('a-renewed', 9), signedIn].includes(ctx.store.getProfile('a')));
+  for (const next of ['a', 'c'])
+    for (const way of [
+      [to('old'), renew],
+      [to('c'), signInTo('a'), to('old'), renew],
+      [to('old'), signInTo('a'), renew, add()],
+    ]) {
+      const ctx = make(...way);
+      assert.ok(!core.performSwitch(ctx, next).note);
+      assert.strictEqual(has(ctx, 'old'), renewed);
+      assert.notStrictEqual(has(ctx, 'a'), renewed);
+    }
+  // The live account was removed: its login is of none of the others. It is copied, and the person is told.
+  const ctx = make(to('a'), renew, (c) => core.removeProfile(c, 'a'));
+  assert.match(core.performSwitch(ctx, 'c').note, /not certain/);
+  assert.strictEqual(has(ctx, 'old'), login('old', 4));
+  assert.deepStrictEqual(kept(ctx, 'old'), [renewed]);
 });
 
 // The same person in two organizations: a and b, saved under those names.
