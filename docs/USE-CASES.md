@@ -534,11 +534,14 @@ keyflip mcpreg enable ctx --surface cursor   # or --code / --desktop; no flag = 
   scores BM25 at hit@1 0.49 / hit@5 0.83 / MRR 0.63, the vector list alone 0.24 / 0.43 / 0.32, and
   hybrid — shipped at the 1:0.25 weight — exactly the BM25 numbers. On transcripts the rare term beats
   the meaning, so hybrid is deliberately kept from displacing BM25 (1:0.5 → 0.46, 1:1 → 0.45, 1:2 →
-  0.25). Turn-grouped chunks are ranking-neutral (one or two queries in 84) and pay off in the text you
+  0.25). That is the small models; the weight depends on the model. Qwen3-VL-Embedding gets 1:2 once at
+  least 99 % of the searched chunks have a vector: over 193 questions and about 8,000 chunks the 8B model
+  scores hit@1 0.720 / hit@5 0.917 / hit@10 0.953 / MRR 0.804 that way, against 0.497 / 0.710 / 0.777 /
+  0.606 at 1:0.25. Turn-grouped chunks are ranking-neutral (one or two queries in 84) and pay off in the text you
   get back: the question always travels with the answer, and the duplicate folding turns the 9.3 % of
   page slots that used to repeat a paragraph the page already showed (78 of 840 slots over those 84
   queries) into named `alsoIn` twins. Vectors cost CPU — a full scan-and-embed of 117,033 chunks took
-  2 h 35 min — so the index embeds incrementally and the semantic list stays light.
+  2 h 35 min — so the index embeds incrementally and the semantic list of the small models stays light.
 - **Sorting two accounts' chats apart.** `keyflip conv list --account yahoo` and
   `keyflip conv search "the release plan" --account gmail` answer "which of my accounts actually wrote
   this?" The account comes from what you stated (`keyflip sessions assign`) first and, only where you
