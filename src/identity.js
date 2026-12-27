@@ -106,16 +106,45 @@ function nowOf(opts) {
   return opts && opts.nowMs !== undefined ? opts.nowMs : Date.now();
 }
 
-// The label's view: ~/.claude.json's email and the saved profile carrying it.
+// Which saved account is `acct` (an oauthAccount: a label, or what the profile endpoint said)? By the account id, with the
+// organization id when both sides have one; then by the e-mail in any letter case, unless an id says otherwise. One
+// person can have the same e-mail, and the same account id, in two organizations.
+// -> { name, among, fits }: name is null when none is certain. Then among names the saved accounts that come near, and
+// fits says whether it can be one of them (false: an id says that it is none).
+function whichSaved(ctx, acct) {
+  const a = acct || {};
+  const differ = (x, y) => !!x && !!y && x !== y;
+  const near = profiles
+    .list(ctx.configDir)
+    .map(function (n) {
+      const meta = profiles.read(ctx.configDir, n) || {};
+      const o = meta.oauthAccount || {};
+      return {
+        name: n,
+        byId: !!a.accountUuid && o.accountUuid === a.accountUuid,
+        byEmail: profiles.sameEmail(meta.email || o.emailAddress, a.emailAddress) === true,
+        byOrg: !!a.organizationUuid && o.organizationUuid === a.organizationUuid,
+        other: differ(o.accountUuid, a.accountUuid) || differ(o.organizationUuid, a.organizationUuid),
+      };
+    })
+    .filter((s) => s.byId || s.byEmail);
+  const fits = near.filter((s) => !s.other);
+  let hits = fits.filter((s) => s.byId);
+  // Beside another one with the same e-mail, the e-mail alone says nothing.
+  if (!hits.length) hits = near.length === 1 ? fits : fits.filter((s) => s.byOrg);
+  for (const by of ['byOrg', 'byEmail']) {
+    const closer = hits.filter((s) => s[by]);
+    if (hits.length > 1 && closer.length) hits = closer;
+  }
+  if (hits.length === 1) return { name: hits[0].name, among: [], fits: true };
+  return { name: null, among: (fits.length ? fits : near).map((s) => s.name), fits: fits.length > 0 };
+}
+
+// The label's view: ~/.claude.json's email and the saved profile it names.
 function labelOf(ctx) {
   const acc = claude.currentAccount(claude.readConfig(ctx.claudeConfigPath));
-  const email = acc ? acc.email : '';
-  let name = null;
-  if (email)
-    profiles.list(ctx.configDir).forEach(function (n) {
-      if (!name && profiles.email(ctx.configDir, n) === email) name = n;
-    });
-  return { email: email || null, name: name };
+  const saved = whichSaved(ctx, acc && acc.oauthAccount);
+  return { email: (acc && acc.email) || null, name: saved.name, among: saved.among };
 }
 
 // Saved profiles whose stored credential (the normal login or its one-year token) carries the live
@@ -156,33 +185,13 @@ function holds(ctx, name, live) {
   });
 }
 
-// An identity from the profile endpoint -> the saved profile it belongs to.
-function profileFor(ctx, id) {
-  const names = profiles.list(ctx.configDir);
-  const metas = names.map(function (n) {
-    return { name: n, meta: profiles.read(ctx.configDir, n) || {} };
-  });
-  function oa(m) {
-    return (m.meta && m.meta.oauthAccount) || {};
-  }
-  let hit = null;
-  if (id.accountUuid)
-    hit = metas.find(function (m) {
-      return oa(m).accountUuid && oa(m).accountUuid === id.accountUuid;
-    });
-  if (!hit && id.email) {
-    const e = String(id.email).toLowerCase();
-    hit = metas.find(function (m) {
-      return String(m.meta.email || oa(m).emailAddress || '').toLowerCase() === e;
-    });
-  }
-  if (!hit && id.org) {
-    const byOrg = metas.filter(function (m) {
-      return oa(m).organizationUuid === id.org;
-    });
-    if (byOrg.length === 1) hit = byOrg[0];
-  }
-  return hit ? hit.name : null;
+// An identity from the profile endpoint -> the saved profile it belongs to (whichSaved's answer). live: the fingerprints of
+// its login; of several accounts it can be, the one that holds this login is meant.
+function savedFor(ctx, id, live) {
+  const saved = whichSaved(ctx, { accountUuid: id.accountUuid, organizationUuid: id.org, emailAddress: id.email });
+  if (saved.name || !saved.fits || !live) return saved;
+  const holders = holdersOf(ctx, live).filter((n) => saved.among.indexOf(n) !== -1);
+  return holders.length === 1 ? { name: holders[0], among: [], fits: true } : saved;
 }
 
 // GET /api/oauth/profile with the live token -> { accountUuid, email, org } | { httpStatus }.
@@ -227,6 +236,7 @@ function finish(r, label) {
     // Unresolved: the label is all there is, and it is reported as such.
     r.name = label.name;
     r.email = label.email;
+    if (label.among.length) r.among = label.among;
     r.source = r.hasLive ? 'label' : null;
   }
   r.mismatch = !!(
@@ -239,7 +249,8 @@ function finish(r, label) {
 }
 
 // Offline (sync): cache, then an exact token match. Never touches the network.
-// -> { name, email, source, hasLive, labelName, labelEmail, mismatch, sharedBy? }
+// -> { name, email, source, hasLive, labelName, labelEmail, mismatch, sharedBy?, among? }
+// among: the saved accounts it comes near to, when nobody can tell which one it is (whichSaved).
 function liveSync(ctx, opts) {
   opts = opts || {};
   const label = labelOf(ctx);
@@ -260,8 +271,17 @@ function liveSync(ctx, opts) {
     r.sharedBy = hit.shared;
     return finish(r, label);
   }
+  // Looked up again: an older keyflip took the first account with this account id, whatever its organization.
+  const named = hit && hit.source === 'token-profile' ? savedFor(ctx, hit, f) : { name: null, among: [] };
+  if (named.among.length) {
+    r.email = hit.email || null;
+    r.source = 'token-cache';
+    r.verified = true;
+    r.among = named.among;
+    return finish(r, label);
+  }
   if (hit && hit.source === 'token-profile' && hit.name && profiles.exists(ctx.configDir, hit.name)) {
-    r.name = hit.name;
+    r.name = named.name || hit.name;
     r.email = hit.email || profiles.email(ctx.configDir, hit.name) || null;
     r.source = 'token-cache';
     r.verified = true;
@@ -270,11 +290,10 @@ function liveSync(ctx, opts) {
   }
   if (hit && !hit.name && hit.source === 'token-profile' && hit.email) {
     // The endpoint named an account keyflip has no profile for (yet: a profile saved for it since).
-    const named = profileFor(ctx, { accountUuid: hit.accountUuid || null, email: hit.email, org: null });
     r.email = hit.email;
     r.source = 'token-cache';
     r.verified = true;
-    if (named) r.name = named;
+    if (named.name) r.name = named.name;
     else {
       r.unsaved = true;
       r.accountUuid = hit.accountUuid || null;
@@ -349,11 +368,12 @@ async function resolveLive(ctx, opts) {
     writeCache(ctx, cache);
     return Object.assign(s, { endpointStatus: r.httpStatus });
   }
-  const name = profileFor(ctx, r.identity);
+  const saved = savedFor(ctx, r.identity, f);
+  const name = saved.name;
   // Every OTHER profile holding this token stores this account's login under its own name — the
   // damage label-based saving did. Switching "to" one of them would put this account live again.
   const wrongIn = holdersOf(ctx, f).filter(function (n) {
-    return n !== name;
+    return n !== name && !(saved.fits && saved.among.indexOf(n) !== -1);
   });
   cache[f.access] = {
     name: name,
@@ -369,7 +389,8 @@ async function resolveLive(ctx, opts) {
   const out = { name: name, email: r.identity.email, source: 'token-profile', hasLive: true, verified: true };
   if (s.sharedBy) out.sharedBy = s.sharedBy;
   if (wrongIn.length) out.wrongCredentialIn = wrongIn;
-  if (!name) {
+  if (saved.among.length) out.among = saved.among;
+  else if (!name) {
     out.unsaved = true; // a real account keyflip has no profile for
     out.accountUuid = r.identity.accountUuid;
     out.org = r.identity.org;
@@ -546,9 +567,10 @@ function wrongOwnerOf(ctx, name) {
   if (!f.access) return null;
   const hit = readCache(ctx)[f.access];
   if (!hit || hit.source !== 'token-profile') return null;
-  if (hit.name && hit.name !== name) return hit.name;
+  const owner = savedFor(ctx, hit).name || hit.name;
+  if (owner && owner !== name) return owner;
   if (
-    !hit.name &&
+    !owner &&
     hit.email &&
     String(hit.email).toLowerCase() !== String(profiles.email(ctx.configDir, name) || '').toLowerCase()
   )
@@ -690,7 +712,6 @@ export {
   noteSaved,
   repairPointer,
   fingerprints,
-  profileFor,
   fetchProfile,
   labelOf,
   PROFILE_URL,

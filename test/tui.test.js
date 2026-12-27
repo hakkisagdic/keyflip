@@ -223,12 +223,11 @@ test('reducer: up/down move and clamp within the visible list, without mutating 
   assert.strictEqual(s.sel, 2, 'clamped at bottom');
 });
 
-test('reducer: enter on a non-active account emits a switch effect; on the active one, a message', function () {
+test('reducer: enter emits a switch effect, also on the account that the screen shows as active', function () {
   const onBob = tui.reducer(baseState({ sel: 1 }), 'enter');
   assert.deepStrictEqual(onBob.pending, { type: 'switch', name: 'bob' });
   const onActive = tui.reducer(baseState({ sel: 0 }), 'enter');
-  assert.strictEqual(onActive.pending, null);
-  assert.ok(/already active/.test(onActive.message || ''));
+  assert.deepStrictEqual(onActive.pending, { type: 'switch', name: 'alice' });
 });
 
 test('reducer: r -> refresh effect, f toggles the fleet view, q/escape/ctrl-c quit', function () {
@@ -398,6 +397,8 @@ test('run: the switch line names only what moved (FAB-4800)', async function () 
   for (const [did, line] of [
     [{ cli: true }, 'Switched the CLI to bob; the desktop app: keyflip bob --only app'],
     [{ cli: false }, 'bob has no saved CLI login: nothing was switched'],
+    [{ cli: true, already: true }, "'bob' is already active."],
+    [{ cli: true, note: 'not saved: EXAMPLE' }, '⚠ not saved: EXAMPLE · ✅ Switched the CLI to bob'],
   ]) {
     const ctx = makeCtx();
     writeProfile(ctx, 'alice', 'alice@x.com');

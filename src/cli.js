@@ -1389,6 +1389,7 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt, asked) {
     const emPrev = profiles.email(ctx.configDir, scope.cli);
     const did = core.performSwitch(ctx, scope.cli);
     done.cli = scope.cli;
+    if (did && did.note) done.notes.push(did.note);
     print(
       '  ↳ rolled the CLI back to ' +
         (emPrev || scope.cli) +
@@ -1898,6 +1899,21 @@ async function cmdSwitch(ctx, rest, held) {
     return await switchAppOnly();
   }
 
+  function moveCli() {
+    const did = core.performSwitch(ctx, name);
+    if (did.note) print('  ' + style.warn('⚠') + ' ' + did.note);
+    return did;
+  }
+  // The CLI is on this account already: of its two logins, the live and the saved one, the switch keeps the better one.
+  if (core.isActive(ctx, name)) {
+    try {
+      const did = moveCli();
+      if (did.cli && !did.already) print('  ↳ the CLI uses the saved login of this account now.');
+    } catch (e) {
+      print('  ' + style.warn('⚠') + ' the CLI login was left as it is: ' + ((e && e.message) || e));
+    }
+  }
+
   // --only cli (optionally with browser): the CLI credential moves in place; the desktop app is
   // neither closed nor re-logged.
   const onlyCli = !!(surfaces.only && surfaces.cli && !surfaces.app);
@@ -2303,7 +2319,7 @@ async function cmdSwitch(ctx, rest, held) {
     if (onlyCli && !ctx.store.getProfile(name))
       return fail("no saved CLI login for '" + name + "' — log in with Claude Code, then `keyflip add " + name + '`.');
     await refreshIfNeeded();
-    const did = core.performSwitch(ctx, name);
+    const did = moveCli();
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — nothing to swap for the CLI.");
     if (onlyCli) print(style.ok('✅') + ' Switched the CLI to: ' + (em || name) + '.');
     else printMoved(did, null, '. Restart Claude to apply.');
@@ -2403,8 +2419,16 @@ async function cmdSwitch(ctx, rest, held) {
     if (quitRes && quitRes.result && quitRes.result !== 'closed' && appctl.isDesktopAppRunning(ctx.platform)) {
       return fail('Claude Desktop did not close, so ' + unchanged() + ' — quit it with Cmd+Q and re-run.');
     }
-    await refreshIfNeeded();
-    const did = core.performSwitch(ctx, name);
+    let did;
+    try {
+      await refreshIfNeeded();
+      did = moveCli();
+    } catch (e) {
+      print('Reopening Claude...');
+      appctl.openClaude(ctx.platform); // it was closed for a switch that did not happen
+      wakeAfterReopen(ctx, gq);
+      throw e;
+    }
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
     const kept = preserveOutgoingAppLogin(ctx, appKey);
     const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
@@ -2423,7 +2447,7 @@ async function cmdSwitch(ctx, rest, held) {
   if (running && !manage) {
     if (autoYes) {
       await refreshIfNeeded();
-      const did = core.performSwitch(ctx, name);
+      const did = moveCli();
       printMoved(did, null, '. Restart Claude Code to apply.');
       await emitSwitched(did, null, null);
       return;
@@ -2434,7 +2458,7 @@ async function cmdSwitch(ctx, rest, held) {
   }
   // Not running: just swap.
   await refreshIfNeeded();
-  const did = core.performSwitch(ctx, name);
+  const did = moveCli();
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
   const kept = preserveOutgoingAppLogin(ctx, appKey);
   const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });

@@ -301,10 +301,6 @@ function reduceNormal(s, key) {
     if (s.view !== 'accounts') return s;
     const a = visible(s)[s.sel];
     if (!a) return s;
-    if (a.active) {
-      s.message = "'" + (a.email || a.name) + "' is already active.";
-      return s;
-    }
     s.pending = { type: 'switch', name: a.name };
     return s;
   }
@@ -685,12 +681,14 @@ function run(ctx, opts) {
           const did = await onSwitch(eff.name);
           state = mergeNav(buildState(ctx, mergeOpts()));
           // This screen moves the CLI login only.
-          if (did && did.cli === false)
+          if (did && did.already) state.message = "'" + eff.name + "' is already active.";
+          else if (did && did.cli === false)
             state.message = '⚠ ' + eff.name + ' has no saved CLI login: nothing was switched';
           else if (_appauth.hasProfile(ctx, eff.name))
             state.message =
               '✅ Switched the CLI to ' + eff.name + '; the desktop app: keyflip ' + eff.name + ' --only app';
           else state.message = '✅ Switched to ' + eff.name;
+          if (did && did.note) state.message = '⚠ ' + did.note + ' · ' + state.message;
         } catch (e) {
           state.message = '❌ ' + ((e && e.message) || e);
         }

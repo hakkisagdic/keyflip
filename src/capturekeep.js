@@ -353,18 +353,28 @@ function keepUnconfirmed(ctx, account, blob) {
 }
 
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,
-// then write. Returns { ok, saved, refused?, reason?, backup? }. Never throws for a refusal.
+// then write. Returns { ok, saved, refused?, why?, reason?, backup? }. Never throws for a refusal.
+// why: 'no-renew', 'unreadable' (what is saved now may be the better one) or 'no-backup' (it could not be copied).
 function saveCli(ctx, account, blob) {
+  const refuse = (why, reason) => ({ ok: false, saved: false, refused: true, why: why, reason: reason });
   let prev = null;
   try {
     prev = ctx.store.getProfile(account);
   } catch (e) {
-    prev = null;
+    return refuse('unreadable', 'the saved login could not be read (' + ((e && e.message) || e) + ')');
   }
   const v = cliVerdict(prev, blob);
-  if (!v.ok) return { ok: false, saved: false, refused: true, reason: v.reason };
+  if (!v.ok) return refuse('no-renew', v.reason);
   let dir = null;
-  if (prev && prev !== blob) dir = backupCli(ctx, account, prev);
+  if (prev && prev !== blob) {
+    let code = '';
+    try {
+      dir = backupCli(ctx, account, prev);
+    } catch (e) {
+      code = ' (' + ((e && e.code) || 'error') + ')';
+    }
+    if (!dir) return refuse('no-backup', 'the login saved before could not be copied to the backups' + code);
+  }
   ctx.store.setProfile(account, blob);
   return { ok: true, saved: true, backup: dir };
 }

@@ -115,6 +115,19 @@ async function switchDesktopSilent(ctx, name, choice) {
 
 const OPEN_QUESTION = '  Claude / Claude Code is open and will be closed to switch. Continue? [y/N] ';
 
+// The account that the CLI is on already: the switch decides which of its logins stays, and Claude is not closed for it.
+// -> false: the menu goes on
+async function stayOn(ctx, name, p) {
+  const who = profiles.email(ctx.configDir, name) || name;
+  await withLock(ctx, p, function () {
+    const did = core.performSwitch(ctx, name);
+    if (did.note) p('  ⚠️ ' + did.note);
+    if (did.cli && !did.already) p('  ✅ The CLI uses the saved login of ' + who + ' now.');
+    else p("  '" + who + "' is already active.");
+  });
+  return false;
+}
+
 // The switch of both modes. `askYes(question)` -> did the person agree? -> did something move?
 async function switchAccount(ctx, name, p, askYes) {
   const managed = appctl.canManageApp(ctx.platform);
@@ -196,6 +209,7 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
   let appl;
   try {
     did = core.performSwitch(ctx, name);
+    if (did.note) p('  ⚠️ ' + did.note);
     if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
     appl = await switchDesktopSilent(ctx, name, choice);
     if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
@@ -687,12 +701,12 @@ async function runMenuLine(ctx, io) {
           p('  Invalid choice.');
           continue;
         }
-        const em = profiles.email(ctx.configDir, name);
-        if (em && em === core.currentEmail(ctx)) {
-          p("  '" + em + "' is already active.");
-          continue;
+        let did = false;
+        try {
+          did = core.isActive(ctx, name) ? await stayOn(ctx, name, p) : await switchInteractive(ctx, name, p, rl);
+        } catch (err) {
+          p('  ❌ ' + (err && err.message ? err.message : err));
         }
-        const did = await switchInteractive(ctx, name, p, rl);
         if (!did) {
           continue;
         }
@@ -806,10 +820,6 @@ function runMenuKeys(ctx, io) {
       const list = core.listProfiles(ctx);
       if (!list.length) return;
       const e = list[sel];
-      if (e.active) {
-        render();
-        return;
-      }
       input.removeListener('keypress', onKey);
       let ok = false;
       const said = [];
@@ -818,7 +828,7 @@ function runMenuKeys(ctx, io) {
         write(m + '\n');
       };
       try {
-        ok = await switchAccount(ctx, e.name, p, askYesNoKey);
+        ok = e.active ? await stayOn(ctx, e.name, p) : await switchAccount(ctx, e.name, p, askYesNoKey);
       } catch (err) {
         p('  ❌ ' + (err && err.message ? err.message : err));
       }
