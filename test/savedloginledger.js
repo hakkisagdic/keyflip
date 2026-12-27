@@ -11,7 +11,7 @@ export const AROUND = {
   'clisurfaces.js': { capture: 2, removeAccount: 1 },
   'codex.js': { refreshLive: 3, capture: 2, removeCapture: 1, switchTo: 3 },
   'commandcode.js': { capture: 2, removeAccount: 1 },
-  'core.js': { refreshCurrent: 1, removeProfile: 2, forgetKeychainLogins: 1 },
+  'core.js': { removeProfile: 2, forgetKeychainLogins: 1 },
   'kiroapikey.js': { addByValue: 1, removeKey: 2 },
   'login.js': { performLogin: 1, captureFromIso: 1, performLoginManual: 1, performLongLived: 2 },
   'oauth.js': { refreshOneInternal: 1 },

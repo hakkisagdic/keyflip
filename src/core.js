@@ -45,6 +45,38 @@ function keepCli(ctx, name, blob) {
   return r;
 }
 
+// Is the saved login of `name` certainly newer than `live`, a login of the same account? A session or a job can have
+// renewed it since, and then `live` is spent. A full login is better than a one-year token, which only lasts longer.
+function savedIsNewer(ctx, name, live) {
+  let saved = null;
+  try {
+    saved = ctx.store.getProfile(name);
+  } catch {
+    return false;
+  }
+  if (!live || !saved || saved === live || !_capturekeep.cliCanRenew(saved)) return false;
+  const oneYear = _longtoken.isLongLived(live);
+  if (_longtoken.isLongLived(saved) !== oneYear) return oneYear && _longtoken.isUsable(saved);
+  const end = _session.expiresOf(live);
+  return end > 0 && _session.expiresOf(saved) > end;
+}
+
+// A switch is about to write over the live login, and it is not saved as the one of `name`: keep a copy. Never throws.
+// own: it is known to be the login of `name`, and may be the newer one, so a plain `restore-capture` offers it.
+function keepLive(ctx, name, own) {
+  try {
+    const live = ctx.store.getLive();
+    if (!live || [name, _longtoken.storeName(name)].some((n) => ctx.store.getProfile(n) === live)) return;
+    if (!(own ? _capturekeep.backupCli(ctx, name, live) : _capturekeep.keepUnconfirmed(ctx, name, live).dir))
+      throw new Error('no copy');
+    _log.log('switch: the saved login of ' + name + ' stays; the one that was live is kept in its backups');
+  } catch (e) {
+    _log.log(
+      'switch: the live login of ' + name + ' could not be kept: ' + ((e && /** @type {any} */ (e).code) || 'error'),
+    );
+  }
+}
+
 // The other accounts that already hold `blob`'s token, when `name` holds a different one (saving it
 // under `name` would create a duplicate credential). Fingerprints only. Never throws.
 function dupTwins(ctx, name, blob) {
@@ -88,6 +120,10 @@ function saveAs(ctx, name, why) {
         twins.join(', ') +
         ' (duplicate credential)',
     );
+    return name;
+  }
+  if (why === 'preserve' && savedIsNewer(ctx, name, blob)) {
+    keepLive(ctx, name);
     return name;
   }
   keepCli(ctx, name, blob);
@@ -312,7 +348,8 @@ function applyProfile(ctx, name) {
 // Before switching away, preserve the live account's (possibly rotated) token:
 //  - if it already has a matching profile, re-save it there;
 //  - otherwise auto-save it under a derived name so it is never lost.
-function refreshCurrent(ctx, targetName) {
+// writes: the login of `targetName` takes the place of the live one next.
+function refreshCurrent(ctx, targetName, writes) {
   // Token first: the live credential is saved under the profile it BELONGS to. Only when the token
   // is unknown (no exact match, nothing cached) does the label decide, as before.
   let id = null;
@@ -332,15 +369,20 @@ function refreshCurrent(ctx, targetName) {
       }
       return;
     }
-    if (!id.name || id.name === targetName) return;
+    if (!id.name) return;
+    if (id.name === targetName) {
+      if (writes) keepLive(ctx, targetName, id.verified);
+      return;
+    }
     // An OFFLINE match that contradicts the label proves only that profile `id.name` holds this exact
     // token already — re-saving it there changes nothing, and saving it under the label could be the
     // very overwrite P2 exists to stop. Only a verified identity moves a token between names.
     if (id.mismatch && !id.verified) return;
     try {
-      if (id.mismatch)
-        ctx.store.setProfile(id.name, ctx.store.getLive()); // credential only; the label is wrong
-      else saveAs(ctx, id.name, 'preserve');
+      const live = ctx.store.getLive();
+      if (!id.mismatch) saveAs(ctx, id.name, 'preserve');
+      else if (savedIsNewer(ctx, id.name, live)) keepLive(ctx, id.name);
+      else keepCli(ctx, id.name, live); // credential only; the label is wrong
     } catch (e) {
       /* non-fatal */
     }
@@ -348,18 +390,27 @@ function refreshCurrent(ctx, targetName) {
   }
   const cur = currentEmail(ctx);
   if (!cur) return;
+  const acct = (claude.readConfig(ctx.claudeConfigPath) || {}).oauthAccount || {};
   const names = profiles.list(ctx.configDir);
-  for (let i = 0; i < names.length; i++) {
-    if (profiles.email(ctx.configDir, names[i]) === cur) {
-      if (names[i] !== targetName) {
-        try {
-          saveAs(ctx, names[i], 'preserve');
-        } catch (e) {
-          /* non-fatal */
-        }
-      }
+  const uuidOf = (n) => ((profiles.read(ctx.configDir, n) || {}).oauthAccount || {}).accountUuid;
+  // An exact match first: two accounts can be saved for one person.
+  const same = [
+    (n) => profiles.email(ctx.configDir, n) === cur,
+    (n) => !!acct.accountUuid && uuidOf(n) === acct.accountUuid,
+    (n) => profiles.sameEmail(profiles.email(ctx.configDir, n), cur),
+  ];
+  const labelled = same.map((is) => names.find(is)).find(Boolean);
+  if (labelled) {
+    if (labelled === targetName) {
+      if (writes) keepLive(ctx, targetName);
       return;
     }
+    try {
+      saveAs(ctx, labelled, 'preserve');
+    } catch (e) {
+      /* non-fatal */
+    }
+    return;
   }
   // Current account isn't saved yet — capture it so its token survives the switch.
   try {
@@ -405,7 +456,7 @@ async function prepareSwitch(ctx, opts) {
 }
 
 function doSwitch(ctx, name) {
-  refreshCurrent(ctx, name);
+  refreshCurrent(ctx, name, true);
   applyProfile(ctx, name);
 }
 
@@ -491,6 +542,17 @@ function isActive(ctx, name) {
   return listProfiles(ctx).some(function (e) {
     return e.name === name && e.active;
   });
+}
+
+// Is `name` live with a login that needs no switch? Its saved one can be older than what Claude renewed, and a switch
+// would put that in its place. Not so when the live one is gone or cannot renew, or the saved one is newer.
+function isLiveAlready(ctx, name) {
+  try {
+    const live = ctx.store.getLive();
+    return !!live && _capturekeep.cliCanRenew(live) && isActive(ctx, name) && !savedIsNewer(ctx, name, live);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -675,6 +737,7 @@ export {
   captureVerified,
   listProfiles,
   isActive,
+  isLiveAlready,
   setProfileEnabled,
   resolveProfile,
   REMOVAL,

@@ -870,6 +870,7 @@ function applyCommand(ctx, cmd, opts) {
     const resolved = core.resolveProfile(ctx, name);
     if (!resolved) return { ok: false, applied: 'switch', detail: "no such account: '" + name + "'" };
     try {
+      if (core.isLiveAlready(ctx, resolved)) return { ok: true, applied: 'switch', detail: 'already on ' + resolved };
       core.performSwitch(ctx, resolved);
       return { ok: true, applied: 'switch', detail: 'switched to ' + resolved };
     } catch (e) {

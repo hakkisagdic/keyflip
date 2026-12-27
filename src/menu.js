@@ -195,7 +195,7 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
   let did;
   let appl;
   try {
-    did = core.performSwitch(ctx, name);
+    did = core.isLiveAlready(ctx, name) ? { cli: true } : core.performSwitch(ctx, name);
     if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
     appl = await switchDesktopSilent(ctx, name, choice);
     if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
