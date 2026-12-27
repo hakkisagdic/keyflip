@@ -527,10 +527,8 @@ test('remote MCP tools: a hook and a setting tell no more than the rest', async 
   assert.ok(!answerOf({ cmd: ['/x/keyflip', 'mysql', '-p' + FAKE] }).includes(FAKE));
   assert.ok(answerOf({ cmd: ['keyflip', 'threads', 'create', 'x', '--session', '1a2b'] }).includes('1a2b'));
 
-  put(path.join(m.ctx.configDir, 'notify.json'), {
-    version: 1,
-    command: ['sh', '-c', 'echo ' + FAKE + ' >&2; exit 1'],
-  });
+  const set = _mcp.TOOLS.find((x) => x.name === 'keyflip_notify_set');
+  await set.run(m.ctx, { command: ['/bin/hook'], confirm: true });
   m.ctx.run = async () => ({ code: 1, stdout: '', stderr: 'no ' + FAKE });
   const sent = JSON.stringify(await call(m.ctx, 'keyflip_notify_test', { confirm: true }));
   assert.ok(!sent.includes(FAKE), sent);
