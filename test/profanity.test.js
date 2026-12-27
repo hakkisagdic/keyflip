@@ -242,3 +242,28 @@ test('trLower matches tr-TR locale output across BMP, tricky words, and random s
     assert.strictEqual(trLower(str), refLower(str), 'random[' + i + '] ' + JSON.stringify(str));
   }
 });
+
+test('a long run of single letters takes no longer than other text of its length', function () {
+  const filter = createFilter({ useUserList: false });
+  for (const [name, text] of [
+    ['one letter', 'x '.repeat(20000)],
+    ['a letter that a word begins with', 's '.repeat(20000)],
+    ['the alphabet', 'a b c d e f g h i j k l m n o p r s t u v y z '.repeat(900)],
+    ['a table of digits', '0 1 1 0 2 '.repeat(4000)],
+    ['almost a word', 's i k 2 '.repeat(5000)],
+  ]) {
+    const from = process.hrtime.bigint();
+    filter.mask(text);
+    const ms = Number(process.hrtime.bigint() - from) / 1e6;
+    assert.ok(ms < 8000, name + ': ' + Math.round(ms) + ' ms');
+  }
+});
+
+test('a spaced word in a long run is masked, and what is glued to it goes with it', function () {
+  const filter = createFilter({ useUserList: false });
+  const word = 's i k t i r';
+  assert.strictEqual(filter.mask('x '.repeat(200) + word).text, 'x '.repeat(200) + MASK_TOKEN);
+  assert.strictEqual(filter.mask(word + ' x'.repeat(200) + ' 2 y y').text, MASK_TOKEN + ' 2 y y');
+  assert.strictEqual(filter.mask('s s s i i i i i k k k k k t i r').text, MASK_TOKEN);
+  assert.strictEqual(filter.mask('5 1 k t i r').text, MASK_TOKEN);
+});

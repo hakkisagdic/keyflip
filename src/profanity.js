@@ -49,6 +49,8 @@ const SAFE_EXTENSIONS = new Set([
   'gov',
 ]);
 
+// In a run of single letters (`s i k t i r`) a word is looked for in this many of them from each place on.
+const SPACED_MAX = 48;
 const HAS_LETTER_RE = /\p{L}/u;
 const WORD_MEMO_MAX = 200000;
 const WORD_MEMO_TOKEN_MAX = 48;
@@ -90,6 +92,11 @@ function squeeze3(s) {
 
 function squeeze2(s) {
   return s.replace(/(.)\1+/gu, '$1');
+}
+
+// What all spellings of a word have in common. When a spelling begins with a word of the lists, so do these of the two.
+function bareForm(s) {
+  return squeeze2(deLeet(foldAsciiTr(s)).replace(/ς/g, 'σ'));
 }
 
 function escapeRegex(s) {
@@ -245,6 +252,17 @@ function createFilter(opts) {
 
   const asciiStemsMin3 = Array.from(new Set(stemsMin3.map(foldAsciiTr))).sort((a, b) => b.length - a.length);
   const asciiExactMin3 = Array.from(new Set(exactMin3.map(foldAsciiTr)));
+
+  // How the words of the lists begin, for a quick no.
+  const HEAD = 3;
+  const heads = new Set(
+    stemsMin3.concat(exactMin3, squeezedStems, squeezedExact).map((w) => bareForm(w).slice(0, HEAD)),
+  );
+  function mayBegin(text) {
+    const bare = bareForm(text);
+    for (let n = 1; n <= HEAD; n++) if (heads.has(bare.slice(0, n))) return true;
+    return false;
+  }
 
   const allowStemsArr = Array.from(allowStems).sort((a, b) => b.length - a.length);
 
@@ -438,16 +456,16 @@ function createFilter(opts) {
       let i = 0;
       while (i <= pieces.length - 3) {
         let matchedEnd = -1;
-        for (let j = pieces.length - 1; j >= i + 2; j--) {
-          const joined = pieces
-            .slice(i, j + 1)
-            .map((p) => p.ch)
-            .join('');
-          if (matchesWord(joined, { minLen: 3 })) {
-            matchedEnd = j;
+        const near = pieces.slice(i, i + SPACED_MAX).map((p) => p.ch);
+        for (let len = mayBegin(near.join('')) ? near.length : 0; len >= 3; len--) {
+          if (matchesWord(near.slice(0, len).join(''), { minLen: 3 })) {
+            matchedEnd = i + len - 1;
             break;
           }
         }
+        // Letters that follow a word belong to it, however many there are.
+        if (matchedEnd === i + SPACED_MAX - 1)
+          while (matchedEnd + 1 < pieces.length && HAS_LETTER_RE.test(pieces[matchedEnd + 1].ch)) matchedEnd++;
         if (matchedEnd !== -1) {
           const start = pieces[i].s;
           const end = pieces[matchedEnd].e;

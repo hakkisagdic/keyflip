@@ -797,3 +797,63 @@ test('edge cases: cd tracking, nested python open(), partial EOF line recovery, 
   assert.strictEqual(bndBlob.indexOf(boundarySecret), -1, 'boundary secret must never leak');
   assert.match(bndBlob, /«keyflip_truncated \d+ bytes»/);
 });
+
+test('classifyBash(): a command with a single &, or a sign between commands inside (…), comes to an end', function () {
+  // In a process of its own: a call that does not end would hold the whole run.
+  const answers = (commands) => {
+    const code =
+      'import { classifyBash } from ' +
+      JSON.stringify(new URL('../src/writeindex.js', import.meta.url).href) +
+      ';for (const c of ' +
+      JSON.stringify(commands) +
+      ") console.log(JSON.stringify(classifyBash(c, '/w', '/h').map((x) => [x.targetPath, x.kind])));";
+    const r = _child_process.spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.strictEqual(r.error, undefined, commands.join('  ·  ') + ': ' + (r.error && r.error.message));
+    assert.strictEqual(r.status, 0, r.stderr);
+    return r.stdout
+      .trim()
+      .split('\n')
+      .map((x) => JSON.parse(x));
+  };
+  const ends = [
+    'a & b',
+    'a &',
+    '&',
+    'curl https://h.example/x?a=1&b=2',
+    'echo $(a | b)',
+    '(a; b)',
+    '(a & b) | (c || d)',
+    'exec 3<&0',
+    'cat <&3-',
+    'a |& b',
+    'a ;; b ;& c',
+    'echo `a; b`',
+  ];
+  for (const [i, got] of answers(ends).entries()) assert.deepStrictEqual(got, [], ends[i]);
+
+  // What stands behind the & is a command of its own.
+  const cases = [
+    ['sleep 1 & tee a.txt', [['/w/a.txt', 'tee']]],
+    [
+      'a > x.txt & b >> y.txt',
+      [
+        ['/w/x.txt', 'redirect'],
+        ['/w/y.txt', 'append-cmd'],
+      ],
+    ],
+    ['cd sub & a > x.txt', [['/w/x.txt', 'redirect']]],
+    ['cd sub && a > x.txt &', [['/w/sub/x.txt', 'redirect']]],
+    ['a |& tee a.txt', [['/w/a.txt', 'tee']]],
+    // These hold an & that ends no command.
+    ['a &> x.txt', [['/w/x.txt', 'redirect']]],
+    ['a &>> x.txt', [['/w/x.txt', 'append-cmd']]],
+    ['a > x.txt 2>&1', [['/w/x.txt', 'redirect']]],
+    ['a "b & c" > x.txt', [['/w/x.txt', 'redirect']]],
+    ['a b\\&c > x.txt', [['/w/x.txt', 'redirect']]],
+  ];
+  const got = answers(cases.map((c) => c[0]));
+  cases.forEach(([command, want], i) => assert.deepStrictEqual(got[i], want, command));
+});

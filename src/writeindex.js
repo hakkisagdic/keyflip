@@ -764,6 +764,9 @@ function splitShellStatements(commandText) {
     } else if (ch === '|' && text[i + 1] === '|') {
       op = '||';
       advance = 2;
+    } else if (ch === '&' && !/[<>|]/.test(text[i - 1] || '') && text[i + 1] !== '>') {
+      op = '&'; // not the one of `2>&1`, `&>file` and `a |& b`
+      advance = 1;
     }
     if (!op) return null;
     return {
@@ -785,7 +788,7 @@ function splitPipeline(stmtText) {
   const rem = splitTopLevel(stmtText, null, function (text, i, ch) {
     if (ch === '|' && text[i + 1] !== '|' && text[i - 1] !== '>') {
       return {
-        advance: 1,
+        advance: text[i + 1] === '&' ? 2 : 1,
         push: function (cur) {
           const trimmed = cur.trim();
           if (trimmed) stages.push(trimmed);
@@ -832,6 +835,11 @@ function tokenizeStage(stageText) {
       while (j < n && stageText[j] === '<') j++;
       tokens.push({ type: 'inredir', op: stageText.slice(i, j) });
       i = j;
+      continue;
+    }
+    // A sign between two commands that are not split here, as in `(a; b)` and `$(a | b)`, or the one of `<&3`
+    if (/[|;&]/.test(stageText[i])) {
+      i++;
       continue;
     }
 
@@ -1206,6 +1214,7 @@ function classifyBash(command, initialCwd, homeDir) {
 
       // Update working directory tracking across `cd` statements
       if (cmdName === 'cd' && stages.length === 1 && redirects.length === 0) {
+        if (stmt.op === '&') continue; // in the background it moves nobody else
         const dest = args.find((a) => a.value !== '--');
         if (!dest || dest.dynamic || dest.value === '-') {
           effectiveCwd = null;
