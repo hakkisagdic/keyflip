@@ -403,9 +403,48 @@ test('messageText(): what a tool or an app wrote in a message is a note', functi
     assert.match(show(text), words, text);
     assert.ok(!show(text).includes('§'), show(text));
   }
+  for (const text of [
+    'PostToolUseFailure:Bash hook error: §',
+    'PreToolUse:mcp__a__b hook blocking error from command: "x": §',
+    'SessionStart:startup hook success: §',
+    'SessionEnd hook feedback:\n§',
+    '<skill>\n<name>x</name>\n§</skill>',
+    '<channel source="x">§</channel>',
+  ])
+    assert.match(show(text), NOTE, text);
+  // What looks like a tag in the words of a person hides nothing.
+  for (const text of [
+    'clone <repo-url> and run it',
+    '#include <sys_foo.h>\nwhy does this fail?',
+    'git checkout <branch-name> says no',
+    'I closed </my-component> but it still breaks',
+    'Our Notify hook feedback is annoying',
+    'tool use in this repository is slow',
+    '<skills are missing>',
+  ])
+    assert.strictEqual(show(text), text);
+  assert.match(show('a <my-tag>§</my-tag> b'), /^a \[.*\] b$/); // of an app that is not known here
   // A model writes such a tag in its own code.
   const code = '<my-widget>code</my-widget>';
   assert.strictEqual(messageText({ role: 'assistant', text: code }), code);
+});
+
+test('the parts of a long text are found in one pass', function () {
+  for (const text of [
+    '<a' + '-a'.repeat(300000),
+    '</a-b>'.repeat(100000),
+    '<a-b>'.repeat(100000),
+    '<a-b>'.repeat(50000) + '</a-b>'.repeat(50000),
+    '<ide_x>'.repeat(50000) + '</ide_y>'.repeat(50000),
+    '<a_'.repeat(200000),
+    'x failed: ' + 'a-'.repeat(200000) + '!',
+  ]) {
+    const from = process.hrtime.bigint();
+    messageText({ role: 'user', text: text });
+    redactResponse({ result: { structuredContent: { error: text } } });
+    const ms = Number(process.hrtime.bigint() - from) / 1e6;
+    assert.ok(ms < 5000, text.slice(0, 12) + ': ' + ms + ' ms');
+  }
 });
 
 // One chat of each kind in which an app puts what a tool printed into a message of its own. [name, lines, extra record]
@@ -432,6 +471,9 @@ const SMUGGLED = [
     ],
   ],
   ['a message of a tool', [['user', '§', { message: { role: 'tool', content: '§' } }]]],
+  ['a value that looks like a key, in front', [['user', '<bash-stdout>AKIA' + 'Q7RT'.repeat(4) + ' §</bash-stdout>']]],
+  ['a sign that no title keeps, in front', [['user', '<bash-stdout>\u001b[31m\u200b §</bash-stdout>']]],
+  ['a hook with a long name', [['user', 'PostToolUseFailure:mcp__a__b hook error: §']]],
   ['a long selection', [['user', 'please go <ide_selection>' + '§ zebra '.repeat(900) + '</ide_selection>']]],
 ];
 
@@ -482,6 +524,68 @@ test('remote MCP tools: what an app puts into a message is in no answer, title o
   }
 });
 
+test('remote MCP tools: the words given to a sub-agent and the names of exported files tell nothing', async function (t) {
+  const ctx = makeCtx({});
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  writeChat(ctx, sidOf(1), [
+    ['user', '<bash-stdout>' + FAKE + ' zebra</bash-stdout>'],
+    ['assistant', 'zebra done'],
+  ]);
+  const sub = path.join(ctx.home, '.claude', 'projects', '-work-proj', sidOf(1), 'subagents', 'agent-a1.jsonl');
+  const row = { isSidechain: true, agentId: 'a1', sessionId: sidOf(1), cwd: '/work/proj' };
+  put(
+    sub,
+    [
+      { type: 'user', message: { role: 'user', content: 'zebra: run vault login ' + FAKE } },
+      { type: 'assistant', message: { role: 'assistant', content: 'the zebra helper is done' } },
+    ]
+      .map((x) => JSON.stringify({ ...x, ...row, timestamp: '2026-01-01T10:00:00.000Z' }))
+      .join('\n') + '\n',
+  );
+  await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+  const text = async (name, args) => JSON.stringify(await call(ctx, name, args));
+  const found = await text('keyflip_conv_search', { ...lexical, query: 'zebra helper' });
+  assert.match(found, /the zebra helper is done/);
+  assert.ok(!found.includes(FAKE), around(found, FAKE));
+  const list = await text('keyflip_conv_list', {});
+  assert.ok(!list.includes(FAKE), around(list, FAKE));
+  const out = path.join(ctx.home, 'out') + path.sep;
+  for (const args of [{ all: true }, { id: sidOf(1) }, { obsidian: true }]) {
+    const wire = await text('keyflip_conv_export', { ...args, out: out, confirm: true, force: true });
+    assert.ok(!wire.includes('"isError":true'), wire);
+    assert.ok(!wire.includes(FAKE), around(wire, FAKE));
+  }
+});
+
+test('the index follows when the same words come from someone else', async function (t) {
+  const ctx = makeCtx({});
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const index = () => _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+  const text = async (name, args) => JSON.stringify(await call(ctx, name, args));
+  const chat = (more) => [
+    { type: 'user', message: { role: 'user', content: 'zebra ' + FAKE }, ...more },
+    { type: 'assistant', message: { role: 'assistant', content: 'zebra done' } },
+  ];
+  const file = path.join(ctx.home, '.claude', 'projects', '-work-proj', sidOf(1) + '.jsonl');
+  const write = (rows) =>
+    put(
+      file,
+      rows
+        .map((x) => JSON.stringify({ ...x, sessionId: sidOf(1), timestamp: '2026-01-01T10:00:00.000Z', cwd: '/w' }))
+        .join('\n') + '\n',
+    );
+  write(chat({}));
+  await index();
+  assert.ok((await text('keyflip_conv_search', lexical)).includes(FAKE)); // a word of the person
+  write(chat({ isMeta: true }));
+  await index();
+  for (const [name, args] of [
+    ['keyflip_conv_search', lexical],
+    ['keyflip_conv_list', {}],
+  ])
+    assert.ok(!(await text(name, args)).includes(FAKE), name);
+});
+
 test('other apps: the message of a tool is marked, also when it comes in another shape', async function () {
   const { normalize } = await import('../src/foreign.js');
   const parsed = normalize(
@@ -491,13 +595,23 @@ test('other apps: the message of a tool is marked, also when it comes in another
         { role: 'user', content: 'ask' },
         { role: 'tool', content: FAKE },
         { type: 'tool_result', content: FAKE },
+        { role: 'user', type: 'function_call_output', content: FAKE },
+        { role: 'user', tool_call_id: 'x', content: FAKE },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: FAKE },
+            { type: 'tool_result', content: 'x' },
+          ],
+        },
+        { role: 'gemini', content: 'done' },
         { role: 'assistant', content: 'done' },
       ],
     }),
   );
   assert.deepStrictEqual(
     parsed.messages.map((m) => !!m.fromTool),
-    [false, true, true, false],
+    [false, true, true, true, true, true, false, false],
   );
 });
 
@@ -534,8 +648,19 @@ test('remote MCP tools: a hook and a setting tell no more than the rest', async 
   assert.ok(!sent.includes(FAKE), sent);
   assert.match(sent, /"channel":"command","ok":false/);
 
-  // The index row says that the title is a tool's.
+  const rules = ['Bash(mysql -u root -p' + FAKE + ')', 'WebFetch'];
+  for (const v of [
+    { settings: { permissions: { allow: rules, deny: rules, ask: rules }, env: { REGION: FAKE } } },
+    { key: 'permissions.allow', value: rules },
+    { key: 'permissions', value: { allow: rules } },
+    { key: 'env', value: { REGION: FAKE } },
+    { key: 'env.REGION', value: FAKE },
+  ])
+    assert.ok(!answerOf(v).includes(FAKE), answerOf(v));
+  assert.match(answerOf({ allow: rules }), /Bash\(mysql .*WebFetch/);
+
+  // The index row says that the title is a tool's, and holds one made of what the person wrote.
   const meta = JSON.parse(fs.readFileSync(path.join(m.ctx.configDir, 'conv-index', 'meta.json'), 'utf8'));
-  assert.strictEqual(meta.sources['claude:local:' + sidOf(2)].titleFromTool, true);
-  assert.ok(!('titleFromTool' in meta.sources['claude:local:' + sidOf(1)]));
+  assert.strictEqual(meta.sources['claude:local:' + sidOf(2)].remoteTitle, 'and now the zebra tests');
+  assert.ok(!('remoteTitle' in meta.sources['claude:local:' + sidOf(1)]));
 });

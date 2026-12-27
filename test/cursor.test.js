@@ -327,7 +327,7 @@ test(
     const s = seededIde([
       cd('A', {
         _v: 3,
-        fullConversationHeadersOnly: [{ bubbleId: 'th' }, { bubbleId: 'tl' }, { bubbleId: 'to' }],
+        fullConversationHeadersOnly: [{ bubbleId: 'th' }, { bubbleId: 'tl' }, { bubbleId: 'to' }, { bubbleId: 'tx' }],
       }),
       bd('A', 'th', { type: 2, capabilityType: 30, thinking: { text: 'let me check the tests first' } }),
       bd('A', 'tl', {
@@ -337,16 +337,22 @@ test(
       }),
       // a tool turn with no prose is still a turn the agent took
       bd('A', 'to', { type: 2, capabilityType: 15, toolFormerData: { name: 'read_file_v2' }, text: '' }),
+      // what a tool turn says is the tool's (FAB-5767)
+      bd('A', 'tx', { type: 2, capabilityType: 15, toolFormerData: { name: 'grep' }, text: 'one hit' }),
     ]);
     const a = chatBy(s.ctx, 'A');
-    assert.deepStrictEqual(texts(a), ['let me check the tests first', '', '']);
+    assert.deepStrictEqual(texts(a), ['let me check the tests first', '', '', 'one hit']);
+    assert.deepStrictEqual(
+      a.messages.map((m) => !!m.fromTool),
+      [false, false, false, true],
+    );
     assert.deepStrictEqual(
       a.messages.map(function (m) {
         return m.tools.join(',');
       }),
       // The thinking bubble has no tool; the two tool bubbles are indexed BY TOOL NAME, which is what
       // `conv search "edited X"` can then find.
-      ['', 'run_terminal_command_v2', 'read_file_v2'],
+      ['', 'run_terminal_command_v2', 'read_file_v2', 'grep'],
     );
   },
 );

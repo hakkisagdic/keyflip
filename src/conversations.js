@@ -27,7 +27,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
-import { isToolText, isToolTitle } from './remoteview.js';
+import { isToolText, isToolTitle, ownText } from './remoteview.js';
 import * as _config from './config.js';
 import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
@@ -500,34 +500,47 @@ function titleCandidate(messages) {
   for (const m of messages) {
     if (!m || m.role !== 'user' || !m.text) continue;
     const t = m.text.trim();
-    if (!first) first = t;
+    if (!first) first = m;
     if (t.length < 12 || /^[[<#]/.test(t) || /^this session is being continued/i.test(t)) continue;
     // A pasted document is a poor title; keep it only if nothing request-shaped appears.
     if (t.length > 300) {
-      if (!long) long = t;
+      if (!long) long = m;
       continue;
     }
-    return t;
+    return m;
   }
   return long || first;
 }
 
 function withFallbackTitle(conv, fallback) {
   if (conv.title && conv.title !== '(untitled)' && !/^[[<]/.test(conv.title)) return markTitle(conv);
-  // Masked before it is shortened, as every other text that leaves a transcript; enough of it for any one value.
-  const candidate = String(titleCandidate(conv.messages) || fallback || '').slice(0, 20000);
-  const clean = _secretscan.maskSecrets(candidate, { marker: _secretscan.SECRET_MARKER }).text;
-  conv.title = oneLine(clean, 100) || '(untitled)';
-  return markTitle(conv);
+  const from = titleCandidate(conv.messages);
+  conv.title = plainTitle(from ? from.text.trim() : fallback || '') || '(untitled)';
+  return markTitle(conv, from);
 }
 
-// Is the title made of what a tool or the app wrote (`titleFromTool`)? Then a remote client does not get it.
-function markTitle(conv) {
-  const flat = (s) => String(s).replace(/\s+/g, ' ').trim();
-  const head = flat(conv.title).slice(0, 40);
-  const from = (m) => flat(m.text.slice(0, 2000)).includes(head) && isToolTitle(m, m.text);
-  if (isToolTitle({ role: 'user' }, conv.title) || conv.messages.some((m) => m && m.text && from(m)))
-    conv.titleFromTool = true;
+// Masked before it is shortened, as every other text that leaves a transcript; enough of it for any one value.
+function plainTitle(text) {
+  const start = String(text).trim().slice(0, 20000);
+  return oneLine(_secretscan.maskSecrets(start, { marker: _secretscan.SECRET_MARKER }).text, 100) || '';
+}
+
+// `remoteTitle`: set when the title is made of what a tool or the app wrote; a remote client gets this one instead, made of
+// what a person wrote in the chat ('' when that is nothing). `from`: the message the title was taken from.
+function markTitle(conv, from) {
+  const head = plainTitle(conv.title).slice(0, 40);
+  const isTool = from
+    ? isToolTitle(from, from.text)
+    : isToolTitle({ role: 'user' }, conv.title) ||
+      (head.length > 7 &&
+        conv.messages.some((m) => m && m.text && plainTitle(m.text).startsWith(head) && isToolTitle(m, m.text)));
+  if (!isTool) return conv;
+  const own = conv.messages
+    .filter((m) => m && m.role === 'user' && m.text)
+    .map((m) => ({ role: 'user', text: ownText(m) }))
+    .filter((m) => m.text);
+  const best = titleCandidate(own);
+  conv.remoteTitle = best ? plainTitle(best.text) : '';
   return conv;
 }
 
@@ -606,6 +619,8 @@ function parseClaudeLocal(text, src, opts) {
     })
     .map((m) => {
       const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [], ...toolMark(m) };
+      // The first words of a sub-agent are what the tool that started it was given.
+      if (isSubagent && m.role === 'user') item.fromTool = true;
       if (m.images && m.images.length) item.images = m.images;
       return item;
     })
@@ -2375,7 +2390,7 @@ function list(ctx, opts) {
         hash: c.hash,
       };
       if (c.parentId) row.parentId = c.parentId;
-      if (c.titleFromTool) row.titleFromTool = true;
+      if (c.remoteTitle !== undefined) row.remoteTitle = c.remoteTitle;
       rows.push(row);
     } catch (e) {
       errors.push({ path: src.path, app: src.app, error: (e && e.message) || String(e) });

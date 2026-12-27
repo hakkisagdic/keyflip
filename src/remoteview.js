@@ -6,13 +6,15 @@ import { isMachineText } from './convmine.js';
 
 // A command that a person typed at the prompt (`! ls`), its output, or that of a command of the app itself (`/cost`).
 const SHELL_TEXT = /<(?:bash-(?:input|stdout|stderr)|local-command-(?:stdout|stderr)|user_shell_command)\b/i;
-const TOOL_TEXT = /^\[?tool[ _-]?(?:result|output|response|call|use)?\]?\s*:|^\[tool[ _-](?:result|output|response)/i;
+const TOOL_TEXT =
+  /^(?:\[?tool(?:[ _-]?(?:result|output|response|call|use)\b[^\n:\]]{0,80})?\]?\s*:|\[tool[ _-](?:result|output|response|call|use)\b|<(?:skill[\s>]|channel source=)|[A-Z]\w+(?::[\w.:-]+)? hook (?:feedback|blocking error|additional context|error|success|stopped|cancelled)\b[^\n:]{0,80}:)/i;
 // What an app puts around the words of a person: `<ide_selection>…</ide_selection>`. HTML has no `_` in its names, and a
-// `-` only in custom elements. Without its end a block goes to the end of the text.
-const OWN_TAGS = '(?!(?:user_query|pasted_content)\\b)';
-const TAG = '(?:system-reminder|[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)';
-const BLOCK_RE = new RegExp('<' + OWN_TAGS + '(' + TAG + ')\\b[^<>]*(?<!/)>[\\s\\S]*?(?:</\\1\\s*>|$)', 'gi');
-const CLOSING_RE = new RegExp('</' + OWN_TAGS + TAG + '\\s*>', 'gi'); // its beginning was cut off
+// `-` only in custom elements, so a block with one is taken for an app's. Of the names that are known to be an app's the
+// end can be missing too (cut off, or left out): `git checkout <branch-name>` is no block.
+const TAG_RE = /<(\/?)(?=([a-z][\w-]*))\2([^<>]*)>/gi; // the name is read once: a long one is not tried at every length
+const APP_TAG =
+  /^(?:system-reminder|new-diagnostics|ide_\w+|terminal_output|ephemeral_message|bash-\w+|local-command-\w+|user_shell_command|command-(?:name|message|args)|task-notification|subagent_notification|environment_context|user_instructions|additional_data|attached_files|code_selection|persisted-output|tool_\w+|function_\w+)$/i;
+const PERSON_TAG = /^(?:user_query|pasted_content)$/i;
 const IDE_CONTEXT_RE =
   /^# (?:Context from my IDE setup|Files mentioned by the user)[\s\S]*?(?:(?=\n#+ My request for)|$)/i;
 // Stands for one hidden character while the text around it is masked: of the private use area, so no text holds it.
@@ -23,6 +25,42 @@ const note = (n) => '[tool content, ' + n + ' characters, not sent to a remote c
 
 // Did a tool, or the app itself, write this message?
 const isToolText = (text) => SHELL_TEXT.test(text) || TOOL_TEXT.test(text.trimStart()) || isMachineText(text);
+
+// The blocks that an app put into a text: [[from, to], …].
+function appBlocks(text) {
+  const tags = [...text.matchAll(TAG_RE)].filter((t) => /[-_]/.test(t[2]) && !PERSON_TAG.test(t[2]));
+  /** @type {Map<string, number[]>} */
+  const ends = new Map(); // where each name is closed, the last one first
+  for (const t of tags.slice().reverse()) {
+    const name = t[2].toLowerCase();
+    if (!t[1]) continue;
+    if (!ends.has(name)) ends.set(name, []);
+    ends.get(name)?.push(t.index + t[0].length);
+  }
+  /** @type {[number, number][]} */
+  const out = [];
+  let covered = 0;
+  for (const t of tags) {
+    if (t.index < covered) continue;
+    const name = t[2].toLowerCase();
+    let to = 0;
+    if (t[1]) {
+      // Its beginning was cut off.
+      if (APP_TAG.test(name)) {
+        to = t.index + t[0].length;
+        out.length = 0;
+        out.push([0, to]);
+      }
+    } else if (!t[3].endsWith('/')) {
+      const closed = ends.get(name) || [];
+      while (closed.length && closed[closed.length - 1] <= t.index) closed.pop();
+      to = closed.length ? closed[closed.length - 1] : APP_TAG.test(name) ? text.length : 0;
+      if (to) out.push([t.index, to]);
+    }
+    covered = Math.max(covered, to);
+  }
+  return out;
+}
 
 /**
  * The parts of a message that a tool or an app wrote: [[from, to], …], in order. `text`: the message as it is stored.
@@ -40,11 +78,7 @@ function toolRanges(m, text) {
   const out = [];
   const ide = IDE_CONTEXT_RE.exec(text);
   if (ide) out.push([0, ide[0].length]);
-  for (const b of text.matchAll(BLOCK_RE)) out.push([b.index, b.index + b[0].length]);
-  for (const c of text.matchAll(CLOSING_RE)) {
-    const end = c.index + c[0].length;
-    if (!out.some((r) => r[0] < c.index && r[1] >= end)) out.push([0, end]);
-  }
+  out.push(...appBlocks(text));
   out.sort((a, b) => a[0] - b[0]);
   /** @type {[number, number][]} */
   const joined = [];
@@ -82,6 +116,12 @@ function messageText(m) {
   return showNotes(filled(text, toolRanges(m, text)));
 }
 
+// What a person wrote in a message, without the rest and without notes: for a title.
+const ownText = (m) =>
+  filled(String(m.text || ''), toolRanges(m, String(m.text || '')))
+    .replace(FILLED, ' ')
+    .trim();
+
 // Is a title or a preview made of this message made of what a tool or an app wrote?
 const isToolTitle = (m, text) => toolRanges(m, String(text || '')).length > 0;
 
@@ -91,8 +131,9 @@ const PRINTED_FIELD =
 const ERROR_FIELD = /^(?:error|detail|details|reason|last_?error)$/i;
 const MAX_ERROR = 300;
 // Where the message of a program that failed begins: `claude exited 1: …`, `Command failed: …`, `could not extract X: …`.
+// A reason of keyflip's own (`search failed: no-index`) is none.
 const FAILED =
-  /\bexit(?:ed|s)?(?: with)?(?: code| status)? -?\d+:|\bcommand failed:|\b(?:could not extract|failed to (?:clone|launch|install))\b[^:]*:/i;
+  /\bexit(?:ed|s)?(?: with)?(?: code| status)? (?:-?\d+|null):|\bfailed:(?!\s*[a-z]+(?:-[a-z]+)*\s*(?:$|[(—;]))|\bcommand failed:|\b(?:could not extract|failed to (?:clone|launch|install))\b[^:]*:/i;
 
 // An error as a remote client gets it: what keyflip says of it, without what a program printed.
 function errorText(text) {
@@ -115,4 +156,16 @@ function fieldText(key, text) {
   return ERROR_FIELD.test(key) ? errorText(text) : text;
 }
 
-export { FILL, note, isToolText, isToolTitle, toolRanges, filled, showNotes, messageText, errorText, fieldText };
+export {
+  FILL,
+  note,
+  isToolText,
+  isToolTitle,
+  ownText,
+  toolRanges,
+  filled,
+  showNotes,
+  messageText,
+  errorText,
+  fieldText,
+};

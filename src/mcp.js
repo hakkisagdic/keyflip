@@ -399,7 +399,8 @@ function convForRemote(conv, cap, toolContent) {
   return {
     // without `hash`, which is made of the unmasked text
     conv: Object.assign({}, conv, {
-      title: conv.titleFromTool && !toolContent ? '(untitled)' : _remotemask.maskTitle(conv.title || ''),
+      title: _remotemask.maskTitle((toolContent ? conv : remotelyTitled(conv)).title || ''),
+      remoteTitle: undefined,
       messages: messages,
       hash: undefined,
     }),
@@ -407,6 +408,9 @@ function convForRemote(conv, cap, toolContent) {
     cut: messages.length < (conv.messages || []).length,
   };
 }
+// A conversation under the title that a remote client gets.
+const remotelyTitled = (conv) =>
+  conv.remoteTitle === undefined ? conv : Object.assign({}, conv, { title: conv.remoteTitle || '(untitled)' });
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
 function convByRef(ctx, ref, stats, remote, noTools) {
   const cat = _convindex.catalog(ctx, { noTools: noTools });
@@ -2186,7 +2190,7 @@ const TOOLS = [
       const away = remote ? convForRemote(conv, cap, toolContent) : null;
       const maskedTotal = loadStats.masked + mc.count + (away ? away.masked : 0);
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
-      const r = _convexport.render(away ? away.conv : conv, {
+      const r = _convexport.render(away ? away.conv : Object.assign({}, conv, { remoteTitle: undefined }), {
         format: format,
         redact: args.redact !== false,
         imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
@@ -2208,7 +2212,7 @@ const TOOLS = [
         id: conv.id,
         app: conv.app,
         surface: conv.surface,
-        title: conv.titleFromTool && !toolContent ? null : conv.title,
+        title: toolContent ? conv.title : remotelyTitled(conv).title,
         cwd: conv.cwd || null,
         updatedAt: conv.updatedAt || null,
         account: acct.account || null,
@@ -2846,8 +2850,10 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: MUT,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       needConfirm(args);
+      // The title names the file, and the answer names that.
+      const titled = deps && deps.remote && !deps.toolContent ? remotelyTitled : (c) => c;
       const opts = {
         redact: args.redact !== false,
         force: !!args.force,
@@ -2861,7 +2867,7 @@ const TOOLS = [
       if (args.target) {
         if (!args.id) throw new Error('target bundles need one conversation: pass id');
         if (!out) throw new Error('target bundles need a destination folder: pass out');
-        const conv = convByRef(ctx, String(args.id));
+        const conv = titled(convByRef(ctx, String(args.id)));
         return _convexport.writeBundle(conv, String(args.target), Object.assign({}, opts, { out: out }));
       }
 
@@ -2886,7 +2892,7 @@ const TOOLS = [
             const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[_path.resolve(row.path)] : null;
             if (!src) continue;
             try {
-              yield _conversations.load(ctx, src, {});
+              yield titled(_conversations.load(ctx, src, {}));
             } catch {
               /* one unreadable source must not abort the vault */
             }
@@ -2902,7 +2908,7 @@ const TOOLS = [
       }
 
       if (args.id) {
-        const conv = convByRef(ctx, String(args.id));
+        const conv = titled(convByRef(ctx, String(args.id)));
         return _convexport.exportOne(conv, Object.assign({}, opts, { out: out, format: format }));
       }
 
@@ -2925,7 +2931,7 @@ const TOOLS = [
         try {
           files.push(
             _convexport.exportOne(
-              src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id),
+              titled(src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id)),
               Object.assign({}, opts, {
                 out: dest + _path.sep,
                 format: format,

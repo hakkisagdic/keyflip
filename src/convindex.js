@@ -3048,7 +3048,7 @@ function loadFromIndex(ctx, id, opts) {
     id: row.id,
     app: row.app,
     surface: row.surface,
-    title: noTools && row.titleFromTool ? null : row.title,
+    title: noTools ? titleFor(row, { maskText: true }) : row.title,
     cwd: row.cwd || null,
     createdAt: row.createdAt || null,
     updatedAt: row.updatedAt || null,
@@ -5473,7 +5473,6 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
-            { titleFromTool: conv.titleFromTool },
             imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
@@ -5509,7 +5508,7 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
-            { titleFromTool: conv.titleFromTool },
+            had && had.title != null ? {} : { remoteTitle: conv.remoteTitle },
             imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
@@ -5536,6 +5535,9 @@ async function buildRun(ctx, opts, box) {
         const titleMask = prepared ? prepared.title : profanityMask;
         const rawMaskedTitle = titleMask && conv.title ? titleMask(conv.title).text : conv.title;
         const maskedTitle = rawMaskedTitle ? maskMainSecrets(rawMaskedTitle).text : rawMaskedTitle;
+        const maskedRemoteTitle = conv.remoteTitle
+          ? maskMainSecrets(titleMask ? titleMask(conv.remoteTitle).text : conv.remoteTitle).text
+          : conv.remoteTitle;
         const chunks = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
         if (!chunks.length) {
           report.empty++;
@@ -5549,8 +5551,12 @@ async function buildRun(ctx, opts, box) {
         const sameOwner = !!had && had.id === id;
         const oldHashes = sameOwner ? had.chunkHashes || readChunks(chunkPath(ctx, id)).map((c) => c.h) : [];
         const newHashes = chunks.map((c) => c.h);
+        // The same text can come from someone else now, and then the chunks say so.
+        const parts = chunks.filter((c) => c.tr).map((c) => [c.n, c.tr]);
+        const toolParts = parts.length ? hashText(JSON.stringify(parts)) : undefined;
         const chunksIdentical =
           !opts.force &&
+          had?.toolParts === toolParts &&
           sameEntry &&
           oldHashes.length === newHashes.length &&
           oldHashes.every((h, idx) => h === newHashes[idx]);
@@ -5578,7 +5584,7 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
-            { titleFromTool: conv.titleFromTool },
+            { remoteTitle: maskedRemoteTitle, toolParts: toolParts },
             imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
@@ -5597,7 +5603,8 @@ async function buildRun(ctx, opts, box) {
           app: conv.app,
           surface: conv.surface,
           title: maskedTitle,
-          titleFromTool: conv.titleFromTool,
+          remoteTitle: maskedRemoteTitle,
+          toolParts: toolParts,
           cwd: conv.cwd,
           createdAt: conv.createdAt,
           updatedAt: conv.updatedAt,
@@ -8680,7 +8687,7 @@ function catalog(ctx, opts) {
       .map((id) => meta.sources[id])
       .map(stripInternal)
       // For a remote client: the title of an older row can be the first line of an output. See CHUNK_SCHEME.
-      .map((s) => (opts.noTools && !isTitleShown(s, { maskText: true }) ? Object.assign({}, s, { title: null }) : s))
+      .map((s) => (opts.noTools ? Object.assign({}, s, { title: titleFor(s, { maskText: true }) }) : s))
       .filter((s) => !(opts.excludeSubagents && s.surface === 'subagent'))
       .filter((s) => matchesApps(s, opts.apps))
       .filter((s) => !opts.sinceMs || Date.parse(s.updatedAt || '') >= opts.sinceMs)
@@ -8719,7 +8726,14 @@ function catalog(ctx, opts) {
         c.source && c.source.subId ? { subId: c.source.subId } : {},
       ),
     )
-    .map((s) => Object.assign({}, s, accounts.fields(s), opts.noTools && s.titleFromTool ? { title: null } : {}));
+    .map((s) =>
+      Object.assign(
+        {},
+        s,
+        accounts.fields(s),
+        opts.noTools ? { title: titleFor(Object.assign({ chunkScheme: CHUNK_SCHEME }, s), { maskText: true }) } : {},
+      ),
+    );
   const rows = _convforget
     .withoutForgotten(ctx, forgotten, listed, (s) => s.id, meta)
     .map((s) =>
@@ -8791,6 +8805,7 @@ function rescrubChunkList(chunks) {
 function applyRawRowRescrubMeta(diskRow, info, rawJournals, id) {
   diskRow.patternVersion = _secretscan.PATTERN_VERSION;
   if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+  if (diskRow.remoteTitle) diskRow.remoteTitle = maskMainSecrets(diskRow.remoteTitle).text;
   if (info.fileMasked > 0) {
     diskRow.chunks = info.newChunkCount;
     diskRow.chunkBytes = info.newChunkBytes;
@@ -9036,6 +9051,7 @@ async function rescrub(ctx, opts) {
               const diskRow = diskMeta.sources[item.id];
               if (!isRaw) {
                 if (diskRow.title) diskRow.title = maskMainSecrets(diskRow.title).text;
+                if (diskRow.remoteTitle) diskRow.remoteTitle = maskMainSecrets(diskRow.remoteTitle).text;
                 if (item.fileMasked > 0) {
                   diskRow.chunks = item.newChunkCount;
                   diskRow.chunkBytes = item.newChunkBytes;
@@ -9574,7 +9590,8 @@ function makeSnippet(text, terms) {
 function shownTitle(src, opts) {
   const masked = _convmask.maskConvOutput(src.title || '');
   if (!opts.maskText) return masked;
-  return isTitleShown(src, opts) ? { text: maskTitle(src.title || ''), count: masked.count } : { text: null, count: 0 };
+  const title = titleFor(src, opts);
+  return title === null ? { text: null, count: 0 } : { text: maskTitle(title || ''), count: masked.count };
 }
 
 // Same text, another conversation: the duplicate is dropped from the page, so keep a pointer
@@ -9711,9 +9728,12 @@ const hasShown = (text) =>
 
 // May a remote client get text of this row? See CHUNK_SCHEME.
 const isShown = (src, opts) => !opts.maskText || !!opts.toolContent || (src && src.chunkScheme === CHUNK_SCHEME);
-// And its title?
-const isTitleShown = (src, opts) =>
-  !opts.maskText || !!opts.toolContent || (src && src.chunkScheme === CHUNK_SCHEME && !src.titleFromTool);
+// The title of a row as it is shown: null when it can hold what a tool wrote and nothing else is known.
+function titleFor(src, opts) {
+  if (!opts.maskText || opts.toolContent) return src.title;
+  if (!isShown(src, opts)) return null;
+  return src.remoteTitle === undefined ? src.title : src.remoteTitle || null;
+}
 
 // The [term, count] pairs that `text` holds, and its length in words.
 function termsIn(text, tf) {

@@ -544,6 +544,7 @@ function chatOf(store, cid, opts) {
       text: text,
       ts: bubbleTs(bubble, item, docUpdated),
       tools: tools,
+      ...(text && cap !== CAP_THINKING && (cap === CAP_TOOL || tool) ? { fromTool: true } : {}),
     });
   });
   if (!messages.length) return null;
