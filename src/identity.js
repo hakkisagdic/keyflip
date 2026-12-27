@@ -210,6 +210,12 @@ function savedFor(ctx, id, live) {
   return holders.length === 1 ? Object.assign(saved, { name: holders[0], among: [], likely: holders[0] }) : saved;
 }
 
+// The saved account a cached answer of the profile endpoint means: what whichSaved says of it (saved), or the name in the
+// entry when that has neither an account id nor an e-mail to look for.
+function cachedOwner(hit, saved) {
+  return saved.name || (hit.accountUuid || hit.email ? null : hit.name) || null;
+}
+
 // GET /api/oauth/profile with the live token -> { accountUuid, email, org } | { httpStatus }.
 async function fetchProfile(token, opts) {
   opts = opts || {};
@@ -289,7 +295,7 @@ function liveSync(ctx, opts) {
   }
   // Looked up again: an older keyflip took the first account with this account id, whatever its organization.
   const named = hit && hit.source === 'token-profile' ? savedFor(ctx, hit, f) : { name: null, among: [], same: [] };
-  if (named.among.length) {
+  if (named.among.length && named.fits) {
     r.email = hit.email || null;
     r.source = 'token-cache';
     r.verified = true;
@@ -297,26 +303,24 @@ function liveSync(ctx, opts) {
     r.likely = named.likely;
     return finish(r, label);
   }
-  if (hit && hit.source === 'token-profile' && hit.name && profiles.exists(ctx.configDir, hit.name)) {
-    r.name = named.name || hit.name;
-    r.email = hit.email || profiles.email(ctx.configDir, hit.name) || null;
+  const owner = hit && hit.source === 'token-profile' ? cachedOwner(hit, named) : null;
+  if (owner && profiles.exists(ctx.configDir, owner)) {
+    r.name = owner;
+    r.email = hit.email || profiles.email(ctx.configDir, owner) || null;
     r.source = 'token-cache';
     r.verified = true;
     const wrongIn = (Array.isArray(hit.wrongIn) ? hit.wrongIn : []).filter((n) => named.same.indexOf(n) === -1);
     if (wrongIn.length) r.wrongCredentialIn = wrongIn;
     return finish(r, label);
   }
-  if (hit && !hit.name && hit.source === 'token-profile' && hit.email) {
-    // The endpoint named an account keyflip has no profile for (yet: a profile saved for it since).
+  if (hit && hit.source === 'token-profile' && hit.email) {
+    // The endpoint named an account keyflip has no profile for.
     r.email = hit.email;
     r.source = 'token-cache';
     r.verified = true;
-    if (named.name) r.name = named.name;
-    else {
-      r.unsaved = true;
-      r.accountUuid = hit.accountUuid || null;
-      r.org = hit.org || null;
-    }
+    r.unsaved = true;
+    r.accountUuid = hit.accountUuid || null;
+    r.org = hit.org || null;
     return finish(r, label);
   }
   // An unverified cache entry (a keyflip save) counts only while that profile still holds the token:
@@ -407,7 +411,7 @@ async function resolveLive(ctx, opts) {
   const out = { name: name, email: r.identity.email, source: 'token-profile', hasLive: true, verified: true };
   if (s.sharedBy) out.sharedBy = s.sharedBy;
   if (wrongIn.length) out.wrongCredentialIn = wrongIn;
-  if (saved.among.length) Object.assign(out, { among: saved.among, likely: saved.likely });
+  if (saved.among.length && saved.fits) Object.assign(out, { among: saved.among, likely: saved.likely });
   else if (!name) {
     out.unsaved = true; // a real account keyflip has no profile for
     out.accountUuid = r.identity.accountUuid;
@@ -587,7 +591,7 @@ function wrongOwnerOf(ctx, name) {
   if (!hit || hit.source !== 'token-profile') return null;
   const saved = savedFor(ctx, hit, f);
   if (saved.same.indexOf(name) !== -1) return null; // one of the names of that account
-  const owner = saved.name || hit.name;
+  const owner = cachedOwner(hit, saved);
   if (owner && owner !== name) return owner;
   if (
     !owner &&

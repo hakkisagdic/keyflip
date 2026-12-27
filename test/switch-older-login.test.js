@@ -396,17 +396,14 @@ test('the same e-mail in two organizations: the login goes to the one it belongs
   }
 });
 
-test('when nobody can tell which of the two it is, it is saved under neither name', async function () {
-  for (const [label, server, shown] of [
-    [who('work'), undefined, ['org-a']], // no organization: the likely one is shown as active
-    [{ emailAddress: 'work@example.com' }, undefined, ['org-a']],
-    [inOrg('org-c'), undefined, []], // a third one
-    [who('work'), 'org-c', []],
+test('when nobody can tell which of the two it is, it is saved under neither name', function () {
+  for (const [label, shown] of [
+    [who('work'), ['org-a']], // no organization: the likely one is shown as active
+    [{ emailAddress: 'work@example.com' }, ['org-a']],
+    [inOrg('org-c'), []], // a third one
   ])
     for (const target of ['org-a', 'home']) {
       const ctx = twoOrgs(label);
-      ctx.fetch = says(who('work'), { uuid: server });
-      if (server) await core.prepareSwitch(ctx);
       assert.deepStrictEqual(active(ctx), shown);
       assert.match(core.performSwitch(ctx, target).note, /not certain that it belongs to org-a or org-b.*kept in the/);
       for (const n of ['org-a', 'org-b', 'home']) assert.strictEqual(ctx.store.getProfile(n), login(n, 4));
@@ -414,6 +411,22 @@ test('when nobody can tell which of the two it is, it is saved under neither nam
       assert.deepStrictEqual(kept(ctx, 'org-a'), [login('live', 9)]);
       assert.strictEqual(capturekeep.pick(ctx, 'org-a', 'cli'), null);
     }
+});
+
+test('a third organization that the profile endpoint named is a new account, saved at the switch', async function () {
+  for (const target of ['org-a', 'home']) {
+    const ctx = twoOrgs(who('work'));
+    ctx.fetch = says(who('work'), { uuid: 'org-c' });
+    await core.prepareSwitch(ctx);
+    assert.deepStrictEqual(active(ctx), []);
+    core.performSwitch(ctx, target);
+    for (const n of ['org-a', 'org-b', 'home']) assert.strictEqual(ctx.store.getProfile(n), login(n, 4));
+    const added = profiles.list(ctx.configDir).filter((n) => ['home', 'org-a', 'org-b'].indexOf(n) === -1);
+    assert.deepStrictEqual(
+      added.map((n) => [ctx.store.getProfile(n), profiles.read(ctx.configDir, n).oauthAccount.organizationUuid]),
+      [[login('live', 9), 'org-c']],
+    );
+  }
 });
 
 test('of two that it can be, the one that holds this very login is meant', async function () {

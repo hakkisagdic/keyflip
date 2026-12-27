@@ -212,6 +212,27 @@ async function performLogin(ctx, opts) {
   }
 }
 
+// The saved account a sign-in belongs to: identity.whichSaved's answer.
+function savedForLogin(ctx, email, org) {
+  return email
+    ? _identity.whichSaved(ctx, { emailAddress: email, organizationUuid: org })
+    : { name: null, among: [], fits: false, same: [] };
+}
+
+function whichOfThem(email, names) {
+  const e = /** @type {any} */ (
+    new Error(
+      email +
+        ' is saved for several organizations: ' +
+        names.join(', ') +
+        '. Nothing was saved; name the one you mean, for example: keyflip login ' +
+        names[0],
+    )
+  );
+  e.code = 'name-needed';
+  return e;
+}
+
 // Read the credential an isolated `claude auth login` just wrote, resolve the real
 // identity (guard against the browser-session mismatch), and save it as a profile.
 // Throws Error with `.code` on failure. Shared by the auto and manual login paths.
@@ -245,19 +266,25 @@ function captureFromIso(ctx, isoDir, env, opts) {
     throw e;
   }
   const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
-  let existing = named && want ? named : null;
   // The same e-mail can be saved for two organizations.
-  if (em && !existing) existing = _identity.whichSaved(ctx, { emailAddress: em, organizationUuid: org }).name;
-  if (em && !existing)
-    profiles.list(ctx.configDir).forEach(function (n) {
-      if (!existing && (profiles.email(ctx.configDir, n) || '').toLowerCase() === em.toLowerCase()) existing = n;
-    });
-  const finalName = existing || opts.name || core.autoName(ctx, em || '');
-  if (
-    !existing &&
-    profiles.exists(ctx.configDir, finalName) &&
-    profiles.email(ctx.configDir, finalName) !== (em || '')
-  ) {
+  const saved = savedForLogin(ctx, em, org);
+  if (named && want && saved.name !== named && !(saved.fits && saved.among.indexOf(named) !== -1)) {
+    const e = /** @type {any} */ (
+      new Error(
+        "'" +
+          named +
+          "' is saved for another organization of " +
+          em +
+          '; nothing was saved. Give this login its own name',
+      )
+    );
+    e.code = 'name-taken';
+    throw e;
+  }
+  const existing = named && want ? named : saved.name;
+  if (!existing && saved.fits && !opts.name) throw whichOfThem(em, saved.among);
+  const finalName = existing || opts.name || (em ? core.freeName(ctx, em) : core.autoName(ctx, ''));
+  if (!existing && profiles.exists(ctx.configDir, finalName) && (em || profiles.email(ctx.configDir, finalName))) {
     const e = new Error("profile '" + finalName + "' already exists for a different account — pass a name");
     e.code = 'name-taken';
     throw e;
@@ -430,12 +457,12 @@ async function performLongLived(ctx, opts) {
   let name = opts.name || null;
   let meta = name ? profiles.read(ctx.configDir, name) : null;
   if (!meta && opts.email) {
-    profiles.list(ctx.configDir).forEach(function (n) {
-      if (!meta && (profiles.email(ctx.configDir, n) || '').toLowerCase() === opts.email.toLowerCase()) {
-        meta = profiles.read(ctx.configDir, n);
-        name = n;
-      }
-    });
+    const saved = savedForLogin(ctx, opts.email, null);
+    if (!saved.name && saved.fits && !name) throw whichOfThem(opts.email, saved.among);
+    if (saved.name) {
+      meta = profiles.read(ctx.configDir, saved.name);
+      name = saved.name;
+    }
   }
   const metaEmail = (meta && meta.email) || '';
   if (opts.email && metaEmail && metaEmail.toLowerCase() !== opts.email.toLowerCase()) {
@@ -464,16 +491,16 @@ async function performLongLived(ctx, opts) {
   // No profile matched up front (bare `--long-lived` or a new name): the token says who it is.
   if (!meta) {
     const em = res.email || '';
-    profiles.list(ctx.configDir).forEach(function (n) {
-      if (!meta && em && (profiles.email(ctx.configDir, n) || '').toLowerCase() === em.toLowerCase()) {
-        meta = profiles.read(ctx.configDir, n);
-        name = n;
-      }
-    });
+    const saved = savedForLogin(ctx, em, res.org);
+    if (saved.name) {
+      meta = profiles.read(ctx.configDir, saved.name);
+      name = saved.name;
+    }
     if (!meta) {
-      name = name || core.autoName(ctx, em);
+      // Also when it can be one of several: a name of its own takes nobody's place.
+      name = name || (em ? core.freeName(ctx, em) : core.autoName(ctx, ''));
       if (!profiles.isValidName(name)) throw new Error("invalid profile name: '" + name + "'");
-      if (profiles.exists(ctx.configDir, name) && profiles.email(ctx.configDir, name) !== em) {
+      if (profiles.exists(ctx.configDir, name) && (em || profiles.email(ctx.configDir, name))) {
         const e = new Error("profile '" + name + "' already exists for a different account — pass a name");
         e.code = 'name-taken';
         throw e;
@@ -513,7 +540,13 @@ async function performLongLived(ctx, opts) {
     }
   }
   let replacedProfile = unread || !cur || longtoken.isDead(cur, now) || dupProfile;
-  if (replacedProfile) replacedProfile = replace('its normal login', () => _loginwrite.writeSaved(ctx, name, res.blob));
+  // One that could not be read is looked at again: a login that still works stays.
+  const mayGo = (prev) =>
+    !prev || dupProfile || longtoken.isDead(prev, now)
+      ? { ok: true }
+      : { ok: false, reason: 'it could be read only at the second try, and it still works' };
+  if (replacedProfile)
+    replacedProfile = replace('its normal login', () => _loginwrite.writeSaved(ctx, name, res.blob, { check: mayGo }));
   if (replacedProfile) clearLoginFailure(ctx, name);
   if (!meta) {
     const oa = {};
@@ -528,11 +561,12 @@ async function performLongLived(ctx, opts) {
     });
   }
   let replacedLive = false;
-  const liveEmail = core.currentEmail(ctx);
-  if (res.email && liveEmail && liveEmail.toLowerCase() === res.email.toLowerCase()) {
+  const live = _identity.liveSync(ctx);
+  const names = _identity.labelOf(ctx).same; // one account under two names
+  if (live.name === name || (names.indexOf(live.name) !== -1 && names.indexOf(name) !== -1)) {
     replace('the login that is live', function () {
-      const live = _loginwrite.readLive(ctx);
-      if (live && !longtoken.isDead(live, now)) return;
+      const held = _loginwrite.readLive(ctx);
+      if (held && !longtoken.isDead(held, now)) return;
       _loginwrite.writeLive(ctx, name, res.blob, name);
       replacedLive = true;
     });

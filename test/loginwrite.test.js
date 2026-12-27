@@ -12,6 +12,7 @@ import * as capturekeep from '../src/capturekeep.js';
 import * as core from '../src/core.js';
 import * as identity from '../src/identity.js';
 import * as lock from '../src/lock.js';
+import * as longtoken from '../src/longtoken.js';
 import * as loginmod from '../src/login.js';
 import * as mcp from '../src/mcp.js';
 import * as menu from '../src/menu.js';
@@ -414,6 +415,208 @@ test('keyflip add saves a login under its own organization, or asks which accoun
   const name = core.addCurrent(ctx).name;
   assert.deepStrictEqual(saved(ctx), [name]);
   assert.strictEqual(profiles.list(ctx.configDir).length, 3);
+});
+
+// The same person in two organizations: a and b, saved under those names.
+function twoOrgs() {
+  const ctx = makeCtx();
+  for (const n of ['a', 'b']) save(ctx, n, who('work', 'org-' + n), login(n, 4));
+  return ctx;
+}
+const both = (ctx) => ['a', 'b'].map((n) => ctx.store.getProfile(n));
+// `claude auth login` in a browser ends with `fresh`, in organization `org` (null: it does not say).
+function signIn(ctx, org, opts) {
+  const iso = tmpdir();
+  const fresh = blob({ accessToken: 'AT-FAKE-fresh', refreshToken: 'RT-FAKE-fresh', expiresAt: NOW + 8 * HOUR });
+  fs.writeFileSync(path.join(iso, '.credentials.json'), fresh);
+  const says = JSON.stringify({ loggedIn: true, email: 'work@example.com', orgId: org });
+  const r = loginmod.captureFromIso(ctx, iso, {}, Object.assign({ run: () => ({ code: 0, stdout: says }) }, opts));
+  assert.strictEqual(ctx.store.getProfile(r.name), fresh);
+  return r.name;
+}
+
+test('a sign-in is saved under its own organization, never under the first account with the same e-mail', function () {
+  let ctx = twoOrgs();
+  assert.strictEqual(signIn(ctx, 'org-b'), 'b');
+  assert.strictEqual(ctx.store.getProfile('a'), login('a', 4));
+  // A third organization is a new account.
+  ctx = twoOrgs();
+  const third = signIn(ctx, 'org-c');
+  assert.ok(['a', 'b'].indexOf(third) === -1, third);
+  assert.deepStrictEqual(both(ctx), [login('a', 4), login('b', 4)]);
+  assert.notStrictEqual(signIn(ctx, 'org-d'), third);
+  // It does not say which: the person has to; and a name that belongs to the other one is refused.
+  ctx = twoOrgs();
+  assert.throws(() => signIn(ctx, null), { code: 'name-needed', message: /a, b\. Nothing was saved/ });
+  for (const name of ['a', 'b'])
+    assert.throws(() => signIn(ctx, name === 'a' ? 'org-b' : 'org-a', { name: name }), { code: 'name-taken' });
+  assert.deepStrictEqual(both(ctx), [login('a', 4), login('b', 4)]);
+  assert.strictEqual(signIn(ctx, null, { name: 'b' }), 'b');
+  assert.strictEqual(ctx.store.getProfile('a'), login('a', 4));
+});
+
+test('login --long-lived: the one-year token goes to its own organization, and over the live login of that account only', async function () {
+  const year = blob({ accessToken: 'AT-FAKE-year', expiresAt: NOW + 8760 * HOUR });
+  const mint = (org) => async () => ({ email: 'work@example.com', org: org, expiresAt: '2027-12-01', blob: year });
+  const slot = (ctx, n) => ctx.store.getProfile(longtoken.storeName(n));
+  const run = (ctx, org, opts) => loginmod.performLongLived(ctx, Object.assign({ mint: mint(org), now: NOW }, opts));
+  const make = () => {
+    const ctx = twoOrgs();
+    writeClaude(ctx, { oauthAccount: who('work', 'org-a'), userID: 'u' });
+    ctx.store.setLive(login('a dead', -4)); // the live login is a's, and it is spent
+    return ctx;
+  };
+  let ctx = make();
+  assert.strictEqual((await run(ctx, 'org-b')).name, 'b');
+  assert.strictEqual(slot(ctx, 'a'), null);
+  assert.strictEqual(ctx.store.getLive(), login('a dead', -4));
+  ctx = make();
+  const r = await run(ctx, 'org-a', { name: 'a' });
+  assert.strictEqual(r.name, 'a');
+  // Which one is not known: asked before the browser opens, and a token that is there already gets a name of its own.
+  await assert.rejects(run(ctx, 'org-a', { email: 'work@example.com', mint: assert.fail }), { code: 'name-needed' });
+  ctx = make();
+  const own = (await run(ctx, null)).name;
+  assert.ok(['a', 'b'].indexOf(own) === -1, own);
+  assert.deepStrictEqual(both(ctx).concat(slot(ctx, 'a'), slot(ctx, 'b')), [login('a', 4), login('b', 4), null, null]);
+});
+
+test('login --long-lived: a normal login that could not be read for a moment stays when it still works', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'work', who('work'), login('work', 4));
+  const read = ctx.store.getProfile;
+  let times = 0;
+  ctx.store.getProfile = function (n) {
+    if (n === 'work' && times++ === armed) throw locked();
+    return read.call(this, n);
+  };
+  let armed = -1;
+  const mint = async () => {
+    armed = times; // the first look after the browser fails
+    return {
+      email: 'work@example.com',
+      org: null,
+      expiresAt: '2027-12-01',
+      blob: blob({ accessToken: 'AT-FAKE-year' }),
+    };
+  };
+  const r = await loginmod.performLongLived(ctx, { name: 'work', mint: mint, now: NOW });
+  ctx.store.getProfile = read;
+  assert.strictEqual(r.replacedProfile, false);
+  assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+  assert.match(r.problems.join(), /its normal login was not replaced/);
+});
+
+test('a one-year token that cannot be saved is not what a plain restore-capture puts back', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'work', who('work'), login('work', 4));
+  const minted = blob({ accessToken: 'AT-FAKE-year', expiresAt: NOW + 8760 * HOUR });
+  const write = ctx.store.setProfile;
+  ctx.store.setProfile = function (n, b) {
+    if (n === longtoken.storeName('work')) throw locked();
+    return write.call(this, n, b);
+  };
+  const mint = async () => ({ email: 'work@example.com', org: null, expiresAt: '2027-12-01', blob: minted });
+  await assert.rejects(loginmod.performLongLived(ctx, { name: 'work', mint: mint, now: NOW }), function (e) {
+    assert.match(e.message, /keyflip login work --long-lived/);
+    assert.doesNotMatch(e.message, /restore-capture|AT-FAKE/);
+    return true;
+  });
+  ctx.store.setProfile = write;
+  assert.deepStrictEqual(kept(ctx, 'work'), [minted]);
+  assert.notStrictEqual(capturekeep.newestIs(ctx, 'work', minted), kept(ctx, 'work')[0]);
+  assert.strictEqual(capturekeep.newestIs(ctx, 'work', minted), null);
+});
+
+test('what an older keyflip noted about a login: only the account the profile endpoint named counts', function () {
+  const live = login('c', 4);
+  const noted = (acct) => {
+    const ctx = twoOrgs();
+    ctx.store.setLive(live);
+    writeClaude(ctx, { oauthAccount: who('work', 'org-a'), userID: 'u' });
+    const entry = { name: 'a', email: acct.emailAddress, accountUuid: acct.accountUuid, org: acct.organizationUuid };
+    fs.writeFileSync(
+      path.join(ctx.configDir, '.identity-cache.json'),
+      JSON.stringify({
+        [identity.fingerprints(live).access]: Object.assign(entry, { source: 'token-profile', at: NOW }),
+      }),
+    );
+    return ctx;
+  };
+  assert.strictEqual(identity.liveSync(noted(who('work', 'org-b'))).name, 'b');
+  // Another organization, or an account that is not saved (any more): nobody's place is taken.
+  for (const acct of [who('work', 'org-c'), who('stranger')]) {
+    const ctx = noted(acct);
+    assert.strictEqual(identity.liveSync(ctx).name, null);
+    core.performSwitch(ctx, 'b');
+    assert.deepStrictEqual(both(ctx), [login('a', 4), login('b', 4)]);
+    const own = profiles.list(ctx.configDir).filter((n) => ctx.store.getProfile(n) === live);
+    assert.ok(own.length === 1 || kept(ctx, 'a').concat(kept(ctx, 'b')).indexOf(live) !== -1, 'the login is kept');
+  }
+});
+
+test('keyflip add with an old label: a login goes where the profile endpoint says, never to the account of the label', function () {
+  const live = login('new', 4);
+  // The endpoint named `acct`; ~/.claude.json still says `label`.
+  const make = (acct, label) => {
+    const ctx = twoOrgs();
+    save(ctx, 'home', who('home'), login('home', 4));
+    ctx.store.setLive(live);
+    writeClaude(ctx, { oauthAccount: label, userID: 'u' });
+    const entry = { name: null, email: acct.emailAddress, accountUuid: acct.accountUuid, org: acct.organizationUuid };
+    fs.writeFileSync(
+      path.join(ctx.configDir, '.identity-cache.json'),
+      JSON.stringify({
+        [identity.fingerprints(live).access]: Object.assign(entry, { source: 'token-profile', at: NOW }),
+      }),
+    );
+    return ctx;
+  };
+  const holds = (ctx) => profiles.list(ctx.configDir).filter((n) => ctx.store.getProfile(n) === live);
+  const org = (ctx, n) => profiles.read(ctx.configDir, n).oauthAccount.organizationUuid;
+  for (const label of [who('home'), who('stranger'), who('work', 'org-a')]) {
+    // Another organization of a saved e-mail, or an account nobody saved: a new one, with its own ids.
+    for (const acct of [who('work', 'org-c'), who('new', 'org-n')])
+      for (const name of [undefined, 'mine']) {
+        const ctx = make(acct, label);
+        const r = core.addCurrent(ctx, name);
+        assert.deepStrictEqual(holds(ctx), [r.name]);
+        assert.ok(name ? r.name === name : ['a', 'b', 'home'].indexOf(r.name) === -1, r.name);
+        assert.strictEqual(org(ctx, r.name), acct.organizationUuid);
+        assert.throws(() => core.addCurrent(make(acct, label), 'home'), /already exists for home@example\.com/);
+      }
+    // A saved one: its login only, also when the person gives another name.
+    for (const name of [undefined, 'mine']) {
+      const ctx = make(who('work', 'org-b'), label);
+      assert.strictEqual(core.addCurrent(ctx, name).name, 'b');
+      assert.deepStrictEqual(holds(ctx), ['b']);
+      assert.strictEqual(org(ctx, 'b'), 'org-b');
+    }
+    // The endpoint gave no organization: it is a or b, and the person says which.
+    let ctx = make(who('work'), label);
+    assert.throws(() => core.addCurrent(ctx), /a or b/);
+    assert.deepStrictEqual(holds(ctx), []);
+    ctx = make(who('work'), label);
+    assert.strictEqual(core.addCurrent(ctx, 'b').name, 'b');
+    assert.deepStrictEqual(holds(ctx), ['b']);
+    assert.strictEqual(org(ctx, 'b'), 'org-b');
+  }
+});
+
+test('keyflip add of an account under two names saves it under the name that holds it, or the one the person gives', function () {
+  const make = () => {
+    const ctx = makeCtx();
+    for (const n of ['a', 'b']) save(ctx, n, who('work', 'org'), login(n, 4));
+    writeClaude(ctx, { oauthAccount: who('work', 'org'), userID: 'u' });
+    ctx.store.setLive(login('b', 4));
+    return ctx;
+  };
+  assert.strictEqual(core.addCurrent(make()).name, 'b');
+  let ctx = make();
+  assert.strictEqual(core.addCurrent(ctx, 'b').name, 'b');
+  assert.strictEqual(ctx.store.getProfile('a'), login('a', 4));
+  ctx = make();
+  assert.strictEqual(core.addCurrent(ctx, 'a').name, 'a');
 });
 
 // ---- the switch to the account that is live already ----

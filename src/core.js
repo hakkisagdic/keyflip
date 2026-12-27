@@ -232,6 +232,29 @@ function autoName(ctx, email) {
   return uniqueName(ctx, dom ? base + '-' + dom : base, email);
 }
 
+// A name of its own for an account that is not saved yet, also when the same e-mail is saved for another organization.
+function freeName(ctx, email) {
+  let name = autoName(ctx, email);
+  for (let n = 2; profiles.exists(ctx.configDir, name); n++) name = profiles.sanitizeName(email) + '-' + n;
+  return name;
+}
+
+// A name the person gives to an account that is not saved yet.
+function checkNewName(ctx, name) {
+  if (!profiles.isValidName(name)) {
+    throw new Error("invalid profile name: '" + name + "' (allowed: A-Z a-z 0-9 . _ -)");
+  }
+  if (profiles.exists(ctx.configDir, name)) {
+    throw new Error(
+      "profile '" +
+        name +
+        "' already exists for " +
+        (profiles.email(ctx.configDir, name) || 'another account') +
+        '; choose another name.',
+    );
+  }
+}
+
 // "Find & save": detect the logged-in account and store it, auto-naming from the
 // email. If it's already saved (matched by email or accountUuid), refresh its tokens instead.
 function addCurrent(ctx, nameOverride) {
@@ -239,10 +262,12 @@ function addCurrent(ctx, nameOverride) {
   // ~/.claude.json carries another account's label, refresh THAT profile's credential and leave
   // both metas alone — saving it under the label is how one account's token ended up in another's.
   const id = _identity.liveSync(ctx);
-  // Only when the label names ANOTHER SAVED account: a label naming an unsaved email is a new
-  // account being added, whatever a fixture's recycled token says. A name given by the person does not
-  // change what the endpoint said.
-  if ((!nameOverride || id.verified) && id.mismatch && id.name && id.labelName && id.labelName !== id.name) {
+  // Offline, only when the label names ANOTHER SAVED account: a label naming an unsaved email is a new
+  // account being added, whatever a fixture's recycled token says. What the endpoint said counts also against
+  // such a label, and against a name given by the person.
+  const otherLabel = id.verified && profiles.sameEmail(id.email, id.labelEmail) !== true;
+  const other = id.mismatch && id.name && id.labelName !== id.name && (id.labelName || (otherLabel && id.labelEmail));
+  if (other && (!nameOverride || id.verified)) {
     keepCli(ctx, id.name, ctx.store.getLive());
     return {
       name: id.name,
@@ -253,8 +278,9 @@ function addCurrent(ctx, nameOverride) {
   }
   // The endpoint said this login is an account keyflip has NO profile for, while the label names a
   // saved one: saving by the label would overwrite that profile with this login.
-  if (!nameOverride && id.verified && id.unsaved && id.labelName) {
-    const saved = captureVerified(ctx, id);
+  if (id.verified && id.unsaved && (id.labelName || (otherLabel && id.labelEmail))) {
+    if (nameOverride) checkNewName(ctx, nameOverride);
+    const saved = captureVerified(ctx, id, nameOverride);
     if (saved) return { name: saved, email: id.email, refreshed: false, labelMismatch: true };
   }
   const email = currentEmail(ctx);
@@ -263,14 +289,23 @@ function addCurrent(ctx, nameOverride) {
   }
   const cfg = claude.readConfig(ctx.claudeConfigPath) || {};
   const liveUuid = (cfg.oauthAccount && cfg.oauthAccount.accountUuid) || '';
-  // The endpoint's word first, then the label, by the rule every switch follows (identity.js).
-  const byToken = id.verified && profiles.sameEmail(id.email, email) === true;
-  let saved = byToken ? { name: id.name, among: id.among || [], fits: !!id.likely } : _identity.labelOf(ctx);
-  // Nobody can tell which of them it is, but the person can.
-  if (!saved.name && saved.fits && nameOverride && saved.among.indexOf(nameOverride) !== -1)
-    saved = { name: nameOverride, among: [], fits: true };
+  // The endpoint's word, or without one the label, by the rule every switch follows (identity.js).
+  let live = null;
+  try {
+    live = ctx.store.getLive();
+  } catch {
+    /* saveAs says why */
+  }
+  const label = _identity.labelOf(ctx, _identity.fingerprints(live));
+  let saved = id.verified ? { name: id.name, among: id.among || [], fits: !!id.likely, same: label.same } : label;
+  // Nobody can tell which of them it is, or it is one account under two names: the person can say.
+  if (nameOverride && saved.fits !== false && saved.among.concat(saved.same).indexOf(nameOverride) !== -1)
+    saved = { name: nameOverride, among: [], fits: true, same: [] };
   if (saved.name) {
-    saveAs(ctx, saved.name);
+    const at = label.same.concat(label.name || [], label.fits ? label.among : []);
+    // The label is not this account's: only its login is saved, not what the label says.
+    if (at.indexOf(saved.name) === -1) keepCli(ctx, saved.name, ctx.store.getLive());
+    else saveAs(ctx, saved.name);
     return { name: saved.name, email: email, refreshed: true };
   }
   if (saved.fits)
@@ -284,18 +319,7 @@ function addCurrent(ctx, nameOverride) {
   let name;
   let reusedTombstone = false;
   if (nameOverride) {
-    if (!profiles.isValidName(nameOverride)) {
-      throw new Error("invalid profile name: '" + nameOverride + "' (allowed: A-Z a-z 0-9 . _ -)");
-    }
-    if (profiles.exists(ctx.configDir, nameOverride)) {
-      throw new Error(
-        "profile '" +
-          nameOverride +
-          "' already exists for " +
-          (profiles.email(ctx.configDir, nameOverride) || 'another account') +
-          '; choose another name.',
-      );
-    }
+    checkNewName(ctx, nameOverride);
     name = nameOverride;
   } else {
     const tomb = profiles.findTombstone(ctx.configDir, email, liveUuid);
@@ -303,9 +327,7 @@ function addCurrent(ctx, nameOverride) {
       name = tomb.name;
       reusedTombstone = true;
     } else {
-      name = autoName(ctx, email);
-      // The same e-mail in another organization: a name of its own.
-      for (let n = 2; profiles.exists(ctx.configDir, name); n++) name = profiles.sanitizeName(email) + '-' + n;
+      name = freeName(ctx, email);
     }
   }
   saveAs(ctx, name);
@@ -460,12 +482,17 @@ function keepOutgoing(ctx, targetName, writes) {
 
 // Save a live login the profile endpoint named but no profile holds, under a name derived from the
 // email the ENDPOINT gave (never the label's, which may be another account's). The label's richer
-// metadata is used only when it names this same account.
-function captureVerified(ctx, id) {
+// metadata is used only when it names this same account, in the same organization.
+function captureVerified(ctx, id, newName) {
   if (!id || !id.email) return null;
-  const name = autoName(ctx, id.email);
-  const label = claude.currentAccount(claude.readConfig(ctx.claudeConfigPath));
-  if (label && label.email && String(label.email).toLowerCase() === String(id.email).toLowerCase()) {
+  const name = newName || freeName(ctx, id.email);
+  const label = (claude.readConfig(ctx.claudeConfigPath) || {}).oauthAccount || {};
+  const differ = (x, y) => !!x && !!y && x !== y;
+  if (
+    profiles.sameEmail(label.emailAddress, id.email) === true &&
+    !differ(label.accountUuid, id.accountUuid) &&
+    !differ(label.organizationUuid, id.org)
+  ) {
     saveAs(ctx, name);
     return name;
   }
@@ -799,6 +826,7 @@ export {
   saveAs,
   uniqueName,
   autoName,
+  freeName,
   addCurrent,
   applyProfile,
   refreshCurrent,

@@ -125,18 +125,25 @@ function writeSaved(ctx, name, blob, o) {
     return { backup: dir };
   } catch (e) {
     if (!opts.keepNew) throw e;
-    const kept = keepNew(ctx, name, blob);
-    const err = refused((e && /** @type {any} */ (e).why) || 'write', messageOf(e) + '; ' + keptText(name, kept));
+    const other = !!opts.slot && opts.slot !== name;
+    const kept = keepNew(ctx, name, blob, other);
+    const err = refused(
+      (e && /** @type {any} */ (e).why) || 'write',
+      messageOf(e) + '; ' + keptText(name, kept, other),
+    );
     err.kept = kept;
     throw err;
   }
 }
 
-// A new login that could not be saved. -> its folder in the backups, or null
-function keepNew(ctx, name, blob) {
+// A new login that could not be saved. -> its folder in the backups, or null. yearly: it is the one-year token, which a
+// plain restore-capture must not put in the place of the normal login.
+function keepNew(ctx, name, blob, yearly) {
   let dir = null;
   try {
-    dir = capturekeep.newestIs(ctx, name, blob) || capturekeep.backupCli(ctx, name, blob);
+    dir = yearly
+      ? capturekeep.keepUnconfirmed(ctx, name, blob).dir
+      : capturekeep.newestIs(ctx, name, blob) || capturekeep.backupCli(ctx, name, blob);
   } catch {
     /* told by the caller */
   }
@@ -144,7 +151,15 @@ function keepNew(ctx, name, blob) {
   return dir;
 }
 
-function keptText(name, dir) {
+function keptText(name, dir, yearly) {
+  if (yearly)
+    return (
+      'the new one-year token ' +
+      (dir ? 'is kept in the backups (' + dir + ')' : 'could not be kept in the backups either') +
+      '; make a new one with: keyflip login ' +
+      name +
+      ' --long-lived'
+    );
   return dir
     ? 'the new login is kept in the backups; put it back with: keyflip restore-capture ' + name + ' --surface cli'
     : 'the new login could not be kept in the backups either: sign in again with: keyflip login ' + name;
