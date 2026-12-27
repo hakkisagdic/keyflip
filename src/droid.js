@@ -138,8 +138,16 @@ function parse(input) {
       msg.role === 'assistant'
         ? [...new Set(blocks.filter((b) => b && b.type === 'tool_use' && str(b.name)).map((b) => b.name))]
         : [];
+    // What Droid put into the conversation itself, and what another agent sent (src/cloudchats.js leaves them out).
+    const other = msg.systemNotice || msg.hookEventName || (msg.role === 'user' && msg.sender);
     if (text || tools.length)
-      out.messages.push({ role: msg.role, text: text, tools: tools, ts: rec.timestamp || null });
+      out.messages.push({
+        role: msg.role,
+        text: text,
+        tools: tools,
+        ts: rec.timestamp || null,
+        ...(other ? { fromTool: true } : {}),
+      });
   };
   if (typeof input === 'function') input(onLine);
   else

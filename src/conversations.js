@@ -201,7 +201,8 @@ function makeConv(fields) {
   let capped = !!fields.capped;
   const messages = [];
   let textBytes = 0;
-  let hasAppText = fields.surface === 'subagent';
+  const isAgent = fields.surface === 'subagent' || fields.isSubagent === true;
+  let hasAppText = isAgent;
   for (const m of fields.messages || []) {
     if (!m) continue;
     let item = m;
@@ -214,8 +215,7 @@ function makeConv(fields) {
       if (m.machine === true) item.machine = true;
       // Asked before the tags of a shell go. A remote client does not get such a text (src/remoteview.js).
       // The words that a sub-agent gets are what the tool that started it was given.
-      if (m.fromTool === true || fields.surface === 'subagent' || isToolText(String(m.text || '')))
-        item.fromTool = true;
+      if (m.fromTool === true || isAgent || isToolText(String(m.text || ''))) item.fromTool = true;
       if (m.images && m.images.length) item.images = m.images;
     } else if (typeof m.text === 'string' && m.text.length > MAX_MESSAGE_CHARS) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
@@ -830,6 +830,7 @@ function parseCodexRollout(text, src, opts) {
     app: 'codex',
     surface: /desktop/i.test((meta && meta.originator) || '') ? 'desktop' : 'cli',
     title: titles[threadId || sessionId] || src.title || null,
+    isSubagent: !!(meta && meta.source && meta.source.subagent),
     cwd: (meta && meta.cwd) || (opts && opts.cwd) || null,
     createdAt: (meta && meta.timestamp) || (messages.length ? messages[0].ts : null),
     updatedAt: lastTs || new Date(src.mtimeMs).toISOString(),
@@ -1161,6 +1162,7 @@ function parseCursorChat(ctx, src, opts) {
     id: 'cursor:' + surface + ':' + chat.composerId,
     app: 'cursor',
     surface: surface,
+    isSubagent: chat.isSubagent === true,
     title: chat.title || src.title || null,
     cwd: chat.cwd || src.cwd || (opts && opts.cwd) || null,
     createdAt: chat.createdAt || null,

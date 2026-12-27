@@ -21,7 +21,7 @@ import * as _mcphttp from '../src/mcphttp.js';
 import * as _mcpexpose from '../src/mcpexpose.js';
 import * as _mcpstale from '../src/mcpstale.js';
 import { redactResponse } from '../src/remotemask.js';
-import { filled, hasToolText, messageText } from '../src/remoteview.js';
+import { filled, messageText, shownImages } from '../src/remoteview.js';
 
 const sidOf = (i) => '11111111-2222-4333-8444-5555555555' + String(i).padStart(2, '0');
 const OUTPUT = ALL_LINES.join('\n\nzebra ');
@@ -649,12 +649,156 @@ test('remote MCP tools: a picture that a tool made is not told of, nor is one lo
       const told = [hash, second].some((h) => wire.includes(h.slice(0, 16)));
       assert.strictEqual(told, local, (local ? 'local ' : 'remote ') + name + ' ' + JSON.stringify(args));
     }
+  // An export says nothing of the picture.
+  const saved = { id: 'kiro:cli:aaaaaaaa-2222-4333-8444-555555555501', out: path.join(ctx.home, 'o') + path.sep };
+  const told = await call(ctx, 'keyflip_conv_export', { ...saved, confirm: true });
+  assert.ok(told.result.structuredContent.file && told.result.structuredContent.images === undefined);
   const wire = JSON.stringify(await call(ctx, 'keyflip_conv_search', { query: 'a zebra', images: true }));
   assert.match(wire, /not sent to a remote client/);
-  // A message that is nothing but a picture.
+  // A message that is nothing but a picture, and a person's picture beside what the editor put in.
+  const images = [{ hash: 'ab'.repeat(32), mediaType: 'image/png' }];
+  const label = '[image: image/png, #' + 'ab'.repeat(8) + ']';
   for (const m of [{ fromTool: true }, { machine: true }, { role: 'tool' }])
-    assert.strictEqual(hasToolText({ role: 'assistant', text: '', ...m }), true, JSON.stringify(m));
-  assert.strictEqual(hasToolText({ role: 'user', text: '' }), false);
+    for (const text of ['', label])
+      assert.strictEqual(shownImages({ role: 'assistant', text: text, images: images, ...m }), undefined);
+  const beside = '<ide_opened_file>x</ide_opened_file> look\n' + label;
+  assert.deepStrictEqual(shownImages({ role: 'user', text: beside, images: images }), images);
+});
+
+// What a tool started an agent with, or an app put in, in the words of each app: [name, write(ctx), the call that lists it]
+const OTHER_WRITERS = [
+  [
+    'a sub-agent in the file of its chat',
+    (ctx) => writeRows(ctx, sidOf(1), [userRow('zebra please'), userRow('zebra: run ' + FAKE, { isSidechain: true })]),
+  ],
+  [
+    'a sub-agent in a file of its own',
+    (ctx) => writeRows(ctx, 'agent-a1', [userRow('zebra: run ' + FAKE, { isSidechain: true })]),
+  ],
+  ['a row that Cowork made', (ctx) => writeRows(ctx, sidOf(1), [userRow('zebra: run ' + FAKE, { isSynthetic: true })])],
+  [
+    'a sub-agent of Cowork',
+    (ctx) => writeRows(ctx, sidOf(1), [userRow('zebra: run ' + FAKE, { parent_tool_use_id: 'toolu_1' })]),
+  ],
+  [
+    'a sub-agent of Codex',
+    (ctx) => {
+      const say = (role, text) => ({
+        type: 'response_item',
+        payload: { type: 'message', role: role, content: [{ type: 'input_text', text: text }] },
+      });
+      const source = { subagent: { thread_spawn: { parent_thread_id: 'x', depth: 1 } } };
+      const rows = [
+        { type: 'session_meta', payload: { id: sidOf(1), cwd: '/work/proj', source: source } },
+        say('user', 'zebra: run ' + FAKE),
+        say('assistant', 'zebra done'),
+      ];
+      const file = path.join(
+        ctx.home,
+        '.codex',
+        'sessions',
+        '2026',
+        '01',
+        '01',
+        'rollout-2026-01-01T10-00-00-' + sidOf(1) + '.jsonl',
+      );
+      put(file, rows.map((x) => JSON.stringify({ ...x, timestamp: '2026-01-01T10:00:00.000Z' })).join('\n') + '\n');
+    },
+  ],
+  [
+    'a hook of Droid',
+    (ctx) => {
+      const say = (role, text, more) => ({
+        type: 'message',
+        timestamp: '2026-01-01T10:00:00.000Z',
+        message: { role: role, content: [{ type: 'text', text: text }], ...more },
+      });
+      const rows = [
+        { type: 'session_start', id: sidOf(1), title: 'zebra', cwd: '/work/proj' },
+        say('user', 'zebra please'),
+        say('user', 'zebra out ' + FAKE, { hookEventName: 'PostToolUse' }),
+        say('user', 'zebra note ' + FAKE, { systemNotice: { x: 1 } }),
+        say('user', 'zebra from ' + FAKE, { sender: 'agent' }),
+        say('assistant', 'zebra done'),
+      ];
+      put(
+        path.join(ctx.home, '.factory', 'sessions', '-work-proj', sidOf(1) + '.jsonl'),
+        rows.map((x) => JSON.stringify(x)).join('\n') + '\n',
+      );
+    },
+  ],
+];
+const userRow = (text, more) => ({ type: 'user', message: { role: 'user', content: text }, ...more });
+function writeRows(ctx, name, rows) {
+  const all = rows.concat([{ type: 'assistant', message: { role: 'assistant', content: 'zebra done' } }]);
+  const text = all
+    .map((x) => JSON.stringify({ ...x, sessionId: sidOf(1), cwd: '/work/proj', timestamp: '2026-01-01T10:00:00.000Z' }))
+    .join('\n');
+  put(path.join(ctx.home, '.claude', 'projects', '-work-proj', name + '.jsonl'), text + '\n');
+}
+
+test('remote MCP tools: what a sub-agent was told and what an app put in is a note, whatever the app calls it', async function (t) {
+  for (const [name, write] of OTHER_WRITERS) {
+    const ctx = makeCtx({});
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    write(ctx);
+    threads.create(ctx, { slug: 'one', title: 'zebra' });
+    for (const id of [sidOf(1), 'agent-a1']) {
+      try {
+        threads.addMember(ctx, 'one', { kind: 'session', id: id });
+      } catch {
+        /* another app's */
+      }
+    }
+    await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+    const rows = (await call(ctx, 'keyflip_conv_list', {})).result.structuredContent.conversations;
+    assert.ok(rows.length, name);
+    for (const [tool, args] of [
+      ['keyflip_conv_list', {}],
+      ...rows.map((r) => ['keyflip_conv_show', { id: r.id }]),
+      ['keyflip_conv_search', lexical],
+      ['keyflip_conv_context', lexical],
+      ['keyflip_threads', { slug: 'one', timeline: true }],
+      ['keyflip_threads', { suggest: true }],
+    ]) {
+      const wire = JSON.stringify(await call(ctx, tool, args));
+      assert.ok(!wire.includes(FAKE), name + ', ' + tool + ': ' + around(wire, FAKE));
+    }
+    const local = await call(ctx, 'keyflip_conv_show', { id: rows[0].id }, { remote: false, toolContent: true });
+    assert.ok(JSON.stringify(local).includes(FAKE), name);
+    const found = JSON.stringify(await call(ctx, 'keyflip_conv_search', lexical));
+    assert.match(found, /zebra (?:please|done)/, name);
+  }
+});
+
+test('remote MCP tools: a title of Cowork, and the title beside a written file', async function (t) {
+  const ctx = makeCtx({ appDataDir: true });
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const dir = path.join(ctx.appDataDir, 'local-agent-mode-sessions', sidOf(8), sidOf(9));
+  const session = (id, title, first) =>
+    put(path.join(dir, 'local_' + id + '.json'), { sessionId: id, title: title, initialMessage: first });
+  session('a', 'zebra ' + FAKE, '<system-reminder>zebra ' + FAKE + '</system-reminder> please go');
+  session('b', 'Homepage redesign', 'make the start page nicer');
+  const ask = async (args, extra) => JSON.stringify(await call(ctx, 'keyflip_cowork', args, extra));
+  const shown = await ask({});
+  assert.ok(!shown.includes(FAKE), around(shown, FAKE));
+  assert.match(shown, /please go/);
+  assert.match(shown, /Homepage redesign/);
+  assert.match(await ask({ search: FAKE.slice(0, 5) }), /"cowork":\[\]/);
+  assert.match(await ask({ search: FAKE.slice(0, 5) }, { remote: false, toolContent: true }), /"sessionId":"a"/);
+
+  writeChat(ctx, sidOf(1), [
+    ['user', '<bash-stdout>' + FAKE + '</bash-stdout>'],
+    [
+      'assistant',
+      [{ type: 'tool_use', id: 'a', name: 'Write', input: { file_path: '/work/proj/a.txt', content: 'x' } }],
+    ],
+  ]);
+  await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+  writeindex.build(ctx, { writes: true });
+  const why = JSON.stringify(await call(ctx, 'keyflip_conv_why', { target: '/work/proj/a.txt' }));
+  assert.match(why, new RegExp(sidOf(1)));
+  assert.ok(!why.includes(FAKE), around(why, FAKE));
 });
 
 test('a chunk that holds nothing but outputs of tools is no hit', async function (t) {
@@ -700,6 +844,8 @@ test('a title that the app gave is replaced only when it can be made of what the
   // Cursor, Kiro and others keep the output of a tool as words of the assistant.
   for (const mark of [{ fromTool: true }, { machine: true }])
     assert.strictEqual(chat('kiraz', 'go on', 'local', { role: 'assistant', text: 'kiraz', ...mark }), 'go on');
+  const picture = { role: 'assistant', text: '[image: image/png, #0123456789abcdef]', fromTool: true };
+  assert.strictEqual(chat('Fruit', 'go on', 'local', picture), undefined);
   assert.strictEqual(chat('A ripe melon', '<ide_selection>kiraz selected</ide_selection> go on'), undefined);
   assert.strictEqual(chat('Fruit', 'is it a melon?'), undefined);
 });
@@ -809,6 +955,8 @@ test('remote MCP tools: a hook and a setting tell no more than the rest', async 
     { key: 'servers.x.env.a.b', value: FAKE },
     { key: 'mcpServers.x.args.1', value: 'one ' + FAKE },
     { key: 'permissions.allow.0', value: rules[0] },
+    { key: 'awsAuthRefresh', value: 'mysql -u root ' + FAKE },
+    { settings: { awsCredentialExport: 'mysql -u root ' + FAKE } },
     { allow: ['mcp__db__query(' + FAKE + ')'] },
   ])
     assert.ok(!answerOf(v).includes(FAKE), answerOf(v));

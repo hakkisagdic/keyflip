@@ -10954,7 +10954,12 @@ function rrf(lists, limit, perConv, weights) {
 }
 
 // A chunk without the labels that stand in what a tool wrote.
-const shownChunk = (c) => ({ text: _remoteview.filled(String(c.text || ''), c.tr) });
+function shownChunk(c) {
+  const text = _remoteview.filled(String(c.text || ''), c.tr);
+  const seen = new Set(_images.labelHashes(text));
+  const images = (c.images || []).filter((im) => im && im.hash && seen.has(im.hash.slice(0, _images.LABEL_HASH)));
+  return { text: text, images: images };
+}
 
 // FAB-2914 D1: the stored file behind every image a chunk labels. A chunk written with `images`
 // names the full hashes; an older chunk only has labels, resolved by their 16-character prefix.

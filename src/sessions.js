@@ -6,6 +6,7 @@ import path from 'path';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import { isToolTitle } from './remoteview.js';
+import { isToolRow } from './transcript.js';
 
 function projectsDir(ctx) {
   return path.join(ctx.claudeDir || path.join(ctx.home, '.claude'), 'projects');
@@ -56,8 +57,8 @@ function parseRecord(j, state) {
           : null;
     // A remote client gets no preview of what a tool or the app wrote; the next message is looked at instead.
     if (text && state.maskText) {
-      const other = j.isMeta === true || (Array.isArray(c) && c.some((b) => b && b.type === 'tool_result'));
-      if (other || isToolTitle({ role: j.message.role || 'user' }, text)) return;
+      const role = j.message.role || 'user';
+      if (isToolRow(j, role, c) || isToolTitle({ role: role }, text)) return;
     }
     const shown = text && state.maskText ? state.maskText(String(text).trimStart().slice(0, 5000)) : text;
     if (shown) state.preview = String(shown).replace(/\s+/g, ' ').trim().slice(0, 100);

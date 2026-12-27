@@ -3,6 +3,7 @@
 // how long it was; the name of the tool is shown beside the message. `keyflip mcp --http --tool-content` sends it after
 // all, masked like any other text. That is a word on the command line of the server, so no call can switch it on.
 import { isMachineText } from './convmine.js';
+import { labelHashes, withoutLabels } from './convimages.js';
 
 // A command that a person typed at the prompt (`! ls`), its output, or that of a command of the app itself (`/cost`).
 const SHELL_TEXT = /<(?:bash-(?:input|stdout|stderr)|local-command-(?:stdout|stderr)|user_shell_command)\b/i;
@@ -133,8 +134,22 @@ function isBacked(title, messages) {
   return !words.size;
 }
 
-// Is there something of a tool or an app in a message? Its pictures can be from there too.
-const hasToolText = (m) => isFromTool(m) || toolRanges(m, String(m.text || '')).length > 0;
+// Is there a text of a tool or an app in a message? The label of a picture is none.
+const hasToolText = (m) => toolRanges(m, withoutLabels(m.text)).length > 0;
+
+// The pictures of a message whose labels a remote client sees: not those that a tool made.
+function shownImages(m) {
+  const seen = new Set(labelHashes(messageText(m)));
+  const images = (m.images || []).filter((im) => im.hash && seen.has(im.hash.slice(0, 16)));
+  return images.length ? images : undefined;
+}
+
+// A title that an app gave to a chat that began with `first`: null when it can be made of what the app put into that.
+function shownTitle(title, first) {
+  const m = { role: 'user', text: first || '' };
+  if (!title || (!isToolTitle(m, title) && (!hasToolText(m) || isBacked(title, [m])))) return title;
+  return ownText(m).replace(/\s+/g, ' ').slice(0, 100) || null;
+}
 
 // Is a title or a preview made of this message made of what a tool or an app wrote?
 const isToolTitle = (m, text) => toolRanges(m, String(text || '')).length > 0;
@@ -177,6 +192,8 @@ export {
   isToolTitle,
   ownText,
   hasToolText,
+  shownImages,
+  shownTitle,
   isBacked,
   toolRanges,
   filled,

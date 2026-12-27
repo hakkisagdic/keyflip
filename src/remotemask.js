@@ -38,7 +38,8 @@ function isSecretField(key) {
 const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
 // Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
 // (`--password`, `kiraz`).
-const ARGV_FIELD = /^(?:args|argv|arguments|entry_?point|(?:cmd|command)_?line)$|(?:^|[a-z]_?)(?:cmd|command|helper)$/i; // `headersHelper` too
+const ARGV_FIELD =
+  /^(?:args|argv|arguments|entry_?point|(?:cmd|command)_?line)$|(?:^|[a-z]_?)(?:cmd|command|helper)$|^aws(?:AuthRefresh|CredentialExport)$/i; // `headersHelper` too
 // Fields that hold the variables of a program or the headers of a request: only the names are shown.
 const VALUES_FIELD = /^(?:env|environment|(?:http_?)?headers)$/i;
 // The same in one text.

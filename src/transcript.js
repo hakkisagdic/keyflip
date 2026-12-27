@@ -74,6 +74,14 @@ function feedRaw(state, role, c, ts, whole) {
   else if (all.length > state.maxMessageChars) _raw.emit(sink, 'overflow', all.slice(state.maxMessageChars), ts, role);
 }
 
+// Did the app or a tool write this row, whoever's role it has? Cowork calls `isMeta` `isSynthetic`. A sub-agent gets its words
+// from the tool that started it.
+function isToolRow(j, role, content) {
+  if (j.isMeta === true || (role !== 'user' && role !== 'assistant')) return true;
+  if (role === 'user' && (j.isSynthetic === true || j.isSidechain === true || j.parent_tool_use_id)) return true;
+  return Array.isArray(content) && content.some(isToolResult);
+}
+
 const isToolResult = (b) => !!b && b.type === 'tool_result';
 
 function feedLine(line, state) {
@@ -142,8 +150,7 @@ function feedLine(line, state) {
   };
   if (images) msg.images = images;
   // The app wrote this text, not the person: what a command file or a hook printed, or a word beside the result of a tool.
-  if (j.isMeta === true || (role !== 'user' && role !== 'assistant') || (Array.isArray(c) && c.some(isToolResult)))
-    msg.fromTool = true;
+  if (isToolRow(j, role, c)) msg.fromTool = true;
   state.count++;
   if (!state.rawOnly) state.messages.push(msg);
 }
@@ -329,4 +336,4 @@ const HTML_STYLE = [
   '@media(max-width:600px){header{padding:12px 14px}header h1{font-size:15px}main{padding:12px 14px;gap:10px}.msg{padding:10px 12px}footer{padding:12px 14px}}',
 ].join('');
 
-export { parse, createParser, cutText, toMarkdown, toHtml, mdImages, htmlImages };
+export { parse, createParser, isToolRow, cutText, toMarkdown, toHtml, mdImages, htmlImages };

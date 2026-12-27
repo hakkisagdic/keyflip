@@ -142,7 +142,7 @@ it gets the name and how long the text was: `[tool content, 1234 characters, not
   the person wrote, or none, and `keyflip_conv_export` names its file so;
 - what an app puts around the words of a person: a selected text or an open file of the editor (`<ide_selection>`), reminders,
   the output that a command file or a hook brings in. The words of the person stay;
-- what a sub-agent was told to do, for a tool started it. Its answers stay;
+- what a sub-agent was told to do, for a tool started it, and what a hook or a notice of the app put in. Its answers stay;
 - pictures: only their label is sent, and of one that a tool made nothing is told. `keyflip_conv_search` with `images: true`
   is refused, because it finds a picture by what it shows;
 - the result and the error of a job (`keyflip_jobs`), and every field named like an output (`stdout`, `stderr`, `output`,

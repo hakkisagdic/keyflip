@@ -7,6 +7,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { isAccountDirName } from './appsessions.js';
+import { ownText, shownTitle } from './remoteview.js';
 
 function coworkDir(ctx) {
   return ctx.appDataDir ? path.join(ctx.appDataDir, 'local-agent-mode-sessions') : null;
@@ -27,7 +28,7 @@ function toIso(t) {
 }
 
 // `maskText`: see list(). The first message is masked before it is cut, with enough behind the cut to see a whole value.
-function readIndex(file, maskText) {
+function readIndex(file, maskText, noTools) {
   let j;
   try {
     j = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -36,13 +37,16 @@ function readIndex(file, maskText) {
   }
   if (!j || !j.sessionId) return null;
   let first = typeof j.initialMessage === 'string' ? j.initialMessage : null;
+  const title = (j.title || '').trim() || null;
+  const shown = noTools ? shownTitle(title, first) : title;
+  if (first && noTools) first = ownText({ role: 'user', text: first });
   // With its line breaks: `password:` hides the rest of its line.
   if (first && maskText) first = maskText(first.trimStart().slice(0, 5000));
   if (first !== null) first = first.replace(/\s+/g, ' ').trim();
   return {
     sessionId: j.sessionId,
     cliSessionId: j.cliSessionId || null,
-    title: (j.title || '').trim() || null,
+    title: shown,
     initialMessage: first === null ? null : first.slice(0, 120),
     cwd: j.cwd || null,
     model: j.model || null,
@@ -56,7 +60,8 @@ function readIndex(file, maskText) {
 
 // List Cowork sessions across ALL accounts, newest activity first.
 // opts: { search, account, includeArchived, limit, maskText, maskTitle }. maskText(text), maskTitle(title): what `search`
-// looks at instead of the text itself (a remote client must not search what it is not shown).
+// looks at instead of the text itself (a remote client must not search what it is not shown). `noTools`: without what an app
+// put into the first message.
 function list(ctx, opts) {
   opts = opts || {};
   const root = coworkDir(ctx);
@@ -88,7 +93,7 @@ function list(ctx, opts) {
       }
       files.forEach(function (f) {
         if (f.indexOf('local_') !== 0 || f.slice(-5) !== '.json') return;
-        const r = readIndex(path.join(odir, f), opts.search ? opts.maskText : undefined);
+        const r = readIndex(path.join(odir, f), opts.search ? opts.maskText : undefined, opts.noTools);
         if (r) {
           r.accountUuid = a;
           // The session's own data dir (transcript, outputs) exists only in its home account.

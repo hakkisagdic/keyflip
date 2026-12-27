@@ -424,6 +424,9 @@ function labels(text) {
   return String(text || '').match(LABEL_RE) || [];
 }
 
+// A text without its image labels
+const withoutLabels = (text) => String(text || '').replace(LABEL_RE, '');
+
 // The 16-character hash of every embedded image a text labels, in order, without repeats.
 function labelHashes(text) {
   const out = [];
@@ -719,6 +722,7 @@ export {
   DEFAULT_MAX_BYTES,
   makeImageProbe,
   LABEL_RE,
+  withoutLabels,
   LABEL_HASH,
   STORE_DIR,
   storeDir,

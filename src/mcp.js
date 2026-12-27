@@ -393,7 +393,7 @@ function convForRemote(conv, cap, toolContent) {
     masked += Math.max(0, marks(shown) - marks(text));
     used += shown.length;
     // A picture in it can be what a tool printed too.
-    const images = { images: toolContent || !_remoteview.hasToolText(m) ? m.images : undefined };
+    const images = { images: toolContent ? m.images : _remoteview.shownImages(m) };
     messages.push(Object.assign({}, m, m.images ? images : {}, { text: shown }));
   }
   return {
@@ -2634,8 +2634,13 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
-      return _convwhy.why(ctx, args.target, { cwd: args.cwd, score: args.score === true, limit: args.limit });
+    run: async function (ctx, args, deps) {
+      return _convwhy.why(ctx, args.target, {
+        cwd: args.cwd,
+        score: args.score === true,
+        limit: args.limit,
+        noTools: !!(deps && deps.remote && !deps.toolContent),
+      });
     },
   },
   {
@@ -2851,6 +2856,8 @@ const TOOLS = [
       const remote = !!(deps && deps.remote);
       const noTools = remote && !deps.toolContent;
       const titled = noTools ? remotelyTitled : (c) => c;
+      // How many pictures a chat holds, also those that a tool made
+      const told = (r) => (noTools ? Object.assign({}, r, { images: undefined }) : r);
       const list = (f) => (remote ? remoteCatalog(ctx, f, noTools) : _convindex.catalog(ctx, f)).conversations;
       const opts = {
         redact: args.redact !== false,
@@ -2866,7 +2873,7 @@ const TOOLS = [
         if (!args.id) throw new Error('target bundles need one conversation: pass id');
         if (!out) throw new Error('target bundles need a destination folder: pass out');
         const conv = titled(convByRef(ctx, String(args.id), undefined, remote, noTools));
-        return _convexport.writeBundle(conv, String(args.target), Object.assign({}, opts, { out: out }));
+        return told(_convexport.writeBundle(conv, String(args.target), Object.assign({}, opts, { out: out })));
       }
 
       const f = convFilters(args);
@@ -2909,7 +2916,7 @@ const TOOLS = [
 
       if (args.id) {
         const conv = titled(convByRef(ctx, String(args.id), undefined, remote, noTools));
-        return _convexport.exportOne(conv, Object.assign({}, opts, { out: out, format: format }));
+        return told(_convexport.exportOne(conv, Object.assign({}, opts, { out: out, format: format })));
       }
 
       if (!args.all) throw new Error('choose one: id (one conversation), all:true (bulk), obsidian:true, or target');
@@ -2930,14 +2937,16 @@ const TOOLS = [
         const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[_path.resolve(row.path)] : null;
         try {
           files.push(
-            _convexport.exportOne(
-              titled(
-                src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id, { noTools: noTools }),
+            told(
+              _convexport.exportOne(
+                titled(
+                  src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id, { noTools: noTools }),
+                ),
+                Object.assign({}, opts, {
+                  out: dest + _path.sep,
+                  format: format,
+                }),
               ),
-              Object.assign({}, opts, {
-                out: dest + _path.sep,
-                format: format,
-              }),
             ),
           );
         } catch (e) {
@@ -2974,6 +2983,7 @@ const TOOLS = [
         limit: (args && args.limit) || 40,
         maskText: deps && deps.remote ? maskProse : undefined,
         maskTitle: deps && deps.remote ? _remotemask.maskTitle : undefined,
+        noTools: !!(deps && deps.remote && !deps.toolContent),
       });
       return {
         cowork: rows.map(function (r) {
