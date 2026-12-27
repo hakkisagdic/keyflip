@@ -77,8 +77,8 @@ function feedRaw(state, role, c, ts, whole) {
 // Did the app or a tool write this row, whoever's role it has? Cowork calls `isMeta` `isSynthetic`. A sub-agent gets its words
 // from the tool that started it.
 function isToolRow(j, role, content) {
-  if (j.isMeta === true || (role !== 'user' && role !== 'assistant')) return true;
-  if (role === 'user' && (j.isSynthetic === true || j.isSidechain === true || j.parent_tool_use_id)) return true;
+  if (j.isMeta === true || j.isSynthetic === true || (role !== 'user' && role !== 'assistant')) return true;
+  if (role === 'user' && (j.isSidechain === true || j.parent_tool_use_id)) return true;
   return Array.isArray(content) && content.some(isToolResult);
 }
 

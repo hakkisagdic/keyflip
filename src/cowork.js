@@ -28,6 +28,7 @@ function toIso(t) {
 }
 
 // `maskText`: see list(). The first message is masked before it is cut, with enough behind the cut to see a whole value.
+// `noTools`: false, or the mask for a title that is made of the first message.
 function readIndex(file, maskText, noTools) {
   let j;
   try {
@@ -38,7 +39,7 @@ function readIndex(file, maskText, noTools) {
   if (!j || !j.sessionId) return null;
   let first = typeof j.initialMessage === 'string' ? j.initialMessage : null;
   const title = (j.title || '').trim() || null;
-  const shown = noTools ? shownTitle(title, first) : title;
+  const shown = noTools ? shownTitle(title, first, noTools) : title;
   if (first && noTools) first = ownText({ role: 'user', text: first });
   // With its line breaks: `password:` hides the rest of its line.
   if (first && maskText) first = maskText(first.trimStart().slice(0, 5000));
@@ -61,7 +62,7 @@ function readIndex(file, maskText, noTools) {
 // List Cowork sessions across ALL accounts, newest activity first.
 // opts: { search, account, includeArchived, limit, maskText, maskTitle }. maskText(text), maskTitle(title): what `search`
 // looks at instead of the text itself (a remote client must not search what it is not shown). `noTools`: without what an app
-// put into the first message.
+// put into the first message; needs `maskText`.
 function list(ctx, opts) {
   opts = opts || {};
   const root = coworkDir(ctx);
@@ -93,7 +94,7 @@ function list(ctx, opts) {
       }
       files.forEach(function (f) {
         if (f.indexOf('local_') !== 0 || f.slice(-5) !== '.json') return;
-        const r = readIndex(path.join(odir, f), opts.search ? opts.maskText : undefined, opts.noTools);
+        const r = readIndex(path.join(odir, f), opts.search ? opts.maskText : undefined, opts.noTools && opts.maskText);
         if (r) {
           r.accountUuid = a;
           // The session's own data dir (transcript, outputs) exists only in its home account.

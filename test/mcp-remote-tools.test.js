@@ -677,6 +677,13 @@ const OTHER_WRITERS = [
   ],
   ['a row that Cowork made', (ctx) => writeRows(ctx, sidOf(1), [userRow('zebra: run ' + FAKE, { isSynthetic: true })])],
   [
+    'a row that Cowork made in the name of the model',
+    (ctx) => {
+      const made = { role: 'assistant', content: 'zebra: ran ' + FAKE };
+      writeRows(ctx, sidOf(1), [userRow('zebra please'), { type: 'assistant', message: made, isSynthetic: true }]);
+    },
+  ],
+  [
     'a sub-agent of Cowork',
     (ctx) => writeRows(ctx, sidOf(1), [userRow('zebra: run ' + FAKE, { parent_tool_use_id: 'toolu_1' })]),
   ],
@@ -719,6 +726,12 @@ const OTHER_WRITERS = [
         say('user', 'zebra out ' + FAKE, { hookEventName: 'PostToolUse' }),
         say('user', 'zebra note ' + FAKE, { systemNotice: { x: 1 } }),
         say('user', 'zebra from ' + FAKE, { sender: 'agent' }),
+        say('user', '', {
+          content: [
+            { type: 'tool_result', tool_use_id: 'a', content: 'x' },
+            { type: 'text', text: 'zebra beside ' + FAKE },
+          ],
+        }),
         say('assistant', 'zebra done'),
       ];
       put(
@@ -779,11 +792,17 @@ test('remote MCP tools: a title of Cowork, and the title beside a written file',
     put(path.join(dir, 'local_' + id + '.json'), { sessionId: id, title: title, initialMessage: first });
   session('a', 'zebra ' + FAKE, '<system-reminder>zebra ' + FAKE + '</system-reminder> please go');
   session('b', 'Homepage redesign', 'make the start page nicer');
+  // A value that stands where the title is cut, and one that only its line gives away.
+  const token = 'gh' + 'p_' + 'FAKE'.repeat(9);
+  const note = '<system-reminder>zebra</system-reminder>';
+  session('c', 'zebra', note + 'x'.repeat(80) + ' ' + token);
+  session('d', 'zebra', note + 'password: hunter FAKEPASS two\nand go on');
   const ask = async (args, extra) => JSON.stringify(await call(ctx, 'keyflip_cowork', args, extra));
   const shown = await ask({});
   assert.ok(!shown.includes(FAKE), around(shown, FAKE));
   assert.match(shown, /please go/);
   assert.match(shown, /Homepage redesign/);
+  assert.ok(!/ghp_|FAKEFAKE|FAKEPASS/.test(shown), around(shown, 'FAKE'));
   assert.match(await ask({ search: FAKE.slice(0, 5) }), /"cowork":\[\]/);
   assert.match(await ask({ search: FAKE.slice(0, 5) }, { remote: false, toolContent: true }), /"sessionId":"a"/);
 
@@ -845,7 +864,13 @@ test('a title that the app gave is replaced only when it can be made of what the
   for (const mark of [{ fromTool: true }, { machine: true }])
     assert.strictEqual(chat('kiraz', 'go on', 'local', { role: 'assistant', text: 'kiraz', ...mark }), 'go on');
   const picture = { role: 'assistant', text: '[image: image/png, #0123456789abcdef]', fromTool: true };
-  assert.strictEqual(chat('Fruit', 'go on', 'local', picture), undefined);
+  // The app can make a title of what a tool's picture shows; the picture of a person is their own.
+  assert.strictEqual(chat('Fruit', 'go on', 'local', picture), 'go on');
+  assert.strictEqual(
+    chat('Fruit', 'go on', 'local', { ...picture, text: '', images: [{ hash: 'ab'.repeat(32) }] }),
+    'go on',
+  );
+  assert.strictEqual(chat('Fruit', 'look at this\n[image: image/png, #0123456789abcdef]'), undefined);
   assert.strictEqual(chat('A ripe melon', '<ide_selection>kiraz selected</ide_selection> go on'), undefined);
   assert.strictEqual(chat('Fruit', 'is it a melon?'), undefined);
 });
@@ -953,6 +978,8 @@ test('remote MCP tools: a hook and a setting tell no more than the rest', async 
     { key: 'servers.x.httpHeaders.X-One', value: FAKE },
     { key: 'servers.x.http_headers.X-One', value: FAKE },
     { key: 'servers.x.env.a.b', value: FAKE },
+    { key: 'servers.x.environment.0', value: FAKE },
+    { key: 'servers.x.headers.0', value: FAKE },
     { key: 'mcpServers.x.args.1', value: 'one ' + FAKE },
     { key: 'permissions.allow.0', value: rules[0] },
     { key: 'awsAuthRefresh', value: 'mysql -u root ' + FAKE },

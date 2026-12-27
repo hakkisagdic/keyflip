@@ -447,8 +447,8 @@ function redactResult(v, depth, key, room, before, program, spans) {
   const label = typeof v.name === 'string' ? v.name : v.key;
   const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
   // { key: 'statusLine.command', value: 'mysql -p…' }
-  const path = typeof label === 'string' ? label.replace(/(?:\.\d+)+$/, '').split('.') : []; // `args.1` is one of `args`
-  const last = path[path.length - 1] || '';
+  const path = typeof label === 'string' ? label.split('.') : [];
+  const last = path.findLast((p) => !/^\d+$/.test(p)) || ''; // `args.1` is one of `args`
   // { key: 'env.REGION', value: … }
   const isOne = path.slice(0, -1).some((p) => VALUES_FIELD.test(p));
   // { command: 'mysql', args: [ … ] }

@@ -134,8 +134,10 @@ function isBacked(title, messages) {
   return !words.size;
 }
 
-// Is there a text of a tool or an app in a message? The label of a picture is none.
-const hasToolText = (m) => toolRanges(m, withoutLabels(m.text)).length > 0;
+// Did a tool or an app put something into a message? In a message of its own a picture counts too: an app can make a title of
+// what the picture shows. The label of a picture that a person sent is none.
+const hasToolText = (m) =>
+  isFromTool(m) ? !!(m.text || (m.images && m.images.length)) : toolRanges(m, withoutLabels(m.text)).length > 0;
 
 // The pictures of a message whose labels a remote client sees: not those that a tool made.
 function shownImages(m) {
@@ -145,10 +147,11 @@ function shownImages(m) {
 }
 
 // A title that an app gave to a chat that began with `first`: null when it can be made of what the app put into that.
-function shownTitle(title, first) {
+// `mask`: for the words of the person that stand there instead. They are masked with their line breaks and cut after that.
+function shownTitle(title, first, mask) {
   const m = { role: 'user', text: first || '' };
   if (!title || (!isToolTitle(m, title) && (!hasToolText(m) || isBacked(title, [m])))) return title;
-  return ownText(m).replace(/\s+/g, ' ').slice(0, 100) || null;
+  return mask(ownText(m).slice(0, 5000)).replace(/\s+/g, ' ').trim().slice(0, 100).toWellFormed() || null;
 }
 
 // Is a title or a preview made of this message made of what a tool or an app wrote?

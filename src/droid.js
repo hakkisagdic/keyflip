@@ -139,7 +139,10 @@ function parse(input) {
         ? [...new Set(blocks.filter((b) => b && b.type === 'tool_use' && str(b.name)).map((b) => b.name))]
         : [];
     // What Droid put into the conversation itself, and what another agent sent (src/cloudchats.js leaves them out).
-    const other = msg.systemNotice || msg.hookEventName || (msg.role === 'user' && msg.sender);
+    const other =
+      msg.systemNotice ||
+      msg.hookEventName ||
+      (msg.role === 'user' && (msg.sender || blocks.some((b) => b && b.type === 'tool_result')));
     if (text || tools.length)
       out.messages.push({
         role: msg.role,
