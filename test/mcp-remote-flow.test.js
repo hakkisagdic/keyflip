@@ -873,6 +873,26 @@ test('remote MCP tools: an answer has a largest size, says when it was cut, and 
   assert.ok(r.text.length < 3000000, String(r.text.length));
 });
 
+test('remote MCP tools: a cut through an emoji leaves an answer every JSON reader takes', async function (t) {
+  const half = /\\ud[89a-f]/i; // how JSON writes one half of a pair; Python's MCP SDK refuses a message that has one
+  const chat = '\u{1f600}'.repeat(300000);
+  for (const text of [chat, 'a' + chat]) {
+    const v = { content: text, ['k' + text.slice(0, 2000)]: 1 };
+    const result = { content: [{ type: 'text', text: JSON.stringify(v, null, 2) }], structuredContent: v };
+    const answers = [{ result: result }, { result: { content: [{ type: 'text', text: text }], isError: true } }];
+    answers.push({ error: { code: -32603, message: text } });
+    for (const r of answers) assert.doesNotMatch(JSON.stringify(_mcphttp.redactResponse(r)), half);
+  }
+  const ctx = mkctx(t);
+  const sid = '11111111-2222-4333-8444-555555555555';
+  writeChat(ctx, sid, [chat.slice(0, 5000), 'ok']);
+  for (const cap of [1500, 1501]) {
+    const r = await callTool(ctx, 'keyflip_conv_show', { id: sid, max_chars: cap }, true);
+    assert.strictEqual(r.structuredContent.truncated, true);
+    assert.doesNotMatch(JSON.stringify(r), half);
+  }
+});
+
 test('remote MCP flow: a stranger cannot fill the action log', async function (t) {
   const m = await machine(t);
   logmod.init(m.ctx.configDir, false);

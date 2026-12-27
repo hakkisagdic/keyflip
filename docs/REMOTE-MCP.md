@@ -135,7 +135,9 @@ A tool outside the set is missing from `tools/list` and a call to it answers `un
 `redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call). Every string a tool
 returns is masked before it leaves: known secret shapes everywhere, values of fields named like a credential, and in free
 text (conversations, prompts, notes, log and error lines) and command lines also what follows a password's or token's name
-and what looks like a key. E-mail
+and what looks like a key. In a command line that is the value of an option or a variable named like a secret
+(`--access-token V`, `X_KEY=V`, `$env:X_KEY="V"`) and of the options some programs use for one (`curl -u user:V`, `mysql -pV`,
+`docker login -p V`), also in JSON and YAML; `--key-file path`, `--max-tokens 4096` and `sort_key=name` stay. E-mail
 addresses are cut to `o…@example.com`; use the account's name to refer to it. A text is masked before it is cut
 (`max_chars`, `budget`, titles, previews, snippets, the pieces of a long turn) and before a format is made of it, and `grep`
 of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`, `query` and `path` of `keyflip_conv_writes`,

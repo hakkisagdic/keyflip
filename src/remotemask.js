@@ -1,6 +1,7 @@
 // What a remote MCP client gets to see (src/mcphttp.js): every string a tool returned, masked, and an answer of a bounded
 // size. The tools use maskRemote() too, where they cut or search a text for such a client (src/mcp.js): a cut made before
 // the mask can take away the word that names a secret, and a search in the plain text answers guesses about it.
+import * as _commandmask from './commandmask.js';
 import * as _convmask from './convmask.js';
 import * as _outboundmask from './outboundmask.js';
 import * as _pii from './pii.js';
@@ -25,11 +26,19 @@ const CUT_NOTE =
 // sets, `apiKey`). Only the end of the name counts: `tokenKind` and `secretName` say something about one.
 const SECRET_FIELD =
   /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passwd|pwd|passphrase|secret|credentials?|token)$/i;
+// So does a variable of an environment: `{ env: { STRIPE_KEY: … } }`.
+function isSecretField(key) {
+  if (SECRET_FIELD.test(key)) return true;
+  const named = /^[A-Z][A-Z0-9_]*$/.test(key) ? _commandmask.secretName(key, false) : null;
+  return named !== null && !named.plain;
+}
 // Fields that hold what a person or a model wrote. Their text gets the rules for free text also when it is one word.
 const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
 // Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
 // (`--password`, `kiraz`).
 const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
+// A list with an option or a variable in it (`--x`, `X=1`) is a command line too, whatever its field is called.
+const OPTION = /^(?:--?[A-Za-z]|[A-Z_][A-Z0-9_]*=)/;
 // One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
 const NAMED_WORD = /=|:\/\/[^/\s]*@/;
 // Fields that are stored cut, and the length from which their last word can be half of one. Labels and previews are cut at
@@ -76,6 +85,8 @@ function maskEmails(s) {
 function maskRemote(s, prose, before) {
   let out = redact(s);
   const free = prose || /\s/.test(out);
+  // First, while a value is whole: a rule that knows only its look can take a part of it.
+  out = _commandmask.maskCommands(out);
   if (free) out = _convmask.maskConvOutput(out).text;
   else out = _secretscan.maskSecrets(out).text;
   // Text can hold a secret of no known shape (`password: kiraz`, also in one line of a log or an error), so it gets the
@@ -262,21 +273,25 @@ function newRoom(max) {
   return { left: max, cut: false, names: new Map() };
 }
 
-function redactResult(v, depth, key, room, before) {
-  const secret = key !== undefined && SECRET_FIELD.test(key);
+// `program`: the command that the pieces of a list belong to, when it stands in a field of its own.
+function redactResult(v, depth, key, room, before, program) {
+  const secret = key !== undefined && isSecretField(key);
   room.left -= VALUE_COST;
   if (typeof v === 'string') {
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
     const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before);
-    room.left -= r.text.length;
-    if (!r.cut) return key === undefined ? r.text : maskCutEnd(key, v, r.text);
+    // A cut (here, or before in a tool) can leave half an emoji, and a strict JSON reader refuses the whole answer for it.
+    const text = (r.cut || key === undefined ? r.text : maskCutEnd(key, v, r.text)).toWellFormed();
+    room.left -= text.length;
+    if (!r.cut) return text;
     room.cut = true;
-    return r.text + CUT;
+    return text + CUT;
   }
   if (!v || typeof v !== 'object') return v;
   if (depth > 64) return null; // nothing leaves unread
   if (Array.isArray(v)) {
     const argv = key !== undefined && ARGV_FIELD.test(key);
+    const command = argv || v.some((x) => typeof x === 'string' && OPTION.test(x));
     const list = [];
     for (let i = 0; i < v.length; i++) {
       if (room.left <= 0) {
@@ -284,11 +299,24 @@ function redactResult(v, depth, key, room, before) {
         break;
       }
       const lead = argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined;
-      list.push(redactResult(v[i], depth + 1, key, room, lead));
+      let item = v[i];
+      if (command && typeof item === 'string' && item.length < 100000) {
+        // The program stands first, the option right before its value.
+        const pieces = i > 12 ? v.slice(0, 4).concat(v.slice(i - 8, i)) : v.slice(0, i);
+        if (program) pieces.unshift(program);
+        const strings = pieces.filter((x) => typeof x === 'string').map((x) => x.slice(0, 200));
+        item = _commandmask.maskPiece(item, strings);
+      }
+      list.push(redactResult(item, depth + 1, key, room, lead));
     }
     return list;
   }
   const out = {};
+  // { name: 'STRIPE_KEY', value: … }
+  const label = typeof v.name === 'string' ? v.name : v.key;
+  const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
+  // { command: 'mysql', args: [ … ] }
+  const command = [v.command, v.cmd].find((x) => typeof x === 'string');
   for (const k of Object.keys(v)) {
     if (room.left <= 0) {
       room.cut = true;
@@ -296,10 +324,11 @@ function redactResult(v, depth, key, room, before) {
     }
     // A key can be an account's address too ({ groups: { <account>: [...] } }).
     let name = room.names.get(k);
-    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text));
+    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
-    out[name] = redactResult(v[k], depth + 1, secret ? key : k, room); // `password: { value: … }`: all of it is the secret
+    const field = secret ? key : named && k === 'value' ? label : k; // `password: { value: … }`: all of it is the secret
+    out[name] = redactResult(v[k], depth + 1, field, room, undefined, command);
   }
   return out;
 }
