@@ -1,6 +1,7 @@
 // What a remote MCP client gets to see (src/mcphttp.js): every string a tool returned, masked, and an answer of a bounded
 // size. The tools use maskRemote() too, where they cut or search a text for such a client (src/mcp.js): a cut made before
 // the mask can take away the word that names a secret, and a search in the plain text answers guesses about it.
+import * as _commandmask from './commandmask.js';
 import * as _convmask from './convmask.js';
 import * as _outboundmask from './outboundmask.js';
 import * as _pii from './pii.js';
@@ -25,11 +26,20 @@ const CUT_NOTE =
 // sets, `apiKey`). Only the end of the name counts: `tokenKind` and `secretName` say something about one.
 const SECRET_FIELD =
   /(?:(?:api|access|session|private)[-_]?key|authorization|cookie|password|passwd|pwd|passphrase|secret|credentials?|token)$/i;
+// So does a variable of an environment: `{ env: { STRIPE_KEY: … } }`.
+function isSecretField(key) {
+  if (SECRET_FIELD.test(key)) return true;
+  const end = key.length > 200 ? key.slice(-200).replace(/^[^A-Z]+/, '') : key; // a list asks this for each of its items
+  const named = /^[A-Z][A-Z0-9_]*$/.test(end) ? _commandmask.secretName(end, false) : null;
+  return named !== null && !named.plain;
+}
 // Fields that hold what a person or a model wrote. Their text gets the rules for free text also when it is one word.
 const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
 // Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
 // (`--password`, `kiraz`).
 const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
+// A list with an option or a variable in it (`--x`, `X=1`) is a command line too, whatever its field is called.
+const OPTION = /^(?:--?[A-Za-z]|[A-Z_][A-Z0-9_]*=)/;
 // One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
 const NAMED_WORD = /=|:\/\/[^/\s]*@/;
 // Fields that are stored cut, and the length from which their last word can be half of one. Labels and previews are cut at
@@ -53,6 +63,8 @@ const RULES = _outboundmask.KEY_RULES.concat(
 const HALF_KEY = new RegExp('(?:' + RULES.flatMap(keyHeads).join('|') + ')' + RUN_CHAR.source + '+$');
 // How much text before the last word is looked at with it: a name and its `:` or `=`, or `Bearer `.
 const HEAD_CHARS = 120;
+// How many characters hideSpans() looks through for texts that are not there: about a tenth of a second.
+const MAX_SEARCH = 2e8;
 // How far around a cut cutShown() looks. The rules for free text find the sign of a value within a few hundred characters.
 const CUT_MARGIN = 2000;
 // What a mask leaves in place of a value (`o…@example.com` for an address).
@@ -73,7 +85,8 @@ function maskEmails(s) {
 
 // One string on its way out. An identifier (one word) is only checked for the known shapes, because the entropy rules
 // would take ids that later calls need. `before`: the pieces of a command line in front of it.
-function maskRemote(s, prose, before) {
+// `spans`: what the pieces of a list around it give away in this one. `cutEnd`: its last word can be half a value.
+function maskRemote(s, prose, before, spans, cutEnd) {
   let out = redact(s);
   const free = prose || /\s/.test(out);
   if (free) out = _convmask.maskConvOutput(out).text;
@@ -82,7 +95,56 @@ function maskRemote(s, prose, before) {
   // rules for text that leaves the machine as well.
   if (free || before || NAMED_WORD.test(out))
     out = _outboundmask.maskOutbound(_secretscan.redactLines(out).text, { before: before }).text;
-  return maskHalves(maskEmails(out));
+  // The rules for command lines read the text as it was written, and only add to what the others hid. Masked first, their
+  // values could be what another rule needs to see (`-u KEY:unused`); read last, half of a value could be gone.
+  out = maskHalves(maskEmails(out));
+  if (cutEnd && !out.endsWith(_secretscan.SECRET_MARKER)) out = maskHalves(out + '…').slice(0, -1);
+  return hideSpans(s, out, _commandmask.commandSpans(s).concat(spans || []));
+}
+
+// Hide the places `spans` of `full` in `masked`, which is `full` masked by other rules. What stands between two marks is
+// found again in `full`. Nothing but `masked` is ever returned, so a place found wrong hides too little, never less than
+// before.
+function hideSpans(full, masked, spans) {
+  if (!spans.length) return masked;
+  let lost = false;
+  let search = MAX_SEARCH;
+  const all = spans.slice().sort((a, b) => a.start - b.start);
+  let out = '';
+  let at = 0; // where to look on in `full`
+  let next = 0; // the first span that does not end before the text looked at
+  let until = 0; // the end of the last span that was marked
+  const show = function (text) {
+    const found = text && search > 0 ? full.indexOf(text, at) : -1;
+    if (found === -1) {
+      search -= full.length - at;
+      if (/[\p{L}\p{N}]/u.test(text)) lost = true;
+      out += text;
+      return;
+    }
+    let from = found;
+    at = found + text.length;
+    while (next < all.length && all[next].end <= from) next++;
+    for (let i = next; i < all.length && all[i].start < at; i++) {
+      const sp = all[i];
+      if (sp.end <= from) continue;
+      const start = Math.max(from, sp.start);
+      out += full.slice(from, start);
+      if (sp.start >= until) out += _secretscan.SECRET_MARKER;
+      until = Math.max(until, sp.end);
+      from = Math.min(at, Math.max(from, sp.end));
+      if (sp.end <= at) next = i + 1;
+    }
+    out += full.slice(from, at);
+  };
+  let last = 0;
+  for (const m of masked.matchAll(MARK)) {
+    show(masked.slice(last, m.index));
+    out += m[0];
+    last = m.index + m[0].length;
+  }
+  show(masked.slice(last));
+  return lost ? _commandmask.maskCommands(out) : out; // another rule rewrote a word (`bearer X` to `Bearer …`)
 }
 
 // What a rule wants in front of the long part of a key, one for each alternative: `gh[pousr]_` for
@@ -137,16 +199,12 @@ function maskHalves(s) {
   return maskHalfKeys(out).replace(HALF_START, '$1' + _secretscan.SECRET_MARKER);
 }
 
-// The masked text `out` of a field that may be stored cut (CUT_FIELD): its last word can be half a value too.
-function maskCutEnd(key, s, out) {
-  if (!Object.hasOwn(CUT_FIELD, key) || s.length < CUT_FIELD[key]) return out;
-  if (out.endsWith(_secretscan.SECRET_MARKER)) return out; // masked already
-  return maskHalves(out + '…').slice(0, -1);
-}
+// Can `s` be a text that was stored cut, in the field `key`?
+const mayBeCut = (key, s) => key !== undefined && Object.hasOwn(CUT_FIELD, key) && s.length >= CUT_FIELD[key];
 
 // A title as it is shown. A search in titles looks at this.
 function maskTitle(s) {
-  return maskCutEnd('title', s, maskRemote(s, true));
+  return maskRemote(s, true, undefined, undefined, true);
 }
 
 // The values that a mask took out of `full`: [{ from, to, mark }], where `mark` stands in `masked` instead. What stands
@@ -226,9 +284,10 @@ function partOf(full, masked, from, to) {
   let end = masked.length;
   let at = 0; // where to look on in `full`
   let last = 0; // the end of the piece found before, in `masked`
+  const mark = new RegExp(MARK); // its own: `lastIndex` stays behind, and matchAll() would begin there
   for (let next = 0; ;) {
-    MARK.lastIndex = next;
-    const m = MARK.exec(masked);
+    mark.lastIndex = next;
+    const m = mark.exec(masked);
     const stop = m ? m.index : masked.length;
     const found = stop > next ? full.indexOf(masked.slice(next, stop), at) : -1;
     if (found !== -1) {
@@ -248,35 +307,44 @@ function partOf(full, masked, from, to) {
 }
 
 // The start of a text, masked, at most `max` characters of it. -> { text, cut }
-function maskStart(s, max, prose, before) {
+function maskStart(s, max, prose, before, spans, cutEnd) {
   if (s.length <= max + MARGIN) {
-    const all = maskRemote(s, prose, before);
+    const all = maskRemote(s, prose, before, spans, cutEnd);
     return all.length <= max ? { text: all, cut: false } : { text: all.slice(0, max), cut: true };
   }
-  const out = maskRemote(s.slice(0, max + MARGIN), prose, before);
+  const out = maskRemote(s.slice(0, max + MARGIN), prose, before, spans);
   return { text: out.slice(0, Math.max(0, Math.min(max, out.length - MARGIN))), cut: true };
 }
+
+// A piece of a command line as the ones after it see it: what it begins with, and the option it ends with.
+const ends = (x) => (x.length > 130 ? x.slice(0, 30) + ' ' + x.slice(-100) : x);
 
 // `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already }
 function newRoom(max) {
   return { left: max, cut: false, names: new Map() };
 }
 
-function redactResult(v, depth, key, room, before) {
-  const secret = key !== undefined && SECRET_FIELD.test(key);
+// `program`: the command that the pieces of a list belong to, when it stands in a field of its own.
+// `spans`: see maskRemote().
+function redactResult(v, depth, key, room, before, program, spans) {
+  const secret = key !== undefined && isSecretField(key);
   room.left -= VALUE_COST;
   if (typeof v === 'string') {
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
-    const r = maskStart(v, Math.max(0, room.left), key !== undefined && PROSE_FIELD.test(key), before);
-    room.left -= r.text.length;
-    if (!r.cut) return key === undefined ? r.text : maskCutEnd(key, v, r.text);
+    const prose = key !== undefined && PROSE_FIELD.test(key);
+    const r = maskStart(v, Math.max(0, room.left), prose, before, spans, mayBeCut(key, v));
+    // A cut (here, or before in a tool) can leave half an emoji, and a strict JSON reader refuses the whole answer for it.
+    const text = r.text.toWellFormed();
+    room.left -= text.length;
+    if (!r.cut) return text;
     room.cut = true;
-    return r.text + CUT;
+    return text + CUT;
   }
   if (!v || typeof v !== 'object') return v;
   if (depth > 64) return null; // nothing leaves unread
   if (Array.isArray(v)) {
     const argv = key !== undefined && ARGV_FIELD.test(key);
+    const command = argv || v.some((x) => typeof x === 'string' && OPTION.test(x));
     const list = [];
     for (let i = 0; i < v.length; i++) {
       if (room.left <= 0) {
@@ -284,11 +352,25 @@ function redactResult(v, depth, key, room, before) {
         break;
       }
       const lead = argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined;
-      list.push(redactResult(v[i], depth + 1, key, room, lead));
+      const item = v[i];
+      let given;
+      if (command && typeof item === 'string' && item.length < 100000) {
+        // The program stands first, the option right before its value.
+        const pieces = i > 12 ? v.slice(0, 4).concat(v.slice(i - 8, i)) : v.slice(0, i);
+        if (program) pieces.unshift(program);
+        const strings = pieces.filter((x) => typeof x === 'string').map(ends);
+        given = _commandmask.pieceSpans(item, strings);
+      }
+      list.push(redactResult(item, depth + 1, key, room, lead, undefined, given));
     }
     return list;
   }
   const out = {};
+  // { name: 'STRIPE_KEY', value: … }
+  const label = typeof v.name === 'string' ? v.name : v.key;
+  const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
+  // { command: 'mysql', args: [ … ] }
+  const command = [v.command, v.cmd].find((x) => typeof x === 'string');
   for (const k of Object.keys(v)) {
     if (room.left <= 0) {
       room.cut = true;
@@ -296,10 +378,11 @@ function redactResult(v, depth, key, room, before) {
     }
     // A key can be an account's address too ({ groups: { <account>: [...] } }).
     let name = room.names.get(k);
-    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text));
+    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
-    out[name] = redactResult(v[k], depth + 1, secret ? key : k, room); // `password: { value: … }`: all of it is the secret
+    const field = secret ? key : named && k === 'value' ? label : k; // `password: { value: … }`: all of it is the secret
+    out[name] = redactResult(v[k], depth + 1, field, room, undefined, command);
   }
   return out;
 }
