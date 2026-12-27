@@ -494,6 +494,12 @@ function captureVerified(ctx, id, newName) {
     !differ(label.organizationUuid, id.org)
   ) {
     saveAs(ctx, name);
+    // The ids the label lacks, or this account cannot be told from its namesake in another organization.
+    const saved = profiles.read(ctx.configDir, name);
+    const oa = Object.assign({}, saved.oauthAccount);
+    if (id.accountUuid && !oa.accountUuid) oa.accountUuid = id.accountUuid;
+    if (id.org && !oa.organizationUuid) oa.organizationUuid = id.org;
+    profiles.write(ctx.configDir, Object.assign({}, saved, { oauthAccount: oa }));
     return name;
   }
   const blob = ctx.store.getLive();
