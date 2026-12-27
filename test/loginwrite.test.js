@@ -487,6 +487,33 @@ test('an account saved without its organization never takes the login of another
   assert.strictEqual(profiles.read(ctx.configDir, 'a').oauthAccount.organizationUuid, 'org-a');
 });
 
+test('an account that got its organization from a sign-in still counts for a label without one', function () {
+  // Two organizations of one person, both saved by an old version that did not keep the organization.
+  const make = (names) => {
+    const ctx = makeCtx();
+    for (const n of names) save(ctx, n, who('work'), login(n, 4));
+    save(ctx, 'c', who('home', 'org-c'), login('c', 4));
+    core.performSwitch(ctx, 'a');
+    ctx.store.setLive(login('a-renewed', 9));
+    assert.strictEqual(signIn(ctx, 'org-a', { name: 'a' }), 'a');
+    return ctx;
+  };
+  const signedIn = make(['a']).store.getProfile('a');
+  for (const next of ['old', 'c']) {
+    const ctx = make(['a', 'old']);
+    const did = core.performSwitch(ctx, next);
+    // The live login is of a or of old: it is copied, and the person is told.
+    assert.match(did.note, /not certain/);
+    assert.deepStrictEqual([ctx.store.getProfile('a'), ctx.store.getProfile('old')], [signedIn, login('old', 4)]);
+    assert.strictEqual(ctx.store.getLive(), login(next, 4));
+    assert.ok(['a', 'old'].some((n) => kept(ctx, n).includes(login('a-renewed', 9))));
+  }
+  // Alone it is certain, and the next switch keeps what Claude renewed.
+  const ctx = make(['a']);
+  core.performSwitch(ctx, 'c');
+  assert.ok([login('a-renewed', 9), signedIn].includes(ctx.store.getProfile('a')));
+});
+
 // The same person in two organizations: a and b, saved under those names.
 function twoOrgs() {
   const ctx = makeCtx();

@@ -130,8 +130,8 @@ function accountInfo(prev, sure, label) {
 }
 
 // Which saved account is `acct` (an oauthAccount: a label, or what the profile endpoint said)? The one saved with its
-// organization id (without one, when acct names none: such a label comes from that saved account); else by the account id,
-// then by the e-mail in any letter case, unless an id says otherwise. One person can have the same e-mail, and the same
+// organization id (when acct names none: one that had none when such a label was written, so also one that got it from a
+// later sign-in, orgByLogin); else by the account id, then by the e-mail in any letter case, unless an id says otherwise. One person can have the same e-mail, and the same
 // account id, in two organizations: an account saved without its organization is not certain when it can just as well be
 // one of the others.
 // Two saved names of one account (the same account id, or the same e-mail, and the same organization, or none beside the
@@ -150,6 +150,7 @@ function whichSaved(ctx, acct, live) {
         name: n,
         uuid: o.accountUuid,
         org: o.organizationUuid,
+        bare: !o.organizationUuid || !!meta.orgByLogin,
         email: meta.email || o.emailAddress,
         byId: !!a.accountUuid && o.accountUuid === a.accountUuid,
         byEmail: profiles.sameEmail(meta.email || o.emailAddress, a.emailAddress) === true,
@@ -166,7 +167,7 @@ function whichSaved(ctx, acct, live) {
   const allOne = (list) => list.every((s, i) => list.slice(i + 1).every((t) => oneAccount(s, t)));
   const fits = near.filter((s) => !s.other);
   const others = near.filter((s) => s.other);
-  let hits = fits.filter((s) => s.byOrg || (s.byId && !s.org && !a.organizationUuid));
+  let hits = fits.filter((s) => s.byOrg || (s.byId && s.bare && !a.organizationUuid));
   if (!hits.length) hits = fits.filter((s) => !others.some((t) => canBe(s, t)));
   if (hits.some((s) => s.byId)) hits = hits.filter((s) => s.byId);
   let same = [];
