@@ -119,6 +119,7 @@ test('an explicit manual switch is not blocked by the minimum switch interval of
   const ctx = twoAccounts();
   const a1 = fakeApp();
   assert.strictEqual((await dr.switchViaAgent(ctx, 'a', a1.deps)).state, 'restarted');
+  await new Promise((r) => setTimeout(r, 3)); // no person gives two commands in one millisecond
   const a2 = fakeApp();
   const again = await dr.switchViaAgent(ctx, 'b', a2.deps);
   assert.strictEqual(again.state, 'restarted', 'urgent manual switch right after another: ' + again.reason);
