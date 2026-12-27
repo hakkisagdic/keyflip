@@ -117,8 +117,16 @@ const DEFAULT_QWEN_QUERY_INSTRUCTION =
 // paraphrased) instead of trailing it (0.330/0.587 and 0.395/0.684). Every more aggressive
 // weighting was measured too and lost: equal weights drop verbatim hit@1 to 0.486, and a
 // vector-only ranking breaks 41 of the 109 queries BM25 got right.
+//
+// That holds for the small embedding models. With Qwen3-VL-Embedding-8B the vectors are the sharper list (FAB-3638: 193
+// questions over about 8,000 chunks, hit@1 / hit@5 / hit@10 / MRR): 1:0.25 gave 0.497 / 0.710 / 0.777 / 0.606, 1:2 gave
+// 0.720 / 0.917 / 0.953 / 0.804. So the weight belongs to the model of the space that was searched: rrfWeightsFor().
 const RRF_K = 2;
 const RRF_WEIGHTS = [1, 0.25]; // list 0 = lexical, list 1 = semantic
+const RRF_WEIGHTS_QWEN = [1, 2];
+// A chunk without a vector can only come from the word list, and heavy vectors would push it off the page for that
+// reason alone: they lead only when at least this share of the searched chunks has a vector.
+const RRF_LEAD_COVERAGE = 0.99;
 
 // A context may point at another index directory: the raw layer (FAB-2914 D2) is a second index of the same
 // shape under `conv-index/raw/`, so the chunk, token, meta and lexical code serves both.
@@ -1728,13 +1736,21 @@ function cfgGet(ctx, key, fallback) {
   }
 }
 
+function isQwenEmbedModel(model) {
+  return String(model || '').indexOf('Qwen3-VL-Embedding') !== -1;
+}
+
+function rrfWeightsFor(model) {
+  return isQwenEmbedModel(model) ? RRF_WEIGHTS_QWEN : RRF_WEIGHTS;
+}
+
 function queryInstructionFor(ctx, model, opts) {
   if (opts && typeof opts.queryInstruction === 'string' && opts.queryInstruction.length > 0) {
     return opts.queryInstruction;
   }
   const cfgInst = cfgGet(ctx, 'conv.queryInstruction', '');
   if (typeof cfgInst === 'string' && cfgInst.length > 0) return cfgInst;
-  if (String(model || '').indexOf('Qwen3-VL-Embedding') !== -1) return DEFAULT_QWEN_QUERY_INSTRUCTION;
+  if (isQwenEmbedModel(model)) return DEFAULT_QWEN_QUERY_INSTRUCTION;
   return '';
 }
 
@@ -10549,6 +10565,8 @@ async function semantic(ctx, query, opts) {
   let totalVectors = 0;
   for (const p of present) totalVectors += p.count;
   if (!totalVectors) return { ok: false, reason: 'no-vectors', hits: [] };
+  let totalChunks = 0; // of the searched sources, with or without a vector
+  for (const id of keys) totalChunks += meta.sources[id].chunks || 0;
   const spaceMs = tick();
 
   // Which sources the bits file still describes. A source whose present sig no
@@ -10779,7 +10797,7 @@ async function semantic(ctx, query, opts) {
     ...(partial ? { partial: true } : {}),
     collapsed: collapsed,
     masked: totalMasked,
-    coverage: { sources: covered, total: keys.length },
+    coverage: { sources: covered, total: keys.length, chunks: totalChunks },
     model: chosen.model,
     space: { model: chosen.model, dims: observedDim || qv.length || chosen.dims || null },
     scan: scan,
@@ -10799,9 +10817,10 @@ async function semantic(ctx, query, opts) {
 // Reciprocal Rank Fusion: independent rankings are combined by position, so scores from
 // BM25 and cosine (different scales) never have to be comparable.
 //
-// The weight per list (RRF_WEIGHTS) decides who leads. The semantic list is deliberately
+// The weight per list decides who leads. By default (RRF_WEIGHTS) the semantic list is deliberately
 // lighter than the lexical one: on a real corpus of 1856 conversations BM25 is the sharper
-// retriever, and a vector-only hit must never push a BM25 hit off the page.
+// retriever, and a vector-only hit must never push a BM25 hit off the page. A hybrid search passes
+// the weights of the model it searched with (rrfWeightsFor).
 function rrf(lists, limit, perConv, weights) {
   const byId = Object.create(null);
   lists.forEach((hits, li) => {
@@ -10944,7 +10963,12 @@ async function searchLayers(ctx, query, opts, mode) {
     ok: true,
     hits: hits,
     layers: ['main', 'raw'],
-    raw: { scanned: raw.scanned || 0, hits: (raw.hits || []).length, reason: raw.reason || null },
+    raw: {
+      scanned: raw.scanned || 0,
+      hits: (raw.hits || []).length,
+      reason: raw.reason || null,
+      ...(raw.weights ? { weights: raw.weights } : {}),
+    },
   });
   if (!out.space && raw.space) out.space = raw.space;
   if (raw.partial) out.partial = true;
@@ -11006,7 +11030,10 @@ async function searchMode(ctx, query, opts, mode) {
         semanticDetail: sem.detail || null,
       });
     }
-    const fused = rrf([lex.hits, sem.hits], opts.limit || 10, opts.perConv);
+    // `vectors` counts what was really scored; a file missing on disk is left out of it by the full scan.
+    const complete = sem.coverage.chunks > 0 && sem.vectors / sem.coverage.chunks >= RRF_LEAD_COVERAGE;
+    const weights = complete ? rrfWeightsFor(sem.space.model) : RRF_WEIGHTS;
+    const fused = rrf([lex.hits, sem.hits], opts.limit || 10, opts.perConv, weights);
     const out = {
       ok: true,
       hits: fused.hits,
@@ -11019,6 +11046,7 @@ async function searchMode(ctx, query, opts, mode) {
       ms: sem.ms || null,
     };
     if (sem.space) out.semanticSpace = sem.space;
+    out.weights = weights.slice();
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     if (lex.mineUnread) out.mineUnread = lex.mineUnread;
     if (lex.partial || sem.partial) out.partial = true;
@@ -12385,6 +12413,7 @@ export {
   CHUNK_TARGET,
   RRF_K,
   RRF_WEIGHTS,
+  rrfWeightsFor,
   dirOf,
   rawCtx,
   rawStatus,
