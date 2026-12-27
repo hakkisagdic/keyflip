@@ -19,6 +19,7 @@ const FORMS = {
     '--allow-host': { key: 'allowHosts', list: true },
     '--allow-origin': { key: 'allowOrigins', list: true },
     '--trust-proxy': { key: 'trustProxy', isSwitch: true },
+    '--tool-content': { key: 'toolContent', isSwitch: true },
   },
   register: {},
   setup: {},
@@ -34,7 +35,7 @@ const TOKEN_USAGE = 'usage: keyflip mcp token new [--name <label>] | list | revo
 
 /**
  * @typedef {{ form: string, tools: string | null, port: number | null, publicUrl: string | null, allowHosts: string[],
- *   allowOrigins: string[], trustProxy: boolean, name: string | null, id: string | null }} McpArgs
+ *   allowOrigins: string[], trustProxy: boolean, toolContent: boolean, name: string | null, id: string | null }} McpArgs
  */
 
 /**
@@ -55,6 +56,7 @@ function parse(words) {
     allowHosts: [],
     allowOrigins: [],
     trustProxy: false,
+    toolContent: false,
     name: null,
     id: null,
   };

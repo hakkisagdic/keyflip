@@ -5,6 +5,7 @@ import * as _commandmask from './commandmask.js';
 import * as _convmask from './convmask.js';
 import * as _outboundmask from './outboundmask.js';
 import * as _pii from './pii.js';
+import * as _remoteview from './remoteview.js';
 import * as _secretscan from './secretscan.js';
 import { redact, KEY_RULES } from './redact.js';
 
@@ -37,7 +38,16 @@ function isSecretField(key) {
 const PROSE_FIELD = /^(?:text|content|context|prompt|result|output|answer|snippet|excerpt|preview|summary|title)$/;
 // Fields that hold a command line in pieces, where the name stands in one piece and its value in the next
 // (`--password`, `kiraz`).
-const ARGV_FIELD = /^(?:cmd|command|args|argv)$/;
+const ARGV_FIELD =
+  /^(?:args|argv|arguments|entry_?point|(?:cmd|command)_?line)$|(?:^|[a-z]_?)(?:cmd|command|helper)$|^aws(?:AuthRefresh|CredentialExport)$/i; // `headersHelper` too
+// Fields that hold the variables of a program or the headers of a request: only the names are shown.
+const VALUES_FIELD = /^(?:env|environment|(?:http_?)?headers)$/i;
+// The same in one text.
+const LINE_FIELD = ARGV_FIELD;
+const RULE_FIELD = /^(?:allow|deny|ask)$/;
+const ENTRY_FIELD = /^entry_?point$/i;
+const PROGRAM_FIRST = /^(?!arg(?:s|uments)$)/i; // of these
+
 // A list with an option or a variable in it (`--x`, `X=1`) is a command line too, whatever its field is called.
 const OPTION = /^(?:--?[A-Za-z]|[A-Z_][A-Z0-9_]*=)/;
 // One word that can still name a secret: `API_KEY=kiraz`, `?api_key=kiraz`, `user:kiraz@host`.
@@ -68,7 +78,8 @@ const MAX_SEARCH = 2e8;
 // How far around a cut cutShown() looks. The rules for free text find the sign of a value within a few hundred characters.
 const CUT_MARGIN = 2000;
 // What a mask leaves in place of a value (`o…@example.com` for an address).
-const MARK = /\[REDACTED(?::[^\]\n]{0,40})?\]|«keyflip_redacted»|\[…\]|…/g;
+const MARK =
+  /\[REDACTED(?::[^\]\n]{0,40})?\]|\[(?:EMAIL|PHONE|TCKN|PASSPORT|CREDIT_CARD|IBAN|IPV4|IPV6|ADDRESS|USER)\]|«keyflip_redacted»|\[…\]|…/g;
 
 // owner@example.com -> o…@example.com: accounts stay apart in the answer, the address does not leave the machine.
 function maskEmails(s) {
@@ -103,39 +114,60 @@ function maskRemote(s, prose, before, spans, cutEnd) {
 }
 
 // Hide the places `spans` of `full` in `masked`, which is `full` masked by other rules. What stands between two marks is
-// found again in `full`. Nothing but `masked` is ever returned, so a place found wrong hides too little, never less than
-// before.
+// found again in `full`. The same text can stand there more than once, and nothing tells which of them this is, so what is
+// hidden in one of them is hidden here. Nothing but `masked` is ever returned.
 function hideSpans(full, masked, spans) {
   if (!spans.length) return masked;
   let lost = false;
   let search = MAX_SEARCH;
-  const all = spans.slice().sort((a, b) => a.start - b.start);
+  const all = [];
+  for (const sp of spans.slice().sort((a, b) => a.start - b.start)) {
+    const last = all[all.length - 1];
+    if (last && sp.start <= last.end) last.end = Math.max(last.end, sp.end);
+    else all.push({ start: sp.start, end: sp.end });
+  }
+  // The first span that ends behind `i`
+  const spanAt = function (i) {
+    let lo = 0;
+    let hi = all.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (all[mid].end <= i) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
   let out = '';
   let at = 0; // where to look on in `full`
-  let next = 0; // the first span that does not end before the text looked at
-  let until = 0; // the end of the last span that was marked
   const show = function (text) {
-    const found = text && search > 0 ? full.indexOf(text, at) : -1;
-    if (found === -1) {
-      search -= full.length - at;
+    const hidden = [];
+    let first = -1;
+    for (let i = at; text && search > 0;) {
+      const found = full.indexOf(text, i);
+      search -= (found === -1 ? full.length : found) - i + 500;
+      if (found === -1) break;
+      if (first === -1) first = found;
+      for (let k = spanAt(found); k < all.length && all[k].start < found + text.length; k++)
+        hidden.push({ start: Math.max(0, all[k].start - found), end: Math.min(text.length, all[k].end - found) });
+      if (text.length < 4) break; // too short to give anything away
+      i = found + 1;
+    }
+    if (first === -1 || search <= 0) {
       if (/[\p{L}\p{N}]/u.test(text)) lost = true;
-      out += text;
-      return;
+      if (first === -1) {
+        out += text;
+        return;
+      }
     }
-    let from = found;
-    at = found + text.length;
-    while (next < all.length && all[next].end <= from) next++;
-    for (let i = next; i < all.length && all[i].start < at; i++) {
-      const sp = all[i];
-      if (sp.end <= from) continue;
-      const start = Math.max(from, sp.start);
-      out += full.slice(from, start);
-      if (sp.start >= until) out += _secretscan.SECRET_MARKER;
-      until = Math.max(until, sp.end);
-      from = Math.min(at, Math.max(from, sp.end));
-      if (sp.end <= at) next = i + 1;
+    at = first + text.length;
+    let from = 0;
+    for (const h of hidden.sort((a, b) => a.start - b.start)) {
+      if (h.end <= from) continue;
+      if (h.start > from || !out.endsWith(_secretscan.SECRET_MARKER))
+        out += text.slice(from, Math.max(from, h.start)) + (h.start >= from ? _secretscan.SECRET_MARKER : '');
+      from = h.end;
     }
-    out += full.slice(from, at);
+    out += text.slice(from);
   };
   let last = 0;
   for (const m of masked.matchAll(MARK)) {
@@ -146,6 +178,9 @@ function hideSpans(full, masked, spans) {
   show(masked.slice(last));
   return lost ? _commandmask.maskCommands(out) : out; // another rule rewrote a word (`bearer X` to `Bearer …`)
 }
+
+// Where a text can be cut near `i`: not between the two halves of an emoji.
+const cutAt = (s, i) => (i > 0 && i < s.length && /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(s[i - 1] + s[i]) ? i - 1 : i);
 
 // What a rule wants in front of the long part of a key, one for each alternative: `gh[pousr]_` for
 // `gh[pousr]_[A-Za-z0-9]{30,}`. The long part is the first set of characters repeated `{n,}` times, or a fixed number of
@@ -236,10 +271,12 @@ function cutShown(s, max, fold) {
     return fold ? t.replace(/\s+/g, ' ') : t;
   };
   if (line(s.slice(0, max)) === s) return s;
-  const from = Math.max(0, max - CUT_MARGIN);
+  max = cutAt(s, max);
+  const from = cutAt(s, Math.max(0, max - CUT_MARGIN));
   const cut = max - from;
-  const text = s.slice(from, max + CUT_MARGIN);
-  const masked = maskRemote(text, true);
+  const text = s.slice(from, cutAt(s, max + CUT_MARGIN));
+  const mask = (t) => maskRemote(t, true, undefined, undefined, false, true);
+  const masked = mask(text);
   const all = line(masked);
   const values = valuesIn(text, masked).filter((v) => v.from < cut);
   const hidden = new Set(); // the values that are stored masked
@@ -251,11 +288,12 @@ function cutShown(s, max, fold) {
       out += text.slice(at, v.from) + v.mark;
       at = v.to;
     }
-    return line(out + text.slice(at, cut)).slice(0, cut);
+    const t = line(out + text.slice(at, cut));
+    return t.slice(0, cutAt(t, cut));
   };
   // Does the mask of what is stored show only what the mask of the whole text shows?
   const safe = function () {
-    const shown = maskRemote(stored(), true).split(MARK);
+    const shown = mask(stored()).split(MARK);
     let at = 0;
     return shown.every(function (part) {
       const found = all.indexOf(part, at);
@@ -265,7 +303,7 @@ function cutShown(s, max, fold) {
   };
   // From the cut backwards: nearly always it is the last value, or none.
   for (let i = values.length; !safe();) {
-    if (!i) return line(s.slice(0, from)) + all.slice(0, cut); // a mask that cannot be taken apart
+    if (!i) return line(s.slice(0, from)) + all.slice(0, cutAt(all, cut)); // a mask that cannot be taken apart
     hidden.add(values[--i]);
   }
   // A value on the way to the one that had to be masked stays as it was written.
@@ -303,26 +341,48 @@ function partOf(full, masked, from, to) {
     if (!m) break;
     next = stop + m[0].length;
   }
-  return masked.slice(start === -1 ? last : start, end);
+  return masked.slice(cutAt(masked, start === -1 ? last : start), cutAt(masked, end));
 }
 
 // The start of a text, masked, at most `max` characters of it. -> { text, cut }
 function maskStart(s, max, prose, before, spans, cutEnd) {
   if (s.length <= max + MARGIN) {
     const all = maskRemote(s, prose, before, spans, cutEnd);
-    return all.length <= max ? { text: all, cut: false } : { text: all.slice(0, max), cut: true };
+    return all.length <= max ? { text: all, cut: false } : { text: all.slice(0, cutAt(all, max)), cut: true };
   }
-  const out = maskRemote(s.slice(0, max + MARGIN), prose, before, spans);
-  return { text: out.slice(0, Math.max(0, Math.min(max, out.length - MARGIN))), cut: true };
+  const out = maskRemote(s.slice(0, cutAt(s, max + MARGIN)), prose, before, spans);
+  return { text: out.slice(0, cutAt(out, Math.max(0, Math.min(max, out.length - MARGIN)))), cut: true };
 }
 
 // A piece of a command line as the ones after it see it: what it begins with, and the option it ends with.
 const ends = (x) => (x.length > 130 ? x.slice(0, 30) + ' ' + x.slice(-100) : x);
 
-// `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already }
-function newRoom(max) {
-  return { left: max, cut: false, names: new Map() };
+// `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already,
+// open: what tools were given and printed is sent too (src/remoteview.js) }
+function newRoom(max, open) {
+  return { left: max, cut: false, names: new Map(), open: open === true };
 }
+
+// A field that holds a command line, whole or in pieces: only the program and what is harmless in it is shown. What
+// keyflip tells a person to type (`keyflip refresh work`) is read like any text.
+const ownCommand = (line) => /^(?:\S*\/)?keyflip(?: (?!-- |-[^-])[\w.@:=/-]+)*$/.test(line);
+function closedList(v, key, program) {
+  if (ownCommand((program ? [program] : []).concat(v).join(' '))) return v;
+  let before = '';
+  return v.map(function (piece, i) {
+    if (typeof piece !== 'string') return piece;
+    const first = !i && !program && PROGRAM_FIRST.test(key) && _commandmask.isProgram(piece);
+    const show = first || _commandmask.isHarmless(piece, before);
+    before = piece;
+    return show ? piece : _secretscan.SECRET_MARKER;
+  });
+}
+
+// A program and its words, whatever the list is called: `['mysql', '-u', 'root']`.
+const isCommandLine = (v) =>
+  v.length > 1 &&
+  v.every((x) => typeof x === 'string' || typeof x === 'number') &&
+  _commandmask.isProgram(String(v[0]));
 
 // `program`: the command that the pieces of a list belong to, when it stands in a field of its own.
 // `spans`: see maskRemote().
@@ -330,6 +390,12 @@ function redactResult(v, depth, key, room, before, program, spans) {
   const secret = key !== undefined && isSecretField(key);
   room.left -= VALUE_COST;
   if (typeof v === 'string') {
+    if (!room.open) v = _remoteview.fieldText(key, v);
+    // A rule of Claude Code: `Bash(npm run test)`
+    const rule = key !== undefined && RULE_FIELD.test(key) ? /^(\w+\()([\s\S]+)(\))$/.exec(v) : null;
+    if (rule) v = rule[1] + _commandmask.maskLine(rule[2], /^(?:Bash|PowerShell)\($/.test(rule[1])) + rule[3];
+    if (key !== undefined && LINE_FIELD.test(key) && !ownCommand(v))
+      v = _commandmask.maskLine(v, PROGRAM_FIRST.test(key));
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
     const prose = key !== undefined && PROSE_FIELD.test(key);
     const r = maskStart(v, Math.max(0, room.left), prose, before, spans, mayBeCut(key, v));
@@ -343,15 +409,14 @@ function redactResult(v, depth, key, room, before, program, spans) {
   if (!v || typeof v !== 'object') return v;
   if (depth > 64) return null; // nothing leaves unread
   if (Array.isArray(v)) {
-    const argv = key !== undefined && ARGV_FIELD.test(key);
-    const command = argv || v.some((x) => typeof x === 'string' && OPTION.test(x));
+    const command = v.some((x) => typeof x === 'string' && OPTION.test(x));
+    if (key !== undefined && (ARGV_FIELD.test(key) || (command && isCommandLine(v)))) v = closedList(v, key, program);
     const list = [];
     for (let i = 0; i < v.length; i++) {
       if (room.left <= 0) {
         room.cut = true;
         break;
       }
-      const lead = argv && i ? v.slice(Math.max(0, i - 8), i).join(' ') + ' ' : undefined;
       const item = v[i];
       let given;
       if (command && typeof item === 'string' && item.length < 100000) {
@@ -361,16 +426,35 @@ function redactResult(v, depth, key, room, before, program, spans) {
         const strings = pieces.filter((x) => typeof x === 'string').map(ends);
         given = _commandmask.pieceSpans(item, strings);
       }
-      list.push(redactResult(item, depth + 1, key, room, lead, undefined, given));
+      list.push(
+        redactResult(
+          item,
+          depth + 1,
+          ARGV_FIELD.test(key || '') && !Array.isArray(item) ? undefined : key,
+          room,
+          undefined,
+          undefined,
+          given,
+        ),
+      );
     }
     return list;
   }
   const out = {};
+  // { env: { NAME: … } }: any of these can be a secret, whatever its name is.
+  const values = key !== undefined && VALUES_FIELD.test(key);
   // { name: 'STRIPE_KEY', value: … }
   const label = typeof v.name === 'string' ? v.name : v.key;
   const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
+  // { key: 'statusLine.command', value: 'mysql -p…' }
+  const path = typeof label === 'string' ? label.split('.') : [];
+  const last = path.findLast((p) => !/^\d+$/.test(p)) || ''; // `args.1` is one of `args`
+  // { key: 'env.REGION', value: … }
+  const isOne = path.slice(0, -1).some((p) => VALUES_FIELD.test(p));
   // { command: 'mysql', args: [ … ] }
   const command = [v.command, v.cmd].find((x) => typeof x === 'string');
+  // { Entrypoint: […], Cmd: […] }: the second holds only words of the first
+  const entry = Object.keys(v).find((k) => ENTRY_FIELD.test(k) && v[k] && v[k].length);
   for (const k of Object.keys(v)) {
     if (room.left <= 0) {
       room.cut = true;
@@ -381,8 +465,16 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
-    const field = secret ? key : named && k === 'value' ? label : k; // `password: { value: … }`: all of it is the secret
-    out[name] = redactResult(v[k], depth + 1, field, room, undefined, command);
+    const field = secret
+      ? key
+      : values || (isOne && k === 'value')
+        ? 'password'
+        : named && k === 'value'
+          ? label
+          : k === 'value' && [ARGV_FIELD, VALUES_FIELD, RULE_FIELD].some((f) => f.test(last))
+            ? last
+            : k; // `password: { value: … }`: all of it is the secret
+    out[name] = redactResult(v[k], depth + 1, field, room, undefined, entry && k !== entry ? entry : command);
   }
   return out;
 }
@@ -412,12 +504,12 @@ function redactObject(v, room) {
 
 // Mask secrets and e-mail addresses in what a tool RETURNED (content, structuredContent, every string of an error), and
 // cut it at MAX_ANSWER characters. The tool list is left alone, so tools/list stays byte-identical to stdio. `total`:
-// { left } for the answers of one batch, which share that size; each gets at least room for an error.
-function redactResponse(r, total) {
+// { left } for the answers of one batch, which share that size; each gets at least room for an error. `open`: see newRoom().
+function redactResponse(r, total, open) {
   if (!r || typeof r !== 'object') return r;
   const limit = total ? Math.max(2000, total.left) : MAX_ANSWER;
-  const room = newRoom(limit);
-  const blocks = newRoom(limit); // the content blocks that are no copy of structuredContent
+  const room = newRoom(limit, open);
+  const blocks = newRoom(limit, open); // the content blocks that are no copy of structuredContent
   const out = Object.assign({}, r);
   const res = out.result;
   if (res && typeof res === 'object' && (res.content || res.structuredContent)) {
@@ -425,11 +517,13 @@ function redactResponse(r, total) {
     const rest = Object.assign({}, res);
     delete rest.content;
     delete rest.structuredContent;
-    const masked = redactResult(rest, 0, undefined, newRoom(limit));
+    const masked = redactResult(rest, 0, undefined, newRoom(limit, open));
     // mcp.js sends the same answer in both forms: it is masked once.
     const same = sc && typeof sc === 'object' ? JSON.stringify(sc, null, 2) : null;
     if (sc !== undefined) masked.structuredContent = redactObject(sc, room);
     const block = function (c) {
+      if (res.isError && !open && c && typeof c.text === 'string')
+        c = Object.assign({}, c, { text: _remoteview.errorText(c.text) });
       if (same !== null && c && c.type === 'text' && c.text === same)
         return Object.assign({}, c, { text: JSON.stringify(masked.structuredContent, null, 2) });
       return redactContent(c, blocks);
@@ -439,7 +533,15 @@ function redactResponse(r, total) {
     out.result = masked;
   }
   // Every string of an error (message, data, anything nested), not only its message.
-  if (out.error && typeof out.error === 'object') out.error = redactResult(out.error, 0, undefined, room);
+  if (out.error && typeof out.error === 'object') {
+    const message = !open && typeof out.error.message === 'string' ? _remoteview.errorText(out.error.message) : null;
+    out.error = redactResult(
+      message === null ? out.error : Object.assign({}, out.error, { message: message }),
+      0,
+      undefined,
+      room,
+    );
+  }
   if (total) total.left -= 2 * limit - room.left - blocks.left;
   return out;
 }

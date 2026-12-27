@@ -1820,7 +1820,8 @@ keyflip mcp token revoke <id>
 ```
 
 By default (`--tools readonly`) only read-only tools that were reviewed for remote use are exposed, not the ones that
-touch credentials, read caller-named files or spend a key. Secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
+touch credentials, read caller-named files or spend a key. What tools were given and what they printed is not sent (only
+`--tool-content` on the server's command line changes that), and known secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
 it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
 one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to

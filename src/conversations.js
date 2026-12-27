@@ -27,6 +27,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
+import { isToolText, isToolTitle, hasToolText, ownText, isBacked } from './remoteview.js';
 import * as _config from './config.js';
 import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
@@ -185,19 +186,36 @@ function convHash(messages) {
   return h.digest('hex');
 }
 
+// Did a tool or the app write this message, whoever's role it is stored in? Each reader that builds a message anew carries it
+// on: a remote client gets only the length of such a text (src/remoteview.js).
+const toolMark = (m) =>
+  m.fromTool === true || /tool|function|system|developer/i.test(String(m.role)) ? { fromTool: true } : {};
+
+// The chats with a message that an app put something into: also when that is dropped or taken out here, an app can have
+// made the title of it.
+const withAppText = new WeakSet();
+
 function makeConv(fields) {
   const maxMessages = fields.maxMessages > 0 ? fields.maxMessages : MAX_MESSAGES;
   const maxTextBytes = fields.maxTextBytes > 0 ? fields.maxTextBytes : MAX_TEXT_BYTES;
   let capped = !!fields.capped;
   const messages = [];
   let textBytes = 0;
+  const isAgent = fields.surface === 'subagent' || fields.isSubagent === true;
+  let hasAppText = isAgent;
   for (const m of fields.messages || []) {
     if (!m) continue;
     let item = m;
     if (m.role === 'user') {
-      const text = cleanMessage(stripHarness(m.text));
+      const said = stripHarness(m.text);
+      if (!hasAppText && said !== String(m.text || '').trim()) hasAppText = true;
+      const text = cleanMessage(said);
       if (!text) continue;
       item = { role: m.role, text: text, ts: m.ts || null, tools: m.tools || [] };
+      if (m.machine === true) item.machine = true;
+      // Asked before the tags of a shell go. A remote client does not get such a text (src/remoteview.js).
+      // The words that a sub-agent gets are what the tool that started it was given.
+      if (m.fromTool === true || isAgent || isToolText(String(m.text || ''))) item.fromTool = true;
       if (m.images && m.images.length) item.images = m.images;
     } else if (typeof m.text === 'string' && m.text.length > MAX_MESSAGE_CHARS) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
@@ -233,6 +251,7 @@ function makeConv(fields) {
   if (fields.parentId) out.parentId = safeStr(String(fields.parentId), 200);
   if (capped) out.capped = true;
   if (fields.warnings && fields.warnings.length) out.warnings = fields.warnings;
+  if (hasAppText) withAppText.add(out);
   return out;
 }
 
@@ -491,24 +510,47 @@ function titleCandidate(messages) {
   for (const m of messages) {
     if (!m || m.role !== 'user' || !m.text) continue;
     const t = m.text.trim();
-    if (!first) first = t;
+    if (!first) first = m;
     if (t.length < 12 || /^[[<#]/.test(t) || /^this session is being continued/i.test(t)) continue;
     // A pasted document is a poor title; keep it only if nothing request-shaped appears.
     if (t.length > 300) {
-      if (!long) long = t;
+      if (!long) long = m;
       continue;
     }
-    return t;
+    return m;
   }
   return long || first;
 }
 
 function withFallbackTitle(conv, fallback) {
-  if (conv.title && conv.title !== '(untitled)' && !/^[[<]/.test(conv.title)) return conv;
-  // Masked before it is shortened, as every other text that leaves a transcript; enough of it for any one value.
-  const candidate = String(titleCandidate(conv.messages) || fallback || '').slice(0, 20000);
-  const clean = _secretscan.maskSecrets(candidate, { marker: _secretscan.SECRET_MARKER }).text;
-  conv.title = oneLine(clean, 100) || '(untitled)';
+  if (conv.title && conv.title !== '(untitled)' && !/^[[<]/.test(conv.title)) return markTitle(conv);
+  const from = titleCandidate(conv.messages);
+  conv.title = plainTitle(from ? from.text.trim() : fallback || '') || '(untitled)';
+  return markTitle(conv, from);
+}
+
+// Masked before it is shortened, as every other text that leaves a transcript; enough of it for any one value.
+function plainTitle(text) {
+  const start = String(text).trim().slice(0, 20000);
+  return oneLine(_secretscan.maskSecrets(start, { marker: _secretscan.SECRET_MARKER }).text, 100) || '';
+}
+
+// `remoteTitle`: set when the title can be made of what a tool or the app wrote; a remote client gets this one instead, made
+// of what a person wrote in the chat ('' when that is nothing). `from`: the message the title was taken from; without it the
+// app gave the title, and in a chat that an app put something into it counts only when the words stand in the rest too.
+function markTitle(conv, from) {
+  const isTool = from
+    ? isToolTitle(from, from.text)
+    : isToolTitle({ role: 'user' }, conv.title) ||
+      (!isBacked(conv.title.replaceAll(_secretscan.SECRET_MARKER, ''), conv.messages) &&
+        (withAppText.has(conv) || conv.messages.some((m) => m && hasToolText(m))));
+  if (!isTool) return conv;
+  const own = conv.messages
+    .filter((m) => m && m.role === 'user' && m.text)
+    .map((m) => ({ role: 'user', text: ownText(m) }))
+    .filter((m) => m.text);
+  const best = titleCandidate(own);
+  conv.remoteTitle = best ? plainTitle(best.text) : '';
   return conv;
 }
 
@@ -586,7 +628,7 @@ function parseClaudeLocal(text, src, opts) {
       return true;
     })
     .map((m) => {
-      const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [] };
+      const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [], ...toolMark(m) };
       if (m.images && m.images.length) item.images = m.images;
       return item;
     })
@@ -788,6 +830,7 @@ function parseCodexRollout(text, src, opts) {
     app: 'codex',
     surface: /desktop/i.test((meta && meta.originator) || '') ? 'desktop' : 'cli',
     title: titles[threadId || sessionId] || src.title || null,
+    isSubagent: !!(meta && meta.source && meta.source.subagent),
     cwd: (meta && meta.cwd) || (opts && opts.cwd) || null,
     createdAt: (meta && meta.timestamp) || (messages.length ? messages[0].ts : null),
     updatedAt: lastTs || new Date(src.mtimeMs).toISOString(),
@@ -889,7 +932,7 @@ function parseKiroCli(text, src, opts) {
       // A tool's screenshot (FAB-2914 D1): Kiro keeps it as a byte array, once in `content` and once
       // in `results`. Only its label joins the conversation, as the agent's side of the turn; the
       // tool's text output stays out, as for every other tool result.
-      const item = { role: 'assistant', text: '', ts: d.timestamp || null, tools: [] };
+      const item = { role: 'assistant', text: '', ts: d.timestamp || null, tools: [], fromTool: true };
       let imgs = _images.fromContent(d.content, { tool: true });
       if (!imgs.length && d.results) imgs = _images.fromContent(d.results, { tool: true });
       if (!imgs.length) return;
@@ -1067,6 +1110,7 @@ function parseGeminiTranscript(text, src, opts) {
     }
     textBytes += Buffer.byteLength(body, 'utf8');
     item.text = body;
+    if (/TOOL|COMMAND|FUNCTION/i.test(j.type)) item.fromTool = true;
     messages.push(item);
     if (j.created_at || j.timestamp) lastTs = j.created_at || j.timestamp;
   });
@@ -1108,6 +1152,7 @@ function parseCursorChat(ctx, src, opts) {
       // Set only when the text is a tool's payload (Cursor keeps it in the message). An absent key
       // leaves every other adapter's conversation hash byte-identical.
       machine: m.machine === true ? true : undefined,
+      ...toolMark(m),
     }))
     .filter((m) => m.text || m.tools.length);
   // Surface is part of the identity, the same way Kiro's `kiro:cli:` / `kiro:ide:` are: an editor
@@ -1117,6 +1162,7 @@ function parseCursorChat(ctx, src, opts) {
     id: 'cursor:' + surface + ':' + chat.composerId,
     app: 'cursor',
     surface: surface,
+    isSubagent: chat.isSubagent === true,
     title: chat.title || src.title || null,
     cwd: chat.cwd || src.cwd || (opts && opts.cwd) || null,
     createdAt: chat.createdAt || null,
@@ -1141,6 +1187,7 @@ function normalizeMessages(list) {
         text: cleanMessage(m.text),
         ts: toIso(m.ts) || m.ts || null,
         tools: m.tools || [],
+        ...toolMark(m),
       };
       if (m.images && m.images.length) item.images = m.images;
       return item;
@@ -1420,6 +1467,7 @@ function parseForeignSource(text, src, opts) {
       text: cleanMessage(m.text),
       ts: m.ts || null,
       tools: m.tools || [],
+      ...toolMark(m),
     }))
     .filter((m) => m.text || m.tools.length);
   // src.tool is the DISCOVERED app (qoder, cursor, aider…); normalized.tool is only the file
@@ -2352,6 +2400,7 @@ function list(ctx, opts) {
         hash: c.hash,
       };
       if (c.parentId) row.parentId = c.parentId;
+      if (c.remoteTitle !== undefined) row.remoteTitle = c.remoteTitle;
       rows.push(row);
     } catch (e) {
       errors.push({ path: src.path, app: src.app, error: (e && e.message) || String(e) });
@@ -2489,4 +2538,5 @@ export {
   forEachLine,
   isInjected,
   makeConv,
+  withFallbackTitle,
 };

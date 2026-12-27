@@ -36,6 +36,11 @@ function readonlySet() {
   return _mcpexpose.resolve(_mcp.TOOLS, 'readonly').names;
 }
 
+// The same for `keyflip mcp --http`, which gives no tool that answers with the content of tool calls.
+function httpSet() {
+  return _mcpexpose.resolve(_mcp.TOOLS, 'readonly', { noToolContent: true }).names;
+}
+
 async function startServer(ctx, extra) {
   _mcpauth.setPassword(ctx, PASSWORD);
   const clock = { t: Date.now() };
@@ -951,7 +956,7 @@ test('mcp-http: the HTTP server treats an empty --tools as readonly too', functi
     killSignal: 'SIGTERM',
   });
   // The server runs until it is stopped: the timeout stops it. The banner names the resolved set.
-  assert.match(r.stderr, new RegExp('tools: ' + readonlySet().size + ' \\(readonly\\)'));
+  assert.match(r.stderr, new RegExp('tools: ' + httpSet().size + ' \\(readonly\\)'));
 });
 
 test('mcp-http: PKCE plain and a wrong-length verifier are refused', async function () {
@@ -1388,8 +1393,8 @@ test('mcp-http: stdio --tools= (empty) is readonly, never every tool', function 
 
 test('mcp-http: HTTP --tools=all is honoured, not silently readonly', function () {
   const ctx = mkctx();
-  const all = _mcpexpose.resolve(_mcp.TOOLS, 'all').names.size;
-  assert.notStrictEqual(all, readonlySet().size);
+  const all = _mcpexpose.resolve(_mcp.TOOLS, 'all', { noToolContent: true }).names.size;
+  assert.notStrictEqual(all, httpSet().size);
   const r = httpBanner(ctx, ['--port=0', '--tools=all']);
   assert.match(r.stderr, new RegExp('tools: ' + all + ' \\(all\\)'), r.stderr);
 });
@@ -1406,7 +1411,7 @@ function assertToolsRefused(r, label) {
 }
 
 function assertReadonlyBanner(r) {
-  assert.match(r.stderr, new RegExp('tools: ' + readonlySet().size + ' \\(readonly\\)'), r.stderr);
+  assert.match(r.stderr, new RegExp('tools: ' + httpSet().size + ' \\(readonly\\)'), r.stderr);
   assert.ok(r.stderr.indexOf('(all)') === -1, r.stderr);
 }
 

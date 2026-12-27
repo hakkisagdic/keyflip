@@ -16,7 +16,7 @@ import crypto from 'crypto';
 import * as _fsutil from './fsutil.js';
 import * as _convbits from './convbits.js';
 
-const VERSION = 1;
+const VERSION = 2;
 const NAME = 'search-summary.json';
 
 function fileFor(sourceFile) {
@@ -157,7 +157,7 @@ function read(sourceFile, kind) {
 
 // ---- meta.json -----------------------------------------------------------------------------
 
-const CODED = ['app', 'surface', 'cwd', 'account', 'accountConfidence'];
+const CODED = ['app', 'surface', 'cwd', 'account', 'accountConfidence', 'chunkScheme', 'remoteTitle'];
 const META_PLAIN = ['updatedAt', 'chunks', 'dims', 'counts'];
 const META_HASHES = ['sums', 'sigs', 'keys'];
 
@@ -263,6 +263,8 @@ function readMeta(metaFile, schemaVersion) {
     s.updatedAt = c.updatedAt[i] === 0 ? undefined : c.updatedAt[i];
     s.account = at(c.account, i);
     s.accountConfidence = at(c.accountConfidence, i);
+    s.chunkScheme = at(c.chunkScheme, i);
+    s.remoteTitle = at(c.remoteTitle, i);
     s.parentId = c.parents[i];
     s.chunks = c.chunks[i];
     s.vec = null;

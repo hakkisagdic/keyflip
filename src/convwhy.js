@@ -140,12 +140,12 @@ function commitGroups(ctx, git, cwd, commit) {
 }
 
 // session id -> { title, app } from the conversation index, when there is one.
-function titlesOf(ctx) {
+function titlesOf(ctx, noTools) {
   const out = new Map();
   let cat = null;
   try {
     // Without an index the catalog would parse every transcript just for a title.
-    cat = convindex.readMeta(ctx) ? convindex.catalog(ctx, {}) : null;
+    cat = convindex.readMeta(ctx) ? convindex.catalog(ctx, { noTools: noTools }) : null;
   } catch {
     cat = null;
   }
@@ -192,7 +192,7 @@ function why(ctx, target, opts) {
     groups = g.list();
     out.path = mask(r.row.path);
   }
-  const titles = groups.length ? titlesOf(ctx) : new Map();
+  const titles = groups.length ? titlesOf(ctx, opts.noTools) : new Map();
   out.total = groups.length;
   out.conversations = groups.slice(0, limit).map(function (g) {
     const row = {

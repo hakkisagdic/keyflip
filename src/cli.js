@@ -1168,7 +1168,8 @@ function usage() {
   print('  keyflip mcp [--setup|--register]  MCP server over stdio for agents (--register wires it');
   print('                                 into Claude Code + Desktop with absolute paths)');
   print('  keyflip mcp --http [--port N] [--tools readonly|all|<names>] [--public-url URL]');
-  print('                                 remote MCP (Streamable HTTP, OAuth login, 127.0.0.1 only)');
+  print('                                 remote MCP (Streamable HTTP, OAuth login, 127.0.0.1 only;');
+  print('                                 --tool-content also sends what tools were given and printed)');
   print('  keyflip mcp passwd | token new|list|revoke   remote MCP login password / static bearer tokens');
   print('  keyflip install-skill         install the keyflip skill into every agent on this machine');
   print('  keyflip upgrade               update keyflip itself (auto-detects install method)');
@@ -5914,13 +5915,17 @@ function cmdMcpToken(ctx, args) {
 async function cmdMcpHttp(ctx, args) {
   let exposed;
   try {
-    exposed = _mcpexpose.resolve(mcp.TOOLS, args.tools || 'readonly');
+    exposed = _mcpexpose.resolve(mcp.TOOLS, args.tools || 'readonly', { noToolContent: !args.toolContent });
   } catch (e) {
     return failUsage(e.message);
   }
   exposed.warnings.forEach(function (w) {
     process.stderr.write('warning: ' + w + '\n');
   });
+  if (args.toolContent)
+    process.stderr.write(
+      'warning: --tool-content sends remote clients what tools were given and what they printed. Known key formats are masked, other secrets in it are not\n',
+    );
   if (!_mcpauth.hasPassword(ctx))
     return fail('no login password is set for the remote MCP server. Run first: keyflip mcp passwd');
   let srv;
@@ -5932,6 +5937,7 @@ async function cmdMcpHttp(ctx, args) {
       allowHosts: args.allowHosts,
       allowOrigins: args.allowOrigins,
       trustProxy: args.trustProxy,
+      toolContent: args.toolContent,
     });
   } catch (e) {
     return fail(e.message);

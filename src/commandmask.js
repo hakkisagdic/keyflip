@@ -1,9 +1,10 @@
 // Secrets in command lines and environment assignments, for text that a remote MCP client gets (src/remotemask.js).
 //
-// A command line names its secret (`--access-token V`, `X_KEY=V`) or puts it at a place its program knows
-// (`curl -u user:V`, `docker login -p V`), so the value goes whatever it looks like. The rules are only about the name
-// and the place: what looks like a key by itself is the business of secretscan.js and outboundmask.js. When in doubt a
-// value is masked. What stays is a value that cannot be the secret itself: a reference (`$X`, `op://…`), a number after
+// A command line can name its secret (`--access-token V`, `X_KEY=V`), so the value goes whatever it looks like. A program
+// also takes one where nothing names it (`mysql -pV`), and no rule can find every such place in a text: what tools were
+// given and what they printed is not sent at all (src/remoteview.js), and of a field that holds a command only its program
+// and what is known to be harmless is shown (maskLine). What looks like a key by itself is the business of secretscan.js
+// and outboundmask.js. When in doubt a value is masked. What stays is a value that cannot be the secret itself: a reference (`$X`, `op://…`), a number after
 // `--max-tokens`, a file after `--key-file`, a column after `sort_key=`.
 import { blankMarkers, isBlank } from './outboundmask.js';
 import { SECRET_MARKER, isEnvRefOrEmpty } from './secretscan.js';
@@ -143,7 +144,9 @@ function closing(s, from, open, eol) {
     if (s[i] !== quote) continue;
     let n = 0;
     while (i - n > from && s[i - n - 1] === '\\') n++;
-    if (n <= slashes) return i - n;
+    if (n < slashes) return i - n;
+    // Each pair of backslashes stands for one of the value. (Inside `\"…\"` a pair is four, and the quote has one more.)
+    if (Math.floor((n - slashes) / (slashes + 1)) % 2 === 0) return i - slashes;
     // `\"` goes on, but a shell knows no escape in '…': there it is the end when no other quote follows.
     if (open === "'" && i >= lastQuoteBefore(s, eol)) return i;
   }
@@ -266,7 +269,8 @@ function isSecretValue(s, w, name) {
 
 // ---- 3. named values: --option V, NAME=V, "NAME": "V" ----------------------------------------------------------
 
-const NAME_RE = /(?<![\w.-])(--?|[–—]|\/)?([A-Za-z_][\w.-]{0,80})(?![\w.-])/g;
+// What stands before a name can also be a line break that is written out: `\\n--token V`.
+const NAME_RE = /(?:(?<![\w.-])|(?<=\\[nrt])(?=-))(--?|[–—]|\/)?(?!(?<=\\)[nrt]-)([A-Za-z_][\w.-]{0,80})(?![\w.-])/g;
 const NAME_HINT_RE = /key|token|secret|pass|pwd|pw|pin|otp|cred|auth|bearer|cookie|session|sig|jwt|pat|private|user/i;
 const NEXT_LINE = '[ \\t]*[\\\\`^]\\r?\\n[ \\t]*'; // a line that goes on in the next one: sh, PowerShell, cmd
 const ESC_WS = '(?:\\s|\\\\{1,8}[nrt]){0,200}';
@@ -275,7 +279,6 @@ const PIECE =
   '\\\\{0,8}["\'][ \\t]*,' +
   ESC_WS +
   '(?=\\\\{0,8}["\'])|["\'][ \\t]+(?=\\$?["\'])|["\']?\\r?\\n[ \\t]*-[ \\t]+(?=[^-\\s])';
-const GAP_RE = new RegExp('(?:' + PIECE + '|(?:' + NEXT_LINE + '|[ \\t]+))', 'y');
 const OPTION_SEP_RE = new RegExp('(?:=|:(?=\\S)|' + PIECE + '|(?:' + NEXT_LINE + '|[ \\t]+)+(?!--))', 'y');
 const ASSIGN_RE = /(\\{0,8}["'`]?\]?|\})([ \t]{0,40})([?:+]?=(?![=~>])|:(?![:=/])|,)([ \t]{0,40})/y;
 const NEXT_OPTION_RE =
@@ -329,6 +332,7 @@ function namedValues(s, found) {
  */
 function value(s, from, named, add, stop, open) {
   if (!open && at(CLOSES_RE, s, from)) return;
+  if (open && s.startsWith(open, from)) return; // `-H 'X-Key: ' -H …`: nothing is in it
   const read = function (size) {
     const end = open ? closing(s, from, open, lineEnd(s, from, size)) : -1;
     return end > from ? { start: from, end: end, quote: open || '' } : wordAt(s, from, stop, size);
@@ -352,10 +356,15 @@ function option(s, name, end, add) {
   const listed = !sep && s[end] === ',' && /\[[^\]\n]*$/.test(s.slice(Math.max(0, end - 300), end)); // [--token, V]
   if (!sep && !listed) return;
   const from = end + (listed ? at(/,[ \t]*/y, s, end).length : sep.length);
-  if (/^(?:[\w-]*-)?user$/i.test(name)) return userPass(s, from, add, ':');
+  if (/^(?:[\w-]*-)?user$/i.test(name)) return userPass(s, from, add);
   const named = secretName(name, true);
   if (!named || (named.word === 'pw' && named.words.length > 1)) return;
   const spaced = sep !== '=' && sep !== ':';
+  // `'--signing-key=two words'`: the quote stands before the option
+  const lead = end - name.length - (s[end - name.length - 2] === '-' ? 2 : 1);
+  const open = /["']/.test(s[lead - 1] || '') ? at(/\\{0,8}["']/y, s, lead - 1 - slashesBefore(s, lead - 1)) : '';
+  if (open && /^(?:=|:|[ \t]+)$/.test(sep) && !at(QUOTE_RE, s, from))
+    return value(s, from, named, add, undefined, open);
   if (spaced && SWITCH.has(named.words[0]) && named.words.length > 1) return;
   if (spaced && !at(QUOTE_RE, s, from) && isProse(s, from)) return;
   // `--token --verbose`, `--password -h db`: it has no value
@@ -367,8 +376,6 @@ function option(s, name, end, add) {
 }
 
 const isProse = (s, from) => PROSE_WORDS.has(bare(at(/\S{1,40}/y, s, from)).toLowerCase());
-// The same for a place that a program knows: `-p 'for …'` is no sentence.
-const isWord = (s, from) => !at(QUOTE_RE, s, from) && isProse(s, from);
 
 function assignment(s, name, named, start, end, add) {
   const caps = /^[A-Z_][A-Z0-9_]*$/.test(name);
@@ -391,19 +398,23 @@ function assignment(s, name, named, start, end, add) {
   }
   const from = end + m[0].length;
   // A YAML block: `X_KEY: |` and the lines under it that are set in
-  const block = m[3] === ':' && /^[|>][-+\d]*[ \t]*\r?\n([ \t]+)/.exec(s.slice(from, from + 200));
+  const block = m[3] === ':' && /^[|>][-+\d]*[ \t]*\r?\n(?:[ \t]*\r?\n)*([ \t]+)/.exec(s.slice(from, from + 200));
   if (block) {
     let to = from + block[0].length - block[1].length;
     const first = to;
     const go = (max) => {
-      while (s.startsWith(block[1], to) && to - first < max)
-        to = Math.min(s.length, s.indexOf('\n', to) + 1 || s.length);
+      for (let i = to; to - first < max && i < s.length;) {
+        const next = Math.min(s.length, s.indexOf('\n', i) + 1 || s.length);
+        if (s.startsWith(block[1], i) && /\S/.test(s.slice(i, Math.min(next, i + 1000)))) to = next;
+        else if (/\S/.test(s.slice(i, Math.min(next, i + 1000)))) return;
+        i = next; // an empty line belongs to it when it goes on behind it
+      }
     };
     go(LOOK);
     const w = { start: first + block[1].length, end: to, quote: '|' };
     if (!isSecretValue(s, w, named)) return;
     go(MAX_VALUE);
-    add(w.start, s[to - 1] === '\n' ? to - 1 : to);
+    add(w.start, to - (/\r?\n$/.exec(s.slice(to - 2, to)) || [''])[0].length);
     return;
   }
   const quoted = at(QUOTE_RE, s, from) !== '';
@@ -437,6 +448,8 @@ function assignment(s, name, named, start, end, add) {
   if (m[2] && !quoted && !(caps && lone.test(s.slice(from, lineEnd(s, from, 400)).trimEnd()))) return;
   // `"X_KEY=two words"`: the quote stands before the name
   const open = !shut && /["']/.test(lead) ? at(/\\{0,8}["']/y, s, start - 1 - slashesBefore(s, start - 1)) : '';
+  if (open && s.startsWith(open, from) && /^(?:$|[\s,;)\]}])/.test(s.slice(from + open.length, from + open.length + 1)))
+    return; // `'X_KEY=' 'Y_KEY=…'`
   if (open && !quoted) return value(s, from, rule, add, undefined, open);
   // requests.get(url, auth=("user", "V"))
   const pair = /^\(\s*["'][^"'\n]{0,200}["']\s*,\s*/.exec(s.slice(from, from + 300));
@@ -450,107 +463,107 @@ function slashesBefore(s, i) {
   return n;
 }
 
-// ---- 4. places that a program knows ------------------------------------------------------------------------------
+// ---- 4. a command in a field of its own ------------------------------------------------------------------------------
 
 /**
- * `user:V` after `-u`. With no password, or a placeholder for one, the name alone is the secret (`-u sk_…:`).
+ * `user:V` after `-u`. The name goes with the password: it can be a key, and the password a word that fills its place.
  * @param {string} s @param {number} from @param {(a: number, b: number) => void} add
- * @param {string} sign - What divides the two.
- * @param {boolean} [sure] - The program is one that takes a password here.
  * @returns {number} where the word ends: no other place begins inside it.
  */
-function userPass(s, from, add, sign, sure) {
+function userPass(s, from, add) {
   const w = wordAt(s, from, undefined, PAIR_LOOK);
   const v = s.slice(w.start, w.end);
-  const cut = v.indexOf(sign);
+  const cut = v.indexOf(':');
   if (cut === -1 || /^\w+:\/\//.test(v)) return w.end;
   const user = v.slice(0, cut);
   const pass = v.slice(cut + 1);
   // `-u 1000:1000`, `-u node:node`: a user and a group
-  if (!sure && (/^\d*$/.test(pass) || pass === user || /^[\\/]/.test(pass))) return w.end;
+  if ((/^\d*$/.test(user) && /^\d*$/.test(pass)) || pass === user || /^[\\/]/.test(pass)) return w.end;
   const isRef = (x) => isBlank(x) || isEnvRefOrEmpty(x) || isRefs(x) || EXPANDS_RE.test(x);
   if (isRef(user)) {
     if (!isRef(pass)) add(w.start + cut + 1, w.end);
-  } else if (!isRef(pass) || !/[$%{<`(]/.test(pass)) add(w.start, w.end); // the name can be a key: `-u KEY:unused`
+  } else if (!isRef(pass) || !/[$%{<`(]/.test(pass)) add(w.start, w.end);
   return w.end;
 }
 
-const LOGIN =
-  '(?:docker|podman|nerdctl|buildah|skopeo|helm|oras|crane|az|oc|cf|ibmcloud|cloudctl)\\b[^\\n|;&]{0,80}?\\blogin';
-// [program, the options that hold a secret, what divides user and password when it is a pair, only glued (`-pV`), what follows a space and is no secret]
-const PROGRAMS = [
-  ['curl', '[a-zA-Z#]{0,8}?[uU]', ':'],
-  ['https?|xh|hey', 'a', ':'],
-  ['ab', '[AP]', ':'],
-  ['lftp', 'u', ','],
-  ['smbclient|rpcclient|smbget|smbmap', 'U', '%'],
-  ['(?:mysql|mongo)\\w*|mariadb[\\w-]*|mycli', 'p', '', false, /^\d{1,5}(?!\S)/], // `ssh mysql -p 2222` is a port
-  ['sshpass|rabbitmqadmin|cqlsh|ncftp\\w*|rdesktop|' + LOGIN, 'p'],
-  ['7z\\w{0,2}|rar|unrar', 'p', '', true],
-  ['redis-cli', 'a'],
-  ['sqlcmd|bcp|osql|unzip|zip|zipcloak|mosquitto_\\w+', 'P'],
-  ['ldap[a-z]+', '[wW]'],
-  ['ssh-keygen', '[NP]'],
-  ['openssl', '[kK]'],
-  ['security', '[wpP]'],
-].map(function (p) {
-  return {
-    program: new RegExp('(?<![\\w.@:-])(?:' + p[0] + ')(?:\\.exe)?(?=[\\s"\'`\\\\])', 'g'),
-    flag: new RegExp('(?<=[\\s"\'`])-' + p[1], 'g'),
-    pair: p[2],
-    glued: !!p[3],
-    not: p[4],
-  };
-});
-// Another program's options begin here, also in a sentence: `after the mysql dump I ran mkdir -p out`.
-const OTHER = '\\b(?:mkdir|cp|scp|ssh|tar|psql|install|ps|nc|nmap|make|cargo|git)(?=[ \\t])';
-const COMMAND_END_RE = new RegExp(
-  '"(?:[^"\\\\\\n]|\\\\[^\\n]){0,400}"|\'[^\'\\n]{0,400}\'|(?<end>[|;\\n]|&&|[ \\t]&[ \\t]|' + OTHER + ')',
-  'g',
+// Options that hold nothing by themselves, for any program. One letter alone says nothing either.
+const HARMLESS = set(
+  '--silent --show-error --location --fail --fail-with-body --verbose --quiet --head --include --insecure --compressed ' +
+    '--help --version --json --force --yes --dry-run --debug --batch --raw --table --rm --detach --interactive --tty --all ' +
+    '--password-stdin --with-token --no-auth --no-verify --continue --print --recursive --user --password --token --header ' +
+    '--data --data-raw --output --url --host --database --username ' +
+    '-sS -Ss -sL -sSL -fsSL -fsS -sSf -sSfL -it -ti',
 );
+// Options whose value is shown when it has this shape.
+const METHOD = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/;
+const SHORT_NUMBER = /^\d{1,5}[kKmM]?$/;
+const SHAPES = new Map([
+  ['-X', METHOD],
+  ['--request', METHOD],
+  ...[
+    '--port',
+    '--max-time',
+    '--connect-timeout',
+    '--retry',
+    '--timeout',
+    '--limit',
+    '--max-tokens',
+    '--max-turns',
+  ].map((o) => /** @type {[string, RegExp]} */ ([o, SHORT_NUMBER])),
+  ['--resume', ID_RE],
+  ['resume', ID_RE],
+  ['--session', ID_RE],
+  ['--session-id', ID_RE],
+  ['--model', /^(?:claude-)?(?:opus|sonnet|haiku|fable)[\w.[\]-]{0,20}$/],
+]);
 
-// `-p 8080:80`, `-p 127.0.0.1:80:80/tcp`: published ports, also where a program's name is only an argument before it
-const PORTS_RE = /^"?(?:[\d.]+:)?\d{1,5}(?:-\d{1,5})?:\d{1,5}(?:-\d{1,5})?(?:\/(?:tcp|udp|sctp))?(?=$|[\s"'`,;|&)\]])/;
-
-function commandEnd(s, from) {
-  const max = Math.min(s.length, from + 4000);
-  const part = s.slice(from, max);
-  for (const m of part.matchAll(COMMAND_END_RE)) {
-    if (!m.groups || m.groups.end === undefined) continue;
-    if (m[0] === '\n' && /[\\`^,[]\r?$/.test(part.slice(Math.max(0, m.index - 2), m.index))) continue; // it goes on
-    return from + m.index;
-  }
-  return max;
+/**
+ * May a word of a command be shown?
+ * @param {string} word - Without its quotes.
+ * @param {string} before - The word before it.
+ */
+function isHarmless(word, before) {
+  if (/^-[A-Za-z]$/.test(word) || HARMLESS.has(word)) return true;
+  const eq = word.startsWith('-') ? word.indexOf('=') : -1;
+  const shape = SHAPES.get(eq === -1 ? before : word.slice(0, eq));
+  if (shape && shape.test(word.slice(eq + 1))) return true;
+  return SHAPES.has(word);
 }
 
-function programPlaces(s, add) {
-  const password = secretName('password', true);
-  for (const p of PROGRAMS) {
-    let done = 0;
-    let read = 0; // an option inside a value that goes is gone with it
-    const take = (start, end) => {
-      add(start, end);
-      read = Math.max(read, end);
-    };
-    for (const m of s.matchAll(p.program)) {
-      if (m.index < done) continue;
-      const from = m.index + m[0].length;
-      done = commandEnd(s, from);
-      for (const f of s.slice(from - 1, done).matchAll(p.flag)) {
-        const end = from - 1 + f.index + f[0].length;
-        if (end < read) continue;
-        const gap = s[end] === '=' ? '=' : at(GAP_RE, s, end);
-        if ((p.glued && gap) || (!gap && at(CLOSES_RE, s, end))) continue;
-        const word = end + gap.length;
-        if (gap && gap !== '=' && (/^(?:-[-\w]|[<>|&])/.test(s.slice(word, word + 2)) || isWord(s, word))) continue;
-        const next = gap ? s.slice(word, word + 80) : '';
-        if (PORTS_RE.test(next) || (p.not && p.not.test(next))) continue;
-        if (p.pair) read = Math.max(read, userPass(s, word, add, p.pair, true));
-        else value(s, word, password, take);
-      }
+// Hide the words of a command but the harmless ones. Words that stand together go as one.
+function hideWords(s, words, add) {
+  let before = '';
+  let run = null;
+  for (const w of words) {
+    const word = s.slice(w.start, Math.min(w.end, w.start + LOOK)).replace(/^\\*["']([^"'\\]*)\\*["']$/, '$1');
+    const show = w.end - w.start < LOOK && isHarmless(word, before);
+    before = word;
+    if (run && show) {
+      add(run.start, run.end);
+      run = null;
     }
+    if (!show) run = { start: run ? run.start : w.start, end: w.end };
   }
+  if (run) add(run.start, run.end);
 }
+
+/**
+ * Mask a field that holds a command line: its program and what is harmless in it stays, whatever program it is.
+ * @param {string} text - The command line.
+ * @param {boolean} named - It begins with the program.
+ * @returns {string}
+ */
+function maskLine(text, named) {
+  const s = blankMarkers(text);
+  const words = [...s.matchAll(/\S+/g)].map((m) => ({ start: m.index, end: m.index + m[0].length, quote: '' }));
+  const spans = [];
+  if (named && words.length && isProgram(s.slice(0, words[0].end))) words.shift();
+  hideWords(s, words, (start, end) => isBlank(s.slice(start, end)) || spans.push({ start: start, end: end }));
+  return maskSpans(text, spans);
+}
+
+// Does this name a program, and no variable, option or script?
+const isProgram = (word) => /^[\w./~:\\@+-]{1,200}$/.test(word) && !word.startsWith('-');
 
 const HEADER = '(?<name>[A-Za-z][\\w-]{1,60})[ \\t]{0,4}:[ \\t]{0,8}';
 const HEADER_RE = new RegExp(
@@ -565,12 +578,7 @@ const COOKIE_RE = new RegExp(
   'g',
 );
 const USER_RE = new RegExp('(?<![\\w-])-u(?:=|' + PIECE + '|[ \\t]+)', 'g'); // of any program
-const OTHER_PLACES = [
-  /\bhtpasswd[ \t]+-[a-zA-Z]{0,8}b[a-zA-Z]{0,8}[ \t]+(?:-\S{1,40}[ \t]+){0,6}(?:[^\s-]\S{0,200}[ \t]+){1,2}(?=\S{1,200}[ \t]*(?:$|[\n;|&]))/g,
-  /\bgh[ \t]+secret[ \t]+set\b[^\n;|&]{0,200}?[ \t](?:--body(?:=|[ \t]+)|-b(?:=|[ \t]*))/g,
-  /\bvault[ \t]+login[ \t]+(?![-\w]*=|-)/g,
-  /\bConvertTo-SecureString[ \t]+(?:-(?:String|AsPlainText|Force)[ \t]+)*(?!-)/gi,
-];
+const SECURE_RE = /\bConvertTo-SecureString[ \t]+(?:-(?:String|AsPlainText|Force)[ \t]+)*(?!-)/gi;
 
 // { "name": "X_KEY", "value": "V" }, and the same in YAML
 const PAIR_RE =
@@ -604,17 +612,27 @@ function otherPlaces(s, found) {
     if (isSecretValue(s, { start: cut, end: w.end, quote: w.quote }, secretName('token', true))) found(cut, w.end);
   }
   done = 0;
-  for (const m of s.matchAll(USER_RE)) if (m.index >= done) done = userPass(s, m.index + m[0].length, found, ':');
-  for (const re of OTHER_PLACES) {
-    done = 0;
-    for (const m of s.matchAll(re)) {
-      const from = m.index + m[0].length;
-      if (from >= done && !isWord(s, from)) value(s, from, secretName('password', true), add);
-    }
+  for (const m of s.matchAll(USER_RE)) if (m.index >= done) done = userPass(s, m.index + m[0].length, found);
+  done = 0;
+  for (const m of s.matchAll(SECURE_RE)) {
+    const from = m.index + m[0].length;
+    if (from >= done) value(s, from, secretName('password', true), add);
   }
 }
 
 // ---- 5. masking --------------------------------------------------------------------------------------------------
+
+// One layer of escapes less, at the same length: `\\n` becomes ` \` and a letter, `\"` a quote.
+function unescaped(all, slashes, c) {
+  const odd = slashes.length % 2 === 1;
+  const half = '\\'.repeat(slashes.length >> 1);
+  if (!odd) return (half + (c || '')).padStart(all.length);
+  if (!c) return (half + '\\').padStart(all.length);
+  return (half + (c === 'n' ? '\n' : /[rt]/.test(c) ? ' ' : c)).padStart(all.length);
+}
+
+// eslint-disable-next-line no-control-regex
+const COLOUR_RE = /(?:\u001b|\\(?:x1b|u001b|e|033))\[[0-9;]{0,20}[A-Za-z]/gi;
 
 /**
  * Every value in `text` that a command line or an assignment names as a secret, in order and without overlaps.
@@ -622,18 +640,25 @@ function otherPlaces(s, found) {
  * @returns {{ start: number, end: number }[]}
  */
 function commandSpans(text) {
-  const s = blankMarkers(String(text));
+  // The colours of a terminal are no part of a word.
+  const s = blankMarkers(String(text)).replace(COLOUR_RE, (m) => ' '.repeat(m.length));
   /** @type {{ start: number, end: number }[]} */
   const found = [];
   const add = (start, end) => {
     if (end > start && !isBlank(s.slice(start, end))) found.push({ start: start, end: end });
   };
-  toRead = 20 * s.length;
-  namedValues(s, add);
-  programPlaces(s, add);
-  otherPlaces(s, add);
+  // A text inside a text (JSON in a log) has its line breaks and quotes written out. It is read once more as what it says.
+  let read = s;
+  for (let i = 0; i < 4; i++) {
+    toRead = 20 * s.length;
+    namedValues(read, add);
+    otherPlaces(read, add);
+    if (!/\\[nrt"'\\]/.test(read)) break;
+    read = read.replace(/(\\+)([nrt"'])?/g, unescaped);
+  }
   line = { s: '', from: 0, to: -1 }; // the text is not kept
   curls = { s: '' };
+  lastQuote = { s: '', eol: -1, at: -1 };
   found.sort((a, b) => a.start - b.start || b.end - a.end);
   const out = [];
   for (const f of found) {
@@ -683,4 +708,7 @@ function pieceSpans(piece, lead) {
     }));
 }
 
-export { maskCommands, pieceSpans, commandSpans, secretName };
+// What this module still holds of the text it read last. It should be nothing.
+const heldText = () => line.s + curls.s + lastQuote.s;
+
+export { maskCommands, maskLine, pieceSpans, commandSpans, isHarmless, isProgram, secretName, heldText };

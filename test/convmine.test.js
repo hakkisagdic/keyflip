@@ -112,10 +112,13 @@ test('ownerTexts(): several turns in one chunk; tool output, reminders and machi
 test('search mine: the owner’s words only, on the index as it was before this option', async function () {
   const ctx = seed();
   await convindex.build(ctx, { embed: false });
-  // Nothing new is stored: the same chunk rows as before, so no re-index is needed.
+  // The same chunk rows as before; `tr` says which part a remote client does not get, and `mine` does not look at it.
   const dir = path.join(ctx.configDir, 'conv-index', 'chunks');
   const row = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8').split('\n')[0]);
-  assert.deepStrictEqual(Object.keys(row), ['n', 'role', 'ts', 'h', 'len', 'text']);
+  assert.deepStrictEqual(
+    Object.keys(row).filter((k) => k !== 'tr'),
+    ['n', 'role', 'ts', 'h', 'len', 'text'],
+  );
 
   const all = await convindex.search(ctx, 'zebrafish', { mode: 'lexical' });
   assert.strictEqual(all.hits.length, 3);

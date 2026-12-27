@@ -37,6 +37,9 @@ function stripReminders(text) {
     .trim();
 }
 
+// Did a host app, a hook or a tool write this message, whoever's role it stands in?
+const isMachineText = (text) => MACHINE_TURN.some((re) => re.test(String(text || '').trimStart()));
+
 function speakerOf(label, rest) {
   if (label !== 'User') return 'assistant';
   const s = rest.trimStart();
@@ -128,8 +131,9 @@ function ownerTexts(chunks, overlap, part) {
 // The chunks of one conversation put back together (`conv show` of a chat whose file is gone): a continuation
 // joins the piece it was cut from, without the copied question and the repeated overlap. Where a later
 // masking pass changed the overlap the seam repeats a few words: nothing is ever dropped to hide it.
+// `view(chunk)`: what to show of a chunk instead of its text, as long as it is.
 // Returns [{ text, role, ts }], one per run of turns.
-function joinPieces(chunks, overlap) {
+function joinPieces(chunks, overlap, view) {
   const out = [];
   let prev = '';
   chunks.forEach((c) => {
@@ -137,9 +141,10 @@ function joinPieces(chunks, overlap) {
     const last = out[out.length - 1];
     const exact = last ? continuation(prev, text, overlap) : -1;
     const loose = last && exact < 0 ? sameHead(prev, text) : -1;
-    if (exact >= 0) last.text += text.slice(exact + overlap);
-    else if (loose >= 0) last.text += text.slice(loose);
-    else out.push({ text: text, role: c.role, ts: c.ts });
+    const shown = view ? view(c) : text;
+    if (exact >= 0) last.text += shown.slice(exact + overlap);
+    else if (loose >= 0) last.text += shown.slice(loose);
+    else out.push({ text: shown, role: c.role, ts: c.ts });
     prev = text;
   });
   return out;
@@ -151,4 +156,4 @@ function typedText(text) {
   return speakerOf('User', s) === 'machine' ? '' : stripReminders(s);
 }
 
-export { seam, ownerTexts, joinPieces, typedText };
+export { seam, ownerTexts, joinPieces, typedText, isMachineText };

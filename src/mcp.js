@@ -133,6 +133,7 @@ import * as _convaccounts from './convaccounts.js';
 import * as _convexport from './convexport.js';
 import * as _convmask from './convmask.js';
 import * as _remotemask from './remotemask.js';
+import * as _remoteview from './remoteview.js';
 import * as _images from './convimages.js';
 import * as _quotatable from './quotatable.js';
 import * as _exceptions from './exceptions.js';
@@ -140,6 +141,7 @@ import * as _runnermcp from './runnermcp.js';
 import * as _pools from './pools.js';
 import * as _poolspick from './poolspick.js';
 import * as _switchgate from './switchgate.js';
+import * as _mcpexpose from './mcpexpose.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _ledger from './ledger.js';
 
@@ -377,7 +379,7 @@ const CONV_PARTIAL = {
 };
 // A conversation for a remote client, for an answer of at most `cap` characters. Each message is masked as it was written: a
 // format escapes the quotes that show where a value ends. Messages that stand behind the cut anyway are left out.
-function convForRemote(conv, cap) {
+function convForRemote(conv, cap, toolContent) {
   const messages = [];
   const marks = function (s) {
     return (s.match(/\[REDACTED(?::[^\]\n]{0,40})?\]|«keyflip_redacted»/g) || []).length;
@@ -386,16 +388,19 @@ function convForRemote(conv, cap) {
   let masked = 0;
   for (const m of conv.messages || []) {
     if (used > cap) break;
-    const text = String(m.text || '');
+    const text = toolContent ? String(m.text || '') : _remoteview.messageText(m);
     const shown = maskProse(text);
     masked += Math.max(0, marks(shown) - marks(text));
     used += shown.length;
-    messages.push(Object.assign({}, m, { text: shown }));
+    // A picture in it can be what a tool printed too.
+    const images = { images: toolContent ? m.images : _remoteview.shownImages(m) };
+    messages.push(Object.assign({}, m, m.images ? images : {}, { text: shown }));
   }
   return {
     // without `hash`, which is made of the unmasked text
     conv: Object.assign({}, conv, {
-      title: _remotemask.maskTitle(conv.title || ''),
+      title: _remotemask.maskTitle((toolContent ? conv : remotelyTitled(conv)).title || ''),
+      remoteTitle: undefined,
       messages: messages,
       hash: undefined,
     }),
@@ -403,9 +408,21 @@ function convForRemote(conv, cap) {
     cut: messages.length < (conv.messages || []).length,
   };
 }
+// The list of conversations as a remote client gets it: `q` and `cwd` look at what it is shown.
+function remoteCatalog(ctx, f, noTools) {
+  const cat = _convindex.catalog(ctx, Object.assign({}, f, { q: null, cwd: null, noTools: noTools }));
+  const holds = (shown, wanted) => !wanted || shown.toLowerCase().includes(wanted.toLowerCase());
+  cat.conversations = cat.conversations.filter(
+    (r) => holds(_remotemask.maskTitle(r.title || ''), f.q) && holds(_remotemask.maskRemote(r.cwd || ''), f.cwd),
+  );
+  return cat;
+}
+// A conversation under the title that a remote client gets.
+const remotelyTitled = (conv) =>
+  conv.remoteTitle === undefined ? conv : Object.assign({}, conv, { title: conv.remoteTitle || '(untitled)' });
 // Resolve an id/prefix/title from the index manifest (cheap) and load the real conversation.
-function convByRef(ctx, ref, stats, remote) {
-  const cat = _convindex.catalog(ctx, {});
+function convByRef(ctx, ref, stats, remote, noTools) {
+  const cat = _convindex.catalog(ctx, { noTools: noTools });
   let m = _conversations.matchRef(cat.conversations, ref);
   // A match that came from a title counts for a remote client only when the title it is shown matches too.
   if (remote && !(m.match && m.match.id === ref))
@@ -431,7 +448,7 @@ function convByRef(ctx, ref, stats, remote) {
   } catch (err) {
     // The source file was deleted: the index still holds the text.
     if (err && err.code === 'CONV_SOURCE_GONE' && m.match.id) {
-      return _convindex.loadFromIndex(ctx, m.match.id, stats ? { stats: stats } : undefined);
+      return _convindex.loadFromIndex(ctx, m.match.id, { stats: stats || undefined, noTools: noTools });
     }
     throw err;
   }
@@ -2124,18 +2141,7 @@ const TOOLS = [
     run: async function (ctx, args, deps) {
       const f = convFilters(args);
       const remote = !!(deps && deps.remote);
-      const cat = _convindex.catalog(ctx, remote ? Object.assign({}, f, { q: null, cwd: null }) : f);
-      if (remote) {
-        const holds = function (shown, wanted) {
-          return !wanted || shown.toLowerCase().indexOf(wanted.toLowerCase()) !== -1;
-        };
-        cat.conversations = cat.conversations.filter(function (r) {
-          return (
-            (!f.q || holds(_remotemask.maskTitle(r.title || ''), f.q)) &&
-            (!f.cwd || holds(_remotemask.maskRemote(r.cwd || ''), f.cwd))
-          );
-        });
-      }
+      const cat = remote ? remoteCatalog(ctx, f, !deps.toolContent) : _convindex.catalog(ctx, f);
       const limit = Math.max(1, Math.min(500, Number(args && args.limit) || 20));
       return {
         indexed: cat.indexed,
@@ -2171,18 +2177,21 @@ const TOOLS = [
     run: async function (ctx, args, deps) {
       const remote = !!(deps && deps.remote);
       const loadStats = { masked: 0 };
-      const loaded = convByRef(ctx, String(args.id), loadStats, remote);
+      const toolContent = !remote || !!deps.toolContent;
+      const loaded = convByRef(ctx, String(args.id), loadStats, remote, !toolContent);
       const mc = _convmask.maskConversation(loaded);
       const conv = mc.conv;
       const cap = Math.max(1000, Math.min(400000, Number(args.max_chars) || 60000));
-      const away = remote ? convForRemote(conv, cap) : null;
+      const away = remote ? convForRemote(conv, cap, toolContent) : null;
       const maskedTotal = loadStats.masked + mc.count + (away ? away.masked : 0);
       const format = args.format === 'html' ? 'html' : args.format === 'json' ? 'json' : 'md';
-      const r = _convexport.render(away ? away.conv : conv, {
+      const r = _convexport.render(away ? away.conv : Object.assign({}, conv, { remoteTitle: undefined }), {
         format: format,
         redact: args.redact !== false,
         imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
         imageStore: _images.storeDir(ctx.configDir),
+        // No mask reads a picture, so a remote client gets its label only.
+        images: toolContent ? undefined : { images: new Map(), notCarried: 0 },
       });
       let truncated = r.content.length > cap;
       let content = truncated ? r.content.slice(0, cap) : r.content;
@@ -2198,7 +2207,7 @@ const TOOLS = [
         id: conv.id,
         app: conv.app,
         surface: conv.surface,
-        title: conv.title,
+        title: toolContent ? conv.title : remotelyTitled(conv).title,
         cwd: conv.cwd || null,
         updatedAt: conv.updatedAt || null,
         account: acct.account || null,
@@ -2285,6 +2294,7 @@ const TOOLS = [
           apps: fi.apps,
           cwd: fi.cwd,
           maskText: remote ? maskProse : undefined,
+          toolContent: !remote || !!deps.toolContent,
         });
         if (!ir.ok) {
           if (ir.reason === 'no-image-vectors')
@@ -2341,6 +2351,7 @@ const TOOLS = [
         mine: args.mine === true,
         exact: args.exact === true,
         maskText: remote ? maskProse : undefined,
+        toolContent: !remote || !!deps.toolContent,
       };
       const r = await find(ctx, q, sopts, true);
       if (!r.ok) {
@@ -2450,6 +2461,7 @@ const TOOLS = [
         perConv: 1,
         raw: args.raw === true,
         maskText: deps && deps.remote ? maskProse : undefined,
+        toolContent: !(deps && deps.remote) || !!deps.toolContent,
       });
       if (!r.ok) {
         if (r.reason === 'no-vectors' && !convHasVectors(ctx))
@@ -2467,6 +2479,7 @@ const TOOLS = [
         stats: packStats,
         orderLine: _convrerank.line(r.rerank),
         maskText: deps && deps.remote ? maskProse : undefined,
+        toolContent: !(deps && deps.remote) || !!deps.toolContent,
       });
       const red = convRedactText(pack, args);
       return {
@@ -2621,8 +2634,13 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: RO,
-    run: async function (ctx, args) {
-      return _convwhy.why(ctx, args.target, { cwd: args.cwd, score: args.score === true, limit: args.limit });
+    run: async function (ctx, args, deps) {
+      return _convwhy.why(ctx, args.target, {
+        cwd: args.cwd,
+        score: args.score === true,
+        limit: args.limit,
+        noTools: !!(deps && deps.remote && !deps.toolContent),
+      });
     },
   },
   {
@@ -2832,8 +2850,15 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: MUT,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       needConfirm(args);
+      // The title names the file, and the answer names that.
+      const remote = !!(deps && deps.remote);
+      const noTools = remote && !deps.toolContent;
+      const titled = noTools ? remotelyTitled : (c) => c;
+      // How many pictures a chat holds, also those that a tool made
+      const told = (r) => (noTools ? Object.assign({}, r, { images: undefined }) : r);
+      const list = (f) => (remote ? remoteCatalog(ctx, f, noTools) : _convindex.catalog(ctx, f)).conversations;
       const opts = {
         redact: args.redact !== false,
         force: !!args.force,
@@ -2847,8 +2872,8 @@ const TOOLS = [
       if (args.target) {
         if (!args.id) throw new Error('target bundles need one conversation: pass id');
         if (!out) throw new Error('target bundles need a destination folder: pass out');
-        const conv = convByRef(ctx, String(args.id));
-        return _convexport.writeBundle(conv, String(args.target), Object.assign({}, opts, { out: out }));
+        const conv = titled(convByRef(ctx, String(args.id), undefined, remote, noTools));
+        return told(_convexport.writeBundle(conv, String(args.target), Object.assign({}, opts, { out: out })));
       }
 
       const f = convFilters(args);
@@ -2857,7 +2882,7 @@ const TOOLS = [
 
       if (args.obsidian) {
         if (!out) throw new Error('Obsidian export needs a vault folder: pass out');
-        const rows = _convindex.catalog(ctx, f).conversations;
+        const rows = list(f);
         const slice = rows.slice(offset, offset + cap);
         if (!slice.length) throw new Error('no conversations match those filters');
         const srcs = _conversations.discover(ctx, {});
@@ -2872,13 +2897,15 @@ const TOOLS = [
             const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[_path.resolve(row.path)] : null;
             if (!src) continue;
             try {
-              yield _conversations.load(ctx, src, {});
+              yield titled(_conversations.load(ctx, src, {}));
             } catch {
               /* one unreadable source must not abort the vault */
             }
           }
         }
         const report = _convexport.obsidianExport(ctx, loadRows(), Object.assign({}, opts, { out: out }));
+        // The name of an older note is made of an older title.
+        if (noTools) report.stale = report.stale.map((x) => ({ reason: x.reason }));
         return Object.assign({}, report, {
           total: rows.length,
           exported: slice.length,
@@ -2888,13 +2915,13 @@ const TOOLS = [
       }
 
       if (args.id) {
-        const conv = convByRef(ctx, String(args.id));
-        return _convexport.exportOne(conv, Object.assign({}, opts, { out: out, format: format }));
+        const conv = titled(convByRef(ctx, String(args.id), undefined, remote, noTools));
+        return told(_convexport.exportOne(conv, Object.assign({}, opts, { out: out, format: format })));
       }
 
       if (!args.all) throw new Error('choose one: id (one conversation), all:true (bulk), obsidian:true, or target');
       const dest = out || _path.join(process.cwd(), 'keyflip-conversations');
-      const rows = _convindex.catalog(ctx, f).conversations;
+      const rows = list(f);
       const slice = rows.slice(offset, offset + cap);
       if (!slice.length) throw new Error('no conversations match those filters');
       const srcs = _conversations.discover(ctx, {});
@@ -2910,12 +2937,16 @@ const TOOLS = [
         const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[_path.resolve(row.path)] : null;
         try {
           files.push(
-            _convexport.exportOne(
-              src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id),
-              Object.assign({}, opts, {
-                out: dest + _path.sep,
-                format: format,
-              }),
+            told(
+              _convexport.exportOne(
+                titled(
+                  src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id, { noTools: noTools }),
+                ),
+                Object.assign({}, opts, {
+                  out: dest + _path.sep,
+                  format: format,
+                }),
+              ),
             ),
           );
         } catch (e) {
@@ -2952,6 +2983,7 @@ const TOOLS = [
         limit: (args && args.limit) || 40,
         maskText: deps && deps.remote ? maskProse : undefined,
         maskTitle: deps && deps.remote ? _remotemask.maskTitle : undefined,
+        noTools: !!(deps && deps.remote && !deps.toolContent),
       });
       return {
         cowork: rows.map(function (r) {
@@ -5211,9 +5243,14 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: MUT,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       needConfirm(args);
-      return await _notify.test(ctx);
+      const out = await _notify.test(ctx);
+      if (!deps || !deps.remote || deps.toolContent) return out;
+      // The reason of a command that failed is what it printed.
+      const quiet = (c) =>
+        c.channel === 'command' && c.reason ? { ...c, reason: _remoteview.note(c.reason.length) } : c;
+      return { ...out, channels: (out.channels || []).map(quiet) };
     },
   },
   // ---- Wave-2 (strategic): cost / team pool / router+cache (orchestrator/policy/integrations/vault appended after the array) ----
@@ -6436,6 +6473,7 @@ const TOOLS = [
           assigned: assigned,
           maxTotal: Number.isNaN(maxTotal) ? 200 : Math.max(0, maxTotal),
           maskText: maskText,
+          toolContent: !!(deps && deps.toolContent),
         });
         out.timeline = tl.messages.map(function (m) {
           const o = Object.assign({}, m);
@@ -7986,7 +8024,7 @@ async function executeTool(ctx, tool, args, deps) {
   let result;
   try {
     if (tool.name === 'keyflip_status') result = await tool.run(ctx, args, deps);
-    else if (deps && deps.remote) result = await tool.run(ctx, args, { remote: true });
+    else if (deps && deps.remote) result = await tool.run(ctx, args, { remote: true, toolContent: !!deps.toolContent });
     else result = await tool.run(ctx, args);
   } catch (e) {
     _callcount.failed(ctx, 'mcp', tool.name);
@@ -8052,7 +8090,7 @@ function readAllUtf8(stream) {
 }
 
 /**
- * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments, remote }` from stdin,
+ * Single-call child entry point for `keyflip mcp call`. Reads `{ tool, arguments, remote, toolContent }` from stdin,
  * runs the tool directly with stale checking and delegation disabled, and writes one JSON line
  * to stdout. Any stray stdout writes while running the tool are redirected to stderr.
  */
@@ -8119,10 +8157,15 @@ async function callFromStdin(ctx, io) {
 
     const disabledTracker = _mcpstale.createTracker({ disabled: true, startedAtMs: MODULE_STARTED_AT_MS });
     try {
-      const deps = { staleTracker: disabledTracker, remote: req.remote === true };
+      const deps = {
+        staleTracker: disabledTracker,
+        remote: req.remote === true,
+        toolContent: req.toolContent === true,
+      };
       const result = await executeTool(ctx, tool, req.arguments || {}, deps);
       writeLine({
         ok: true,
+        toolContent: deps.toolContent, // so the server knows that this version leaves out what tools wrote
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
         structuredContent: result,
         isError: false,
@@ -8206,6 +8249,26 @@ async function handle(ctx, msg, opts) {
           isError: true,
         });
       }
+      // What tools were given and what they printed goes to a remote client only when the server was started so.
+      if (
+        opts &&
+        opts.remote &&
+        !opts.toolContent &&
+        (_mcpexpose.TOOL_CONTENT.has(toolName) ||
+          // a search for pictures by what they show tells what a tool's picture shows
+          (params.arguments &&
+            (params.arguments.raw || (toolName === 'keyflip_conv_search' && params.arguments.images))))
+      ) {
+        return respond({
+          content: [
+            {
+              type: 'text',
+              text: 'the content of tool calls is not sent to a remote client (to change that, start the server on the machine with --tool-content)',
+            },
+          ],
+          isError: true,
+        });
+      }
       // Same reason as keyflip_brain_propose on the remote denylist: a model call spends the owner's account.
       if (opts && opts.remote && toolName === 'keyflip_recall' && params.arguments && params.arguments.answer) {
         return respond({
@@ -8229,6 +8292,7 @@ async function handle(ctx, msg, opts) {
           kill: opts && opts.kill,
           activeChildren: opts && opts.activeChildren,
           remote: !!(opts && opts.remote),
+          toolContent: !!(opts && opts.toolContent),
         });
         _ledger.append(
           ctx,
@@ -8255,6 +8319,9 @@ async function handle(ctx, msg, opts) {
           });
         }
         const parsed = delRes.parsed;
+        // Code of an older version on disk does not know the rule for what tools wrote, and would send it.
+        if (opts && opts.remote && !opts.toolContent && parsed.ok !== false && parsed.toolContent !== false)
+          return respond({ content: [{ type: 'text', text: _mcpstale.DELEGATE_ERROR_MSG }], isError: true });
         if (parsed.ok === false) {
           if (typeof parsed.error === 'string' && parsed.error.indexOf('unknown tool: ') === 0) {
             return rpcError(-32602, parsed.error);
@@ -8290,7 +8357,11 @@ async function handle(ctx, msg, opts) {
         });
       }
       try {
-        const deps = { staleTracker: tracker, remote: !!(opts && opts.remote) };
+        const deps = {
+          staleTracker: tracker,
+          remote: !!(opts && opts.remote),
+          toolContent: !!(opts && opts.toolContent),
+        };
         const result = await executeTool(ctx, tool, params.arguments || {}, deps);
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];
         if (notice) content.unshift({ type: 'text', text: notice });

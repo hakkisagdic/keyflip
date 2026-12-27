@@ -61,6 +61,25 @@ const DENYLIST = Object.freeze({
   keyflip_policy_check: 'runs git in any directory named by the caller',
 });
 
+// Tools whose answer holds what a tool was given or what it printed: files that agents wrote, transcripts as they are,
+// pictures. Over HTTP they are closed, also by their exact name, unless the server was started with --tool-content.
+const TOOL_CONTENT = new Set([
+  'keyflip_conv_writes',
+  'keyflip_conv_image',
+  'keyflip_sessions',
+  'keyflip_sessions_export',
+  'keyflip_foreign_export',
+  'keyflip_handoff',
+  'keyflip_chat',
+  'keyflip_rules_show',
+  'keyflip_rules_emit',
+  'keyflip_context_read',
+  'keyflip_job_run',
+  'keyflip_fanout',
+  'keyflip_swarm_run',
+  'keyflip_swarm_results',
+]);
+
 // The read-only tools someone has looked at for remote use: nothing they return is a credential, an unmasked
 // conversation or a place of secrets, and they read no path, URL or key the caller names. A read-only tool in neither
 // list is NOT exposed by `readonly` or `all`, so a tool added to mcp.js stays closed until it is put in one of them
@@ -150,7 +169,9 @@ function isReadOnly(t) {
 }
 
 // -> { names: Set<string>, spec: string, warnings: string[] } or throws on an unknown token. `tools` is mcp.TOOLS.
-function resolve(tools, spec) {
+// `opts.noToolContent`: for the remote server without --tool-content.
+function resolve(tools, spec, opts) {
+  const closed = (/** @type {string} */ name) => !!(opts && opts.noToolContent) && TOOL_CONTENT.has(name);
   const raw = spec == null || spec === '' ? 'readonly' : String(spec);
   const byName = new Map();
   tools.forEach(function (t) {
@@ -168,12 +189,14 @@ function resolve(tools, spec) {
   tokens.forEach(function (tok) {
     if (tok === 'readonly') {
       tools.forEach(function (t) {
-        if (isReadOnly(t) && REVIEWED.has(t.name) && !isDenied(t.name)) names.add(t.name);
+        if (isReadOnly(t) && REVIEWED.has(t.name) && !isDenied(t.name) && !closed(t.name)) names.add(t.name);
       });
     } else if (tok === 'all') {
       tools.forEach(function (t) {
-        if (!isDenied(t.name) && !isUnreviewed(t)) names.add(t.name);
+        if (!isDenied(t.name) && !isUnreviewed(t) && !closed(t.name)) names.add(t.name);
       });
+    } else if (byName.has(tok) && closed(tok)) {
+      throw new Error("--tools: '" + tok + "' returns the content of tool calls; add --tool-content to send that out");
     } else if (byName.has(tok)) {
       names.add(tok);
       // The documented escape hatch stays, but nobody opens a credential-surface tool by accident.
@@ -196,4 +219,4 @@ function resolve(tools, spec) {
   return { names: names, spec: raw, warnings: warnings };
 }
 
-export { DENYLIST, REVIEWED, resolve, isReadOnly, isDenied, isUnreviewed };
+export { DENYLIST, REVIEWED, TOOL_CONTENT, resolve, isReadOnly, isDenied, isUnreviewed };

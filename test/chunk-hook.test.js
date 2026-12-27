@@ -72,7 +72,9 @@ const TODAY = {
   images: 'a664d609123522ab83cee349',
 };
 
-const digest = (rows) => sha([rows, rows.maskedChunks, rows.modelMaskedChunks, rows.secretsMasked]);
+// `tr`, the parts that a remote client does not get, came later (FAB-5767).
+const digest = (rows) =>
+  sha([rows.map((r) => ({ ...r, tr: undefined })), rows.maskedChunks, rows.modelMaskedChunks, rows.secretsMasked]);
 
 for (const name of Object.keys(CORPUS)) {
   test('without split and header the chunks are byte-identical to before: ' + name, function () {

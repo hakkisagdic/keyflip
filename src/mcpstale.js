@@ -320,7 +320,7 @@ function delegateCall(toolName, args, opts) {
         /* ignore EPIPE if child exited early */
       });
       try {
-        const remote = opts.remote ? { remote: true } : {};
+        const remote = opts.remote ? { remote: true, toolContent: !!opts.toolContent } : {};
         child.stdin.write(JSON.stringify(Object.assign({ tool: toolName, arguments: args || {} }, remote)) + '\n');
         child.stdin.end();
       } catch {

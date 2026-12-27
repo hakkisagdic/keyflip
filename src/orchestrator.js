@@ -22,6 +22,7 @@ import * as groups from './groups.js';
 import * as session from './session.js';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
+import { note } from './remoteview.js';
 import * as _policy from './policy.js';
 import * as _mcprun from './mcprun.js';
 import * as _mcpset from './mcpset.js';
@@ -366,6 +367,14 @@ function mcpNeedConfirm(args) {
     throw new Error('confirmation required: ask the user first, then call again with confirm=true');
 }
 
+// A job as a remote MCP client gets it: of what the command printed only the length.
+function withoutOutput(job) {
+  if (!job) return job;
+  const out = Object.assign({}, job);
+  for (const k of ['result', 'error']) if (typeof out[k] === 'string' && out[k]) out[k] = note(out[k].length);
+  return out;
+}
+
 const mcpTools = [
   {
     name: 'keyflip_jobs',
@@ -381,9 +390,10 @@ const mcpTools = [
       additionalProperties: false,
     },
     annotations: MCP_RO,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       args = args || {};
-      if (args.id) return { job: get(ctx, String(args.id)) };
+      const shown = deps && deps.remote && !deps.toolContent ? withoutOutput : (j) => j;
+      if (args.id) return { job: shown(get(ctx, String(args.id))) };
       let jobs = list(ctx);
       if (args.status) {
         const st = String(args.status);
@@ -391,7 +401,7 @@ const mcpTools = [
           return j.status === st;
         });
       }
-      return { jobs: jobs };
+      return { jobs: jobs.map(shown) };
     },
   },
   {

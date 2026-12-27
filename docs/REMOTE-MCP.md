@@ -132,12 +132,45 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
   next to `readonly`, or a denylisted tool: `--tools readonly,keyflip_switch`.
 
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
-`redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call). Every string a tool
-returns is masked before it leaves: known secret shapes everywhere, values of fields named like a credential, and in free
-text (conversations, prompts, notes, log and error lines) and command lines also what follows a password's or token's name
-and what looks like a key. In a command line that is the value of an option or a variable named like a secret
-(`--access-token V`, `X_KEY=V`, `$env:X_KEY="V"`) and of the options some programs use for one (`curl -u user:V`, `mysql -pV`,
-`docker login -p V`), also in JSON and YAML; `--key-file path`, `--max-tokens 4096` and `sort_key=name` stay. E-mail
+`redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call).
+
+**What tools were given and what they printed is not sent.** A remote client reads what people and models wrote. Of a tool
+it gets the name and how long the text was: `[tool content, 1234 characters, not sent to a remote client]`. This holds for
+
+- the output of a tool, also of a command typed at the prompt (`! ls`), in `keyflip_conv_show`, `keyflip_conv_search`,
+  `keyflip_conv_context` and the timeline of `keyflip_threads`; a chat that begins with one gets its title from what
+  the person wrote, or none, and `keyflip_conv_export` names its file so;
+- what an app puts around the words of a person: a selected text or an open file of the editor (`<ide_selection>`), reminders,
+  the output that a command file or a hook brings in. The words of the person stay;
+- what a sub-agent was told to do, for a tool started it, and what a hook or a notice of the app put in. Its answers stay;
+- pictures: only their label is sent, and of one that a tool made nothing is told. `keyflip_conv_search` with `images: true`
+  is refused, because it finds a picture by what it shows;
+- the result and the error of a job (`keyflip_jobs`), and every field named like an output (`stdout`, `stderr`, `output`,
+  `tool_input`, `diff`, ...);
+- errors: the client gets what keyflip says of a failure, one line of at most 300 characters, not what a program printed;
+- a field that holds a command line (`command`, `cmd`, `args`, `argv`, `entrypoint`, also as a list), and a permission
+  rule of Claude Code: the client gets the program and what is known to be harmless: one-letter options, a short list of
+  long ones, a method after `-X`, a number after `--port`. Commands of keyflip itself are shown whole. Of `env` and
+  `headers` only the names are shown;
+- the tools that answer with nothing else (`TOOL_CONTENT` in `src/mcpexpose.js`: `keyflip_conv_writes`, `keyflip_conv_image`,
+  `keyflip_sessions`, `keyflip_sessions_export`, `keyflip_foreign_export`, `keyflip_handoff`, `keyflip_chat`,
+  `keyflip_rules_show`, `keyflip_rules_emit`, `keyflip_context_read`, `keyflip_job_run`, `keyflip_fanout`,
+  `keyflip_swarm_run`, `keyflip_swarm_results`), and `raw: true` of the conversation
+  tools. They are refused, also when `--tools` names them.
+
+`keyflip mcp --http --tool-content` sends all of this after all, masked like any other text. It is a word on the command line
+of the server, off by default, so nobody can switch it on from outside. No mask knows every secret that a command can hold or
+print: use it only when everyone who can sign in may see what your tools saw. The same holds for a tool that acts
+(`--tools all`, or its name): who can start a command with `keyflip_run_start` can read what it reads.
+
+A conversation index of an older keyflip does not say which text a tool wrote. Until `keyflip conv index` has read such a
+chat again (the next run does it by itself), a remote client finds no text of it in a search and sees no title; a chat whose
+file is gone stays closed for remote clients.
+
+Every string that is sent is masked before it leaves: known secret shapes everywhere, values of fields named like a
+credential, and in free text (conversations, prompts, notes, log lines) also what follows a password's or token's name and
+what looks like a key. That includes the value of an option or a variable named like a secret (`--access-token V`, `X_KEY=V`,
+`$env:X_KEY="V"`), also in JSON and YAML; `--key-file path`, `--max-tokens 4096` and `sort_key=name` stay. E-mail
 addresses are cut to `o…@example.com`; use the account's name to refer to it. A text is masked before it is cut
 (`max_chars`, `budget`, titles, previews, snippets, the pieces of a long turn) and before a format is made of it, and `grep`
 of `keyflip_audit_log`, `search` of `keyflip_conv_list` and `keyflip_cowork`, `query` and `path` of `keyflip_conv_writes`,
@@ -146,7 +179,9 @@ Where a text was stored cut, the beginning of a key is masked by its prefix (`gh
 Nothing tells whether a title was cut, so the end of every title is read this way: a last word that only begins like a key
 (`ACL`), or the port at the end of a URL, is masked too, and a search in titles does not find it.
 
-**What masking promises.** Masked are keys, tokens, passwords and e-mail addresses. Phone numbers, names, postal addresses
+**What masking promises.** In what people and models wrote, keys and tokens of a known shape, e-mail addresses, and values
+that a name gives away are masked. It is no full guarantee: a password that nothing names, like the last word of
+`vault login …` in a message, stays readable. Do not open the server to anyone who may not read your chats. Phone numbers, names, postal addresses
 and ID numbers are not. The slug of a thread is shown as it is, because you address the thread with it. Without `slug` it is
 made from the title, so do not name a thread after a private value.
 
@@ -188,7 +223,8 @@ empty `--tools=` is `readonly`. Only `--allow-host` and `--allow-origin` may be 
 Everything after `keyflip mcp` is read strictly. These are refused with a usage error (exit 2), never ignored:
 an unknown flag or extra word, a flag the chosen form does not use (`--port` without `--http`), two forms at
 once (`--http --register`), a repeated flag, a missing or empty value (other than for `--tools`), a value that
-starts with `--`, and a switch with a value (`--http=1`, `--trust-proxy=yes`).
+starts with `--`, and a switch with a value (`--http=1`, `--trust-proxy=yes`,
+`--tool-content=yes`).
 
 Each remote call writes one line to keyflip's action log (`<config dir>/logs/keyflip.log`): time, client id
 and tool name. Arguments are never logged. Control characters in a logged value (CR, LF, ...) are written
