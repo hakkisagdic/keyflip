@@ -803,8 +803,24 @@ function splitPipeline(stmtText) {
   return stages;
 }
 
+// Where the `(…)` ends that text[i] stands in, or -1.
+function groupEnd(text, i) {
+  let depth = 1;
+  let quote = '';
+  for (let j = i; j < text.length; j++) {
+    const ch = text[j];
+    if (ch === '\\' && quote !== "'") j++;
+    else if (quote) quote = ch === quote ? '' : quote;
+    else if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return j + 1;
+  }
+  return -1;
+}
+
 function tokenizeStage(stageText) {
   const tokens = [];
+  let open = true;
   let i = 0;
   const n = stageText.length;
 
@@ -837,9 +853,12 @@ function tokenizeStage(stageText) {
       i = j;
       continue;
     }
-    // A sign between two commands that are not split here, as in `(a; b)` and `$(a | b)`, or the one of `<&3`
+    // A sign between two commands that are not split here, as in `(a; b)` and `$(a | b)`: the rest of them is not read.
+    // Or the one of `<&3`.
     if (/[|;&]/.test(stageText[i])) {
-      i++;
+      const end = open ? groupEnd(stageText, i) : -1;
+      if (end === -1) open = false; // nor is one found further on
+      i = end === -1 ? i + 1 : end;
       continue;
     }
 
@@ -1176,6 +1195,7 @@ function classifyBash(command, initialCwd, homeDir) {
   const statements = splitShellStatements(commandText);
   const results = [];
   let effectiveCwd = initialCwd || null;
+  let listCwd = effectiveCwd; // where the list of commands that `stmt` stands in began
 
   for (const stmt of statements) {
     const stages = splitPipeline(stmt.text);
@@ -1214,7 +1234,6 @@ function classifyBash(command, initialCwd, homeDir) {
 
       // Update working directory tracking across `cd` statements
       if (cmdName === 'cd' && stages.length === 1 && redirects.length === 0) {
-        if (stmt.op === '&') continue; // in the background it moves nobody else
         const dest = args.find((a) => a.value !== '--');
         if (!dest || dest.dynamic || dest.value === '-') {
           effectiveCwd = null;
@@ -1324,6 +1343,9 @@ function classifyBash(command, initialCwd, homeDir) {
       // Carry pure heredoc output forward to the next pipeline stage
       pipedHeredoc = redirects.length === 0 && pureLocalHeredoc ? pureLocalHeredoc : null;
     }
+    // `cd sub && make &` runs in the background and moves nobody else.
+    if (stmt.op === '&') effectiveCwd = listCwd;
+    if (stmt.op !== '&&' && stmt.op !== '||') listCwd = effectiveCwd;
   }
   return results;
 }

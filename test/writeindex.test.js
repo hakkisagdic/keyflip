@@ -847,6 +847,24 @@ test('classifyBash(): a command with a single &, or a sign between commands insi
     ['cd sub & a > x.txt', [['/w/x.txt', 'redirect']]],
     ['cd sub && a > x.txt &', [['/w/sub/x.txt', 'redirect']]],
     ['a |& tee a.txt', [['/w/a.txt', 'tee']]],
+    [
+      'cd sub && a > x.txt & b > y.txt',
+      [
+        ['/w/sub/x.txt', 'redirect'],
+        ['/w/y.txt', 'redirect'],
+      ],
+    ],
+    ['cd sub; a & b > y.txt', [['/w/sub/y.txt', 'redirect']]],
+    // Of what stands in (…) only the first command is read, and all that comes after it.
+    ['echo "$(a)" $(b | c ")") > x.txt', [['/w/x.txt', 'redirect']]],
+    ['(cd sub && make > x.txt)', []],
+    [
+      '(a > x.txt; b > y.txt) > z.txt',
+      [
+        ['/w/x.txt', 'redirect'],
+        ['/w/z.txt', 'redirect'],
+      ],
+    ],
     // These hold an & that ends no command.
     ['a &> x.txt', [['/w/x.txt', 'redirect']]],
     ['a &>> x.txt', [['/w/x.txt', 'append-cmd']]],

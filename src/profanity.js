@@ -463,9 +463,9 @@ function createFilter(opts) {
             break;
           }
         }
-        // Letters that follow a word belong to it, however many there are.
+        // Letters that follow a word belong to it, however many there are, also those written as a digit.
         if (matchedEnd === i + SPACED_MAX - 1)
-          while (matchedEnd + 1 < pieces.length && HAS_LETTER_RE.test(pieces[matchedEnd + 1].ch)) matchedEnd++;
+          while (matchedEnd + 1 < pieces.length && /[\p{L}013457]/u.test(pieces[matchedEnd + 1].ch)) matchedEnd++;
         if (matchedEnd !== -1) {
           const start = pieces[i].s;
           const end = pieces[matchedEnd].e;
