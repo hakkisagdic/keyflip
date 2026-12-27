@@ -6199,7 +6199,8 @@ const TOOLS = [
       const cwd = row.cwd && fs.existsSync(row.cwd) ? row.cwd : process.cwd();
       const sc = sessions.sendCommand(row, String(args.message), { fork: !!args.fork });
       let env = process.env,
-        resolved = null;
+        resolved = null,
+        note = null;
       if (args.account) {
         resolved = core.resolveProfile(ctx, String(args.account));
         if (!resolved) throw new Error("no such account: '" + args.account + "'");
@@ -6222,7 +6223,7 @@ const TOOLS = [
       if (resolved) {
         const l2 = await lock.acquire(ctx.configDir);
         try {
-          _session.syncBack(ctx, resolved);
+          note = _session.endSession(ctx, resolved).note;
         } catch (e) {
           /* best-effort */
         } finally {
@@ -6230,8 +6231,14 @@ const TOOLS = [
         }
       }
       if (r.status !== 0)
-        throw new Error('claude exited ' + r.status + (r.stderr ? ': ' + String(r.stderr).trim().slice(0, 200) : ''));
-      return { session: row.sessionId, as: resolved || null, reply: String(r.stdout || '').trim() };
+        throw new Error(
+          'claude exited ' +
+            r.status +
+            (r.stderr ? ': ' + String(r.stderr).trim().slice(0, 200) : '') +
+            (note ? '\n' + note : ''),
+        );
+      const out = { session: row.sessionId, as: resolved || null, reply: String(r.stdout || '').trim() };
+      return note ? Object.assign(out, { note: note }) : out;
     },
   },
   {

@@ -21,6 +21,9 @@ import * as _capturekeep from './capturekeep.js';
 import * as claudeCfg from './claude.js';
 import { atomicWrite } from './fsutil.js';
 import { safeCause } from './redact.js';
+import * as identity from './identity.js';
+import * as longtoken from './longtoken.js';
+import * as _log from './log.js';
 
 const SHARED_ITEMS = ['settings.json', 'keybindings.json', 'CLAUDE.md', 'skills', 'commands', 'agents'];
 const SHARE_MANIFEST = '.keyflip-shared.json';
@@ -162,6 +165,19 @@ function syncShared(ctx, dir, share, extra) {
 // Seed (or refresh) the session profile from the stored account. Returns the dir.
 function prepareSession(ctx, name, opts) {
   opts = opts || {};
+  const dir = sessionDir(ctx, name);
+  // What the last session left in the folder and nothing saved yet (it was killed, or started by `launch-cmd`).
+  if (fs.existsSync(dir)) {
+    const foreign = sameAccount(ctx, name, identityOf(dir)) === false;
+    if (foreign && identity.parallelSession(ctx, name))
+      throw new Error(
+        "a parallel session of '" + name + "' is running and was signed in to another account; end that session first",
+      );
+    const left = endSession(ctx, name, { atStart: true });
+    if (left.note && opts.onNote) opts.onNote(left.note);
+    if (left.keepFailed || left.result === 'error')
+      throw new Error("the login in the session folder of '" + name + "' could not be saved, so it was left: " + dir);
+  }
   const blob = ctx.store.getProfile(name);
   if (!blob)
     throw new Error("profile '" + name + "' has no stored CLI credentials — run 'keyflip add' while logged into it");
@@ -172,7 +188,6 @@ function prepareSession(ctx, name, opts) {
     throw new Error("profile '" + name + "' credentials are unreadable — re-add the account", { cause: safeCause(e) });
   }
 
-  const dir = sessionDir(ctx, name);
   fs.mkdirSync(dir, { recursive: true });
   atomicWrite(path.join(dir, '.credentials.json'), blob, 0o600);
 
@@ -181,8 +196,11 @@ function prepareSession(ctx, name, opts) {
   const cfgPath = path.join(dir, '.claude.json');
   const existing = claudeCfg.readConfig(cfgPath) || {};
   existing.hasCompletedOnboarding = true;
+  // Never the identity of whoever was signed in here before.
   if (meta.oauthAccount) existing.oauthAccount = meta.oauthAccount;
+  else delete existing.oauthAccount;
   if (meta.userID) existing.userID = meta.userID;
+  else delete existing.userID;
   claudeCfg.writeConfig(cfgPath, existing);
 
   syncShared(ctx, dir, opts.share !== false, opts.shareHistory ? ['projects'] : []);
@@ -302,42 +320,216 @@ function launchCommand(ctx, name, opts) {
   };
 }
 
-// After the session exits: if Claude rotated the token in-session, persist the
-// fresh credentials back into the stored profile so it never goes stale.
-function syncBack(ctx, name) {
-  const p = path.join(sessionDir(ctx, name), '.credentials.json');
-  if (!profiles.exists(ctx.configDir, name)) {
-    // Removed meanwhile: nothing brings its login back, and the one the session wrote since then goes too.
-    fs.rmSync(p, { force: true });
-    return false;
-  }
-  let blob;
-  try {
-    blob = fs.readFileSync(p, 'utf8');
-  } catch (e) {
-    return false;
-  } // migrated to keychain or gone
+// ---- whose login a config directory holds, and saving it back (the parallel session's and the job's, accountdir.js) ----
+
+function expiresOf(blob) {
   try {
     const d = JSON.parse(blob);
-    if (!d || !d.claudeAiOauth || !d.claudeAiOauth.accessToken) return false;
-  } catch (e) {
-    return false;
+    const e = d && d.claudeAiOauth && d.claudeAiOauth.expiresAt;
+    return typeof e === 'number' && isFinite(e) ? e : 0;
+  } catch {
+    return 0;
   }
-  let prev = null;
+}
+
+// The identity the directory is signed in to (.claude.json oauthAccount), and whether it is `name`.
+function identityOf(dir) {
+  const cfg = claudeCfg.readConfig(path.join(dir, '.claude.json')) || {};
+  return cfg.oauthAccount && typeof cfg.oauthAccount === 'object' ? cfg.oauthAccount : null;
+}
+function sameAccount(ctx, name, acct) {
+  return sameIdentity(savedIdentity(ctx, name), acct);
+}
+// Whose login `name` is, as saved: an account that was added from a file or shared can have its e-mail only. null: not known.
+function savedIdentity(ctx, name) {
+  const meta = profiles.read(ctx.configDir, name) || {};
+  const o = meta.oauthAccount;
+  if (o && (o.accountUuid || o.emailAddress)) return o;
+  return meta.email ? { emailAddress: meta.email } : null;
+}
+function sameIdentity(want, acct) {
+  if (!want || !acct) return null; // cannot tell
+  if (want.accountUuid && acct.accountUuid) return want.accountUuid === acct.accountUuid;
+  if (want.emailAddress && acct.emailAddress)
+    return String(want.emailAddress).toLowerCase() === String(acct.emailAddress).toLowerCase();
+  return null;
+}
+
+// The account `name` was removed. Is `dir` certainly signed in to another one? Then its login is nobody's to delete.
+function isOthersAfterRemoval(ctx, name, dir) {
+  const was = profiles.listTombstones(ctx.configDir).find((t) => t && t.name === name);
+  const want = was ? { accountUuid: was.accountUuid, emailAddress: was.email } : null;
+  return sameIdentity(want, identityOf(dir)) === false;
+}
+
+// After Claude renewed the login inside `dir`, keep the saved login of `name` current. Only this account's own saved
+// login is ever written: the directory must be signed in to that account, and only a newer credential that can still
+// renew replaces it. read(): the directory's credential, or null.
+// opts.nameless: see below. opts.atStart: before a session starts.
+// opts.overOneYear: a full login made in the directory also replaces a saved one-year token, which expires later.
+function saveBack(ctx, name, dir, read, opts) {
+  let same = sameAccount(ctx, name, identityOf(dir));
+  // Nobody knows whose login `name` is. Not saving a renewal would leave it with a spent one, so it is saved unless it is
+  // another saved account's, and the one it replaces is kept.
+  const nameless = !!(opts && opts.nameless) && same === null && !savedIdentity(ctx, name);
+  if (nameless) same = !ownerOf(ctx, identityOf(dir));
+  if (same === false) return { account: name, result: 'wrong-account' };
+  if (same === null) return { account: name, result: 'unverified' };
+  const cur = read();
+  if (!cur) return { account: name, result: 'no-credential' };
+  let prev;
   try {
     prev = ctx.store.getProfile(name);
   } catch (e) {
-    prev = null;
+    // It may be the newer one: nothing is written over a login that cannot be read.
+    return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
   }
-  if (blob === prev) return false;
-  // A session that ended signed out of its refresh token must not replace a renewable login.
-  if (!_capturekeep.cliVerdict(prev, blob).ok) return false;
+  if (cur === prev) return { account: name, result: 'same' };
+  // Before a session starts, the login in its folder can be an old one: a saved one that does not say how long it lasts
+  // was imported and is not known to be older.
+  if (opts && opts.atStart && prev && !expiresOf(prev)) return { account: name, result: 'saved-is-newer' };
+  const upgrade =
+    !!(opts && opts.overOneYear) &&
+    longtoken.isLongLived(prev) &&
+    !longtoken.isLongLived(cur) &&
+    longtoken.isUsable(cur);
+  if (prev && !upgrade && expiresOf(cur) <= expiresOf(prev)) return { account: name, result: 'saved-is-newer' };
+  if (!_capturekeep.cliVerdict(prev, cur).ok) return { account: name, result: 'refused' };
+  if (nameless && prev && !_capturekeep.backupCli(ctx, name, prev))
+    return { account: name, result: 'error', error: 'the login it replaces could not be kept' };
   try {
-    ctx.store.setProfile(name, blob);
-    return true;
+    ctx.store.setProfile(name, cur);
+    return { account: name, result: 'saved' };
   } catch (e) {
-    return false;
+    return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
   }
+}
+
+// After the session exits. A renewed login goes back to the saved account. Another account's (`/login` in the session),
+// or one that nobody can tell, is saved to no account: it stays in the folder, a dated backup keeps it (the next session
+// writes over the folder), and `note` says so with the command that saves it.
+// -> { result, note, keepFailed }
+function endSession(ctx, name, opts) {
+  const done = (result) => ({ result: result, note: null, keepFailed: false });
+  const dir = sessionDir(ctx, name);
+  if (!profiles.exists(ctx.configDir, name)) {
+    // Removed meanwhile: nothing brings its login back, and the one the session wrote since then goes too.
+    if (!isOthersAfterRemoval(ctx, name, dir)) fs.rmSync(path.join(dir, '.credentials.json'), { force: true });
+    return done('removed');
+  }
+  let blob = null;
+  let unreadable = false;
+  try {
+    blob = fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8');
+    const d = JSON.parse(blob);
+    if (!d || !d.claudeAiOauth || !d.claudeAiOauth.accessToken) blob = null;
+  } catch (e) {
+    blob = null; // migrated to the Keychain, gone or damaged
+    unreadable = !!(e && e.code && e.code !== 'ENOENT');
+  }
+  const r = saveBack(ctx, name, dir, () => blob, {
+    nameless: true,
+    atStart: !!(opts && opts.atStart),
+    overOneYear: !(opts && opts.atStart),
+  });
+  const foreign = r.result === 'wrong-account';
+  if (!foreign && r.result !== 'unverified') return done(r.result);
+  let changed = !!blob;
+  try {
+    changed = changed && blob !== ctx.store.getProfile(name);
+  } catch {
+    /* not known to be the saved one */
+  }
+  if (!foreign && !changed && !unreadable) return done(r.result);
+  let kept = { dir: null, isNew: false };
+  if (changed) {
+    try {
+      kept = _capturekeep.keepUnconfirmed(ctx, name, blob);
+    } catch {
+      /* told below */
+    }
+    if (kept.isNew)
+      _log.log(
+        'session: the login in the session folder of ' +
+          name +
+          (foreign ? " is another account's" : ' does not say whose it is') +
+          '; it was not saved' +
+          (kept.dir ? ' and is kept as ' + path.basename(kept.dir) : ''),
+      );
+  }
+  return {
+    result: r.result,
+    // At the next start only what nobody was told yet.
+    note: opts && opts.atStart && kept.dir && !kept.isNew ? null : noteOf(ctx, name, dir, foreign, kept.dir),
+    keepFailed: unreadable || (changed && !kept.dir),
+  };
+}
+
+// The saved account that `acct` certainly is, else undefined.
+function ownerOf(ctx, acct) {
+  return profiles.list(ctx.configDir).find((n) => sameAccount(ctx, n, acct) === true);
+}
+
+function noteOf(ctx, name, dir, foreign, kept) {
+  const acct = identityOf(dir) || {};
+  const email = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/.test(String(acct.emailAddress || '')) ? acct.emailAddress : null;
+  const lines = [
+    (foreign
+      ? 'this session was signed in to ' + (email || 'another account') + ", not to '" + name + "'"
+      : "the session does not say which account it was signed in to ('" + name + "' or another)") +
+      ": its login was not saved, and the saved login of '" +
+      name +
+      "' is unchanged.",
+    'It is still in ' + dir + (kept ? ', with a copy in ' + kept : '') + '.',
+  ];
+  if (!foreign) {
+    if (kept)
+      lines.push(
+        "If it is the login of '" +
+          name +
+          "': keyflip restore-capture " +
+          name +
+          ' --surface cli --from ' +
+          path.basename(kept),
+      );
+    return lines.join('\n');
+  }
+  const names = profiles.list(ctx.configDir);
+  const owner = ownerOf(ctx, acct);
+  if (owner) lines.push("'" + owner + "' is saved already and keeps its own login.");
+  if (!email) return lines.join('\n');
+  const base =
+    profiles
+      .sanitizeName(email)
+      .replace(/^[^a-z0-9]+/, '')
+      .slice(0, 40) || 'account';
+  let to = owner || base;
+  for (let i = 2; !owner && (names.indexOf(to) !== -1 || !profiles.isValidName(to)); i++) {
+    if (i > 99) return lines.join('\n');
+    to = base + '-' + i;
+  }
+  // On macOS the file can be older than the login, which Claude keeps in the Keychain: a new sign-in is the sure way.
+  if (kept && ctx.platform !== 'darwin') {
+    const file = path.join(kept, 'cli.json');
+    lines.push(
+      'To save this one as ' +
+        "'" +
+        to +
+        "': keyflip add " +
+        to +
+        ' --token ' +
+        (ctx.platform === 'win32' ? psQuote(file) : posixQuote(file)) +
+        ' --email ' +
+        email +
+        (owner ? ' --force' : ''),
+    );
+  } else lines.push("To save it as '" + to + "': keyflip login " + to + ' --email ' + email);
+  return lines.join('\n');
+}
+
+// -> true when a renewed login was saved back to the account.
+function syncBack(ctx, name) {
+  return endSession(ctx, name).result === 'saved';
 }
 
 export {
@@ -345,6 +537,13 @@ export {
   sessionEnv,
   launchCommand,
   syncBack,
+  endSession,
+  saveBack,
+  expiresOf,
+  identityOf,
+  sameAccount,
+  sameIdentity,
+  isOthersAfterRemoval,
   sessionDir,
   surfaceProfileDir,
   syncShared,

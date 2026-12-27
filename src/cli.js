@@ -16973,7 +16973,7 @@ async function cmdSend(ctx, rest) {
 
     let dir;
     await withLock(ctx, function () {
-      dir = session.prepareSession(ctx, resolved, { share: true, shareHistory: true });
+      dir = session.prepareSession(ctx, resolved, { share: true, shareHistory: true, onNote: saySessionNote });
     });
     env = session.sessionEnv(ctx, dir).env;
   }
@@ -16999,12 +16999,17 @@ async function cmdSend(ctx, rest) {
   if (resolved)
     await withLock(ctx, function () {
       try {
-        session.syncBack(ctx, resolved);
+        saySessionNote(session.endSession(ctx, resolved).note);
       } catch (e) {
         /* best-effort */
       }
     });
   process.exitCode = typeof r.status === 'number' ? r.status : 1;
+}
+
+// A parallel session that ended with a login that was not saved (session.endSession).
+function saySessionNote(note) {
+  if (note) process.stderr.write(style.warn('⚠️  ') + note.replace(/\n/g, '\n   ') + '\n');
 }
 
 async function cmdResume(ctx, rest) {
@@ -17059,7 +17064,7 @@ async function cmdResume(ctx, rest) {
 
     let dir;
     await withLock(ctx, function () {
-      dir = session.prepareSession(ctx, name, { share: true, shareHistory: true });
+      dir = session.prepareSession(ctx, name, { share: true, shareHistory: true, onNote: saySessionNote });
     });
     const se = session.sessionEnv(ctx, dir);
     print('Resuming as ' + em + ' (this terminal only)…');
@@ -17067,7 +17072,7 @@ async function cmdResume(ctx, rest) {
     const r = _child_process.spawnSync(bin, rc.args, { stdio: 'inherit', cwd: cwd, env: se.env });
     await withLock(ctx, function () {
       try {
-        session.syncBack(ctx, name);
+        saySessionNote(session.endSession(ctx, name).note);
       } catch (e) {
         /* best-effort */
       }
@@ -18243,7 +18248,7 @@ async function cmdRun(ctx, rest) {
   }
   let prepOk = false;
   try {
-    dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory });
+    dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory, onNote: saySessionNote });
     prepOk = true;
   } finally {
     if (prepOk) {
@@ -18281,7 +18286,9 @@ async function cmdRun(ctx, rest) {
   if (syncLock) {
     let syncOk = false;
     try {
-      if (session.syncBack(ctx, name)) print('  ↳ session token rotated — saved back to the profile.');
+      const ended = session.endSession(ctx, name);
+      if (ended.result === 'saved') print('  ↳ session token rotated — saved back to the profile.');
+      saySessionNote(ended.note);
       syncOk = true;
     } finally {
       if (syncOk) {
@@ -18364,15 +18371,22 @@ async function cmdAddToken(ctx, rest, dryRun) {
       return;
     }
   }
+  // A new login of the same account: the one it replaces is kept, and so is what else is known of the account.
+  const old = profiles.read(ctx.configDir, name);
+  const same = !!(old && email && String(old.email || '').toLowerCase() === email.toLowerCase());
+  if (same) {
+    const prev = ctx.store.getProfile(name);
+    if (prev && prev !== raw.trim()) _capturekeep.backupCli(ctx, name, prev);
+  }
   ctx.store.setProfile(name, raw.trim());
-  profiles.write(ctx.configDir, {
-    name: name,
-    email: email || '',
-    oauthAccount: email ? { emailAddress: email } : {},
-    userID: '',
-    savedAt: ctx.now(),
-    tokenImport: true,
-  });
+  profiles.write(
+    ctx.configDir,
+    Object.assign(same ? old : { email: email || '', oauthAccount: email ? { emailAddress: email } : {}, userID: '' }, {
+      name: name,
+      savedAt: ctx.now(),
+      tokenImport: true,
+    }),
+  );
   logmod.log('token import: ' + name);
   print(style.ok('✅') + " imported '" + name + "'" + (email ? ' (' + email + ')' : '') + '.');
 }

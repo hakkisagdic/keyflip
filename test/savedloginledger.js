@@ -5,7 +5,6 @@
 
 // { file: { function: number of writes } }
 export const AROUND = {
-  'accountdir.js': { syncBack: 1 },
   'browser.js': { saveSession: 2, forgetAccount: 1 },
   'capturekeep.js': { backup: 4, forgetAccount: 2, saveCli: 1, restore: 2 },
   'cli.js': { cmdAddToken: 1, wipeKeyflipData: 2 },
@@ -17,14 +16,13 @@ export const AROUND = {
   'login.js': { performLogin: 1, captureFromIso: 1, performLoginManual: 1, performLongLived: 2 },
   'oauth.js': { refreshOneInternal: 1 },
   'qoder.js': { capture: 2, removeCapture: 1 },
-  'session.js': { syncBack: 2 },
+  'session.js': { saveBack: 1, endSession: 1 },
   'transfer.js': { applyImport: 1 },
   'stores/file.js': { '(top)': 3 },
   'stores/index.js': { '(top)': 7 },
 };
 
 export const OTHER = {
-  'accountdir.js': { prepare: 3, forgetDir: 2 },
   'antigravity.js': { writeActive: 1, writeLastUsage: 1, capture: 2 },
   'appauth.js': {
     copyCookieDb: 2,

@@ -545,6 +545,14 @@ function removalBlocker(ctx, name) {
   return null;
 }
 
+function savedLoginOf(ctx, name) {
+  try {
+    return ctx.store.getProfile(name);
+  } catch {
+    return null; // the Keychain does not answer: the identity in the folder decides
+  }
+}
+
 /**
  * Remove a profile: its metadata and every login keyflip saved for it (CLI, desktop app, browsers) with their
  * backups. A non-secret tombstone is recorded so historical attribution and re-add label/tier recovery work.
@@ -560,7 +568,11 @@ function removeProfile(ctx, name) {
   }
   const longLived = _longtoken.storeName(name); // its one-year token, if it had one
   // The job directories first: while the record is there, accountdir.syncBack saves the login it finds in one.
-  const inDirs = _accountdir.forget(ctx, name, { run: /** @type {any} */ (ctx).run });
+  const inDirs = _accountdir.forget(ctx, name, {
+    run: /** @type {any} */ (ctx).run,
+    oauthAccount: meta && meta.oauthAccount,
+    login: savedLoginOf(ctx, name),
+  });
   const copies = [].concat(
     _capturekeep.forgetAccount(ctx, name),
     _browser.forgetAccount(ctx.configDir, name),

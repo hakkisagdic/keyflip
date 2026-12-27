@@ -39,9 +39,10 @@ function envOf(ctx) {
   return process.env;
 }
 
-function isFile(p) {
+function isFile(p, minSize) {
   try {
-    return fs.statSync(p).isFile();
+    const st = fs.statSync(p);
+    return st.isFile() && st.size >= (minSize || 0);
   } catch {
     return false;
   }
@@ -77,7 +78,7 @@ function storePaths(ctx) {
         path.join(local, 'warp', 'Warp', 'data', 'warp.sqlite'),
       ].map((p) => ({ file: p, chats: null })),
     )
-    .filter((s) => isFile(s.file));
+    .filter((s) => isFile(s.file, s.chats ? 0 : 1)); // to SQLite an empty file is a database without tables
 }
 
 // Warp's own file for the list of one of keyflip's copies, else null.

@@ -36,6 +36,8 @@ import { run as execRun } from './exec.js';
 import { hasKeychainConsent } from './keychainconsent.js';
 import { atomicWrite } from './fsutil.js';
 
+const { expiresOf, identityOf, sameAccount, sameIdentity } = session;
+
 const MANIFEST = '.keyflip-shared.json';
 // Left by forget() in a directory whose Keychain copy it could not remove: whatever that copy holds belongs to a
 // removed account, so prepare() treats the directory as another account's.
@@ -48,16 +50,6 @@ function accountsRoot(ctx) {
 function dirOf(ctx, name) {
   if (!profiles.isValidName(name)) throw new Error("invalid account name: '" + name + "'");
   return path.join(accountsRoot(ctx), name, 'claude');
-}
-
-function expiresOf(blob) {
-  try {
-    const d = JSON.parse(blob);
-    const e = d && d.claudeAiOauth && d.claudeAiOauth.expiresAt;
-    return typeof e === 'number' && isFinite(e) ? e : 0;
-  } catch {
-    return 0;
-  }
 }
 
 function oauthBlob(blob) {
@@ -152,16 +144,6 @@ function stop(name, why) {
   return e;
 }
 
-function isKept(ctx, name, blob) {
-  return _capturekeep.list(ctx, name, 'cli').some(function (b) {
-    try {
-      return fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8') === blob;
-    } catch {
-      return false;
-    }
-  });
-}
-
 // The logins a directory holds that prepare() is about to delete or write over are kept as a dated backup of `name`,
 // marked as not confirmed (they can be another account's). One that cannot be read or kept stops prepare().
 function keepReplaced(ctx, name, dir, stored, opts) {
@@ -178,34 +160,20 @@ function keepReplaced(ctx, name, dir, stored, opts) {
   }
   blobs.forEach(function (raw, i) {
     const blob = _login.validBlob(raw);
-    if (!blob || blob === stored || blobs.indexOf(raw) !== i || isKept(ctx, name, blob)) return;
-    const kept = _capturekeep.backupCli(ctx, name, blob, { unconfirmed: true });
-    if (!kept) throw stop(name, 'a copy of its login could not be written');
+    if (!blob || blob === stored || blobs.indexOf(raw) !== i) return;
+    const kept = _capturekeep.keepUnconfirmed(ctx, name, blob);
+    if (kept.dir && !kept.isNew) return;
+    if (!kept.dir) throw stop(name, 'a copy of its login could not be written');
     _log.log(
       'jobs: the login in the job directory of ' +
         name +
         ' was replaced; it is not known to be the login of this account and is kept as ' +
-        path.basename(kept) +
+        path.basename(kept.dir) +
         ' (keyflip restore-capture ' +
         name +
         ' --list)',
     );
   });
-}
-
-// The identity the directory is signed in to (.claude.json oauthAccount), and whether it is `name`.
-function identityOf(dir) {
-  const cfg = claudeCfg.readConfig(path.join(dir, '.claude.json')) || {};
-  return cfg.oauthAccount && typeof cfg.oauthAccount === 'object' ? cfg.oauthAccount : null;
-}
-function sameAccount(ctx, name, acct) {
-  const meta = profiles.read(ctx.configDir, name) || {};
-  const want = meta.oauthAccount || null;
-  if (!want || !acct) return null; // cannot tell
-  if (want.accountUuid && acct.accountUuid) return want.accountUuid === acct.accountUuid;
-  if (want.emailAddress && acct.emailAddress)
-    return String(want.emailAddress).toLowerCase() === String(acct.emailAddress).toLowerCase();
-  return null;
 }
 
 // Which login a headless job on `name` would use: 'oauth' (the saved CLI OAuth profile), 'long-lived'
@@ -303,7 +271,11 @@ async function homeFor(ctx, name, opts) {
   }
   const w = why[name] || '';
   if (/live/.test(w)) return { mode: 'live', dir: null, why: w };
-  if (/parallel session/.test(w)) return { mode: 'session', dir: session.sessionDir(ctx, name), why: w };
+  if (/parallel session/.test(w)) {
+    const dir = session.sessionDir(ctx, name);
+    // After a `/login` to another account in it, that session no longer uses the login of `name`.
+    if (sameAccount(ctx, name, identityOf(dir)) !== false) return { mode: 'session', dir: dir, why: w };
+  }
   return { mode: 'own', dir: dirOf(ctx, name), why: null };
 }
 
@@ -488,34 +460,18 @@ function syncBack(ctx, name, opts) {
   const dir = dirOf(ctx, name);
   if (!fs.existsSync(dir)) return { account: name, result: 'no-dir' };
   if (!profiles.exists(ctx.configDir, name)) {
-    // Removed meanwhile (the rule of session.syncBack): nothing brings its login back, and the one a job wrote since
-    // then goes too.
+    // Removed meanwhile (the rule of session.endSession): nothing brings its login back, and the one a job wrote since
+    // then goes too. Somebody's sign-in to another account is left alone.
+    if (session.isOthersAfterRemoval(ctx, name, dir)) return { account: name, result: 'wrong-account' };
     const stays = forgetDir(ctx, dir, opts, true);
     stays.forEach((s) => _log.log('jobs: ' + name + ' is removed, but ' + s.path + ' stays: ' + s.why));
     return { account: name, result: stays.length ? 'removed-stays' : 'removed' };
   }
   // A one-year-token account holds no renewable login in its directory: nothing to save back.
   if (loginKind(ctx, name) === 'long-lived') return { account: name, result: 'long-lived' };
-  const same = sameAccount(ctx, name, identityOf(dir));
-  if (same === false) return { account: name, result: 'wrong-account' };
-  if (same === null) return { account: name, result: 'unverified' };
-  const cur = dirCredential(ctx, dir, opts);
-  if (!cur) return { account: name, result: 'no-credential' };
-  let prev = null;
-  try {
-    prev = ctx.store.getProfile(name);
-  } catch {
-    prev = null;
-  }
-  if (cur === prev) return { account: name, result: 'same' };
-  if (prev && expiresOf(cur) <= expiresOf(prev)) return { account: name, result: 'saved-is-newer' };
-  if (!_capturekeep.cliVerdict(prev, cur).ok) return { account: name, result: 'refused' };
-  try {
-    ctx.store.setProfile(name, cur);
-    return { account: name, result: 'saved' };
-  } catch (e) {
-    return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
-  }
+  return session.saveBack(ctx, name, dir, function () {
+    return dirCredential(ctx, dir, opts);
+  });
 }
 
 // opts.removed: also the directories of removed accounts that hold a login again.
@@ -564,7 +520,9 @@ function syncAll(ctx, opts) {
 
 // The account is removed: its job directory and the directory of its parallel session (`keyflip run`) keep no login (the
 // credential file and the identity go, and the Keychain copy with explicit Keychain consent; conversation files stay).
-// Where the Keychain copy may remain, the job directory is marked for prepare().
+// Where the Keychain copy may remain, the job directory is marked for prepare(). A directory that somebody signed in to
+// another account (`/login` inside it) is left alone: it may hold the only copy of that login.
+// opts.oauthAccount: the identity the removed account was saved with.
 // -> what stays: [{ path, why }]
 function forget(ctx, name, opts) {
   let dir;
@@ -575,10 +533,26 @@ function forget(ctx, name, opts) {
   }
   return forgetDir(ctx, dir, opts, true).concat(forgetDir(ctx, session.sessionDir(ctx, name), opts, false));
 }
+// Does the file hold the login `blob`, or one with the same access or refresh token?
+function sharesToken(file, blob) {
+  try {
+    const a = JSON.parse(fs.readFileSync(file, 'utf8')).claudeAiOauth;
+    const b = JSON.parse(blob).claudeAiOauth;
+    return ['accessToken', 'refreshToken'].some((k) => !!a[k] && a[k] === b[k]);
+  } catch {
+    return false;
+  }
+}
 function forgetDir(ctx, dir, opts, mark) {
   if (!fs.existsSync(dir)) return [];
   const stays = [];
   const file = path.join(dir, '.credentials.json');
+  const own = !!(opts && opts.login) && sharesToken(file, opts.login); // on macOS the file can be older than the identity
+  if (own) fs.rmSync(file, { force: true });
+  if (sameIdentity(opts && opts.oauthAccount, identityOf(dir)) === false)
+    return fs.existsSync(file) || !noKeychainCopy(ctx, dir, opts)
+      ? [{ path: dir, why: 'it was signed in to another account, so its login was left' }]
+      : [];
   try {
     fs.rmSync(file, { force: true });
   } catch (e) {

@@ -498,9 +498,15 @@ test('conv verify is red and names the store when one could not be read, whole o
   const claude = verify(h, ['--app', 'claude']);
   assert.strictEqual(claude.status, 0, claude.stdout);
   assert.deepStrictEqual(json(claude).verify.stores, []);
-  // A store read in part (here: a copy of Warp's chats without its newest writes) is not whole either.
+  // To SQLite an empty file is a database without tables: nothing is hidden in it.
+  const empty = path.join(h, '.local', 'state', 'warp-terminal', 'warp.sqlite');
+  fs.mkdirSync(path.dirname(empty), { recursive: true });
+  fs.writeFileSync(empty, '');
   fs.rmSync(db);
   fs.rmSync(codex);
+  const green = verify(h);
+  assert.strictEqual(green.status, 0, green.stdout);
+  // A store read in part (here: a copy of Warp's chats without its newest writes) is not whole either.
   const copy = path.join(h, '.config', 'keyflip', 'cloud-chats', 'warp-local');
   fs.mkdirSync(copy, { recursive: true });
   fs.writeFileSync(path.join(copy, 'stable.json'), JSON.stringify({ warpCopy: 1, chats: [], logUnread: true }));

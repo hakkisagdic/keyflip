@@ -6,6 +6,9 @@ import os from 'os';
 import path from 'path';
 import * as session from '../src/session.js';
 import * as core from '../src/core.js';
+import * as profiles from '../src/profiles.js';
+import * as accountdir from '../src/accountdir.js';
+import * as capturekeep from '../src/capturekeep.js';
 import { makeCtx, writeClaude } from './helpers.js';
 import _child_process from 'child_process';
 import { fileURLToPath } from 'url';
@@ -118,13 +121,240 @@ test('syncBack persists a rotated in-session token to the profile (and only then
   const ctx = seeded();
   const dir = session.prepareSession(ctx, 'a', { share: false });
   assert.strictEqual(session.syncBack(ctx, 'a'), false); // unchanged
-  const rotated = JSON.stringify({ claudeAiOauth: { accessToken: 'AT2', refreshToken: 'RT2' } });
+  const rotated = JSON.stringify({
+    claudeAiOauth: { accessToken: 'AT2', refreshToken: 'RT2', expiresAt: 9999999999999 + 1 },
+  });
   fs.writeFileSync(path.join(dir, '.credentials.json'), rotated);
   assert.strictEqual(session.syncBack(ctx, 'a'), true);
   assert.strictEqual(ctx.store.getProfile('a'), rotated);
   fs.writeFileSync(path.join(dir, '.credentials.json'), 'garbage');
   assert.strictEqual(session.syncBack(ctx, 'a'), false); // corrupt never persisted
   assert.strictEqual(ctx.store.getProfile('a'), rotated);
+});
+
+// ---- whose login a session holds when it ends ----
+const HOUR = 3600 * 1000;
+const NOW = Date.now();
+const login = (n, hours) =>
+  JSON.stringify({
+    claudeAiOauth: { accessToken: 'AT-' + n, refreshToken: 'RT-' + n, expiresAt: NOW + (hours || 8) * HOUR },
+  });
+const oneYear = (n) =>
+  JSON.stringify({
+    claudeAiOauth: { accessToken: 'AT-' + n, expiresAt: NOW + 8760 * HOUR, scopes: ['user:inference'] },
+  });
+const who = (n) => ({ accountUuid: 'uuid-' + n, emailAddress: n + '@example.com' });
+function withAccounts(names, overrides) {
+  const ctx = makeCtx(overrides);
+  names.forEach(function (n) {
+    profiles.write(ctx.configDir, { name: n, email: n + '@example.com', oauthAccount: who(n), tier: 'max' });
+    ctx.store.setProfile(n, login(n));
+  });
+  return ctx;
+}
+// What `/login` or a renewal leaves in the session folder. `config`: the .claude.json (null: as it is).
+function leave(dir, blob, config) {
+  if (blob !== null) fs.writeFileSync(path.join(dir, '.credentials.json'), blob);
+  if (config) fs.writeFileSync(path.join(dir, '.claude.json'), config);
+}
+const signedInAs = (n) => JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: who(n) });
+const inFolder = (dir) => fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8');
+const keptLogins = (ctx, n) =>
+  capturekeep.list(ctx, n, 'cli').map((b) => ({
+    blob: fs.readFileSync(path.join(b.dir, 'cli.json'), 'utf8'),
+    unconfirmed: b.files.includes('unconfirmed.txt'),
+  }));
+
+test('a session signed in to another account does not become the saved login; the note says how to save it', function () {
+  const ctx = withAccounts(['work']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('other', 9), signedInAs('other'));
+  const r = session.endSession(ctx, 'work');
+  assert.strictEqual(ctx.store.getProfile('work'), login('work'));
+  assert.strictEqual(inFolder(dir), login('other', 9), 'it stays where it is');
+  assert.strictEqual(r.result, 'wrong-account');
+  assert.match(r.note, /signed in to other@example\.com, not to 'work'/);
+  assert.match(r.note, /keyflip add other --token '[^']+cli\.json' --email other@example\.com$/);
+  assert.ok(!profiles.exists(ctx.configDir, 'other'), 'nothing is saved unasked');
+  // The next session of `work` runs on its own login, and the other one is still there.
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.strictEqual(inFolder(dir), login('work'));
+  assert.deepStrictEqual(keptLogins(ctx, 'work'), [{ blob: login('other', 9), unconfirmed: true }]);
+});
+
+test('a session signed in to another saved account leaves both saved logins and names that account', function () {
+  const ctx = withAccounts(['work', 'home', 'other']);
+  // Same e-mail in other letters, and no account id: still that account.
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('new', 9), JSON.stringify({ oauthAccount: { emailAddress: 'Home@Example.com' } }));
+  const r = session.endSession(ctx, 'work');
+  assert.strictEqual(r.result, 'wrong-account');
+  assert.match(r.note, /'home' is saved already/);
+  assert.match(r.note, /keyflip add home --token .* --force$/);
+  ['work', 'home', 'other'].forEach((n) => assert.strictEqual(ctx.store.getProfile(n), login(n)));
+});
+
+test('a name that is taken by another account is not proposed, and an odd e-mail makes no command', function () {
+  const ctx = withAccounts(['work', 'other']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('new', 9), JSON.stringify({ oauthAccount: { emailAddress: 'other@example.org' } }));
+  assert.match(session.endSession(ctx, 'work').note, /keyflip add other-2 --token/);
+  leave(dir, null, JSON.stringify({ oauthAccount: { emailAddress: "x'; echo@example.org" } }));
+  const note = session.endSession(ctx, 'work').note;
+  assert.match(note, /signed in to another account/);
+  assert.doesNotMatch(note, /keyflip add|echo/);
+});
+
+test('on macOS the note asks for a sign-in: the file can be older than the login in the Keychain', function () {
+  const ctx = withAccounts(['work'], { platform: 'darwin' });
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, null, signedInAs('other'));
+  const note = session.endSession(ctx, 'work').note;
+  assert.match(note, /keyflip login other --email other@example\.com$/);
+  assert.doesNotMatch(note, /--token/);
+});
+
+test('a session that does not say who it is signed in to is not saved, and its login can be restored', function () {
+  for (const config of ['{"hasCompletedOnboarding":true}', '{"oauthAccount":', '{"oauthAccount":{}}']) {
+    const ctx = withAccounts(['work']);
+    const dir = session.prepareSession(ctx, 'work', { share: false });
+    leave(dir, null, config);
+    assert.strictEqual(session.endSession(ctx, 'work').note, null, 'nothing changed: nothing to say');
+    leave(dir, login('renewed', 9), config);
+    const r = session.endSession(ctx, 'work');
+    assert.strictEqual(r.result, 'unverified', config);
+    assert.strictEqual(ctx.store.getProfile('work'), login('work'));
+    assert.strictEqual(inFolder(dir), login('renewed', 9));
+    const from = r.note.match(/keyflip restore-capture work --surface cli --from (\S+)$/);
+    assert.ok(from, r.note);
+    assert.strictEqual(capturekeep.restore(ctx, 'work', 'cli', { from: from[1] }).ok, true);
+    assert.strictEqual(ctx.store.getProfile('work'), login('renewed', 9));
+  }
+});
+
+test('a renewed login of the same account is saved back; an older one, or over an unreadable one, is not', function () {
+  const ctx = withAccounts(['work']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('renewed', 9), signedInAs('work'));
+  assert.deepStrictEqual(session.endSession(ctx, 'work'), { result: 'saved', note: null, keepFailed: false });
+  assert.strictEqual(ctx.store.getProfile('work'), login('renewed', 9));
+  // `keyflip login work` in another terminal while the session ran.
+  ctx.store.setProfile('work', login('newer', 20));
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'saved-is-newer');
+  assert.strictEqual(ctx.store.getProfile('work'), login('newer', 20));
+  leave(dir, login('renewed again', 30), null);
+  const getProfile = ctx.store.getProfile;
+  ctx.store.getProfile = () => {
+    throw new Error('locked');
+  };
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'error');
+  ctx.store.getProfile = getProfile;
+  assert.strictEqual(ctx.store.getProfile('work'), login('newer', 20));
+});
+
+test('a one-year token: a full sign-in to the same account replaces it, another account or an old login does not', function () {
+  const ctx = withAccounts(['work']);
+  ctx.store.setProfile('work', login('dead', -9));
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  ctx.store.setProfile('work', oneYear('work'));
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.strictEqual(ctx.store.getProfile('work'), oneYear('work'), 'the login left in the folder is the older one');
+  assert.strictEqual(inFolder(dir), oneYear('work'));
+  leave(dir, login('other'), signedInAs('other'));
+  assert.strictEqual(session.syncBack(ctx, 'work'), false);
+  assert.strictEqual(ctx.store.getProfile('work'), oneYear('work'));
+  leave(dir, login('full'), signedInAs('work'));
+  assert.strictEqual(session.syncBack(ctx, 'work'), true);
+  assert.strictEqual(ctx.store.getProfile('work'), login('full'));
+});
+
+test('what a killed session left is taken care of before the next one writes over the folder', function () {
+  const ctx = withAccounts(['work']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('renewed', 9), null);
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.strictEqual(ctx.store.getProfile('work'), login('renewed', 9), 'the renewed login of the same account');
+  assert.strictEqual(inFolder(dir), login('renewed', 9));
+
+  leave(dir, login('other', 20), signedInAs('other'));
+  fs.writeFileSync(path.join(ctx.configDir, 'capture-backups'), 'no folder'); // no copy can be made
+  assert.throws(() => session.prepareSession(ctx, 'work', { share: false }), /could not be saved, so it was left/);
+  assert.strictEqual(inFolder(dir), login('other', 20));
+  fs.rmSync(path.join(ctx.configDir, 'capture-backups'));
+
+  // The session that signed in to the other account still runs: its folder is not relabelled under it.
+  fs.mkdirSync(path.join(dir, 'sessions'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'sessions', process.pid + '.json'), JSON.stringify({ pid: process.pid }));
+  assert.throws(() => session.prepareSession(ctx, 'work', { share: false }), /signed in to another account; end that/);
+  assert.strictEqual(inFolder(dir), login('other', 20));
+  assert.strictEqual(ctx.store.getProfile('work'), login('renewed', 9));
+});
+
+test('an account saved without an identity does not take over the one that was signed in to its folder', function () {
+  const ctx = withAccounts(['work']);
+  profiles.write(ctx.configDir, { name: 'work', email: '' });
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('other', 9), signedInAs('other'));
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.ok(!fs.readFileSync(path.join(dir, '.claude.json'), 'utf8').includes('other@example.com'));
+  // Nobody can tell a renewal of `work` from a sign-in to an account that is not saved: it is used, and `work`'s is kept.
+  assert.strictEqual(ctx.store.getProfile('work'), login('other', 9));
+  assert.deepStrictEqual(keptLogins(ctx, 'work'), [{ blob: login('work'), unconfirmed: false }]);
+});
+
+test('an account saved without an identity keeps its renewals, and never takes the login of a saved account', function () {
+  const ctx = withAccounts(['work', 'other']);
+  profiles.write(ctx.configDir, { name: 'work', email: '' });
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('other', 9), signedInAs('other'));
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'wrong-account');
+  assert.strictEqual(ctx.store.getProfile('work'), login('work'));
+  leave(dir, login('renewed', 9), '{}');
+  assert.strictEqual(session.syncBack(ctx, 'work'), true);
+  assert.strictEqual(ctx.store.getProfile('work'), login('renewed', 9));
+  // With its e-mail only (an import, a shared account), that decides.
+  profiles.write(ctx.configDir, { name: 'work', email: 'work@example.com', oauthAccount: {} });
+  leave(dir, login('again', 10), signedInAs('work'));
+  assert.strictEqual(session.syncBack(ctx, 'work'), true);
+  leave(dir, login('third', 11), signedInAs('third'));
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'wrong-account');
+  assert.strictEqual(ctx.store.getProfile('work'), login('again', 10));
+});
+
+test('an old login in the folder does not replace an imported one that does not say how long it lasts', function () {
+  const ctx = withAccounts(['work']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  const imported = JSON.stringify({ claudeAiOauth: { accessToken: 'AT-imported', refreshToken: 'RT-imported' } });
+  ctx.store.setProfile('work', imported);
+  session.prepareSession(ctx, 'work', { share: false });
+  assert.strictEqual(ctx.store.getProfile('work'), imported);
+  assert.strictEqual(inFolder(dir), imported);
+});
+
+test('the note always ends, whatever the e-mail begins with, and is told also at the next start', function () {
+  const ctx = withAccounts(['work', 'ali']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('new', 9), JSON.stringify({ oauthAccount: { emailAddress: '_ali@example.org' } }));
+  assert.match(session.endSession(ctx, 'work').note, /keyflip add ali-2 --token/);
+  leave(dir, null, JSON.stringify({ oauthAccount: { emailAddress: '___@example.org' } }));
+  assert.match(session.endSession(ctx, 'work').note, /keyflip add account --token/);
+  const told = [];
+  leave(dir, login('newer', 10), null);
+  session.prepareSession(ctx, 'work', { share: false, onNote: (n) => told.push(n) });
+  assert.strictEqual(told.length, 1);
+  leave(dir, login('newer', 10), JSON.stringify({ oauthAccount: { emailAddress: '___@example.org' } }));
+  session.prepareSession(ctx, 'work', { share: false, onNote: (n) => told.push(n) });
+  assert.strictEqual(told.length, 1, 'once');
+});
+
+test('a job does not run on a parallel session that was signed in to another account', async function () {
+  const ctx = withAccounts(['work']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  const inUse = { inUseAccounts: () => ({ why: { work: 'a parallel session (keyflip run) is using it' } }) };
+  assert.strictEqual((await accountdir.homeFor(ctx, 'work', inUse)).mode, 'session');
+  leave(dir, login('other', 9), signedInAs('other'));
+  const home = await accountdir.homeFor(ctx, 'work', inUse);
+  assert.deepStrictEqual([home.mode, home.dir], ['own', accountdir.dirOf(ctx, 'work')]);
 });
 
 // ---- spawned CLI: run + add --token guards ----
@@ -178,7 +408,7 @@ test('run -y launches with CLAUDE_CONFIG_DIR and syncs a rotated token back', fu
       "const fs=require('fs'),path=require('path');",
       'const d=process.env.CLAUDE_CONFIG_DIR;',
       "console.log('CFGDIR='+d);",
-      "fs.writeFileSync(path.join(d,'.credentials.json'), JSON.stringify({claudeAiOauth:{accessToken:'ROTATED',refreshToken:'R2'}}));",
+      "fs.writeFileSync(path.join(d,'.credentials.json'), JSON.stringify({claudeAiOauth:{accessToken:'ROTATED',refreshToken:'R2',expiresAt:9999999999999+1}}));",
     ].join('\n'),
   );
   const r = run(home, ['run', 'a', '-y', '--', probe], { KEYFLIP_CLAUDE_BIN: process.execPath });
@@ -188,6 +418,51 @@ test('run -y launches with CLAUDE_CONFIG_DIR and syncs a rotated token back', fu
   // stored profile updated (file backend)
   const cred = fs.readFileSync(path.join(home, '.config', 'keyflip', 'creds', 'a.cred'), 'utf8');
   assert.match(cred, /ROTATED/);
+});
+
+test('run: `/login` to another account inside the session is told, and the command it names saves that login', function (t) {
+  if (process.platform === 'darwin') return t.skip('on macOS the note names `keyflip login`');
+  const home = mkhome();
+  run(home, ['add']);
+  const probe = path.join(home, 'probe.js');
+  fs.writeFileSync(
+    probe,
+    [
+      "const fs=require('fs'),path=require('path');",
+      'const d=process.env.CLAUDE_CONFIG_DIR;',
+      "fs.writeFileSync(path.join(d,'.credentials.json'), process.env.PROBE_BLOB);",
+      "fs.writeFileSync(path.join(d,'.claude.json'), JSON.stringify({oauthAccount:{emailAddress:'b@x.com'}}));",
+    ].join('\n'),
+  );
+  const cred = (n) => fs.readFileSync(path.join(home, '.config', 'keyflip', 'creds', n + '.cred'), 'utf8');
+  const signIn = (n) =>
+    run(home, ['run', 'a', '-y', '--', probe], { KEYFLIP_CLAUDE_BIN: process.execPath, PROBE_BLOB: login(n) });
+  const command = (r) => {
+    const m = r.stderr.match(/keyflip (add b --token) '([^']+)' (--email b@x\.com(?: --force)?)$/m);
+    assert.ok(m, r.stderr);
+    return m[1].split(' ').concat(m[2], m[3].split(' '));
+  };
+  const first = signIn('b1');
+  assert.strictEqual(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stdout, /saved back/);
+  assert.strictEqual(cred('a'), BLOB);
+  assert.strictEqual(run(home, command(first).concat('--force')).status, 0);
+  assert.strictEqual(cred('b'), login('b1'));
+
+  // Again, now that `b` is saved: what is known of it stays, and so does a copy of the login that is replaced.
+  const meta = path.join(home, '.config', 'keyflip', 'b.json');
+  const b = { accountUuid: 'uuid-b', emailAddress: 'b@x.com' };
+  const known = JSON.parse(fs.readFileSync(meta, 'utf8'));
+  fs.writeFileSync(meta, JSON.stringify(Object.assign(known, { tier: 'max', oauthAccount: b })));
+  const second = command(signIn('b2'));
+  assert.strictEqual(second[second.length - 1], '--force');
+  assert.strictEqual(cred('b'), login('b1'), 'not before the command');
+  assert.strictEqual(run(home, second).status, 0);
+  assert.strictEqual(cred('b'), login('b2'));
+  const now = JSON.parse(fs.readFileSync(meta, 'utf8'));
+  assert.deepStrictEqual([now.tier, now.oauthAccount], ['max', b]);
+  const copies = path.join(home, '.config', 'keyflip', 'capture-backups', 'b', 'cli');
+  assert.strictEqual(fs.readFileSync(path.join(copies, fs.readdirSync(copies)[0], 'cli.json'), 'utf8'), login('b1'));
 });
 
 test('add --token imports from a file with --force, refuses piped stdin without it', function () {

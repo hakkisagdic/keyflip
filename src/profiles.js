@@ -267,7 +267,12 @@ function recordTombstone(dir, meta, removedAt) {
   if (!meta || !meta.name) return;
   const emailAddr = String(meta.email || '');
   const accountUuid = (meta.oauthAccount && meta.oauthAccount.accountUuid) || null;
-  if (!emailAddr && !accountUuid) return;
+  if (!emailAddr && !accountUuid) {
+    // Nothing to remember, but what an earlier account of this name left does not describe this one.
+    const others = listTombstones(dir).filter((t) => t && t.name !== meta.name);
+    if (others.length !== listTombstones(dir).length) writeTombstones(dir, others);
+    return;
+  }
   const existing = listTombstones(dir).filter(function (t) {
     if (!t || typeof t !== 'object') return false;
     if (accountUuid && t.accountUuid === accountUuid) return false;
@@ -281,8 +286,11 @@ function recordTombstone(dir, meta, removedAt) {
     tier: typeof meta.tier === 'string' ? meta.tier : null,
     removedAt: removedAt || new Date().toISOString(),
   });
+  writeTombstones(dir, existing.slice(-100));
+}
+function writeTombstones(dir, list) {
   try {
-    atomicWrite(tombstonesPath(dir), JSON.stringify(existing.slice(-100), null, 2), 0o600);
+    atomicWrite(tombstonesPath(dir), JSON.stringify(list, null, 2), 0o600);
   } catch (e) {
     /* best effort */
   }
