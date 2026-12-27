@@ -541,11 +541,12 @@ test('two organizations of one person, both saved without it: keyflip knows for 
   assert.deepStrictEqual([has(ctx, 'old'), kept(ctx, 'old')], [login('old', 4), [renewed]]);
 });
 
-test('the note of the live account belongs to the place of the login, however its folder is reached', function () {
+test('the note of the live account belongs to the place of the login, however its folder is reached', async function () {
   // `one` switches to b, then `two` to a, and Claude renews the login of `two`. here: which account `one` has now.
-  const check = (what, one, two, here) => {
+  const check = async (what, one, two, here) => {
     for (const n of ['a', 'b']) save(one, n, who('work'), login(n, 4)); // two organizations, saved without them
     core.performSwitch(one, 'b');
+    await nap(2); // the notes are told apart by their time
     core.performSwitch(two, 'a');
     const renewed = login('a-renewed', 9);
     two.store.setLive(renewed);
@@ -562,17 +563,60 @@ test('the note of the live account belongs to the place of the login, however it
     return Object.assign({}, base, { claudeDir, credsFilePath, claudeConfigPath: claudeDir + '/.claude.json', store });
   };
   let base = makeCtx();
-  check('two folders', folder(base, 'one'), folder(base, 'two'), 'b');
+  await check('two folders', folder(base, 'one'), folder(base, 'two'), 'b');
   base = makeCtx();
   const keychain = new MemoryStore();
-  check('two folders, one Keychain item', folder(base, 'one', keychain), folder(base, 'two', keychain), 'a');
+  await check('two folders, one Keychain item', folder(base, 'one', keychain), folder(base, 'two', keychain), 'a');
   base = makeCtx();
   const real = folder(base, 'real');
   fs.symlinkSync(real.claudeDir, path.join(base.home, 'link'), 'junction');
-  check('a link to the folder', folder(base, 'link'), real, 'a');
+  await check('a link to the folder', folder(base, 'link'), real, 'a');
   base = makeCtx();
   const lower = folder(base, 'real');
-  if (fs.existsSync(path.join(base.home, 'REAL'))) check('another spelling', folder(base, 'REAL'), lower, 'a');
+  if (fs.existsSync(path.join(base.home, 'REAL'))) await check('another spelling', folder(base, 'REAL'), lower, 'a');
+});
+
+test('Claude moves the login between its credentials file and the Keychain: the note goes with the folder', async function () {
+  // steps: where the login is, and the account that a switch puts there. The last one is renewed, then moved to `end`.
+  const check = async (steps, end) => {
+    const base = makeCtx();
+    const files = new FileStore({
+      credsFilePath: base.credsFilePath,
+      profileCredDir: path.join(base.configDir, 'creds'),
+    });
+    const stores = { file: files, keychain: new HybridStore(new MemoryStore(), files) };
+    const at = (place) => Object.assign({}, base, { store: stores[place] });
+    for (const n of ['a', 'b']) {
+      save(base, n, who('work'));
+      for (const place of ['file', 'keychain']) stores[place].setProfile(n, login(n, 4));
+    }
+    for (const [place, name] of steps) {
+      core.performSwitch(at(place), name);
+      await nap(2);
+    }
+    const name = steps[steps.length - 1][1];
+    stores[end].setLive(login(name + '-renewed', 9));
+    assert.strictEqual(core.addCurrent(at(end)).name, name, JSON.stringify(steps) + ' -> ' + end);
+  };
+  for (const name of ['a', 'b']) {
+    const other = name === 'a' ? 'b' : 'a';
+    await check([['file', name]], 'keychain');
+    await check([['keychain', name]], 'file');
+    await check(
+      [
+        ['keychain', other],
+        ['file', name],
+      ],
+      'keychain',
+    );
+    await check(
+      [
+        ['file', other],
+        ['keychain', name],
+      ],
+      'file',
+    );
+  }
 });
 
 test('a check that waits for the account server does not undo what a switch noted meanwhile', async function () {

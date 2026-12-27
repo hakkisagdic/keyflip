@@ -35,7 +35,7 @@ const PROFILE_SCOPE = 'user:profile';
 const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
 const CACHE_FILE = '.identity-cache.json';
 const CACHE_MAX = 64;
-const LABEL_NOTE = '.live-account-'; // + which live place: the account keyflip put there last
+const LABEL_NOTE = '.live-account-'; // + which folder, or the Keychain: the account keyflip put there last
 const MISS_TTL_MS = 10 * 60 * 1000; // re-ask the endpoint about an unknown token at most this often
 
 let VERSION = '0.0.0';
@@ -204,42 +204,46 @@ function labelOf(ctx, live) {
 // The live place belongs to the saved account `name` from now on: a switch put it there, or it was saved under that name.
 // Two organizations of one person can be saved without the organization; then ~/.claude.json reads the same for both.
 function noteLabel(ctx, name) {
-  const file = labelNotePath(ctx);
-  try {
-    atomicWrite(file, JSON.stringify({ name: name }), 0o600);
-  } catch (e) {
+  const note = JSON.stringify({ name: name, at: Date.now() });
+  labelNotePaths(ctx).forEach(function (file) {
     try {
-      fs.rmSync(file, { force: true }); // an old note would name another account
-    } catch (e2) {
-      /* neither written nor removed: the switch itself is done */
+      atomicWrite(file, note, 0o600);
+    } catch (e) {
+      try {
+        fs.rmSync(file, { force: true }); // an old note would name another account
+      } catch (e2) {
+        /* neither written nor removed: the switch itself is done */
+      }
     }
-  }
+  });
 }
+// The newest of its notes: the name, or null.
 function notedLabel(ctx) {
-  try {
-    const name = JSON.parse(fs.readFileSync(labelNotePath(ctx), 'utf8')).name;
-    return profiles.isValidName(name) ? name : null;
-  } catch (e) {
-    return null;
-  }
-}
-function labelNotePath(ctx) {
-  return path.join(ctx.configDir, LABEL_NOTE + fp(livePlace(ctx)) + '.json');
-}
-// Where the live login is. The Keychain has one item for every Claude folder (CLAUDE_CONFIG_DIR); a credentials file is
-// one file, by whichever path its folder is reached.
-function livePlace(ctx) {
-  const file = ctx.store.type === 'file' && ctx.store.credsFilePath;
-  if (!file) return 'keychain';
-  try {
-    return fs.realpathSync.native(file);
-  } catch (e) {
+  let last = null;
+  labelNotePaths(ctx).forEach(function (file) {
     try {
-      return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
-    } catch (e2) {
-      return path.resolve(file);
+      const note = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const at = Number(note.at) || 0;
+      if (profiles.isValidName(note.name) && (!last || at >= last.at)) last = { name: note.name, at: at };
+    } catch (e) {
+      /* none, or damaged */
     }
+  });
+  return last && last.name;
+}
+// One note is the Claude folder's (CLAUDE_CONFIG_DIR), by whichever path it is reached: it stays when Claude moves the
+// login between its credentials file and the Keychain. The Keychain has one item for all folders, and so one note.
+function labelNotePaths(ctx) {
+  const folder = path.resolve(path.dirname(ctx.credsFilePath));
+  let real = folder;
+  try {
+    real = fs.realpathSync.native(folder);
+  } catch (e) {
+    /* it is not there yet */
   }
+  return (ctx.store.type === 'file' ? [real] : [real, 'keychain']).map(function (of) {
+    return path.join(ctx.configDir, LABEL_NOTE + fp(of) + '.json');
+  });
 }
 
 // Saved profiles whose stored credential (the normal login or its one-year token) carries the live
