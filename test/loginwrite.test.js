@@ -528,11 +528,56 @@ test('two organizations of one person, both saved without it: keyflip knows for 
       assert.strictEqual(has(ctx, 'old'), renewed);
       assert.notStrictEqual(has(ctx, 'a'), renewed);
     }
-  // The live account was removed: its login is of none of the others. It is copied, and the person is told.
-  const ctx = make(to('a'), renew, (c) => core.removeProfile(c, 'a'));
+  // The live account was removed: its login is of none of the others. Saving it again brings its name back; a switch copies
+  // it to the backups, and the person is told.
+  const gone = [to('a'), renew, (ctx) => core.removeProfile(ctx, 'a')];
+  for (const last of [(ctx) => core.addCurrent(ctx).name, (ctx) => core.addCurrent(ctx, 'a').name]) {
+    const ctx = make(...gone);
+    assert.strictEqual(last(ctx), 'a');
+    assert.deepStrictEqual([has(ctx, 'a'), has(ctx, 'old')], [renewed, login('old', 4)]);
+  }
+  const ctx = make(...gone);
   assert.match(core.performSwitch(ctx, 'c').note, /not certain/);
-  assert.strictEqual(has(ctx, 'old'), login('old', 4));
-  assert.deepStrictEqual(kept(ctx, 'old'), [renewed]);
+  assert.deepStrictEqual([has(ctx, 'old'), kept(ctx, 'old')], [login('old', 4), [renewed]]);
+});
+
+test('two Claude folders: each has its own live account', function () {
+  const one = makeCtx();
+  const two = Object.assign({}, one, {
+    claudeConfigPath: path.join(one.home, 'two', '.claude.json'),
+    store: Object.create(one.store),
+  });
+  let live = null;
+  two.store.getLive = () => live;
+  two.store.setLive = (blob) => (live = blob);
+  fs.mkdirSync(path.dirname(two.claudeConfigPath), { recursive: true });
+  save(one, 'a', who('work'), login('a', 4));
+  save(one, 'b', who('work', 'org-b'), login('b', 4));
+  core.performSwitch(one, 'a');
+  core.performSwitch(two, 'b');
+  const renewed = login('a-renewed', 9);
+  one.store.setLive(renewed);
+  assert.strictEqual(core.addCurrent(one).name, 'a');
+  assert.deepStrictEqual([one.store.getProfile('a'), one.store.getProfile('b')], [renewed, login('b', 4)]);
+});
+
+test('a check that waits for the account server does not undo what a switch noted meanwhile', async function () {
+  const ctx = makeCtx();
+  save(ctx, 'a', who('work'), login('a', 4));
+  save(ctx, 'b', who('work', 'org-b'), login('b', 4));
+  core.performSwitch(ctx, 'b');
+  ctx.store.setLive(login('b-renewed', 9));
+  await identity.resolveLive(ctx, {
+    fetch: async () => {
+      core.performSwitch(ctx, 'a');
+      return { ok: false, status: 401 };
+    },
+  });
+  const renewed = login('a-renewed', 9);
+  ctx.store.setLive(renewed);
+  assert.strictEqual(core.addCurrent(ctx).name, 'a');
+  assert.strictEqual(ctx.store.getProfile('a'), renewed);
+  assert.notStrictEqual(ctx.store.getProfile('b'), renewed);
 });
 
 // The same person in two organizations: a and b, saved under those names.

@@ -713,7 +713,6 @@ function removeProfile(ctx, name) {
   }
   const gone = ctx.store.delProfile(name);
   profiles.remove(ctx.configDir, name);
-  _identity.forgetLabel(ctx, name);
   return {
     stays: [].concat(
       gone === false ? storeCopies(ctx, name) : [],

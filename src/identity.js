@@ -35,7 +35,7 @@ const PROFILE_SCOPE = 'user:profile';
 const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
 const CACHE_FILE = '.identity-cache.json';
 const CACHE_MAX = 64;
-const LABEL_KEY = 'label'; // in the same file: for which account keyflip wrote ~/.claude.json
+const LABEL_NOTE = '.live-account-'; // + which Claude folder: the account keyflip put there last
 const MISS_TTL_MS = 10 * 60 * 1000; // re-ask the endpoint about an unknown token at most this often
 
 let VERSION = '0.0.0';
@@ -97,7 +97,6 @@ function writeCache(ctx, c) {
   keys.slice(0, CACHE_MAX).forEach(function (k) {
     out[k] = c[k];
   });
-  if (c[LABEL_KEY]) out[LABEL_KEY] = c[LABEL_KEY];
   try {
     atomicWrite(cachePath(ctx), JSON.stringify(out), 0o600);
   } catch (e) {
@@ -138,8 +137,8 @@ function accountInfo(prev, sure, label) {
 // one of the others.
 // Two saved names of one account (the same account id, or the same e-mail, and the same organization, or none beside the
 // same account id) are no doubt: the one that holds the live login (live: its fingerprints) is meant, else the first.
-// noted: what noteLabel wrote down for a label without an organization ({ name }, or { gone: true } after that account was
-// removed). It says which of them is meant, or that none is.
+// noted: the name that noteLabel wrote down, for a label without an organization. It says which of them is meant; when it
+// is not saved any more, the live login is of an account that is not saved.
 // -> { name, among, fits, likely, same }: name is null when none is certain. Then among names the saved accounts that come
 // near, fits says whether it can be one of them (false: an id says that it is none), and likely is the first of those it
 // can be: good enough to show an account as the active one, never to save a login there. same: all names of that account.
@@ -173,9 +172,10 @@ function whichSaved(ctx, acct, live, noted) {
   let hits = fits.filter((s) => s.byOrg || (s.byId && !s.org && !a.organizationUuid));
   if (!hits.length) hits = fits.filter((s) => !others.some((t) => canBe(s, t)));
   if (hits.some((s) => s.byId)) hits = hits.filter((s) => s.byId);
-  const own = noted && fits.find((s) => s.name === noted.name);
+  const own = fits.find((s) => s.name === noted);
   if (own) hits = hits.includes(own) ? hits.filter((s) => s === own || oneAccount(s, own)) : [own];
-  else if (noted && noted.gone) hits = [];
+  else if (noted && !profiles.exists(ctx.configDir, noted))
+    return { name: null, among: near.map((s) => s.name), fits: false, likely: null, same: [] };
   let same = [];
   if (hits.length > 1 && allOne(hits)) {
     same = hits.map((s) => s.name);
@@ -197,24 +197,30 @@ function whichSaved(ctx, acct, live, noted) {
 function labelOf(ctx, live) {
   const acc = claude.currentAccount(claude.readConfig(ctx.claudeConfigPath));
   const o = acc && acc.oauthAccount;
-  const noted = o && !o.organizationUuid ? readCache(ctx)[LABEL_KEY] : null;
+  const noted = o && !o.organizationUuid ? notedLabel(ctx) : null;
   return Object.assign({ email: (acc && acc.email) || null }, whichSaved(ctx, o, live, noted));
 }
 
 // The live place belongs to the saved account `name` from now on: a switch put it there, or it was saved under that name.
 // Two organizations of one person can be saved without the organization; then ~/.claude.json reads the same for both.
 function noteLabel(ctx, name) {
-  const cache = readCache(ctx);
-  cache[LABEL_KEY] = { name: name, at: Date.now() };
-  writeCache(ctx, cache);
+  const file = labelNotePath(ctx);
+  try {
+    atomicWrite(file, JSON.stringify({ name: name }), 0o600);
+  } catch (e) {
+    fs.rmSync(file, { force: true }); // an old note would name another account
+  }
 }
-
-// `name` was removed. When the live place was its own, what is there belongs to no saved account.
-function forgetLabel(ctx, name) {
-  const cache = readCache(ctx);
-  if (!cache[LABEL_KEY] || cache[LABEL_KEY].name !== name) return;
-  cache[LABEL_KEY] = { gone: true, at: Date.now() };
-  writeCache(ctx, cache);
+function notedLabel(ctx) {
+  try {
+    return JSON.parse(fs.readFileSync(labelNotePath(ctx), 'utf8')).name || null;
+  } catch (e) {
+    return null;
+  }
+}
+// Every Claude folder (CLAUDE_CONFIG_DIR) has its own live place, so each has a file of its own.
+function labelNotePath(ctx) {
+  return path.join(ctx.configDir, LABEL_NOTE + fp(path.resolve(ctx.claudeConfigPath)) + '.json');
 }
 
 // Saved profiles whose stored credential (the normal login or its one-year token) carries the live
@@ -798,7 +804,6 @@ export {
   fetchProfile,
   labelOf,
   noteLabel,
-  forgetLabel,
   PROFILE_URL,
   PROFILE_SCOPE,
   CACHE_FILE,

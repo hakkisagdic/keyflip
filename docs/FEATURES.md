@@ -48,6 +48,7 @@ and commit `keyflip: setup` / `keyflip: onboard` to the config repo), and `refre
 | launchd (polyctl, outside this repo) | `dev.polyctl.quota-guard` | `quota_guard.py` runs `keyflip usage --json` every 1800 s and stops agents when every account hits 100 % weekly. | none | `broken` — it reads `sevenDayPct` / `sevenDay.utilization`, while keyflip writes `sevenDay.pct`, so the guard is blind (line 41; fix: `.get("pct")`). Since P1 it costs at most one request per window. |
 | runtime | `.usage-cache.json`, `.usage-throttle.json` | The machine-wide usage cache and 429 windows (per account and per token fingerprint). | usage, usage-throttle | `tested` — fixed 12 Nov |
 | runtime | `.identity-cache.json` | Token fingerprint → account; only `token-profile` (endpoint) entries count as verified. | identity | `tested` — fixed 12 Nov |
+| runtime | `.live-account-<folder>.json` | The saved account that keyflip put into the live place last, one file for each Claude folder; decides when `~/.claude.json` names no organization. Kept out of git and backups. | loginwrite | `tested` |
 | runtime | `.desktop-restart.json`, `.failover-state.json` | A pending Desktop restart, an engaged API failover. Kept out of git and backups. | desktoprestart, failover | `tested` — fixed 12 Nov |
 
 ## Accounts, switching and quota (CLI)

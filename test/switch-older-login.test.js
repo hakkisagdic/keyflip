@@ -372,6 +372,9 @@ function twoOrgs(label) {
     ctx.store.setProfile(n, login(n, 4));
   }
   profiles.remove(ctx.configDir, 'work');
+  // The live login did not come from keyflip, so it noted no account for it.
+  for (const f of fs.readdirSync(ctx.configDir))
+    if (f.startsWith('.live-account-')) fs.unlinkSync(path.join(ctx.configDir, f));
   ctx.store.setLive(login('live', 9));
   writeClaude(ctx, { oauthAccount: label });
   return ctx;
