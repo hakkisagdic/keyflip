@@ -128,18 +128,24 @@ function curlyEnd(s, quote, i) {
   return curls[quote].to;
 }
 
+// And the last `'` before `eol`: every piece of one word asks for the same one.
+let lastQuote = { s: '', eol: -1, at: -1 };
+function lastQuoteBefore(s, eol) {
+  if (lastQuote.eol !== eol || lastQuote.s !== s) lastQuote = { s: s, eol: eol, at: s.lastIndexOf("'", eol - 1) };
+  return lastQuote.at;
+}
+
 // Where a quoted piece that was opened by `open` ends: the index of its closing quote, or -1. `eol`: where to stop.
 function closing(s, from, open, eol) {
   const quote = open[open.length - 1];
   const slashes = open.replace(/[^\\]/g, '').length;
-  const last = quote === "'" && open === "'" ? s.slice(from, eol).lastIndexOf(quote) + from : eol;
   for (let i = from; i < eol; i++) {
     if (s[i] !== quote) continue;
     let n = 0;
     while (i - n > from && s[i - n - 1] === '\\') n++;
     if (n <= slashes) return i - n;
     // `\"` goes on, but a shell knows no escape in '…': there it is the end when no other quote follows.
-    if (i >= last) return i;
+    if (open === "'" && i >= lastQuoteBefore(s, eol)) return i;
   }
   toRead -= eol - from; // the next quote may look as far again
   return -1;

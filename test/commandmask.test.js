@@ -466,6 +466,9 @@ test('more shapes that were read again and again: a quote that does not close, a
     'a quote that does not close': () => maskRemote(('X_KEY=a' + slashes + '"b ').repeat(4000)),
     'many of them in one word': () => maskRemote('--token a' + (slashes + '"a').repeat(7000)),
     'a block that is no secret': () => maskRemote('  X_KEY: |\n  {a}\n'.repeat(4500)),
+    'pairs of quotes, and a long rest': () =>
+      maskRemote(('mysql sshpass security -p X_KEY=a' + "''".repeat(10000) + 'c'.repeat(19900) + '\n').repeat(3)),
+    'escaped quotes, and a long rest': () => maskRemote('mysql -pa' + "'\\'a'".repeat(5000) + 'c'.repeat(14000)),
     'a long name of a list': () => answer({ ['A_'.repeat(20000)]: Array(2000).fill(1) }),
   };
   for (const [what, run] of Object.entries(shapes)) {
