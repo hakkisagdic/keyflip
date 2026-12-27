@@ -393,7 +393,7 @@ function convForRemote(conv, cap, toolContent) {
     masked += Math.max(0, marks(shown) - marks(text));
     used += shown.length;
     // A picture in it can be what a tool printed too.
-    const images = m.images && (toolContent || text === m.text) ? { images: m.images } : { images: undefined };
+    const images = { images: toolContent || !_remoteview.hasToolText(m) ? m.images : undefined };
     messages.push(Object.assign({}, m, m.images ? images : {}, { text: shown }));
   }
   return {
@@ -2931,7 +2931,9 @@ const TOOLS = [
         try {
           files.push(
             _convexport.exportOne(
-              titled(src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id)),
+              titled(
+                src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id, { noTools: noTools }),
+              ),
               Object.assign({}, opts, {
                 out: dest + _path.sep,
                 format: format,
@@ -8242,7 +8244,10 @@ async function handle(ctx, msg, opts) {
         opts &&
         opts.remote &&
         !opts.toolContent &&
-        (_mcpexpose.TOOL_CONTENT.has(toolName) || (params.arguments && params.arguments.raw))
+        (_mcpexpose.TOOL_CONTENT.has(toolName) ||
+          // a search for pictures by what they show tells what a tool's picture shows
+          (params.arguments &&
+            (params.arguments.raw || (toolName === 'keyflip_conv_search' && params.arguments.images))))
       ) {
         return respond({
           content: [

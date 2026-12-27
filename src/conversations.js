@@ -27,7 +27,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
-import { isToolText, isToolTitle, ownText, isBacked } from './remoteview.js';
+import { isToolText, isToolTitle, hasToolText, ownText, isBacked } from './remoteview.js';
 import * as _config from './config.js';
 import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
@@ -543,7 +543,7 @@ function markTitle(conv, from) {
     ? isToolTitle(from, from.text)
     : isToolTitle({ role: 'user' }, conv.title) ||
       (!isBacked(conv.title.replaceAll(_secretscan.SECRET_MARKER, ''), conv.messages) &&
-        (withAppText.has(conv) || conv.messages.some((m) => m && m.role !== 'assistant' && isToolTitle(m, m.text))));
+        (withAppText.has(conv) || conv.messages.some((m) => m && hasToolText(m))));
   if (!isTool) return conv;
   const own = conv.messages
     .filter((m) => m && m.role === 'user' && m.text)

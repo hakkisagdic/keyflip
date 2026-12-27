@@ -5,6 +5,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { createHash } from 'crypto';
 import { makeCtx } from './helpers.js';
 import { ALL_LINES, FAKE } from './commandlines.js';
 import * as convindex from '../src/convindex.js';
@@ -20,7 +21,7 @@ import * as _mcphttp from '../src/mcphttp.js';
 import * as _mcpexpose from '../src/mcpexpose.js';
 import * as _mcpstale from '../src/mcpstale.js';
 import { redactResponse } from '../src/remotemask.js';
-import { filled, messageText } from '../src/remoteview.js';
+import { filled, hasToolText, messageText } from '../src/remoteview.js';
 
 const sidOf = (i) => '11111111-2222-4333-8444-5555555555' + String(i).padStart(2, '0');
 const OUTPUT = ALL_LINES.join('\n\nzebra ');
@@ -582,18 +583,110 @@ test('remote MCP tools: the words given to a sub-agent and the names of exported
   assert.match(await text('keyflip_conv_export', tried), /no conversations match/);
 });
 
+// A Kiro chat: a prompt, a picture that a tool made, an answer.
+function writeKiro(ctx, id, title, prompt) {
+  const dir = path.join(ctx.home, '.kiro', 'sessions', 'cli');
+  const bytes = Array.from(Buffer.from('89504e470d0a1a0a0000000d49484452000000070000000508060000', 'hex'));
+  const line = (kind, content) =>
+    JSON.stringify({ version: 'v1', kind: kind, data: { message_id: kind, content: content } });
+  put(path.join(dir, id + '.json'), { session_id: id, cwd: '/work/proj', title: title });
+  put(
+    path.join(dir, id + '.jsonl'),
+    [
+      line('Prompt', [{ kind: 'text', data: prompt }]),
+      line('ToolResults', [{ kind: 'image', data: { format: 'png', source: { kind: 'bytes', data: bytes } } }]),
+      line('AssistantMessage', [{ kind: 'text', data: 'the zebra picture is done' }]),
+    ].join('\n') + '\n',
+  );
+  return createHash('sha256').update(Buffer.from(bytes)).digest('hex');
+}
+
+test('remote MCP tools: an export of a chat whose file is gone names no older title', async function (t) {
+  const m = await machine(t);
+  fs.rmSync(m.second);
+  const file = path.join(m.ctx.configDir, 'conv-index', 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(file, 'utf8'));
+  for (const s of Object.values(meta.sources)) Object.assign(s, { chunkScheme: 2, title: 'vault login ' + FAKE });
+  fs.writeFileSync(file, JSON.stringify(meta));
+  const out = path.join(m.ctx.home, 'out') + path.sep;
+  for (const args of [{ all: true }, { obsidian: true }, { id: sidOf(2) }]) {
+    const wire = JSON.stringify(
+      await call(m.ctx, 'keyflip_conv_export', { ...args, out: out, confirm: true, force: true }),
+    );
+    assert.ok(!wire.includes(FAKE), JSON.stringify(args) + ': ' + around(wire, FAKE));
+  }
+});
+
+test('remote MCP tools: a picture that a tool made is not told of, nor is one looked for by what it shows', async function (t) {
+  const ctx = makeCtx({});
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const hash = writeKiro(ctx, 'aaaaaaaa-2222-4333-8444-555555555501', 'zebra', 'draw a zebra please');
+  threads.create(ctx, { slug: 'one', title: 'zebra' });
+  // Beside its picture this one says something of its own.
+  const picture = {
+    type: 'image',
+    source: { type: 'base64', media_type: 'image/png', data: Buffer.alloc(40, 7).toString('base64') },
+  };
+  writeChat(ctx, sidOf(1), [
+    ['user', 'zebra please'],
+    ['user', [{ type: 'tool_result', tool_use_id: 'a', content: [picture] }]],
+    ['assistant', 'zebra done'],
+  ]);
+  threads.addMember(ctx, 'one', { kind: 'session', id: sidOf(1) });
+  const second = createHash('sha256').update(Buffer.alloc(40, 7)).digest('hex');
+  await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+  const calls = [
+    ['keyflip_conv_show', { id: 'kiro:cli:aaaaaaaa-2222-4333-8444-555555555501', format: 'json' }],
+    ['keyflip_conv_show', { id: sidOf(1), format: 'json' }],
+    ['keyflip_conv_search', lexical],
+    ['keyflip_conv_context', lexical],
+    ['keyflip_threads', { slug: 'one', timeline: true }],
+  ];
+  for (const local of [true, false])
+    for (const [name, args] of calls) {
+      const extra = local ? { remote: false, toolContent: true } : {};
+      const wire = JSON.stringify(await call(ctx, name, args, extra));
+      const told = [hash, second].some((h) => wire.includes(h.slice(0, 16)));
+      assert.strictEqual(told, local, (local ? 'local ' : 'remote ') + name + ' ' + JSON.stringify(args));
+    }
+  const wire = JSON.stringify(await call(ctx, 'keyflip_conv_search', { query: 'a zebra', images: true }));
+  assert.match(wire, /not sent to a remote client/);
+  // A message that is nothing but a picture.
+  for (const m of [{ fromTool: true }, { machine: true }, { role: 'tool' }])
+    assert.strictEqual(hasToolText({ role: 'assistant', text: '', ...m }), true, JSON.stringify(m));
+  assert.strictEqual(hasToolText({ role: 'user', text: '' }), false);
+});
+
+test('a chunk that holds nothing but outputs of tools is no hit', async function (t) {
+  const ctx = makeCtx({});
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  const out = (x) => '<bash-stdout>zebra ' + x + '</bash-stdout>';
+  writeChat(ctx, sidOf(1), [
+    ['user', out('one')],
+    ['user', out('two')],
+    ['user', out('three')],
+  ]);
+  await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+  const chunks = path.join(ctx.configDir, 'conv-index', 'chunks');
+  const rows = fs
+    .readFileSync(path.join(chunks, fs.readdirSync(chunks)[0]), 'utf8')
+    .trim()
+    .split('\n');
+  assert.strictEqual(rows.length, 1);
+  const row = JSON.parse(rows[0]);
+  assert.strictEqual(convindex._hasShown(filled(row.text, row.tr)), false);
+  assert.strictEqual(convindex._hasShown(filled(row.text, row.tr) + '\n\nUser: go on'), true);
+});
+
 test('a title that the app gave is replaced only when it can be made of what the app put into the chat', function () {
-  const chat = (title, said, surface) => {
+  const chat = (title, said, surface, answer) => {
     const conv = conversations.withFallbackTitle(
       conversations.makeConv({
         id: 'x:1',
         app: 'kiro',
         surface: surface,
         title: title,
-        messages: [
-          { role: 'user', text: said },
-          { role: 'assistant', text: 'the melon is ripe' },
-        ],
+        messages: [{ role: 'user', text: said }, answer || { role: 'assistant', text: 'the melon is ripe' }],
       }),
       'x',
     );
@@ -604,6 +697,9 @@ test('a title that the app gave is replaced only when it can be made of what the
   assert.strictEqual(chat('kiraz', '<local-command-stdout>kiraz</local-command-stdout>'), '');
   assert.strictEqual(chat('kiraz', 'go <system-reminder>kiraz</system-reminder>on then'), 'go on then');
   assert.strictEqual(chat('run kiraz', 'run kiraz', 'subagent'), '');
+  // Cursor, Kiro and others keep the output of a tool as words of the assistant.
+  for (const mark of [{ fromTool: true }, { machine: true }])
+    assert.strictEqual(chat('kiraz', 'go on', 'local', { role: 'assistant', text: 'kiraz', ...mark }), 'go on');
   assert.strictEqual(chat('A ripe melon', '<ide_selection>kiraz selected</ide_selection> go on'), undefined);
   assert.strictEqual(chat('Fruit', 'is it a melon?'), undefined);
 });
@@ -707,6 +803,12 @@ test('remote MCP tools: a hook and a setting tell no more than the rest', async 
     { key: 'env', value: { REGION: FAKE } },
     { key: 'env.REGION', value: FAKE },
     { key: 'mcpServers.x.env.REGION', value: FAKE },
+    { key: 'servers.x.environment.REGION', value: FAKE },
+    { key: 'servers.x.httpHeaders.X-One', value: FAKE },
+    { key: 'servers.x.http_headers.X-One', value: FAKE },
+    { key: 'servers.x.env.a.b', value: FAKE },
+    { key: 'mcpServers.x.args.1', value: 'one ' + FAKE },
+    { key: 'permissions.allow.0', value: rules[0] },
     { allow: ['mcp__db__query(' + FAKE + ')'] },
   ])
     assert.ok(!answerOf(v).includes(FAKE), answerOf(v));

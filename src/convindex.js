@@ -9723,7 +9723,7 @@ const shownText = (chunks, i, opts) => _remoteview.showNotes(filledText(chunks, 
 const hasShown = (text) =>
   !!text
     .replaceAll(_remoteview.FILL, '')
-    .replace(/^(?:User|Assistant):/, '')
+    .replace(/(^|\n\n)(?:User|Assistant):/g, '')
     .trim();
 
 // May a remote client get text of this row? See CHUNK_SCHEME.
@@ -10127,7 +10127,7 @@ function lexical(ctx, query, opts) {
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk (FAB-2914 D2) names the tool its item came from.
     if (c.t) hit.tool = c.t;
-    const imgFiles = chunkImageFiles(ctx, c);
+    const imgFiles = chunkImageFiles(ctx, opts.maskText && !opts.toolContent ? shownChunk(c) : c);
     if (imgFiles) hit.imageFiles = imgFiles;
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
@@ -10869,7 +10869,7 @@ async function semantic(ctx, query, opts) {
     if (src.parentId) hit.parentId = src.parentId;
     // A raw-layer chunk names the tool its item came from (FAB-2914 D3: raw vectors).
     if (c.t) hit.tool = c.t;
-    const imgFiles = chunkImageFiles(ctx, c);
+    const imgFiles = chunkImageFiles(ctx, opts.maskText && !opts.toolContent ? shownChunk(c) : c);
     if (imgFiles) hit.imageFiles = imgFiles;
     if (c.h) seenHash.set(c.h, hit);
     hits.push(hit);
@@ -10952,6 +10952,9 @@ function rrf(lists, limit, perConv, weights) {
     collapsed: collapsed,
   };
 }
+
+// A chunk without the labels that stand in what a tool wrote.
+const shownChunk = (c) => ({ text: _remoteview.filled(String(c.text || ''), c.tr) });
 
 // FAB-2914 D1: the stored file behind every image a chunk labels. A chunk written with `images`
 // names the full hashes; an older chunk only has labels, resolved by their 16-character prefix.
@@ -11077,7 +11080,7 @@ async function searchImages(ctx, query, opts, mode) {
   for (const h of r.hits) {
     if (!cache.has(h.id)) cache.set(h.id, readChunks(chunkPath(ctx, h.id)));
     const c = cache.get(h.id)[h.chunk];
-    const ls = c ? _images.labels(c.text) : [];
+    const ls = c ? _images.labels((opts.maskText && !opts.toolContent ? shownChunk(c) : c).text) : [];
     if (!ls.length) continue;
     kept.push(Object.assign({}, h, { images: ls }));
     if (kept.length >= limit) break;
@@ -12616,6 +12619,7 @@ export {
   SAME_SPACE_SAMPLE_MAX,
   imageRun,
   imageSearch,
+  hasShown as _hasShown,
   imageVectorStatus as imageStatus,
   imageBuildRefs,
   imageRefsPath,

@@ -29,7 +29,7 @@ import * as config from './config.js';
 import * as vcs from './vcs.js';
 import { safeCause } from './redact.js';
 import { cutShown } from './remotemask.js';
-import { messageText } from './remoteview.js';
+import { hasToolText, messageText } from './remoteview.js';
 
 const SCHEMA_VERSION = 1;
 const DIR_NAME = 'threads';
@@ -725,7 +725,7 @@ function timeline(ctx, thread, opts) {
         from: { kind: r.kind, id: r.id, label: r.label || r.id.slice(0, 8), account: r.account || null },
         file: r.file,
       };
-      if (m.images) turn.images = m.images;
+      if (m.images && !(opts.maskText && !opts.toolContent && hasToolText(m))) turn.images = m.images;
       all.push(turn);
     });
   });

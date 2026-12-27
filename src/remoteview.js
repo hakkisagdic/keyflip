@@ -59,6 +59,9 @@ function appBlocks(text) {
   return out;
 }
 
+// Is the whole message a tool's or the app's, whatever stands in it?
+const isFromTool = (m) => m.machine === true || m.fromTool === true || (m.role !== 'user' && m.role !== 'assistant');
+
 /**
  * The parts of a message that a tool or an app wrote: [[from, to], …], in order. `text`: the message as it is stored.
  * @param {{ role?: string, machine?: boolean, fromTool?: boolean }} m
@@ -67,8 +70,7 @@ function appBlocks(text) {
  */
 function toolRanges(m, text) {
   if (!text) return [];
-  if (m.machine === true || m.fromTool === true || (m.role !== 'user' && m.role !== 'assistant'))
-    return [[0, text.length]];
+  if (isFromTool(m)) return [[0, text.length]];
   if (m.role === 'assistant') return [];
   if (isToolText(text)) return [[0, text.length]];
   /** @type {[number, number][]} */
@@ -131,6 +133,9 @@ function isBacked(title, messages) {
   return !words.size;
 }
 
+// Is there something of a tool or an app in a message? Its pictures can be from there too.
+const hasToolText = (m) => isFromTool(m) || toolRanges(m, String(m.text || '')).length > 0;
+
 // Is a title or a preview made of this message made of what a tool or an app wrote?
 const isToolTitle = (m, text) => toolRanges(m, String(text || '')).length > 0;
 
@@ -171,6 +176,7 @@ export {
   isToolText,
   isToolTitle,
   ownText,
+  hasToolText,
   isBacked,
   toolRanges,
   filled,

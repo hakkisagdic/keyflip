@@ -446,8 +446,10 @@ function redactResult(v, depth, key, room, before, program, spans) {
   const label = typeof v.name === 'string' ? v.name : v.key;
   const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
   // { key: 'statusLine.command', value: 'mysql -p…' }
-  const last = typeof label === 'string' ? label.slice(label.lastIndexOf('.') + 1) : '';
-  const isOne = typeof label === 'string' && /(?:^|\.)(?:env|headers)\.[^.]+$/.test(label); // { key: 'env.REGION', value: … }
+  const path = typeof label === 'string' ? label.replace(/(?:\.\d+)+$/, '').split('.') : []; // `args.1` is one of `args`
+  const last = path[path.length - 1] || '';
+  // { key: 'env.REGION', value: … }
+  const isOne = path.slice(0, -1).some((p) => VALUES_FIELD.test(p));
   // { command: 'mysql', args: [ … ] }
   const command = [v.command, v.cmd].find((x) => typeof x === 'string');
   // { Entrypoint: […], Cmd: […] }: the second holds only words of the first
