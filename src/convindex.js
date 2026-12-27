@@ -67,8 +67,8 @@ const ID_SCHEME = 2;
 // Bump when the way text is cut into chunks changes. The reuse paths compare mtime/size, so
 // without this an unchanged transcript would keep serving chunks cut by the old rules.
 // 2: whole turns (question + its answer) instead of ~1400-char windows.
-// 3: the output of a command that a person ran from the prompt (`! ls`) is labelled as a tool's. A remote client gets
-//    text only from rows of this scheme, because in an older one nothing tells the two apart (src/remoteview.js).
+// 3: each chunk says which parts of it a tool or an app wrote (`tr`). A remote client gets text only from rows of this
+//    scheme (src/remoteview.js). The text of the chunks is the same as in 2.
 // Not bumped for the tool-output cap below: a tool payload only exists in a Cursor message, and
 // the flag changes that conversation's hash, so those sources re-chunk on their own — bumping
 // here would re-parse all 142 MB of this machine's transcripts to change nothing.
@@ -1385,10 +1385,7 @@ function chunkBody(m, maskFn) {
   if (!raw) return { text: '', masked: false, modelMasked: false, secretsMasked: 0 };
   const maskedRes = maskFn ? maskFn(raw) : { text: raw, count: 0 };
   const secRes = maskMainSecrets(maskedRes.text);
-  // A tool can print the label of a message (`User: `) too. Without the empty line before it, it opens none, so what
-  // follows a real label is known to be someone's words (src/remoteview.js).
-  const isTool = m.machine === true || _convmine.isMachineText(raw);
-  const body = isTool ? secRes.text.replace(/\n+(?=\n(?:User|Assistant): )/g, '') : secRes.text;
+  const body = secRes.text;
   const masked = maskedRes.count > 0;
   const modelMasked = (maskedRes.modelCount || 0) > 0;
   const secretsMasked = secRes.count || 0;
@@ -1398,6 +1395,10 @@ function chunkBody(m, maskFn) {
   const head = body.length > MACHINE_CAP ? cutShown(body, MACHINE_CAP).trimEnd() + ' …' : body;
   return { text: 'Tool output: ' + head, masked: masked, modelMasked: modelMasked, secretsMasked: secretsMasked };
 }
+
+const shifted = (ranges, by) => ranges.map((r) => [r[0] + by, r[1] + by]);
+const within = (ranges, from, to) =>
+  ranges.filter((r) => r[1] > from && r[0] < to).map((r) => [Math.max(r[0], from), Math.min(r[1], to)]);
 
 // Two optional functions, used only by contrib/chunk-race to compare ways of cutting:
 //   opts.split(text) -> string[]   cuts a turn that is too long, instead of splitLong()
@@ -1425,7 +1426,9 @@ function chunkConversation(conv, opts) {
     const res = chunkBody(m, (maskOf && maskOf.get(m)) || maskFn);
     secretsMasked += res.secretsMasked || 0;
     if (!res.text) continue;
-    const text = labelOf(m.role) + res.text;
+    const label = labelOf(m.role);
+    const text = label + res.text;
+    const ranges = shifted(_remoteview.toolRanges(m, res.text), label.length);
     // A user message always starts a turn; so does any message with no turn open (a transcript
     // can begin with an assistant message, and tool/system lines sometimes lead).
     if (!cur || m.role === 'user') {
@@ -1433,13 +1436,18 @@ function chunkConversation(conv, opts) {
         role: m.role,
         ts: m.ts || null,
         head: text,
+        headRanges: ranges,
         parts: [text],
+        length: text.length,
+        ranges: ranges,
         masked: res.masked,
         modelMasked: res.modelMasked,
       };
       turns.push(cur);
     } else {
       cur.parts.push(text);
+      cur.ranges = cur.ranges.concat(shifted(ranges, cur.length + 2));
+      cur.length += 2 + text.length;
       if (res.masked) cur.masked = true;
       if (res.modelMasked) cur.modelMasked = true;
     }
@@ -1457,8 +1465,10 @@ function chunkConversation(conv, opts) {
     // question and its answer belong together.
     if (text.length <= CHUNK_TARGET * 1.5) {
       if (buf && buf.text.length + 2 + text.length > CHUNK_TARGET) flush();
-      if (!buf) buf = { role: t.role, ts: t.ts, text: text, masked: t.masked, modelMasked: t.modelMasked };
+      if (!buf)
+        buf = { role: t.role, ts: t.ts, text: text, masked: t.masked, modelMasked: t.modelMasked, ranges: t.ranges };
       else {
+        buf.ranges = buf.ranges.concat(shifted(t.ranges, buf.text.length + 2));
         buf.text += '\n\n' + text;
         if (t.masked) buf.masked = true;
         if (t.modelMasked) buf.modelMasked = true;
@@ -1467,11 +1477,17 @@ function chunkConversation(conv, opts) {
     }
     flush();
     const head = t.head.length > 220 ? t.head.slice(0, 220).trimEnd() + ' …' : t.head;
+    let from = 0; // where this piece begins in the turn
     split(text).forEach((part, i) => {
+      from = Math.max(0, text.indexOf(part, from));
       const chunkText = i === 0 ? part : head + '\n\n' + part;
+      const lead = chunkText.length - part.length;
+      const ranges = (i === 0 ? [] : within(t.headRanges, 0, head.length)).concat(
+        shifted(within(t.ranges, from, from + part.length), lead - from),
+      );
       const partMasked = !!(t.masked && chunkText.includes(_profanity.MASK_TOKEN));
       const partModelMasked = !!(t.modelMasked && chunkText.includes(_profanity.MASK_TOKEN));
-      out.push({ role: t.role, ts: t.ts, text: chunkText, masked: partMasked, modelMasked: partModelMasked });
+      out.push({ role: t.role, ts: t.ts, text: chunkText, masked: partMasked, modelMasked: partModelMasked, ranges });
     });
   }
   flush();
@@ -1497,6 +1513,7 @@ function chunkConversation(conv, opts) {
       len: _bm25.tokenize(text).length,
       text: text,
     };
+    if (c.ranges.length) row.tr = shifted(c.ranges, header.length);
     if (byLabel.size) {
       const imgs = _images
         .labelHashes(c.text)
@@ -3010,7 +3027,8 @@ function loadFromIndex(ctx, id, opts) {
     });
     return out;
   };
-  _convmine.joinPieces(chunks, CHUNK_OVERLAP).forEach((c) => {
+  const view = noTools ? (c) => _remoteview.filled(String(c.text || ''), c.tr) : undefined;
+  _convmine.joinPieces(chunks, CHUNK_OVERLAP, view).forEach((c) => {
     c.text.split(/\n\n(?=(?:User|Assistant): )/).forEach((part, i) => {
       let role = c.role || 'system';
       let text = part;
@@ -3019,7 +3037,7 @@ function loadFromIndex(ctx, id, opts) {
         role = m[1] === 'User' ? 'user' : 'assistant';
         text = m[2];
       }
-      if (noTools && (!m || _remoteview.isToolText(text))) text = _remoteview.note(text.length);
+      if (noTools) text = _remoteview.showNotes(text);
       const msg = { role: role, ts: i === 0 ? c.ts || null : null, text: text, tools: [] };
       const imgs = imagesOf(text);
       if (imgs.length) msg.images = imgs;
@@ -3030,7 +3048,7 @@ function loadFromIndex(ctx, id, opts) {
     id: row.id,
     app: row.app,
     surface: row.surface,
-    title: row.title,
+    title: noTools && row.titleFromTool ? null : row.title,
     cwd: row.cwd || null,
     createdAt: row.createdAt || null,
     updatedAt: row.updatedAt || null,
@@ -5455,6 +5473,7 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
+            { titleFromTool: conv.titleFromTool },
             imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
@@ -5490,6 +5509,7 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
+            { titleFromTool: conv.titleFromTool },
             imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
@@ -5558,6 +5578,7 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
+            { titleFromTool: conv.titleFromTool },
             imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
@@ -5576,6 +5597,7 @@ async function buildRun(ctx, opts, box) {
           app: conv.app,
           surface: conv.surface,
           title: maskedTitle,
+          titleFromTool: conv.titleFromTool,
           cwd: conv.cwd,
           createdAt: conv.createdAt,
           updatedAt: conv.updatedAt,
@@ -8658,7 +8680,7 @@ function catalog(ctx, opts) {
       .map((id) => meta.sources[id])
       .map(stripInternal)
       // For a remote client: the title of an older row can be the first line of an output. See CHUNK_SCHEME.
-      .map((s) => (opts.noTools && s.chunkScheme !== CHUNK_SCHEME ? Object.assign({}, s, { title: null }) : s))
+      .map((s) => (opts.noTools && !isTitleShown(s, { maskText: true }) ? Object.assign({}, s, { title: null }) : s))
       .filter((s) => !(opts.excludeSubagents && s.surface === 'subagent'))
       .filter((s) => matchesApps(s, opts.apps))
       .filter((s) => !opts.sinceMs || Date.parse(s.updatedAt || '') >= opts.sinceMs)
@@ -8697,7 +8719,7 @@ function catalog(ctx, opts) {
         c.source && c.source.subId ? { subId: c.source.subId } : {},
       ),
     )
-    .map((s) => Object.assign({}, s, accounts.fields(s)));
+    .map((s) => Object.assign({}, s, accounts.fields(s), opts.noTools && s.titleFromTool ? { title: null } : {}));
   const rows = _convforget
     .withoutForgotten(ctx, forgotten, listed, (s) => s.id, meta)
     .map((s) =>
@@ -8753,6 +8775,7 @@ function rescrubChunkList(chunks) {
     const res = maskMainSecrets(c.text);
     if (res.count > 0 && res.text !== c.text) {
       c.text = res.text;
+      if (c.tr) c.tr = [[0, res.text.length]]; // nothing says any more where they are
       c.h = hashText(res.text);
       c.len = _bm25.tokenize(res.text).length;
       fileMasked += res.count;
@@ -9551,7 +9574,7 @@ function makeSnippet(text, terms) {
 function shownTitle(src, opts) {
   const masked = _convmask.maskConvOutput(src.title || '');
   if (!opts.maskText) return masked;
-  return isShown(src, opts) ? { text: maskTitle(src.title || ''), count: masked.count } : { text: null, count: 0 };
+  return isTitleShown(src, opts) ? { text: maskTitle(src.title || ''), count: masked.count } : { text: null, count: 0 };
 }
 
 // Same text, another conversation: the duplicate is dropped from the page, so keep a pointer
@@ -9633,8 +9656,7 @@ function shownPart(chunks, i, from, to, opts) {
     return chunks[k].ih && chunks[k].ih === chunks[k - 1].ih ? { body: 0, exact: false } : null;
   };
   // The pieces are matched by what they hold, and shown without what tools wrote.
-  const views = opts.toolContent ? null : toollessTexts(chunks, seamAt);
-  const viewOf = (k) => (views ? views[k] : textOf(k));
+  const viewOf = (k) => (opts.toolContent ? textOf(k) : _remoteview.filled(textOf(k), chunks[k].tr));
   const own = textOf(i);
   const here = seamAt(i);
   const body = here ? here.body : 0;
@@ -9680,14 +9702,6 @@ function filledText(chunks, i, opts) {
 
 const shownText = (chunks, i, opts) => _remoteview.showNotes(filledText(chunks, i, opts));
 
-// The chunks of a conversation without what tools wrote; one search asks for them again for each of its hits.
-const toolless = new WeakMap();
-function toollessTexts(chunks, seamAt) {
-  let texts = toolless.get(chunks);
-  if (!texts) toolless.set(chunks, (texts = _remoteview.chunkTexts(chunks, seamAt, CHUNK_OVERLAP)));
-  return texts;
-}
-
 // Has a chunk something to show besides what tools wrote?
 const hasShown = (text) =>
   !!text
@@ -9697,6 +9711,9 @@ const hasShown = (text) =>
 
 // May a remote client get text of this row? See CHUNK_SCHEME.
 const isShown = (src, opts) => !opts.maskText || !!opts.toolContent || (src && src.chunkScheme === CHUNK_SCHEME);
+// And its title?
+const isTitleShown = (src, opts) =>
+  !opts.maskText || !!opts.toolContent || (src && src.chunkScheme === CHUNK_SCHEME && !src.titleFromTool);
 
 // The [term, count] pairs that `text` holds, and its length in words.
 function termsIn(text, tf) {
@@ -12435,7 +12452,7 @@ const imageRun = _imagevec.run;
 // Narrow image hits by the same filters the text search uses (cwd, subagents, apps, since,
 // account): activeSources decides which conversation ids may be named, and the image search
 // only keeps refs to those ids.
-function imageSearch(ctx, query, opts) {
+async function imageSearch(ctx, query, opts) {
   const o = opts || {};
   const meta = readMeta(ctx);
   if (!meta) {
@@ -12445,7 +12462,11 @@ function imageSearch(ctx, query, opts) {
     if (filtered) return _imagevec.search(ctx, query, Object.assign({}, o, { ids: [] }));
   }
   const ids = meta ? activeSources(ctx, meta, o) : null;
-  return _imagevec.search(ctx, query, Object.assign({}, o, { ids: ids }));
+  const found = await _imagevec.search(ctx, query, Object.assign({}, o, { ids: ids }));
+  if (o.maskText && meta)
+    for (const h of found.hits || [])
+      for (const c of h.conversations || []) c.title = shownTitle(meta.sources[c.id] || {}, o).text;
+  return found;
 }
 const imageBuildRefs = _imagevec.buildRefs;
 const imageRefsPath = _imagevec.refsPath;

@@ -8,7 +8,6 @@ import path from 'path';
 import { makeCtx } from './helpers.js';
 import { ALL_LINES, FAKE } from './commandlines.js';
 import * as convindex from '../src/convindex.js';
-import { seam } from '../src/convmine.js';
 import * as logmod from '../src/log.js';
 import * as threads from '../src/threads.js';
 import * as runner from '../src/runner.js';
@@ -20,13 +19,12 @@ import * as _mcphttp from '../src/mcphttp.js';
 import * as _mcpexpose from '../src/mcpexpose.js';
 import * as _mcpstale from '../src/mcpstale.js';
 import { redactResponse } from '../src/remotemask.js';
-import { chunkTexts, messageText } from '../src/remoteview.js';
+import { filled, messageText } from '../src/remoteview.js';
 
 const sidOf = (i) => '11111111-2222-4333-8444-5555555555' + String(i).padStart(2, '0');
 const OUTPUT = ALL_LINES.join('\n\nzebra ');
 // The index of written files does not come to an end on some commands with one of these signs, so they stand in outputs only.
 const COMMANDS = ALL_LINES.filter((x) => !/[&|;]/.test(x));
-const OVERLAP = 180; // CHUNK_OVERLAP of src/convindex.js
 const readonly = _mcpexpose.resolve(_mcp.TOOLS, 'readonly', { noToolContent: true }).names;
 const everything = new Set(_mcp.TOOLS.map((x) => x.name));
 
@@ -143,7 +141,7 @@ async function call(ctx, name, args, extra) {
 const lexical = { query: 'zebra', mode: 'lexical', limit: 50, per_conv: 50 };
 const callsOf = (m) => [
   ['keyflip_conv_list', { limit: 100 }],
-  ['keyflip_conv_list', { q: 'vault' }],
+  ['keyflip_conv_list', { search: 'vault' }],
   ...[sidOf(1), sidOf(2), 'cursor:' + m.cursorId].flatMap((id) =>
     ['md', 'json', 'html'].map((format) => ['keyflip_conv_show', { id: id, format: format, max_chars: 400000 }]),
   ),
@@ -224,7 +222,7 @@ test('remote MCP tools: a chat whose file is gone, and an index of an older vers
   fs.writeFileSync(file, JSON.stringify(meta));
   for (const [name, args] of [
     ['keyflip_conv_list', {}],
-    ['keyflip_conv_list', { q: 'vault' }],
+    ['keyflip_conv_list', { search: 'vault' }],
     ['keyflip_conv_search', lexical],
     ['keyflip_conv_context', lexical],
     ['keyflip_conv_show', { id: sidOf(2) }],
@@ -255,7 +253,7 @@ test('remote MCP tools: an error says what keyflip says, not what a program prin
     assert.deepStrictEqual(errorOf(own), [own, own]);
   for (const key of ['stdout', 'stderr', 'output', 'tool_input', 'toolResult', 'diff', 'tail', 'error', 'detail']) {
     const shown = redactResponse({
-      result: { structuredContent: { [key]: 'failed: ' + FAKE, n: { [key]: 'x\n' + FAKE } } },
+      result: { structuredContent: { [key]: 'x exited 1: ' + FAKE, n: { [key]: 'x\n' + FAKE } } },
     });
     assert.ok(!JSON.stringify(shown).includes(FAKE), key + ': ' + JSON.stringify(shown));
   }
@@ -339,7 +337,7 @@ test('remote MCP over HTTP: a JSON answer, a stream and a batch hold no output o
   }
 });
 
-test('chunkTexts(): what a tool wrote is hidden to its end, also in the pieces of a long turn', function () {
+test('the index says which parts of a chunk a tool wrote, also in the pieces of a long turn', function () {
   let seed = 7;
   const rand = (n) => (seed = (seed * 48271) % 2147483647) % n;
   const words = (list, n) => Array.from({ length: n }, () => list[rand(list.length)]).join(' ');
@@ -353,37 +351,193 @@ test('chunkTexts(): what a tool wrote is hidden to its end, also in the pieces o
     '\n',
     'zebra',
   ];
-  let shown = 0;
+  const said = (n) => 'ELMA ' + words(['armut', 'nar', '\n\n', 'x'], n);
   for (let round = 0; round < 1000; round++) {
+    let own = 0;
     const messages = Array.from({ length: 1 + rand(8) }, function () {
-      const tool = rand(2) === 0;
-      const text = tool
-        ? FAKE + words(printed, rand(90))
-        : 'ELMA ' + words(['armut', 'nar', '\n\n', 'x'], rand(3) ? 9 : 600);
-      return { role: rand(2) ? 'user' : 'assistant', text: text, machine: tool };
+      const role = rand(2) ? 'user' : 'assistant';
+      const output = FAKE + words(printed, rand(3) ? 9 : 300);
+      const kind = rand(5);
+      if (kind === 0) return { role: role, text: output, machine: true };
+      if (kind === 1) return { role: role, text: output, fromTool: true };
+      own++;
+      if (kind === 2)
+        return {
+          role: 'user',
+          text: said(rand(90)) + '<ide_selection>' + output + '</ide_selection>' + said(rand(400)),
+        };
+      return { role: role, text: said(rand(3) ? 9 : 600) };
     });
-    const chunks = convindex.chunkConversation({ messages: messages });
-    const views = chunkTexts(chunks, (i) => seam(chunks[i - 1].text, chunks[i].text, OVERLAP), OVERLAP);
-    views.forEach(function (view, i) {
-      assert.strictEqual(view.length, chunks[i].text.length);
-      assert.ok(!view.includes(FAKE.slice(0, 5)) && !view.includes(FAKE.slice(-5)), 'round ' + round + ': ' + view);
-      if (view.includes('ELMA')) shown++;
-    });
-    const seen = views.join('\n');
-    assert.strictEqual(
-      seen.includes('ELMA'),
-      messages.some((m) => !m.machine),
-      'round ' + round,
-    );
+    const seen = convindex
+      .chunkConversation({ messages: messages })
+      .map((c) => filled(c.text, c.tr))
+      .join('\n');
+    assert.ok(!seen.includes(FAKE.slice(0, 5)) && !seen.includes(FAKE.slice(-5)), 'round ' + round + ': ' + seen);
+    assert.strictEqual(seen.includes('ELMA'), own > 0, 'round ' + round);
   }
-  assert.ok(shown > 300);
-  // Nothing says who wrote this.
-  assert.match(chunkTexts([{ text: 'loose words' }], () => null, 180)[0], /^\ue0f7+$/);
 });
 
-test('messageText(): a message with the output of a shell in it is a note', function () {
-  const note = messageText({ text: 'z'.repeat(30), machine: true });
-  assert.match(note, /^\[tool content, 30 characters, /);
-  assert.strictEqual(messageText({ text: 'x <bash-stdout>y</bash-stdout>' }), note);
-  assert.strictEqual(messageText({ text: 'plain words' }), 'plain words');
+test('messageText(): what a tool or an app wrote in a message is a note', function () {
+  const show = (text, more) => messageText({ role: 'user', text: text, ...more });
+  const NOTE = /^\[tool content, \d+ characters, not sent to a remote client\]$/;
+  assert.strictEqual(show('plain words, <b>bold</b> and a > b'), 'plain words, <b>bold</b> and a > b');
+  assert.match(show('x <bash-stdout>y</bash-stdout>'), NOTE);
+  assert.match(show('x', { machine: true }), NOTE);
+  assert.match(show('x', { fromTool: true }), NOTE);
+  assert.match(show('x', { role: 'tool' }), NOTE);
+  for (const text of [
+    '[Tool result]\n§',
+    'Tool: §',
+    '<subagent_notification>§</subagent_notification>',
+    'Stop hook feedback:\n[h.sh]: §',
+    '<local-command-stderr>§</local-command-stderr>',
+  ])
+    assert.match(show(text), NOTE, text);
+  for (const [text, words] of [
+    ['<ide_selection>§</ide_selection> please go', / please go$/],
+    ['please go <system-reminder>§', /^please go /],
+    ['§</new-diagnostics> please go', / please go$/],
+    ['a <terminal_output>§</terminal_output> b <EPHEMERAL_MESSAGE>§</EPHEMERAL_MESSAGE> c', /^a \[.*\] b \[.*\] c$/],
+    ['# Context from my IDE setup:\n\n## Active selection\n§\n\n## My request for Codex:\nplease go', /\nplease go$/],
+  ]) {
+    assert.match(show(text), words, text);
+    assert.ok(!show(text).includes('§'), show(text));
+  }
+  // A model writes such a tag in its own code.
+  const code = '<my-widget>code</my-widget>';
+  assert.strictEqual(messageText({ role: 'assistant', text: code }), code);
+});
+
+// One chat of each kind in which an app puts what a tool printed into a message of its own. [name, lines, extra record]
+const SMUGGLED = [
+  [
+    'a file read into the first message',
+    [['user', '<system-reminder>Result of the Read tool: §</system-reminder> please go']],
+  ],
+  ['a selection in the editor', [['user', '<ide_selection>§</ide_selection> please go']]],
+  ['a reminder without its end', [['user', 'please go <system-reminder>§']]],
+  ['a command file with an output in it', [['user', 'the diff is §', { isMeta: true }]]],
+  ['a hook', [['user', 'Stop hook feedback:\n[h.sh]: §']]],
+  ['the errors of a command', [['user', '<local-command-stderr>§</local-command-stderr>']]],
+  [
+    'a word beside a result',
+    [
+      [
+        'user',
+        [
+          { type: 'tool_result', tool_use_id: 'a', content: 'x' },
+          { type: 'text', text: '§' },
+        ],
+      ],
+    ],
+  ],
+  ['a message of a tool', [['user', '§', { message: { role: 'tool', content: '§' } }]]],
+  ['a long selection', [['user', 'please go <ide_selection>' + '§ zebra '.repeat(900) + '</ide_selection>']]],
+];
+
+test('remote MCP tools: what an app puts into a message is in no answer, title or preview', async function (t) {
+  for (const [name, rows] of SMUGGLED) {
+    const ctx = makeCtx({});
+    t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+    const lines = rows.concat([['assistant', 'zebra done']]).map(([role, content, more]) => ({
+      type: role,
+      sessionId: sidOf(1),
+      timestamp: '2026-01-01T10:00:00.000Z',
+      cwd: '/work/proj',
+      message: { role: role, content: content },
+      ...more,
+    }));
+    const text = lines
+      .map((x) => JSON.stringify(x))
+      .join('\n')
+      .replaceAll('§', FAKE);
+    put(path.join(ctx.home, '.claude', 'projects', '-work-proj', sidOf(1) + '.jsonl'), text + '\n');
+    threads.create(ctx, { slug: 'one', title: 'zebra' });
+    threads.addMember(ctx, 'one', { kind: 'session', id: sidOf(1) });
+    const args = [
+      ['keyflip_conv_list', {}],
+      ['keyflip_conv_show', { id: sidOf(1), format: 'json' }],
+      ['keyflip_conv_show', { id: sidOf(1), format: 'html' }],
+      ['keyflip_threads', { slug: 'one', timeline: true }],
+      ['keyflip_threads', { suggest: true }],
+    ];
+    const check = async function (list) {
+      for (const [tool, a] of list) {
+        const wire = JSON.stringify(await call(ctx, tool, a));
+        assert.ok(!wire.includes(FAKE), name + ', ' + tool + ' ' + JSON.stringify(a) + ': ' + around(wire, FAKE));
+      }
+    };
+    await check(args); // without an index
+    await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(ctx, { confirm: true });
+    await check(args);
+    const search = ['zebra', 'please go', 'diff'].flatMap((query) => [
+      ['keyflip_conv_search', { ...lexical, query: query }],
+      ['keyflip_conv_search', { ...lexical, query: query, mine: true }],
+      ['keyflip_conv_context', { ...lexical, query: query, expand: 2 }],
+    ]);
+    await check(search);
+    assert.match(JSON.stringify(await call(ctx, 'keyflip_conv_search', lexical)), /zebra done/, name);
+    fs.rmSync(path.join(ctx.home, '.claude', 'projects'), { recursive: true });
+    await check([['keyflip_conv_show', { id: sidOf(1) }]]);
+  }
+});
+
+test('other apps: the message of a tool is marked, also when it comes in another shape', async function () {
+  const { normalize } = await import('../src/foreign.js');
+  const parsed = normalize(
+    '/x/chat.json',
+    JSON.stringify({
+      messages: [
+        { role: 'user', content: 'ask' },
+        { role: 'tool', content: FAKE },
+        { type: 'tool_result', content: FAKE },
+        { role: 'assistant', content: 'done' },
+      ],
+    }),
+  );
+  assert.deepStrictEqual(
+    parsed.messages.map((m) => !!m.fromTool),
+    [false, true, true, false],
+  );
+});
+
+test('the stdio server answers as before: nothing is hidden, cut or renamed for the machine itself', async function (t) {
+  const m = await machine(t);
+  const local = async (name, args) =>
+    JSON.stringify(await call(m.ctx, name, args, { remote: false, toolContent: true }));
+  const end = 'kavun';
+  writeChat(m.ctx, sidOf(3), [
+    ['user', '<bash-input>npm run deploy</bash-input>'],
+    ['user', '<bash-stdout>' + 'line of text '.repeat(90) + end + '</bash-stdout>'],
+    ['assistant', 'seen'],
+  ]);
+  await _mcp.TOOLS.find((x) => x.name === 'keyflip_conv_index').run(m.ctx, { confirm: true });
+  assert.match(await local('keyflip_conv_search', { ...lexical, query: end }), /"count":1/);
+  assert.match(await local('keyflip_conv_search', { ...lexical, query: 'deploy npm', mine: true }), /npm run deploy/);
+  assert.match(await local('keyflip_conv_list', { search: 'npm run deploy' }), /"total":1/);
+  assert.match(await local('keyflip_conv_show', { id: sidOf(3) }), new RegExp(end));
+});
+
+test('remote MCP tools: a hook and a setting tell no more than the rest', async function (t) {
+  const m = await machine(t);
+  const get = (key, value) => answerOf({ key: key, value: value });
+  const answerOf = (v) => JSON.stringify(redactResponse({ result: { structuredContent: v } }));
+  assert.ok(!get('statusLine.command', 'mysql -u root ' + FAKE).includes(FAKE));
+  assert.ok(get('theme', FAKE).includes(FAKE));
+  assert.ok(!answerOf({ cmd: ['/x/keyflip', 'mysql', '-p' + FAKE] }).includes(FAKE));
+  assert.ok(answerOf({ cmd: ['keyflip', 'threads', 'create', 'x', '--session', '1a2b'] }).includes('1a2b'));
+
+  put(path.join(m.ctx.configDir, 'notify.json'), {
+    version: 1,
+    command: ['sh', '-c', 'echo ' + FAKE + ' >&2; exit 1'],
+  });
+  m.ctx.run = async () => ({ code: 1, stdout: '', stderr: 'no ' + FAKE });
+  const sent = JSON.stringify(await call(m.ctx, 'keyflip_notify_test', { confirm: true }));
+  assert.ok(!sent.includes(FAKE), sent);
+  assert.match(sent, /"channel":"command","ok":false/);
+
+  // The index row says that the title is a tool's.
+  const meta = JSON.parse(fs.readFileSync(path.join(m.ctx.configDir, 'conv-index', 'meta.json'), 'utf8'));
+  assert.strictEqual(meta.sources['claude:local:' + sidOf(2)].titleFromTool, true);
+  assert.ok(!('titleFromTool' in meta.sources['claude:local:' + sidOf(1)]));
 });

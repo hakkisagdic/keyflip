@@ -74,6 +74,8 @@ function feedRaw(state, role, c, ts, whole) {
   else if (all.length > state.maxMessageChars) _raw.emit(sink, 'overflow', all.slice(state.maxMessageChars), ts, role);
 }
 
+const isToolResult = (b) => !!b && b.type === 'tool_result';
+
 function feedLine(line, state) {
   if (!line || !line.trim()) return;
   const capped = state.count >= state.maxMessages || state.textBytes >= state.maxTextBytes;
@@ -139,6 +141,9 @@ function feedLine(line, state) {
     ts: tsOf(j),
   };
   if (images) msg.images = images;
+  // The app wrote this text, not the person: what a command file or a hook printed, or a word beside the result of a tool.
+  if (j.isMeta === true || (role !== 'user' && role !== 'assistant') || (Array.isArray(c) && c.some(isToolResult)))
+    msg.fromTool = true;
   state.count++;
   if (!state.rawOnly) state.messages.push(msg);
 }

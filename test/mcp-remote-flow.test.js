@@ -611,8 +611,10 @@ test('remote MCP tools: no exposed tool lets out a planted token, password or e-
   for (const [name, list] of Object.entries(calls))
     for (const args of list) {
       const msg = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: name, arguments: args } };
-      const opts = { allowedTools: exposed, remote: true, staleTracker: _mcpstale.createTracker({ disabled: true }) };
-      const r = _mcphttp.redactResponse(await _mcp.handleEnvelope(ctx, msg, opts));
+      const open = args.raw === true; // only a server that was started with --tool-content answers this
+      const opts = { allowedTools: exposed, remote: true, toolContent: open };
+      opts.staleTracker = _mcpstale.createTracker({ disabled: true });
+      const r = _mcphttp.redactResponse(await _mcp.handleEnvelope(ctx, msg, opts), undefined, open);
       const label = name + ' ' + JSON.stringify(args);
       assert.ok(r.result && !r.result.isError, label + ': ' + JSON.stringify(r).slice(0, 300));
       const wire = JSON.stringify(r);
@@ -790,9 +792,11 @@ test('remote MCP tools: a call handed to newer code on disk stays a remote one',
   const ctx = mkctx(t);
   logmod.init(ctx.configDir, false);
   logmod.log('sync failed, password: FAKEkiraz');
+  let older = false;
   for (const remote of [true, undefined]) {
     let sent = '';
     const spawn = function () {
+      sent = '';
       const child = new EventEmitter();
       child.stdout = new PassThrough();
       child.stderr = new PassThrough();
@@ -804,7 +808,9 @@ test('remote MCP tools: a call handed to newer code on disk stays a remote one',
         const output = new PassThrough();
         await _mcp.callFromStdin(ctx, { input: input, output: output });
         child.stdout.once('end', () => child.emit('close', 0));
-        child.stdout.end(output.read());
+        const line = JSON.parse(String(output.read()));
+        if (older) delete line.toolContent;
+        child.stdout.end(JSON.stringify(line) + '\n');
       });
       return child;
     };
@@ -815,9 +821,16 @@ test('remote MCP tools: a call handed to newer code on disk stays a remote one',
       params: { name: 'keyflip_audit_log', arguments: { grep: 'fakek' } },
     };
     const stale = { check: () => ({ stale: true, startedAt: null, staleSince: null }) };
-    const r = await _mcp.handleEnvelope(ctx, msg, { remote: remote, staleTracker: stale, spawn: spawn, env: {} });
+    const opts = { remote: remote, staleTracker: stale, spawn: spawn, env: {} };
+    const r = await _mcp.handleEnvelope(ctx, msg, opts);
     assert.strictEqual(r.result.structuredContent.entries.length, remote ? 0 : 1);
     assert.strictEqual('remote' in JSON.parse(sent), !!remote);
+    assert.strictEqual(JSON.parse(sent).toolContent, remote ? false : undefined);
+    // Code of an older version does not say that it leaves out what tools wrote.
+    older = true;
+    const old = await _mcp.handleEnvelope(ctx, msg, opts);
+    assert.strictEqual(old.result.isError, !!remote);
+    older = false;
   }
 });
 
@@ -829,7 +842,7 @@ test('remote MCP tools: an answer has a largest size, says when it was cut, and 
     text: both(big),
     rows: both({ rows: Array.from({ length: 200000 }, (_, i) => ({ id: i, title: 'row' })) }),
     keys: both(Object.fromEntries(Array.from({ length: 200000 }, (_, i) => ['key ' + i, 1]))),
-    plain: { content: [{ type: 'text', text: line.repeat(70000) }], isError: true },
+    plain: { content: [{ type: 'text', text: line.repeat(70000) }] },
   };
   for (const [name, result] of Object.entries(answers)) {
     const r = _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: result });
@@ -838,7 +851,6 @@ test('remote MCP tools: an answer has a largest size, says when it was cut, and 
     assert.ok(!wire.includes('FAKEkiraz1') && !wire.includes('owner@'), name);
     if (name === 'plain') {
       assert.match(r.result.content[0].text, /…\[truncated by keyflip\]$/);
-      assert.strictEqual(r.result.isError, true);
       continue;
     }
     assert.match(r.result.structuredContent.answerTruncated, /most a remote client gets/);

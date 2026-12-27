@@ -38,9 +38,10 @@ function mkctx(t, extra) {
 // One tools/call as the HTTP server makes it (`remote`), or as the stdio server does.
 async function call(ctx, name, args, remote) {
   const msg = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: name, arguments: args } };
-  const opts = { remote: remote, staleTracker: _mcpstale.createTracker({ disabled: true }) };
+  const open = remote === 'open'; // a server that was started with --tool-content
+  const opts = { remote: !!remote, toolContent: open, staleTracker: _mcpstale.createTracker({ disabled: true }) };
   const r = await _mcp.handleEnvelope(ctx, msg, opts);
-  const result = (remote ? _mcphttp.redactResponse(r) : r).result;
+  const result = (remote ? _mcphttp.redactResponse(r, undefined, open) : r).result;
   assert.ok(!result.isError, name + ': ' + JSON.stringify(result).slice(0, 300));
   return result.structuredContent;
 }
@@ -412,7 +413,7 @@ test('keyflip_conv_search: raw with an account fills the page from that account'
   sessionmap.set(ctx, sidOf('ff'), 'fakehome');
   await buildIndex(ctx);
   const args = { query: 'zebra', mode: 'lexical', raw: true, account: 'fakehome', limit: 10 };
-  for (const remote of [false, true]) {
+  for (const remote of [false, 'open']) {
     const r = await call(ctx, 'keyflip_conv_search', args, remote);
     assert.deepStrictEqual(
       r.hits.map((h) => h.id.slice(-36)),
@@ -490,19 +491,23 @@ test('remote MCP tools: keyflip_conv_writes searches and shows the masked text',
   writeindex.build(ctx, { writes: true });
   const total = async (args, remote) => (await call(ctx, 'keyflip_conv_writes', args, remote)).total;
 
-  const hit = (await call(ctx, 'keyflip_conv_writes', { action: 'search', query: 'zebra' }, true)).hits[0];
+  const hit = (await call(ctx, 'keyflip_conv_writes', { action: 'search', query: 'zebra' }, 'open')).hits[0];
   assert.match(hit.excerpt, /zebra/);
   assert.ok(!hit.excerpt.includes('FAKEm'), hit.excerpt);
   const local = (await call(ctx, 'keyflip_conv_writes', { action: 'search', query: 'zebra' })).hits[0];
   assert.match(local.excerpt, /FAKEmango2/);
   for (const guess of ['fakemango', 'boss@']) {
     assert.strictEqual(await total({ action: 'search', query: guess }), 1, 'stdio finds ' + guess);
-    assert.strictEqual(await total({ action: 'search', query: guess }, true), 0, 'a remote search answers ' + guess);
+    assert.strictEqual(await total({ action: 'search', query: guess }, 'open'), 0, 'a remote search answers ' + guess);
   }
   for (const args of [{ action: 'paths' }, { action: 'search', query: 'zebra' }]) {
-    assert.strictEqual(await total({ ...args, path: 'proj/notes' }, true), 1);
+    assert.strictEqual(await total({ ...args, path: 'proj/notes' }, 'open'), 1);
     assert.strictEqual(await total({ ...args, path: 'owner@' }), 1);
-    assert.strictEqual(await total({ ...args, path: 'owner@' }, true), 0, args.action + ' by a path it does not show');
+    assert.strictEqual(
+      await total({ ...args, path: 'owner@' }, 'open'),
+      0,
+      args.action + ' by a path it does not show',
+    );
   }
 });
 

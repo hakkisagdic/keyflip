@@ -27,6 +27,7 @@ import zlib from 'zlib';
 import { StringDecoder } from 'string_decoder';
 import { run } from './exec.js';
 import * as transcript from './transcript.js';
+import { isToolText, isToolTitle } from './remoteview.js';
 import * as _config from './config.js';
 import { isMissing, causeOf } from './readfault.js';
 import * as _images from './convimages.js';
@@ -185,6 +186,11 @@ function convHash(messages) {
   return h.digest('hex');
 }
 
+// Did a tool or the app write this message, whoever's role it is stored in? Each reader that builds a message anew carries it
+// on: a remote client gets only the length of such a text (src/remoteview.js).
+const toolMark = (m) =>
+  m.fromTool === true || /tool|function|system|developer/i.test(String(m.role)) ? { fromTool: true } : {};
+
 function makeConv(fields) {
   const maxMessages = fields.maxMessages > 0 ? fields.maxMessages : MAX_MESSAGES;
   const maxTextBytes = fields.maxTextBytes > 0 ? fields.maxTextBytes : MAX_TEXT_BYTES;
@@ -198,7 +204,9 @@ function makeConv(fields) {
       const text = cleanMessage(stripHarness(m.text));
       if (!text) continue;
       item = { role: m.role, text: text, ts: m.ts || null, tools: m.tools || [] };
-      if (m.machine === true || SHELL_TURN.test(m.text)) item.machine = true;
+      if (m.machine === true) item.machine = true;
+      // Asked before the tags of a shell go. A remote client does not get such a text (src/remoteview.js).
+      if (m.fromTool === true || isToolText(String(m.text || ''))) item.fromTool = true;
       if (m.images && m.images.length) item.images = m.images;
     } else if (typeof m.text === 'string' && m.text.length > MAX_MESSAGE_CHARS) {
       item = Object.assign({}, m, { text: cleanMessage(m.text) });
@@ -431,8 +439,6 @@ function isInjected(text) {
 // plumbing, worktree notices. They are not conversation, they dominate real transcripts
 // (2,800 of 6,699 user turns on this machine), and indexing them buries actual prompts.
 // Whole-turn noise is dropped; wrappers around real user text are stripped and the rest kept.
-// What stands in these was typed for a shell, or printed by one: a message with it is a tool's (`machine`), not the person's.
-const SHELL_TURN = /<(?:bash-(?:input|stdout|stderr)|local-command-stdout|user_shell_command)\b/i;
 const NOISE_TURN = [
   /^<task-notification>/i,
   /^<cross-session-message>/i,
@@ -492,7 +498,7 @@ function titleCandidate(messages) {
   let long = null;
   let first = null;
   for (const m of messages) {
-    if (!m || m.role !== 'user' || !m.text || m.machine) continue;
+    if (!m || m.role !== 'user' || !m.text) continue;
     const t = m.text.trim();
     if (!first) first = t;
     if (t.length < 12 || /^[[<#]/.test(t) || /^this session is being continued/i.test(t)) continue;
@@ -507,11 +513,21 @@ function titleCandidate(messages) {
 }
 
 function withFallbackTitle(conv, fallback) {
-  if (conv.title && conv.title !== '(untitled)' && !/^[[<]/.test(conv.title)) return conv;
+  if (conv.title && conv.title !== '(untitled)' && !/^[[<]/.test(conv.title)) return markTitle(conv);
   // Masked before it is shortened, as every other text that leaves a transcript; enough of it for any one value.
   const candidate = String(titleCandidate(conv.messages) || fallback || '').slice(0, 20000);
   const clean = _secretscan.maskSecrets(candidate, { marker: _secretscan.SECRET_MARKER }).text;
   conv.title = oneLine(clean, 100) || '(untitled)';
+  return markTitle(conv);
+}
+
+// Is the title made of what a tool or the app wrote (`titleFromTool`)? Then a remote client does not get it.
+function markTitle(conv) {
+  const flat = (s) => String(s).replace(/\s+/g, ' ').trim();
+  const head = flat(conv.title).slice(0, 40);
+  const from = (m) => flat(m.text.slice(0, 2000)).includes(head) && isToolTitle(m, m.text);
+  if (isToolTitle({ role: 'user' }, conv.title) || conv.messages.some((m) => m && m.text && from(m)))
+    conv.titleFromTool = true;
   return conv;
 }
 
@@ -589,7 +605,7 @@ function parseClaudeLocal(text, src, opts) {
       return true;
     })
     .map((m) => {
-      const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [] };
+      const item = { role: m.role, text: cleanMessage(m.text), ts: m.ts || null, tools: m.tools || [], ...toolMark(m) };
       if (m.images && m.images.length) item.images = m.images;
       return item;
     })
@@ -892,7 +908,7 @@ function parseKiroCli(text, src, opts) {
       // A tool's screenshot (FAB-2914 D1): Kiro keeps it as a byte array, once in `content` and once
       // in `results`. Only its label joins the conversation, as the agent's side of the turn; the
       // tool's text output stays out, as for every other tool result.
-      const item = { role: 'assistant', text: '', ts: d.timestamp || null, tools: [] };
+      const item = { role: 'assistant', text: '', ts: d.timestamp || null, tools: [], fromTool: true };
       let imgs = _images.fromContent(d.content, { tool: true });
       if (!imgs.length && d.results) imgs = _images.fromContent(d.results, { tool: true });
       if (!imgs.length) return;
@@ -1070,6 +1086,7 @@ function parseGeminiTranscript(text, src, opts) {
     }
     textBytes += Buffer.byteLength(body, 'utf8');
     item.text = body;
+    if (/TOOL|COMMAND|FUNCTION/i.test(j.type)) item.fromTool = true;
     messages.push(item);
     if (j.created_at || j.timestamp) lastTs = j.created_at || j.timestamp;
   });
@@ -1111,6 +1128,7 @@ function parseCursorChat(ctx, src, opts) {
       // Set only when the text is a tool's payload (Cursor keeps it in the message). An absent key
       // leaves every other adapter's conversation hash byte-identical.
       machine: m.machine === true ? true : undefined,
+      ...toolMark(m),
     }))
     .filter((m) => m.text || m.tools.length);
   // Surface is part of the identity, the same way Kiro's `kiro:cli:` / `kiro:ide:` are: an editor
@@ -1144,6 +1162,7 @@ function normalizeMessages(list) {
         text: cleanMessage(m.text),
         ts: toIso(m.ts) || m.ts || null,
         tools: m.tools || [],
+        ...toolMark(m),
       };
       if (m.images && m.images.length) item.images = m.images;
       return item;
@@ -1423,6 +1442,7 @@ function parseForeignSource(text, src, opts) {
       text: cleanMessage(m.text),
       ts: m.ts || null,
       tools: m.tools || [],
+      ...toolMark(m),
     }))
     .filter((m) => m.text || m.tools.length);
   // src.tool is the DISCOVERED app (qoder, cursor, aider…); normalized.tool is only the file
@@ -2355,6 +2375,7 @@ function list(ctx, opts) {
         hash: c.hash,
       };
       if (c.parentId) row.parentId = c.parentId;
+      if (c.titleFromTool) row.titleFromTool = true;
       rows.push(row);
     } catch (e) {
       errors.push({ path: src.path, app: src.app, error: (e && e.message) || String(e) });

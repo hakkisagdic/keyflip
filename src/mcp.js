@@ -392,12 +392,14 @@ function convForRemote(conv, cap, toolContent) {
     const shown = maskProse(text);
     masked += Math.max(0, marks(shown) - marks(text));
     used += shown.length;
-    messages.push(Object.assign({}, m, { text: shown }));
+    // A picture in it can be what a tool printed too.
+    const images = m.images && (toolContent || text === m.text) ? { images: m.images } : { images: undefined };
+    messages.push(Object.assign({}, m, m.images ? images : {}, { text: shown }));
   }
   return {
     // without `hash`, which is made of the unmasked text
     conv: Object.assign({}, conv, {
-      title: _remotemask.maskTitle(conv.title || ''),
+      title: conv.titleFromTool && !toolContent ? '(untitled)' : _remotemask.maskTitle(conv.title || ''),
       messages: messages,
       hash: undefined,
     }),
@@ -2189,6 +2191,8 @@ const TOOLS = [
         redact: args.redact !== false,
         imageMaxBytes: _config.get(ctx, 'conv.imageMaxBytes'),
         imageStore: _images.storeDir(ctx.configDir),
+        // No mask reads a picture, so a remote client gets its label only.
+        images: toolContent ? undefined : { images: new Map(), notCarried: 0 },
       });
       let truncated = r.content.length > cap;
       let content = truncated ? r.content.slice(0, cap) : r.content;
@@ -2204,7 +2208,7 @@ const TOOLS = [
         id: conv.id,
         app: conv.app,
         surface: conv.surface,
-        title: conv.title,
+        title: conv.titleFromTool && !toolContent ? null : conv.title,
         cwd: conv.cwd || null,
         updatedAt: conv.updatedAt || null,
         account: acct.account || null,
@@ -2291,6 +2295,7 @@ const TOOLS = [
           apps: fi.apps,
           cwd: fi.cwd,
           maskText: remote ? maskProse : undefined,
+          toolContent: !remote || !!deps.toolContent,
         });
         if (!ir.ok) {
           if (ir.reason === 'no-image-vectors')
@@ -5220,9 +5225,14 @@ const TOOLS = [
       additionalProperties: false,
     },
     annotations: MUT,
-    run: async function (ctx, args) {
+    run: async function (ctx, args, deps) {
       needConfirm(args);
-      return await _notify.test(ctx);
+      const out = await _notify.test(ctx);
+      if (!deps || !deps.remote || deps.toolContent) return out;
+      // The reason of a command that failed is what it printed.
+      const quiet = (c) =>
+        c.channel === 'command' && c.reason ? { ...c, reason: _remoteview.note(c.reason.length) } : c;
+      return { ...out, channels: (out.channels || []).map(quiet) };
     },
   },
   // ---- Wave-2 (strategic): cost / team pool / router+cache (orchestrator/policy/integrations/vault appended after the array) ----
@@ -8137,6 +8147,7 @@ async function callFromStdin(ctx, io) {
       const result = await executeTool(ctx, tool, req.arguments || {}, deps);
       writeLine({
         ok: true,
+        toolContent: deps.toolContent, // so the server knows that this version leaves out what tools wrote
         content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
         structuredContent: result,
         isError: false,
@@ -8287,6 +8298,9 @@ async function handle(ctx, msg, opts) {
           });
         }
         const parsed = delRes.parsed;
+        // Code of an older version on disk does not know the rule for what tools wrote, and would send it.
+        if (opts && opts.remote && !opts.toolContent && parsed.ok !== false && parsed.toolContent !== false)
+          return respond({ content: [{ type: 'text', text: _mcpstale.DELEGATE_ERROR_MSG }], isError: true });
         if (parsed.ok === false) {
           if (typeof parsed.error === 'string' && parsed.error.indexOf('unknown tool: ') === 0) {
             return rpcError(-32602, parsed.error);

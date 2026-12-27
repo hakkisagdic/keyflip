@@ -754,6 +754,7 @@ function agentTextAndTools(doc) {
   // conversation index can cap what one `cat` of a 2 MB file turns into. Reasoning is the agent's
   // scratchpad in the same way — it stays, it is just not what the user said.
   let machine = false;
+  let fromTool = !!doc.role && doc.role !== 'user' && doc.role !== 'assistant'; // the same for a remote client (src/remoteview.js), also where the payload came in another shape
   const push = function (t) {
     if (typeof t === 'string' && t.trim()) parts.push(t.trim());
   };
@@ -761,6 +762,7 @@ function agentTextAndTools(doc) {
   else if (Array.isArray(content)) {
     content.forEach(function (b) {
       if (!b || typeof b !== 'object') return;
+      if (b.type && !/^(?:text|reasoning|thinking|redacted-reasoning)$/.test(b.type)) fromTool = fromTool || !!b.text;
       if (b.type === 'text' || typeof b.text === 'string') push(b.text);
       else if (b.type === 'tool-call' || b.type === 'tool_use') tools.push(b.toolName || b.name || 'tool');
       else if (b.type === 'reasoning' || b.type === 'thinking' || b.type === 'redacted-reasoning') push(b.text);
@@ -798,6 +800,7 @@ function agentTextAndTools(doc) {
       .trim(),
     tools: tools,
     machine: machine,
+    ...(fromTool ? { fromTool: true } : {}),
   };
 }
 
@@ -904,6 +907,7 @@ function agentChats(ctx, opts) {
           ts: toIso(doc.createdAt) || null,
           tools: body.tools,
           machine: body.machine || undefined,
+          ...(body.fromTool ? { fromTool: true } : {}),
         });
       });
       if (!messages.length) return; // an empty session directory is not a chat
@@ -1041,6 +1045,7 @@ function transcriptChat(src) {
         ts: toIso(msg.createdAt || doc.createdAt || msg.timestamp) || null,
         tools: body.tools,
         machine: body.machine || undefined,
+        ...(body.fromTool ? { fromTool: true } : {}),
       });
     });
   if (!messages.length) throw new Error('transcript ' + src.path + ' has no readable messages');

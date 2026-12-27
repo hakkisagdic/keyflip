@@ -139,6 +139,9 @@ it gets the name and how long the text was: `[tool content, 1234 characters, not
 
 - the output of a tool, also of a command typed at the prompt (`! ls`), in `keyflip_conv_show`, `keyflip_conv_search`,
   `keyflip_conv_context` and the timeline of `keyflip_threads`; a chat that begins with one gets no title or preview from it;
+- what an app puts around the words of a person: a selected text or an open file of the editor (`<ide_selection>`), reminders,
+  the output that a command file or a hook brings in. The words of the person stay;
+- pictures: only their label is sent;
 - the result and the error of a job (`keyflip_jobs`), and every field named like an output (`stdout`, `stderr`, `output`,
   `tool_input`, `diff`, ...);
 - errors: the client gets what keyflip says of a failure, one line of at most 300 characters, not what a program printed;
@@ -147,12 +150,14 @@ it gets the name and how long the text was: `[tool content, 1234 characters, not
   after `--port`. Commands of keyflip itself are shown whole. Of `env` and `headers` only the names are shown;
 - the tools that answer with nothing else (`TOOL_CONTENT` in `src/mcpexpose.js`: `keyflip_conv_writes`, `keyflip_conv_image`,
   `keyflip_sessions`, `keyflip_sessions_export`, `keyflip_foreign_export`, `keyflip_handoff`, `keyflip_chat`,
-  `keyflip_job_run`, `keyflip_fanout`, `keyflip_swarm_run`, `keyflip_swarm_results`), and `raw: true` of the conversation
+  `keyflip_rules_show`, `keyflip_rules_emit`, `keyflip_context_read`, `keyflip_job_run`, `keyflip_fanout`,
+  `keyflip_swarm_run`, `keyflip_swarm_results`), and `raw: true` of the conversation
   tools. They are refused, also when `--tools` names them.
 
 `keyflip mcp --http --tool-content` sends all of this after all, masked like any other text. It is a word on the command line
 of the server, off by default, so nobody can switch it on from outside. No mask knows every secret that a command can hold or
-print: use it only when everyone who can sign in may see what your tools saw.
+print: use it only when everyone who can sign in may see what your tools saw. The same holds for a tool that acts
+(`--tools all`, or its name): who can start a command with `keyflip_run_start` can read what it reads.
 
 A conversation index of an older keyflip does not say which text a tool wrote. Until `keyflip conv index` has read such a
 chat again (the next run does it by itself), a remote client finds no text of it in a search and sees no title; a chat whose

@@ -363,7 +363,7 @@ function newRoom(max, open) {
 
 // A field that holds a command line, whole or in pieces: only the program and what is harmless in it is shown. What
 // keyflip tells a person to type (`keyflip refresh work`) is read like any text.
-const ownCommand = (line) => /^(?:\S*\/)?keyflip(?: (?!-- )[\w.@:=/-]+)*$/.test(line);
+const ownCommand = (line) => /^(?:\S*\/)?keyflip(?: (?!-- |-[^-])[\w.@:=/-]+)*$/.test(line);
 function closedList(v, key, program) {
   if (ownCommand((program ? [program] : []).concat(v).join(' '))) return v;
   let before = '';
@@ -441,6 +441,8 @@ function redactResult(v, depth, key, room, before, program, spans) {
   // { name: 'STRIPE_KEY', value: … }
   const label = typeof v.name === 'string' ? v.name : v.key;
   const named = typeof label === 'string' && typeof v.value === 'string' && isSecretField(label);
+  // { key: 'statusLine.command', value: 'mysql -p…' }
+  const last = typeof label === 'string' ? label.slice(label.lastIndexOf('.') + 1) : '';
   // { command: 'mysql', args: [ … ] }
   const command = [v.command, v.cmd].find((x) => typeof x === 'string');
   // { Entrypoint: […], Cmd: […] }: the second holds only words of the first
@@ -455,7 +457,15 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
-    const field = secret ? key : values ? 'password' : named && k === 'value' ? label : k; // `password: { value: … }`: all of it is the secret
+    const field = secret
+      ? key
+      : values
+        ? 'password'
+        : named && k === 'value'
+          ? label
+          : k === 'value' && ARGV_FIELD.test(last)
+            ? last
+            : k; // `password: { value: … }`: all of it is the secret
     out[name] = redactResult(v[k], depth + 1, field, room, undefined, entry && k !== entry ? entry : command);
   }
   return out;

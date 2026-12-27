@@ -557,6 +557,13 @@ function roleOf(j) {
   if (j && (j.type === 2 || j.type === 'ai' || j.isAgentic)) return 'assistant';
   return 'user';
 }
+// Is this the message of a tool, by the role or the type it names?
+const SPEAKERS =
+  /^(?:user|human|person|assistant|ai|bot|model|agent|message|text|chat|prompt|request|response|answer|1|2)$/i;
+function isToolRecord(j) {
+  const who = j && (typeof j.role === 'string' ? j.role : j.type);
+  return (typeof who === 'string' || typeof who === 'number') && !SPEAKERS.test(String(who));
+}
 function parseCursor(buf) {
   const sq = _sq;
   const kv = sq.readKV(buf, 'cursorDiskKV'); // throws if the table is absent
@@ -650,7 +657,8 @@ function extractMessages(doc) {
     .map(function (x) {
       const raw = typeof x.message === 'string' ? x.message : textOf(x);
       const text = raw.length > MAX_MESSAGE_CHARS ? _transcript.cutText(raw, MAX_MESSAGE_CHARS) : raw;
-      return { role: roleOf(x), text: text, tools: [], ts: (x && (x.timestamp || x.time)) || null };
+      const m = { role: roleOf(x), text: text, tools: [], ts: (x && (x.timestamp || x.time)) || null };
+      return isToolRecord(x) ? Object.assign(m, { fromTool: true }) : m;
     })
     .filter(function (m) {
       return m.text;

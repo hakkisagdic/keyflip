@@ -157,7 +157,7 @@ function read(sourceFile, kind) {
 
 // ---- meta.json -----------------------------------------------------------------------------
 
-const CODED = ['app', 'surface', 'cwd', 'account', 'accountConfidence', 'chunkScheme'];
+const CODED = ['app', 'surface', 'cwd', 'account', 'accountConfidence', 'chunkScheme', 'titleFromTool'];
 const META_PLAIN = ['updatedAt', 'chunks', 'dims', 'counts'];
 const META_HASHES = ['sums', 'sigs', 'keys'];
 
@@ -264,6 +264,7 @@ function readMeta(metaFile, schemaVersion) {
     s.account = at(c.account, i);
     s.accountConfidence = at(c.accountConfidence, i);
     s.chunkScheme = at(c.chunkScheme, i);
+    s.titleFromTool = at(c.titleFromTool, i);
     s.parentId = c.parents[i];
     s.chunks = c.chunks[i];
     s.vec = null;
