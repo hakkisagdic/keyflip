@@ -621,7 +621,7 @@ test('launch-cmd --prepare waits for the lock, saves what the last session left 
   assert.doesNotMatch(r.stdout, /signed in to/, 'only the command goes to stdout');
   assert.match(r.stderr, /signed in to b@x\.com, not to 'a'/);
   // `keyflip undo` brings back what is versioned: what is known of the logins in the folder stays as it is.
-  assert.strictEqual(run(home, ['disable', 'a']).status, 0);
+  assert.strictEqual(run(home, ['disable', 'a'], { KEYFLIP_VCS: '' }).status, 0);
   const kept = _child_process.spawnSync('git', ['-C', cfg, 'ls-files'], { encoding: 'utf8' }).stdout;
   assert.match(kept, /sessions\/a\/\.claude\.json/);
   assert.doesNotMatch(kept, /\.keyflip-login/);
