@@ -389,6 +389,7 @@ function prepare(ctx, name, opts) {
   let wrote = false;
   if (!token && (!current || expiresOf(stored) > expiresOf(current))) {
     atomicWrite(path.join(dir, '.credentials.json'), stored, 0o600);
+    noteLogin(dir, stored, true);
     // An older Keychain copy must not shadow it (a foreign one is gone already). Only a consented read can tell
     // that the copy is older: claude may have moved a NEWER login out of .credentials.json into the Keychain, and
     // deleting that one would lose the only valid login. Without consent, or when the read gave no answer, it stays.
@@ -414,6 +415,15 @@ function prepare(ctx, name, opts) {
   if (fresh || !fs.existsSync(path.join(dir, MANIFEST))) session.syncShared(ctx, dir, opts.share !== false, []);
   if (token) return { dir: dir, wrote: false, env: { CLAUDE_CODE_OAUTH_TOKEN: token } };
   return { dir: dir, wrote: wrote };
+}
+
+// By this syncBack() tells a renewal of the saved login from another login. Without it a copy more is kept.
+function noteLogin(dir, blob, began) {
+  try {
+    session.noteKnown(dir, blob, began);
+  } catch {
+    /* no reason to keep the job from running */
+  }
 }
 
 // The job's environment for a home (homeFor): the config directory set (or, for the live login, left
@@ -469,9 +479,10 @@ function syncBack(ctx, name, opts) {
   }
   // A one-year-token account holds no renewable login in its directory: nothing to save back.
   if (loginKind(ctx, name) === 'long-lived') return { account: name, result: 'long-lived' };
-  return session.saveBack(ctx, name, dir, function () {
-    return dirCredential(ctx, dir, opts);
-  });
+  let cur = null;
+  const r = session.saveBack(ctx, name, dir, () => (cur = dirCredential(ctx, dir, opts)), { keep: true });
+  if (cur && (r.result === 'saved' || r.result === 'saved-is-newer')) noteLogin(dir, cur, r.result === 'saved');
+  return r;
 }
 
 // opts.removed: also the directories of removed accounts that hold a login again.

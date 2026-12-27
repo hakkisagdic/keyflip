@@ -200,7 +200,9 @@ function prepareSession(ctx, name, opts) {
   const existing = claudeCfg.readConfig(cfgPath) || {};
   existing.hasCompletedOnboarding = true;
   // Never the identity of whoever was signed in here before.
-  if (meta.oauthAccount) existing.oauthAccount = meta.oauthAccount;
+  // An account saved with its e-mail only says that much, so that its renewed login is known to be its own.
+  const whose = savedIdentity(ctx, name) || meta.oauthAccount;
+  if (whose) existing.oauthAccount = whose;
   else delete existing.oauthAccount;
   if (meta.userID) existing.userID = meta.userID;
   else delete existing.userID;
@@ -352,7 +354,13 @@ function savedIdentity(ctx, name) {
   const meta = profiles.read(ctx.configDir, name) || {};
   const o = meta.oauthAccount;
   if (o && (o.accountUuid || o.emailAddress)) return o;
-  return meta.email ? { emailAddress: meta.email } : null;
+  return /.@./.test(String(meta.email || '')) ? { emailAddress: meta.email } : null; // it can be a mere label
+}
+// The same person, signed in for another organization: a login of its own, which takes the place of the saved one.
+function otherOrg(ctx, name, dir) {
+  const want = savedIdentity(ctx, name) || {};
+  const got = identityOf(dir) || {};
+  return !!want.organizationUuid && !!got.organizationUuid && want.organizationUuid !== got.organizationUuid;
 }
 function sameIdentity(want, acct) {
   if (!want || !acct) return null; // cannot tell
@@ -365,8 +373,10 @@ function sameIdentity(want, acct) {
 // The account `name` was removed. Is `dir` certainly signed in to another one? Then its login is nobody's to delete.
 function isOthersAfterRemoval(ctx, name, dir) {
   const was = profiles.listTombstones(ctx.configDir).find((t) => t && t.name === name);
-  const want = was ? { accountUuid: was.accountUuid, emailAddress: was.email } : null;
-  return sameIdentity(want, identityOf(dir)) === false;
+  const acct = identityOf(dir);
+  // No record of a removal: an `undo`, or an older record that came back, took the account away. Nobody meant the login.
+  if (!was) return !!(acct && (acct.accountUuid || acct.emailAddress));
+  return sameIdentity({ accountUuid: was.accountUuid, emailAddress: was.email }, acct) === false;
 }
 
 // Did `write` keep a copy of a login? One that throws did not.
@@ -381,7 +391,8 @@ function keepCopy(write) {
 // After Claude renewed the login inside `dir`, keep the saved login of `name` current. Only this account's own saved
 // login is ever written: the directory must be signed in to that account, and only a newer credential that can still
 // renew replaces it. read(): the directory's credential, or null.
-// opts.nameless: see below. opts.atStart: before a session starts. opts.known: see isKnown().
+// opts.nameless: see below. opts.atStart: before a session starts. opts.onlyNew: a login that keyflip put there, or dealt
+// with, is not saved again.
 // opts.keep: a login that is not saved is copied to the backups.
 // opts.overOneYear: a full login that the session made also replaces the one-year token it began with, which expires later.
 function saveBack(ctx, name, dir, read, opts) {
@@ -402,8 +413,10 @@ function saveBack(ctx, name, dir, read, opts) {
     return { account: name, result: 'error', error: String((e && e.message) || e).slice(0, 120) };
   }
   if (cur === prev) return { account: name, result: 'same' };
+  if (prev && !longtoken.parseBlob(prev)) prev = null; // damaged: there is no login to lose
+  const known = isKnown(dir, cur);
   // Known already: whoever changed the saved login since then (a restore, a new sign-in) meant to.
-  if (opts && opts.known && prev) return { account: name, result: 'known' };
+  if (prev && known && opts && opts.onlyNew) return { account: name, result: 'known' };
   // Did the session begin with the login that is saved now? Then what it holds was made from that one, and is newer.
   const began = knownIn(dir).find((h) => h.startsWith(BEGAN));
   const derived = !!prev && began === BEGAN + hashOf(prev);
@@ -417,15 +430,21 @@ function saveBack(ctx, name, dir, read, opts) {
     // Somebody saved another login since the session began. When that session was killed, theirs is the last word; when
     // it ends now, the login that lasts longer is. The other one is kept.
     const changed = !!(opts && opts.atStart) && !derived;
-    if (changed || expiresOf(cur) <= expiresOf(prev)) {
-      const kept = !opts || !opts.keep || keepCopy(() => _capturekeep.keepUnconfirmed(ctx, name, cur).dir);
+    // A one-year token expires last, but a full login that somebody saved is the better one.
+    const lesser = longtoken.isLongLived(cur) && !longtoken.isLongLived(prev) && !longtoken.isDead(prev);
+    if (changed || lesser || expiresOf(cur) <= expiresOf(prev)) {
+      const kept = known || !opts || !opts.keep || keepCopy(() => _capturekeep.keepUnconfirmed(ctx, name, cur).dir);
       if (kept) return { account: name, result: 'saved-is-newer' };
       return { account: name, result: 'error', error: 'the login in the folder could not be kept' };
     }
   }
   if (!_capturekeep.cliVerdict(prev, cur).ok) return { account: name, result: 'refused' };
   const theirs = !!(opts && opts.keep) && !derived; // saved by somebody while the session ran
-  if (prev && (nameless || upgrade || theirs) && !keepCopy(() => _capturekeep.backupCli(ctx, name, prev)))
+  if (
+    prev &&
+    (nameless || upgrade || theirs || otherOrg(ctx, name, dir)) &&
+    !keepCopy(() => _capturekeep.backupCli(ctx, name, prev))
+  )
     return { account: name, result: 'error', error: 'the login it replaces could not be kept' };
   try {
     ctx.store.setProfile(name, cur);
@@ -500,8 +519,8 @@ function endSession(ctx, name, opts) {
     nameless: true,
     atStart: !!(opts && opts.atStart),
     overOneYear: true,
+    onlyNew: true,
     keep: true,
-    known: isKnown(dir, blob),
   });
   // At the start the folder is written over next, and noted then; a run cut before that finds the login again.
   const saved = r.result === 'saved';
@@ -624,6 +643,7 @@ export {
   sameIdentity,
   savedIdentity,
   neverSave,
+  noteKnown,
   isOthersAfterRemoval,
   sessionDir,
   surfaceProfileDir,

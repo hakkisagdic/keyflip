@@ -66,6 +66,13 @@ const SECRET_FILE_NAMES = [
   'fleet-key.json',
 ];
 
+// What says whose login lies in a folder of a parallel session (session.js) or of a job (accountdir.js). The login itself is
+// in no backup and no change history, so these are not either: an older one beside a newer login would name the wrong
+// account, and that login would be saved as the one of this account.
+const LOGIN_DIRS = ['sessions', 'accounts'];
+const LOGIN_NOTES = ['.claude.json', '.keyflip-login', '.keyflip-forgotten'];
+const isLoginNote = (top, name) => LOGIN_DIRS.indexOf(top) !== -1 && LOGIN_NOTES.indexOf(name) !== -1;
+
 // The desktop app's dated copies in backups/ (appauth.js): `cookies-<ISO stamp>[.n]`, `config-<ISO stamp>[.n].json`.
 const DESKTOP_BACKUP = /^(?:cookies|config)-\d{4}-\d{2}-\d{2}t[\d-]+z(?:\.\d+)?(?:\.json)?$/;
 
@@ -87,7 +94,7 @@ function isSecretFile(name) {
   return false;
 }
 
-// gitignore glob lines for the secret set: dirs as `d/`, extensions as `*.e`, names verbatim.
+// gitignore glob lines for the secret set: dirs as `d/`, extensions as `*.e`, names verbatim; and for the login notes.
 function gitignoreLines() {
   return SECRET_DIRS.map(function (d) {
     return d + '/';
@@ -97,7 +104,8 @@ function gitignoreLines() {
         return '*.' + e;
       }),
     )
-    .concat(SECRET_FILE_NAMES);
+    .concat(SECRET_FILE_NAMES)
+    .concat(LOGIN_DIRS.flatMap((d) => LOGIN_NOTES.map((n) => '/' + d + '/**/' + n)));
 }
 
-export { SECRET_DIRS, SECRET_FILE_EXTS, SECRET_FILE_NAMES, isSecretFile, gitignoreLines };
+export { SECRET_DIRS, SECRET_FILE_EXTS, SECRET_FILE_NAMES, isSecretFile, isLoginNote, gitignoreLines };

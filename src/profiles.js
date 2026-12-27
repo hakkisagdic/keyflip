@@ -267,17 +267,10 @@ function recordTombstone(dir, meta, removedAt) {
   if (!meta || !meta.name) return;
   const emailAddr = String(meta.email || '');
   const accountUuid = (meta.oauthAccount && meta.oauthAccount.accountUuid) || null;
-  if (!emailAddr && !accountUuid) {
-    // Nothing to remember, but what an earlier account of this name left does not describe this one.
-    const others = listTombstones(dir).filter((t) => t && t.name !== meta.name);
-    if (others.length !== listTombstones(dir).length) writeTombstones(dir, others);
-    return;
-  }
+  // Also without an e-mail or an id: that the account was removed says what becomes of a login it still gets.
   const existing = listTombstones(dir).filter(function (t) {
     if (!t || typeof t !== 'object') return false;
-    if (accountUuid && t.accountUuid === accountUuid) return false;
-    if (emailAddr && String(t.email || '').toLowerCase() === emailAddr.toLowerCase()) return false;
-    return t.name !== meta.name;
+    return t.name !== meta.name; // one for each name: another name of the same account has folders of its own
   });
   existing.push({
     name: String(meta.name),

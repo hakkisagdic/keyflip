@@ -3,6 +3,7 @@
 // is written 0600 and callers must warn). Desktop-app logins are intentionally
 // EXCLUDED: they're encrypted with a machine-specific safeStorage key and cannot
 // work on another machine (re-run `keyflip add` there instead).
+import * as _capturekeep from './capturekeep.js';
 import * as profiles from './profiles.js';
 import { safeCause } from './redact.js';
 
@@ -77,6 +78,9 @@ function applyImport(ctx, envelope, opts) {
       skipped.push(a.name);
       return;
     }
+    // The one it replaces can be the newer one: a session or a job that uses it does not write it back over this one.
+    const prev = ctx.store.getProfile(a.name);
+    if (prev && prev !== a.cliCredentials) _capturekeep.backupCli(ctx, a.name, prev);
     ctx.store.setProfile(a.name, a.cliCredentials);
     profiles.write(ctx.configDir, {
       name: a.name,
