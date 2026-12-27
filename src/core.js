@@ -55,7 +55,7 @@ function savedIsNewer(ctx, name, live) {
     return false;
   }
   if (!live || !saved || saved === live || !_capturekeep.cliCanRenew(saved)) return false;
-  if (_dupcred.twinsOf(ctx, name).length) return false; // another account's, saved here by mistake
+  if (_dupcred.twinsOf(ctx, name).length || _identity.wrongOwnerOf(ctx, name)) return false; // another account's
   const oneYear = _longtoken.isLongLived(live);
   if (_longtoken.isLongLived(saved) !== oneYear) return oneYear && _longtoken.isUsable(saved);
   const end = _session.expiresOf(live);

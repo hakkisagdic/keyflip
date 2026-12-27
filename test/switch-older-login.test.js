@@ -145,6 +145,16 @@ test("a saved login that is another account's is replaced by the live one, howev
   for (const n of ['home', 'work']) ctx.store.setProfile(n, home);
   core.performSwitch(ctx, 'home', { allowDuplicate: true });
   assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+  // `home` has a newer one since, so only the account server's word tells whose this is.
+  const other = workIsLive();
+  other.store.setProfile('work', home);
+  const email = 'home@example.com';
+  other.store.setLive(home);
+  other.fetch = async () => ({ status: 200, ok: true, json: async () => ({ account: { uuid: 'uuid-home', email } }) });
+  await core.prepareSwitch(other);
+  other.store.setLive(login('work', 4));
+  core.performSwitch(other, 'home');
+  assert.strictEqual(other.store.getProfile('work'), login('work', 4));
 });
 
 test('the account of the label has a new e-mail: a switch to it saves the live login first', function () {
