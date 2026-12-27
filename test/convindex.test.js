@@ -284,6 +284,84 @@ test('fusion promotes a chunk that both retrievers found', function () {
   assert.deepStrictEqual(fused.find((h) => h.id === 'c').sources, { 0: true, 1: true });
 });
 
+// FAB-3638: `embedded` conversations with a vector, then `pending` ones without. The words of the query are only in
+// `word-1`, whose vector points away from it; the nearest vector is `near-1`, which has none of the words.
+const QWEN = 'Qwen/Qwen3-VL-Embedding-8B';
+const nearPost = async (url, body) => ({
+  model: body.model,
+  embeddings: body.input.map((t) =>
+    /quokka|marsupial/.test(t) ? [1, 0.1] : /quota table/.test(t) ? [-1, 0] : [0.1, 1],
+  ),
+});
+async function weightCorpus(model, embedded, pending) {
+  const ctx = ctxFor();
+  const say = (id, text) => writeClaude(ctx, id, [{ type: 'user', message: { role: 'user', content: text } }]);
+  say('word-1', 'the zebrafish quota table');
+  say('near-1', 'a small marsupial');
+  for (let i = 2; i < embedded; i++) say('fill-' + i, 'filler note number ' + i);
+  await convindex.build(ctx, { embed: true, model: model, post: nearPost });
+  for (let i = 0; i < pending; i++) say('late-' + i, 'late note number ' + i);
+  if (pending) await convindex.build(ctx, {});
+  return ctx;
+}
+const fusedSearch = (ctx, model, opts) =>
+  convindex.search(ctx, 'zebrafish quokka', Object.assign({ mode: 'hybrid', model: model, post: nearPost }, opts));
+
+test('FAB-3638: the vectors of a complete Qwen3-VL space lead the fusion', async function () {
+  const ctx = await weightCorpus(QWEN, 10, 0);
+  const r = await fusedSearch(ctx, QWEN);
+  assert.strictEqual(r.mode, 'hybrid');
+  assert.deepStrictEqual(r.weights, [1, 2]);
+  assert.strictEqual(r.hits[0].id, 'claude:local:near-1', 'a hit of the vector list alone is first');
+  // The share is counted over what was searched, so a filter does not make a complete space look incomplete.
+  const some = await fusedSearch(ctx, QWEN, { ids: ['claude:local:word-1', 'claude:local:near-1'] });
+  assert.deepStrictEqual(some.weights, [1, 2]);
+});
+
+test('FAB-3638: a Qwen3-VL space needs 99 % of the chunks to lead', async function () {
+  const ctx = await weightCorpus(QWEN, 9, 1); // 90 %
+  const r = await fusedSearch(ctx, QWEN);
+  assert.strictEqual(r.mode, 'hybrid');
+  assert.deepStrictEqual(r.weights, [1, 0.25]);
+  assert.strictEqual(r.hits[0].id, 'claude:local:word-1');
+  assert.deepStrictEqual((await fusedSearch(await weightCorpus(QWEN, 99, 1), QWEN)).weights, [1, 2]);
+  assert.deepStrictEqual((await fusedSearch(await weightCorpus(QWEN, 98, 2), QWEN)).weights, [1, 0.25]);
+});
+
+test('FAB-3638: every other model keeps the light vector weight', async function () {
+  for (const model of ['bge-m3', 'some-unknown-model']) {
+    const r = await fusedSearch(await weightCorpus(model, 10, 0), model);
+    assert.strictEqual(r.mode, 'hybrid');
+    assert.deepStrictEqual(r.weights, [1, 0.25], model);
+    assert.strictEqual(r.hits[0].id, 'claude:local:word-1', model);
+  }
+  for (const model of [undefined, null, '']) assert.deepStrictEqual(convindex.rrfWeightsFor(model), [1, 0.25]);
+  assert.deepStrictEqual(convindex.rrfWeightsFor(QWEN), [1, 2]);
+});
+
+test('FAB-3638: the raw layer is weighted by its own space', async function () {
+  for (const model of [QWEN, 'bge-m3']) {
+    const ctx = ctxFor();
+    const say = (role, content) => ({ type: role, message: { role: role, content: content } });
+    writeClaude(ctx, 'tools-1', [
+      say('user', 'read the logs'),
+      ...[0, 1, 2, 3].flatMap((i) => [
+        say('assistant', [{ type: 'tool_use', id: 't' + i, name: 'Bash', input: { command: 'cat zebrafish-' + i } }]),
+        say('user', [{ type: 'tool_result', tool_use_id: 't' + i, content: 'zebrafish log ' + i }]),
+      ]),
+    ]);
+    await convindex.build(ctx, { embed: true, model: model, post: nearPost });
+    const raw = { model: model, duty: 100, embedBatch: 1, sleep: async () => {}, post: nearPost };
+    await convindex.embedRaw(ctx, Object.assign({ maxChunks: 2 }, raw));
+    const part = await fusedSearch(ctx, model, { raw: true });
+    const whole = model === QWEN ? [1, 2] : [1, 0.25];
+    assert.deepStrictEqual(part.weights, whole, 'the main layer is complete');
+    assert.deepStrictEqual(part.raw.weights, [1, 0.25], 'the raw layer is not');
+    assert.strictEqual((await convindex.embedRaw(ctx, raw)).complete, true);
+    assert.deepStrictEqual((await fusedSearch(ctx, model, { raw: true })).raw.weights, whole);
+  }
+});
+
 test('the result page is filled with distinct conversations, not with one long chat', async function () {
   const ctx = ctxFor();
   // One chat holds 120 chunks that all match, and they outrank everything else, so the top of

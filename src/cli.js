@@ -14153,6 +14153,7 @@ async function cmdConv(ctx, rest) {
         collapsed: r.collapsed || 0,
         masked: r.masked || 0,
         coverage: r.semanticCoverage || r.coverage || null,
+        ...(r.weights ? { weights: r.weights } : {}),
         semanticError: r.semanticError || null,
         scan: r.scan || null,
         vectors: r.vectors || 0,
