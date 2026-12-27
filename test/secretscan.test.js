@@ -332,6 +332,7 @@ test('redactLines takes linear time on 60,000 blanks, tabs and carriage returns'
 test('a token is masked to its end, also with - and _ inside it', () => {
   const b64url = (n) => crypto.randomBytes(n).toString('base64url');
   const alnum = (n) => crypto.randomBytes(n).toString('hex').slice(0, n);
+  const MARKER = secretscan.SECRET_MARKER;
   for (let i = 0; i < 200; i++) {
     let rest;
     // A prefix of another rule inside the random part would be masked on its own.
@@ -365,8 +366,9 @@ test('a token is masked to its end, also with - and _ inside it', () => {
         ['{"o":"line\\r', '\\r\\nnext"}'],
         ['{"o":"a\\t', '\\tb"}'],
       ]) {
-        const r = secretscan.maskSecrets(pre + token + post).text;
-        assert.strictEqual(r, pre + secretscan.SECRET_MARKER + post, name + ' after ' + pre);
+        // The random part can hold a shape of another rule: then two markers stand side by side, and nothing is left.
+        const r = secretscan.maskSecrets(pre + token + post).text.replaceAll(MARKER + MARKER, MARKER);
+        assert.strictEqual(r, pre + MARKER + post, name + ' after ' + pre);
       }
     }
   }
