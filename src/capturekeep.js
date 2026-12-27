@@ -16,6 +16,7 @@
 //
 // Backups hold credentials: files are 0600 under a 0700 tree, and the tree is excluded from the
 // versioned state repo (vcs.js). Nothing here prints or logs a value.
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as backuprotate from './backuprotate.js';
@@ -277,6 +278,7 @@ function forgetAccount(ctx, account) {
       failed(base, 'read', e);
     }
   });
+  setRestored(ctx, account, null);
   const dropIfEmpty = function (d) {
     try {
       fs.rmdirSync(d);
@@ -350,6 +352,28 @@ function keepUnconfirmed(ctx, account, blob) {
   });
   if (had) return { dir: had.dir, isNew: false };
   return { dir: backupCli(ctx, account, blob, { unconfirmed: true }), isNew: true };
+}
+
+// A person put this login back (`restore-capture`), so it counts as the newer one until a switch has used it. What says so
+// is a hash in a file beside the backups.
+const RESTORED = 'cli-restored';
+const restoredPath = (ctx, account) => path.join(path.dirname(surfaceDir(ctx, account, 'cli')), RESTORED);
+const hashOf = (blob) => crypto.createHash('sha256').update(String(blob)).digest('hex');
+function wasRestored(ctx, account, blob) {
+  try {
+    return fs.readFileSync(restoredPath(ctx, account), 'utf8') === hashOf(blob);
+  } catch {
+    return false;
+  }
+}
+function setRestored(ctx, account, blob) {
+  const p = restoredPath(ctx, account);
+  try {
+    if (blob) fs.writeFileSync(p, hashOf(blob), { mode: 0o600 });
+    else fs.rmSync(p, { force: true });
+  } catch {
+    /* the later end decides then */
+  }
 }
 
 // Save a CLI credential under rule 1 + 2: refuse a downgrade, back up a different previous blob,
@@ -437,6 +461,7 @@ function restore(ctx, account, surface, opts) {
     }
     if (cur && cur !== blob) backupCli(ctx, account, cur);
     ctx.store.setProfile(account, blob);
+    setRestored(ctx, account, blob);
     // Claude rotates refresh tokens: an older backup may hold one the server already replaced.
     const nowMs = Date.parse(nowIso(ctx));
     const expired = typeof o.expiresAt === 'number' && o.expiresAt <= nowMs;
@@ -496,6 +521,8 @@ export {
   backupCli,
   keepUnconfirmed,
   saveCli,
+  wasRestored,
+  setRestored,
   forgetAccount,
   list,
   pick,

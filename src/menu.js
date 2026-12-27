@@ -196,6 +196,7 @@ async function switchLocked(ctx, name, p, agreed, choice, l) {
   let appl;
   try {
     did = core.performSwitch(ctx, name);
+    if (did.note) p('  ⚠️ ' + did.note + '.');
     if (!did.cli) p("  ↳ CLI login for this profile isn't captured — switching the desktop app only.");
     appl = await switchDesktopSilent(ctx, name, choice);
     if (appl.ok) p('  ↳ switched the Claude desktop-app login too.');
@@ -688,7 +689,7 @@ async function runMenuLine(ctx, io) {
           continue;
         }
         const em = profiles.email(ctx.configDir, name);
-        if (em && em === core.currentEmail(ctx)) {
+        if (em && core.isActive(ctx, name) && !core.isBehind(ctx, name)) {
           p("  '" + em + "' is already active.");
           continue;
         }

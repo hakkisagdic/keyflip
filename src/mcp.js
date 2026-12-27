@@ -967,7 +967,7 @@ const TOOLS = [
         // "Already active" is per surface. The desktop app keeps its own login, so the CLI being on the
         // account says nothing about the app (the 11:59 outage: the CLI answered alreadyActive while the
         // app sat at 94 %).
-        const cliOn = core.isActive(ctx, name);
+        const cliOn = core.isActive(ctx, name) && !core.isBehind(ctx, name);
         const appState = surface === 'cli' ? null : _desktoprestart.appSurface(ctx, name, deps);
         if (surface === 'app' && !(appState && appState.hasLogin))
           throw new Error(
@@ -1176,6 +1176,7 @@ const TOOLS = [
         // Nothing is called switched when the CLI did not move and no desktop switch was recorded.
         switched: did.cli || appAsked ? { name: name, email: em || null } : null,
         cliSwitched: did.cli,
+        loginNote: did.note,
         surface: surface,
         verified: verified,
         cliEmailAfterSwitch: cliEmail,
@@ -1792,7 +1793,11 @@ const TOOLS = [
         _policy.enforce(ctx, { cwd: process.cwd(), account: target.name }); // org policy applies to rotation too
         const did = core.performSwitch(ctx, target.name);
         logmod.log('mcp next -> ' + target.name);
-        return { switched: { name: target.name, email: target.email || null }, cliSwitched: did.cli };
+        return {
+          switched: { name: target.name, email: target.email || null },
+          cliSwitched: did.cli,
+          loginNote: did.note,
+        };
       } finally {
         l.release();
       }

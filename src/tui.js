@@ -184,6 +184,7 @@ function buildState(ctx, opts) {
         name: p.name,
         email: p.email || null,
         active: !!p.active,
+        behind: !!p.active && core.isBehind(ctx, p.name),
         fiveHourPct: pctOf(u, 'fiveHour'),
         sevenDayPct: pctOf(u, 'sevenDay'),
         status: (u && u.status) || 'unknown',
@@ -301,7 +302,7 @@ function reduceNormal(s, key) {
     if (s.view !== 'accounts') return s;
     const a = visible(s)[s.sel];
     if (!a) return s;
-    if (a.active) {
+    if (a.active && !a.behind) {
       s.message = "'" + (a.email || a.name) + "' is already active.";
       return s;
     }
@@ -389,6 +390,17 @@ function reducePalette(s, key) {
   return s;
 }
 
+// A message longer than the screen is wide ends in a command to type, so it goes on in the next line.
+function wrapWords(text, width) {
+  const out = [''];
+  text.split(' ').forEach(function (word) {
+    const last = out[out.length - 1];
+    if (last && last.length + 1 + word.length > width - 1) out.push(word);
+    else out[out.length - 1] = last ? last + ' ' + word : word;
+  });
+  return out;
+}
+
 // ---- render: pure. (state, {width,height,color}) -> a STRING frame of exactly `height` rows. ----
 function render(state, dims) {
   state = state || {};
@@ -415,7 +427,10 @@ function render(state, dims) {
     if (state.view === 'accounts') push(body, fleetSummaryLine(state), 'dim');
   }
 
-  if (state.message) push(foot, state.message, 'dim');
+  if (state.message)
+    String(state.message)
+      .split('\n')
+      .forEach((l) => wrapWords(l, width).forEach((part) => push(foot, part, 'dim')));
   push(foot, footerLine(state), 'dim');
 
   return assemble(body, foot, width, height, color);
@@ -619,7 +634,8 @@ function run(ctx, opts) {
   const readline = _readline;
   const onSwitch =
     opts.onSwitch ||
-    function (name) {
+    async function (name) {
+      await core.prepareSwitch(ctx); // whose login is live, by its token
       return core.performSwitch(ctx, name);
     };
   let state = buildState(ctx, opts);
@@ -691,6 +707,7 @@ function run(ctx, opts) {
             state.message =
               '✅ Switched the CLI to ' + eff.name + '; the desktop app: keyflip ' + eff.name + ' --only app';
           else state.message = '✅ Switched to ' + eff.name;
+          if (did && did.note) state.message += '\n⚠ ' + did.note + '.';
         } catch (e) {
           state.message = '❌ ' + ((e && e.message) || e);
         }

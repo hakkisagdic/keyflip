@@ -188,6 +188,32 @@ function sameEmail(a, b) {
 }
 
 /**
+ * The saved account that an identity (`oauthAccount` of ~/.claude.json, or what the account server said) names: the one
+ * with its account id, else the one with its e-mail in any letters. One person can be saved for two organizations, and
+ * the organization decides between them.
+ * @param {string} dir - Config directory path.
+ * @param {{ accountUuid?: string | null, organizationUuid?: string | null, emailAddress?: string | null } | null | undefined} who
+ * @returns {string | null} The profile name, or null when none is known to be it.
+ */
+function accountOf(dir, who) {
+  if (!who) return null;
+  const all = list(dir).map(function (name) {
+    const m = read(dir, name) || {};
+    const o = m.oauthAccount || {};
+    return { name: name, id: o.accountUuid, org: o.organizationUuid, email: m.email || o.emailAddress };
+  });
+  const same = [
+    all.filter((m) => !!who.accountUuid && m.id === who.accountUuid),
+    all.filter((m) => sameEmail(m.email, who.emailAddress) === true),
+  ].find((some) => some.length);
+  if (!same) return null;
+  const org = who.organizationUuid || '';
+  const byOrg = [(m) => (m.org || '') === org, (m) => !m.org || !org, () => true];
+  const near = byOrg.map((is) => same.filter(is)).find((some) => some.length) || same;
+  return (near.find((m) => m.email === who.emailAddress) || near[0]).name;
+}
+
+/**
  * Whether a profile is enabled for automatic rotation/proxy routing.
  * Profiles without an explicit `enabled` field default to enabled (true).
  * @param {string} dir - Config directory path.
@@ -349,6 +375,7 @@ export {
   remove,
   email,
   sameEmail,
+  accountOf,
   isEnabled,
   setEnabled,
   duplicateOf,

@@ -106,16 +106,12 @@ function nowOf(opts) {
   return opts && opts.nowMs !== undefined ? opts.nowMs : Date.now();
 }
 
-// The label's view: ~/.claude.json's email and the saved profile carrying it.
+// The label's view: ~/.claude.json's email and the saved profile it names.
 function labelOf(ctx) {
-  const acc = claude.currentAccount(claude.readConfig(ctx.claudeConfigPath));
-  const email = acc ? acc.email : '';
-  let name = null;
-  if (email)
-    profiles.list(ctx.configDir).forEach(function (n) {
-      if (!name && profiles.email(ctx.configDir, n) === email) name = n;
-    });
-  return { email: email || null, name: name };
+  const cfg = claude.readConfig(ctx.claudeConfigPath);
+  const acc = claude.currentAccount(cfg);
+  if (!acc || !acc.email) return { email: null, name: null };
+  return { email: acc.email, name: profiles.accountOf(ctx.configDir, (cfg && cfg.oauthAccount) || {}) };
 }
 
 // Saved profiles whose stored credential (the normal login or its one-year token) carries the live
@@ -158,31 +154,13 @@ function holds(ctx, name, live) {
 
 // An identity from the profile endpoint -> the saved profile it belongs to.
 function profileFor(ctx, id) {
-  const names = profiles.list(ctx.configDir);
-  const metas = names.map(function (n) {
-    return { name: n, meta: profiles.read(ctx.configDir, n) || {} };
+  const who = { accountUuid: id.accountUuid, organizationUuid: id.org, emailAddress: id.email };
+  const hit = profiles.accountOf(ctx.configDir, who);
+  if (hit || !id.org) return hit;
+  const byOrg = profiles.list(ctx.configDir).filter(function (n) {
+    return ((profiles.read(ctx.configDir, n) || {}).oauthAccount || {}).organizationUuid === id.org;
   });
-  function oa(m) {
-    return (m.meta && m.meta.oauthAccount) || {};
-  }
-  let hit = null;
-  if (id.accountUuid)
-    hit = metas.find(function (m) {
-      return oa(m).accountUuid && oa(m).accountUuid === id.accountUuid;
-    });
-  if (!hit && id.email) {
-    const e = String(id.email).toLowerCase();
-    hit = metas.find(function (m) {
-      return String(m.meta.email || oa(m).emailAddress || '').toLowerCase() === e;
-    });
-  }
-  if (!hit && id.org) {
-    const byOrg = metas.filter(function (m) {
-      return oa(m).organizationUuid === id.org;
-    });
-    if (byOrg.length === 1) hit = byOrg[0];
-  }
-  return hit ? hit.name : null;
+  return byOrg.length === 1 ? byOrg[0] : null;
 }
 
 // GET /api/oauth/profile with the live token -> { accountUuid, email, org } | { httpStatus }.

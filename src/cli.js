@@ -1376,6 +1376,13 @@ async function dryRunReport(ctx, name, em, opts) {
   return plan.mode === 'refuse' ? 1 : 0;
 }
 
+// Every switch of the CLI login from a command: what core has to say about the login that was in use is shown.
+function switchCli(ctx, name) {
+  const did = core.performSwitch(ctx, name);
+  if (did.note) print('  ' + style.warn('⚠') + ' ' + did.note + '.');
+  return did;
+}
+
 // Put the machine back as far as keyflip CAN. `keyflip undo` does not apply here: it reverts the
 // metadata git repo and never touches a credential store, so the only recovery is to switch back the
 // way a switch works. Restoring the app login needs Claude closed, so it is quit and reopened — only
@@ -1387,7 +1394,7 @@ async function rollbackToPrevious(ctx, scope, targetName, openedAt, asked) {
   const done = { cli: null, app: null, notes: [] };
   if (scope.cli) {
     const emPrev = profiles.email(ctx.configDir, scope.cli);
-    const did = core.performSwitch(ctx, scope.cli);
+    const did = switchCli(ctx, scope.cli);
     done.cli = scope.cli;
     print(
       '  ↳ rolled the CLI back to ' +
@@ -1901,13 +1908,14 @@ async function cmdSwitch(ctx, rest, held) {
   // --only cli (optionally with browser): the CLI credential moves in place; the desktop app is
   // neither closed nor re-logged.
   const onlyCli = !!(surfaces.only && surfaces.cli && !surfaces.app);
-  if (onlyCli && core.isActive(ctx, name)) {
+  const settled = core.isActive(ctx, name) && !core.isBehind(ctx, name);
+  if (onlyCli && settled) {
     print("The CLI is already on '" + em + "'.");
     const res = surfaces.browser ? await browserLeg() : null;
     jsonOut({ alreadyActive: { name: name, email: em }, browser: browserJson(res) });
     return;
   }
-  if (core.isActive(ctx, name) && !onlyCli) {
+  if (settled && !onlyCli) {
     // "Already active" has to mean EVERY surface. The desktop app keeps its own
     // independent login, so a hand sign-in inside the app moves only the app while
     // the CLI still reads as active — that is a real pending switch, not a no-op. Same for the
@@ -2303,7 +2311,7 @@ async function cmdSwitch(ctx, rest, held) {
     if (onlyCli && !ctx.store.getProfile(name))
       return fail("no saved CLI login for '" + name + "' — log in with Claude Code, then `keyflip add " + name + '`.');
     await refreshIfNeeded();
-    const did = core.performSwitch(ctx, name);
+    const did = switchCli(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — nothing to swap for the CLI.");
     if (onlyCli) print(style.ok('✅') + ' Switched the CLI to: ' + (em || name) + '.');
     else printMoved(did, null, '. Restart Claude to apply.');
@@ -2404,7 +2412,7 @@ async function cmdSwitch(ctx, rest, held) {
       return fail('Claude Desktop did not close, so ' + unchanged() + ' — quit it with Cmd+Q and re-run.');
     }
     await refreshIfNeeded();
-    const did = core.performSwitch(ctx, name);
+    const did = switchCli(ctx, name);
     if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
     const kept = preserveOutgoingAppLogin(ctx, appKey);
     const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
@@ -2423,7 +2431,7 @@ async function cmdSwitch(ctx, rest, held) {
   if (running && !manage) {
     if (autoYes) {
       await refreshIfNeeded();
-      const did = core.performSwitch(ctx, name);
+      const did = switchCli(ctx, name);
       printMoved(did, null, '. Restart Claude Code to apply.');
       await emitSwitched(did, null, null);
       return;
@@ -2434,7 +2442,7 @@ async function cmdSwitch(ctx, rest, held) {
   }
   // Not running: just swap.
   await refreshIfNeeded();
-  const did = core.performSwitch(ctx, name);
+  const did = switchCli(ctx, name);
   if (!did.cli) print("  ↳ CLI login for this profile isn't captured — this switch is for the desktop app only.");
   const kept = preserveOutgoingAppLogin(ctx, appKey);
   const appl = await switchDesktopLogin(ctx, name, { instanceUserDataDir: instanceUserDataDir, kept: !!kept });
@@ -5603,7 +5611,8 @@ async function cmdUi(ctx, rest) {
     view: view,
     provUsage: await loadProvUsage(ctx),
     onSwitch: function (name) {
-      return withLock(ctx, function () {
+      return withLock(ctx, async function () {
+        await core.prepareSwitch(ctx); // whose login is live, by its token
         return core.performSwitch(ctx, name);
       });
     },
@@ -19825,7 +19834,7 @@ async function cmdOnboard(ctx, rest) {
       saveBrowserSession(ctx, res.name); // stash its browser session for later `browser sync`
 
       try {
-        core.performSwitch(ctx, res.name);
+        switchCli(ctx, res.name);
         print('  ' + style.ok('✅') + ' CLI now on ' + res.name + '.');
       } catch (e) {
         print('  ' + style.warn('⚠') + " couldn't point the CLI at it: " + e.message);

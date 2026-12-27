@@ -23,6 +23,7 @@ export const AROUND = {
 };
 
 export const OTHER = {
+  'capturekeep.js': { setRestored: 2 },
   'antigravity.js': { writeActive: 1, writeLastUsage: 1, capture: 2 },
   'appauth.js': {
     copyCookieDb: 2,

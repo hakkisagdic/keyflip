@@ -45,37 +45,96 @@ function keepCli(ctx, name, blob) {
   return r;
 }
 
-// Is the saved login of `name` certainly newer than `live`, a login of the same account? A session or a job can have
-// renewed it since, and then `live` is spent. A full login is better than a one-year token, which only lasts longer.
-function savedIsNewer(ctx, name, live) {
+/**
+ * Which of two logins of the account `name` is the newer one, the saved one or `live`? A session, a job or Claude itself
+ * can have renewed either, and then the other is spent.
+ * @param {import('./context.js').KeyflipContext} ctx @param {string} name @param {string} live
+ * @returns {'saved' | 'live' | 'same' | 'unknown' | 'unreadable'} `unreadable`: the saved one does not answer.
+ */
+function newerOf(ctx, name, live) {
   let saved = null;
   try {
     saved = ctx.store.getProfile(name);
   } catch {
-    return false;
+    return 'unreadable';
   }
-  if (!live || !saved || saved === live || !_capturekeep.cliCanRenew(saved)) return false;
-  if (_dupcred.twinsOf(ctx, name).length || _identity.wrongOwnerOf(ctx, name)) return false; // another account's
-  const oneYear = _longtoken.isLongLived(live);
-  if (_longtoken.isLongLived(saved) !== oneYear) return oneYear && _longtoken.isUsable(saved);
-  const end = _session.expiresOf(live);
-  return end > 0 && _session.expiresOf(saved) > end;
+  const token = (blob) => (_longtoken.parseBlob(blob) || {}).accessToken;
+  if (saved === live || (saved && token(saved) && token(saved) === token(live))) return 'same';
+  // None, or another account's that was saved here by mistake.
+  if (!saved || _dupcred.twinsOf(ctx, name).length || _identity.wrongOwnerOf(ctx, name)) return 'live';
+  if (_capturekeep.wasRestored(ctx, name, saved)) return 'saved';
+  if (_capturekeep.cliCanRenew(saved) !== _capturekeep.cliCanRenew(live))
+    return _capturekeep.cliCanRenew(saved) ? 'saved' : 'live';
+  // A full login is better than a one-year token, which only lasts longer. It has run out? Claude renews it.
+  if (_longtoken.isLongLived(saved) !== _longtoken.isLongLived(live))
+    return _longtoken.isLongLived(live) ? 'saved' : 'live';
+  const ends = [_session.expiresOf(saved), _session.expiresOf(live)];
+  if (!ends[0] || !ends[1] || ends[0] === ends[1]) return 'unknown';
+  return ends[0] > ends[1] ? 'saved' : 'live';
 }
 
-// A switch is about to write over the live login, and it is not saved as the one of `name`: keep a copy. Never throws.
-// own: it is known to be the login of `name`, and may be the newer one, so a plain `restore-capture` offers it.
-function keepLive(ctx, name, own) {
+// Keep a copy of the live login, which is not saved as the one of `name`. -> { ok, from }: from names a copy made for
+// `restore-capture`, null when the login is saved already. Never throws.
+// own: it is known to be the login of `name`, so a plain `restore-capture` offers it.
+function keepLive(ctx, name, live, own) {
   try {
-    const live = ctx.store.getLive();
-    if (!live || [name, _longtoken.storeName(name)].some((n) => ctx.store.getProfile(n) === live)) return;
-    if (!(own ? _capturekeep.backupCli(ctx, name, live) : _capturekeep.keepUnconfirmed(ctx, name, live).dir))
-      throw new Error('no copy');
-    _log.log('switch: the saved login of ' + name + ' stays; the one that was live is kept in its backups');
-  } catch (e) {
-    _log.log(
-      'switch: the live login of ' + name + ' could not be kept: ' + ((e && /** @type {any} */ (e).code) || 'error'),
-    );
+    if ([name, _longtoken.storeName(name)].some((n) => savedLoginOf(ctx, n) === live)) return { ok: true, from: null };
+    const dir = own ? _capturekeep.backupCli(ctx, name, live) : _capturekeep.keepUnconfirmed(ctx, name, live).dir;
+    if (dir) return { ok: true, from: path.basename(dir) };
+  } catch {
+    /* no copy */
   }
+  _log.log('switch: the live login of ' + name + ' could not be kept');
+  return { ok: false, from: null };
+}
+
+// The switch would write over the only copy of a login.
+function stopSwitch(name, why) {
+  /** @type {any} */
+  const e = new Error(
+    'nothing was switched: ' + why + ", and the login of '" + name + "' that is in use could not be copied either",
+  );
+  e.code = 'EKEEPLOGIN';
+  return e;
+}
+
+/**
+ * A switch is about to put another login in the place of the live one, which belongs to `name`: the newer of the two
+ * becomes, or stays, the saved one, and the other is copied. Nothing is written over a saved login that cannot be read.
+ * @param {import('./context.js').KeyflipContext} ctx
+ * @param {string} name - The account.
+ * @param {{ save: (() => void), own: boolean, onto: boolean }} o - save: saves the live login; own: it is known to be the
+ *   account's; onto: the switch goes to this same account, so when nobody can tell, the saved one is what was asked for.
+ * @returns {string | undefined} What the person should know.
+ * @throws When the live login could be the only good one and can be neither saved nor copied.
+ */
+function preserve(ctx, name, o) {
+  const live = ctx.store.getLive();
+  if (!live) return undefined;
+  const newer = newerOf(ctx, name, live);
+  if (newer === 'same' && o.onto) return undefined;
+  let why = '';
+  if (newer === 'unreadable') why = "the saved login of '" + name + "' could not be read";
+  else if (newer === 'live' || (newer !== 'saved' && !o.onto)) {
+    try {
+      o.save();
+      return undefined;
+    } catch (e) {
+      why = "the login of '" + name + "' that was in use could not be saved (" + ((e && e.message) || e) + ')';
+    }
+  }
+  const kept = keepLive(ctx, name, live, o.own);
+  if (!why) return undefined; // the saved one is the better one
+  if (!kept.ok) throw stopSwitch(name, why);
+  if (!kept.from) return undefined;
+  const note =
+    why +
+    ', so the one that was in use is kept as a copy. If the account asks for a sign-in later: keyflip restore-capture ' +
+    name +
+    ' --surface cli --from ' +
+    kept.from;
+  _log.log('switch: ' + note);
+  return note;
 }
 
 // The other accounts that already hold `blob`'s token, when `name` holds a different one (saving it
@@ -121,10 +180,6 @@ function saveAs(ctx, name, why) {
         twins.join(', ') +
         ' (duplicate credential)',
     );
-    return name;
-  }
-  if (why === 'preserve' && savedIsNewer(ctx, name, blob)) {
-    keepLive(ctx, name);
     return name;
   }
   keepCli(ctx, name, blob);
@@ -218,17 +273,10 @@ function addCurrent(ctx, nameOverride) {
   }
   const cfg = claude.readConfig(ctx.claudeConfigPath) || {};
   const liveUuid = (cfg.oauthAccount && cfg.oauthAccount.accountUuid) || '';
-  const existing = profiles.list(ctx.configDir);
-  for (let i = 0; i < existing.length; i++) {
-    const m = profiles.read(ctx.configDir, existing[i]);
-    const existingUuid = (m && m.oauthAccount && m.oauthAccount.accountUuid) || '';
-    if (
-      profiles.email(ctx.configDir, existing[i]) === email ||
-      (liveUuid && existingUuid && liveUuid === existingUuid)
-    ) {
-      saveAs(ctx, existing[i]);
-      return { name: existing[i], email: email, refreshed: true };
-    }
+  const existing = _identity.labelOf(ctx).name;
+  if (existing) {
+    saveAs(ctx, existing);
+    return { name: existing, email: email, refreshed: true };
   }
 
   let name;
@@ -296,7 +344,9 @@ function applyProfile(ctx, name) {
   if (!meta) throw new Error("no such profile: '" + name + "'");
   // The normal login while it is alive or refreshable; the account's one-year `--long-lived` token
   // when the normal login is dead for good (expired, no refresh token). See longtoken.js.
-  const blob = _longtoken.pick(ctx.store, name).blob; // ctx.now() is an ISO string, not ms: wall clock
+  const own = ctx.store.getProfile(name); // throws when it does not answer: that is no reason for the one-year token
+  const read = { getProfile: (n) => (n === name ? own : ctx.store.getProfile(n)) };
+  const blob = _longtoken.pick(read, name).blob; // ctx.now() is an ISO string, not ms: wall clock
   if (!blob) throw new Error("profile '" + name + "' has no stored credentials");
   validateBlob(name, blob);
   const cfg = /** @type {any} */ (claude.loadForWrite(ctx.claudeConfigPath)); // {} if missing, throws if corrupt
@@ -349,8 +399,45 @@ function applyProfile(ctx, name) {
 // Before switching away, preserve the live account's (possibly rotated) token:
 //  - if it already has a matching profile, re-save it there;
 //  - otherwise auto-save it under a derived name so it is never lost.
-// writes: the login of `targetName` takes the place of the live one next.
+// writes: the login of `targetName` takes the place of the live one next. -> what the person should know, if anything.
+// Throws (EKEEPLOGIN) when that would lose a login that may be the only good one.
 function refreshCurrent(ctx, targetName, writes) {
+  let live = null;
+  try {
+    live = ctx.store.getLive();
+  } catch (e) {
+    if (!writes) return undefined;
+    /** @type {any} */
+    const stop = new Error(
+      'nothing was switched: the login that is in use could not be read, so it could not be kept (' +
+        ((e && /** @type {any} */ (e).message) || e) +
+        ')',
+    );
+    stop.code = 'EKEEPLOGIN';
+    throw stop;
+  }
+  if (!live) return undefined;
+  const save = function (name, own, how) {
+    if (writes) return preserve(ctx, name, { save: how, own: own, onto: name === targetName });
+    if (name === targetName || ['saved', 'unreadable'].includes(newerOf(ctx, name, live))) return undefined;
+    try {
+      how();
+    } catch (e) {
+      /* non-fatal: the live login stays where it is */
+    }
+    return undefined;
+  };
+  // An account that keyflip has no profile for: captured, or at least copied.
+  const capture = function (email, how) {
+    try {
+      how();
+    } catch (e) {
+      const name = autoName(ctx, email);
+      if (writes && !keepLive(ctx, name, live, false).ok)
+        throw stopSwitch(name, 'the account that is in use could not be saved');
+    }
+    return undefined;
+  };
   // Token first: the live credential is saved under the profile it BELONGS to. Only when the token
   // is unknown (no exact match, nothing cached) does the label decide, as before.
   let id = null;
@@ -362,63 +449,22 @@ function refreshCurrent(ctx, targetName, writes) {
   if (id && id.source && id.source !== 'label') {
     // A real account keyflip has no profile for (the endpoint said so): capture it, or the switch
     // would overwrite the only copy of that login.
-    if (id.unsaved) {
-      try {
-        captureVerified(ctx, id);
-      } catch (e) {
-        /* non-fatal */
-      }
-      return;
-    }
-    if (!id.name) return;
-    if (id.name === targetName) {
-      if (writes) keepLive(ctx, targetName, id.verified);
-      return;
-    }
+    if (id.unsaved) return capture(id.email, () => captureVerified(ctx, id));
+    const name = id.name;
+    if (!name) return undefined;
     // An OFFLINE match that contradicts the label proves only that profile `id.name` holds this exact
     // token already — re-saving it there changes nothing, and saving it under the label could be the
     // very overwrite P2 exists to stop. Only a verified identity moves a token between names.
-    if (id.mismatch && !id.verified) return;
-    try {
-      const live = ctx.store.getLive();
-      if (!id.mismatch) saveAs(ctx, id.name, 'preserve');
-      else if (savedIsNewer(ctx, id.name, live)) keepLive(ctx, id.name);
-      else keepCli(ctx, id.name, live); // credential only; the label is wrong
-    } catch (e) {
-      /* non-fatal */
-    }
-    return;
+    if (id.mismatch && !id.verified && name !== targetName) return undefined;
+    // credential only when the label is wrong
+    return save(name, !!id.verified, () => (id.mismatch ? keepCli(ctx, name, live) : saveAs(ctx, name, 'preserve')));
   }
   const cur = currentEmail(ctx);
-  if (!cur) return;
-  const acct = (claude.readConfig(ctx.claudeConfigPath) || {}).oauthAccount || {};
-  const names = profiles.list(ctx.configDir);
-  const uuidOf = (n) => ((profiles.read(ctx.configDir, n) || {}).oauthAccount || {}).accountUuid;
-  // An exact match first: two accounts can be saved for one person.
-  const same = [
-    (n) => profiles.email(ctx.configDir, n) === cur,
-    (n) => !!acct.accountUuid && uuidOf(n) === acct.accountUuid,
-    (n) => profiles.sameEmail(profiles.email(ctx.configDir, n), cur),
-  ];
-  const labelled = same.map((is) => names.find(is)).find(Boolean);
-  if (labelled) {
-    if (labelled === targetName && same[0](labelled)) {
-      if (writes) keepLive(ctx, targetName);
-      return;
-    }
-    try {
-      saveAs(ctx, labelled, 'preserve');
-    } catch (e) {
-      /* non-fatal */
-    }
-    return;
-  }
+  if (!cur) return undefined;
+  const labelled = _identity.labelOf(ctx).name;
+  if (labelled) return save(labelled, false, () => saveAs(ctx, labelled, 'preserve'));
   // Current account isn't saved yet — capture it so its token survives the switch.
-  try {
-    addCurrent(ctx);
-  } catch (e) {
-    /* non-fatal */
-  }
+  return capture(cur, () => addCurrent(ctx));
 }
 
 // Save a live login the profile endpoint named but no profile holds, under a name derived from the
@@ -457,8 +503,10 @@ async function prepareSwitch(ctx, opts) {
 }
 
 function doSwitch(ctx, name) {
-  refreshCurrent(ctx, name, true);
+  const note = refreshCurrent(ctx, name, true);
   applyProfile(ctx, name);
+  _capturekeep.setRestored(ctx, name, null); // it is in use now: what Claude makes of it is newer
+  return note;
 }
 
 /**
@@ -466,7 +514,7 @@ function doSwitch(ctx, name) {
  * @param {import('./context.js').KeyflipContext} ctx - Application context.
  * @param {string} name - Profile name to switch to.
  * @param {object} [opts] - Optional switch options.
- * @returns {{ cli: boolean }} Whether the CLI login was switched.
+ * @returns {{ cli: boolean, note?: string }} Whether the CLI login was switched, and what the person should be told.
  */
 function performSwitch(ctx, name, opts) {
   // getProfile still throws on a locked keychain (that must not read as "no CLI login"); a profile
@@ -488,8 +536,9 @@ function performSwitch(ctx, name, opts) {
     /** @type {any} */ (err).code = 'EDUPCRED';
     throw err;
   }
+  let note;
   if (hasCli) {
-    doSwitch(ctx, name);
+    note = doSwitch(ctx, name);
     _livesince.writeLiveSince(ctx, opts);
   } else refreshCurrent(ctx, name); // still preserve the current CLI account's tokens
   // The ONE canonical "this account is now live" record. Switches reach here from the CLI, the
@@ -505,7 +554,17 @@ function performSwitch(ctx, name, opts) {
     result: hasCli ? 'ok' : 'no-cli-login',
     reason: (opts && /** @type {any} */ (opts).reason) || null,
   });
-  return { cli: hasCli };
+  if (!note) return { cli: hasCli };
+  // Nobody watches an automatic switch, so the ledger says it too.
+  _ledger.append(ctx, {
+    kind: 'needs-human',
+    tool: 'keyflip',
+    account: name,
+    surface: 'claude-login',
+    result: 'login-kept-aside',
+    reason: note,
+  });
+  return { cli: hasCli, note: note };
 }
 
 /**
@@ -514,15 +573,14 @@ function performSwitch(ctx, name, opts) {
  * @returns {{ index: number, name: string, email: string, active: boolean, enabled: boolean, duplicateOf: string | null }[]} Profile list.
  */
 function listProfiles(ctx) {
-  const cur = currentEmail(ctx);
   // The active row is the account the LIVE TOKEN belongs to (offline: cache or exact match); the
   // ~/.claude.json label decides only when the token is unknown.
-  let byToken = null;
+  let now = null;
   try {
     const id = _identity.liveSync(ctx);
-    if (id.source && id.source !== 'label') byToken = id.name || '';
+    now = id.source && id.source !== 'label' ? id.name : id.labelName;
   } catch (e) {
-    byToken = null;
+    now = null;
   }
   return profiles.list(ctx.configDir).map(function (name, i) {
     const email = profiles.email(ctx.configDir, name);
@@ -530,7 +588,7 @@ function listProfiles(ctx) {
       index: i + 1,
       name: name,
       email: email,
-      active: byToken !== null ? name === byToken : !!email && email === cur,
+      active: name === now,
       enabled: profiles.isEnabled(ctx.configDir, name),
       duplicateOf: profiles.duplicateOf(ctx.configDir, name),
     };
@@ -543,6 +601,21 @@ function isActive(ctx, name) {
   return listProfiles(ctx).some(function (e) {
     return e.name === name && e.active;
   });
+}
+
+/**
+ * Is `name` the live account while a better login of it is saved? Then a switch to it is no no-op: it puts that one back.
+ * @param {import('./context.js').KeyflipContext} ctx - Application context.
+ * @param {string} name - Profile name.
+ * @returns {boolean}
+ */
+function isBehind(ctx, name) {
+  try {
+    const live = ctx.store.getLive();
+    return !!live && isActive(ctx, name) && newerOf(ctx, name, live) === 'saved';
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -727,6 +800,7 @@ export {
   captureVerified,
   listProfiles,
   isActive,
+  isBehind,
   setProfileEnabled,
   resolveProfile,
   REMOVAL,
