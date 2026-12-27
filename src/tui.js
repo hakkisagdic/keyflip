@@ -620,7 +620,7 @@ function run(ctx, opts) {
   const onSwitch =
     opts.onSwitch ||
     function (name) {
-      return core.isLiveAlready(ctx, name) ? { cli: true } : core.performSwitch(ctx, name);
+      return core.performSwitch(ctx, name);
     };
   let state = buildState(ctx, opts);
 

@@ -55,6 +55,7 @@ function savedIsNewer(ctx, name, live) {
     return false;
   }
   if (!live || !saved || saved === live || !_capturekeep.cliCanRenew(saved)) return false;
+  if (_dupcred.twinsOf(ctx, name).length) return false; // another account's, saved here by mistake
   const oneYear = _longtoken.isLongLived(live);
   if (_longtoken.isLongLived(saved) !== oneYear) return oneYear && _longtoken.isUsable(saved);
   const end = _session.expiresOf(live);
@@ -401,7 +402,7 @@ function refreshCurrent(ctx, targetName, writes) {
   ];
   const labelled = same.map((is) => names.find(is)).find(Boolean);
   if (labelled) {
-    if (labelled === targetName) {
+    if (labelled === targetName && same[0](labelled)) {
       if (writes) keepLive(ctx, targetName);
       return;
     }
@@ -542,17 +543,6 @@ function isActive(ctx, name) {
   return listProfiles(ctx).some(function (e) {
     return e.name === name && e.active;
   });
-}
-
-// Is `name` live with a login that needs no switch? Its saved one can be older than what Claude renewed, and a switch
-// would put that in its place. Not so when the live one is gone or cannot renew, or the saved one is newer.
-function isLiveAlready(ctx, name) {
-  try {
-    const live = ctx.store.getLive();
-    return !!live && _capturekeep.cliCanRenew(live) && isActive(ctx, name) && !savedIsNewer(ctx, name, live);
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -737,7 +727,6 @@ export {
   captureVerified,
   listProfiles,
   isActive,
-  isLiveAlready,
   setProfileEnabled,
   resolveProfile,
   REMOVAL,

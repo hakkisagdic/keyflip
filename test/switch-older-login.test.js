@@ -8,7 +8,6 @@ import path from 'path';
 import * as accountdir from '../src/accountdir.js';
 import * as capturekeep from '../src/capturekeep.js';
 import * as core from '../src/core.js';
-import * as fleet from '../src/fleet.js';
 import * as identity from '../src/identity.js';
 import * as profiles from '../src/profiles.js';
 import * as session from '../src/session.js';
@@ -140,21 +139,21 @@ test('the account is known by its id, or by its e-mail in other letters, when th
   }
 });
 
-test('a switch command of the fleet to the account that is live leaves the login that Claude renewed', function () {
-  const go = (ctx) => fleet.applyCommand(ctx, { type: 'switch', payload: { account: 'work' } }, { allowSwitch: true });
+test("a saved login that is another account's is replaced by the live one, however long it lasts", async function () {
+  const ctx = workIsLive();
+  const home = login('home', 9);
+  for (const n of ['home', 'work']) ctx.store.setProfile(n, home);
+  core.performSwitch(ctx, 'home', { allowDuplicate: true });
+  assert.strictEqual(ctx.store.getProfile('work'), login('work', 4));
+});
+
+test('the account of the label has a new e-mail: a switch to it saves the live login first', function () {
   const ctx = workIsLive();
   ctx.store.setLive(login('renewed by claude', 9));
-  assert.strictEqual(go(ctx).ok, true);
+  writeClaude(ctx, { oauthAccount: { accountUuid: 'uuid-work', emailAddress: 'new@example.com' } });
+  core.performSwitch(ctx, 'work');
   assert.strictEqual(ctx.store.getLive(), login('renewed by claude', 9));
-  // the saved one is newer, or the live one is no good: then it is a switch
-  for (const live of [login('spent', 1), blob({ accessToken: 'AT-no-refresh', expiresAt: NOW + HOUR }), null]) {
-    ctx.store.setProfile('work', login('saved', 6));
-    if (live) ctx.store.setLive(live);
-    else ctx.store.getLive = () => null;
-    go(ctx);
-    delete ctx.store.getLive;
-    assert.strictEqual(ctx.store.getLive(), login('saved', 6));
-  }
+  assert.strictEqual(ctx.store.getProfile('work'), login('renewed by claude', 9));
 });
 
 test('a live login that cannot be read does not stop the switch', function () {
