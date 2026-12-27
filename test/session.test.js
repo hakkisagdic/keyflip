@@ -280,7 +280,7 @@ test('what a killed session left is taken care of before the next one writes ove
   assert.strictEqual(inFolder(dir), login('renewed', 9));
 
   leave(dir, login('other', 20), signedInAs('other'));
-  fs.rmSync(path.join(ctx.configDir, 'capture-backups'), { recursive: true });
+  fs.rmSync(path.join(ctx.configDir, 'capture-backups'), { recursive: true, force: true });
   fs.writeFileSync(path.join(ctx.configDir, 'capture-backups'), 'no folder'); // no copy can be made
   assert.throws(() => session.prepareSession(ctx, 'work', { share: false }), /could not be saved, so it was left/);
   assert.strictEqual(inFolder(dir), login('other', 20));
@@ -431,6 +431,53 @@ test('a renewal is saved also when it ends no later, and when the end before it 
   leave(dir, null, signedInAs('work'));
   assert.strictEqual(session.endSession(ctx, 'work').result, 'saved');
   assert.strictEqual(ctx.store.getProfile('work'), login('again', 6));
+});
+
+test('a full login made over a one-year token is saved also when its access token has run out by the end', function () {
+  const ctx = withAccounts(['work']);
+  ctx.store.setProfile('work', oneYear('work'));
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  leave(dir, login('full', -1), null);
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'saved');
+  assert.deepStrictEqual(keptLogins(ctx, 'work'), [{ blob: oneYear('work'), unconfirmed: false }]);
+});
+
+test('a folder of an older keyflip: the saved login stays, and the one in the folder is kept', function () {
+  for (const [saved, old] of [
+    [login('work', 5), login('old', 9)],
+    [login('work', 5), oneYear('old')],
+  ]) {
+    const ctx = withAccounts(['work']);
+    const dir = session.prepareSession(ctx, 'work', { share: false });
+    fs.rmSync(path.join(dir, '.keyflip-login'));
+    leave(dir, old, null);
+    ctx.store.setProfile('work', saved);
+    session.prepareSession(ctx, 'work', { share: false });
+    assert.strictEqual(ctx.store.getProfile('work'), saved);
+    assert.deepStrictEqual(keptLogins(ctx, 'work'), [{ blob: old, unconfirmed: true }]);
+  }
+});
+
+test('a renewal that loses to a login saved meanwhile is kept, and one that cannot be kept stops nothing but the next start', function () {
+  const ctx = withAccounts(['work']);
+  const dir = session.prepareSession(ctx, 'work', { share: false });
+  ctx.store.setProfile('work', login('elsewhere', 20));
+  leave(dir, login('renewed', 9), null);
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'saved-is-newer');
+  assert.deepStrictEqual(keptLogins(ctx, 'work'), [{ blob: login('renewed', 9), unconfirmed: true }]);
+  leave(dir, login('longer', 30), null);
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'saved');
+  assert.ok(
+    keptLogins(ctx, 'work').some((b) => b.blob === login('elsewhere', 20)),
+    'the one it replaces is kept',
+  );
+  fs.rmSync(path.join(ctx.configDir, 'capture-backups'), { recursive: true });
+  fs.writeFileSync(path.join(ctx.configDir, 'capture-backups'), 'no folder');
+  ctx.store.setProfile('work', login('elsewhere again', 40));
+  leave(dir, login('again', 10), null);
+  assert.strictEqual(session.endSession(ctx, 'work').result, 'error');
+  assert.throws(() => session.prepareSession(ctx, 'work', { share: false }), /could not be saved, so it was left/);
+  assert.strictEqual(inFolder(dir), login('again', 10));
 });
 
 test('a login that could not be saved is tried again', function () {

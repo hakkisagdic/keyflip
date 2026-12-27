@@ -369,10 +369,20 @@ function isOthersAfterRemoval(ctx, name, dir) {
   return sameIdentity(want, identityOf(dir)) === false;
 }
 
+// Did `write` keep a copy of a login? One that throws did not.
+function keepCopy(write) {
+  try {
+    return !!write();
+  } catch {
+    return false;
+  }
+}
+
 // After Claude renewed the login inside `dir`, keep the saved login of `name` current. Only this account's own saved
 // login is ever written: the directory must be signed in to that account, and only a newer credential that can still
 // renew replaces it. read(): the directory's credential, or null.
 // opts.nameless: see below. opts.atStart: before a session starts. opts.known: see isKnown().
+// opts.keep: a login that is not saved is copied to the backups.
 // opts.overOneYear: a full login that the session made also replaces the one-year token it began with, which expires later.
 function saveBack(ctx, name, dir, read, opts) {
   let same = sameAccount(ctx, name, identityOf(dir));
@@ -397,26 +407,25 @@ function saveBack(ctx, name, dir, read, opts) {
   // Did the session begin with the login that is saved now? Then what it holds was made from that one, and is newer.
   const began = knownIn(dir).find((h) => h.startsWith(BEGAN));
   const derived = !!prev && began === BEGAN + hashOf(prev);
-  const atStart = !!(opts && opts.atStart);
   const upgrade =
     !!(opts && opts.overOneYear) &&
     derived &&
     longtoken.isLongLived(prev) &&
     !longtoken.isLongLived(cur) &&
-    longtoken.isUsable(cur);
+    !longtoken.isDead(cur);
   if (prev && !upgrade && !(derived && !longtoken.isLongLived(prev))) {
-    // A session that was killed: somebody saved another login since it began. Or it is not known what it began with, and
-    // the saved one, which does not say how long it lasts, was imported.
-    const changed = atStart && (began ? !derived : !expiresOf(prev));
+    // Somebody saved another login since the session began. When that session was killed, theirs is the last word; when
+    // it ends now, the login that lasts longer is. The other one is kept.
+    const changed = !!(opts && opts.atStart) && !derived;
     if (changed || expiresOf(cur) <= expiresOf(prev)) {
-      if (atStart && !_capturekeep.keepUnconfirmed(ctx, name, cur).dir)
-        return { account: name, result: 'error', error: 'the login in the folder could not be kept' };
-      return { account: name, result: 'saved-is-newer' };
+      const kept = !opts || !opts.keep || keepCopy(() => _capturekeep.keepUnconfirmed(ctx, name, cur).dir);
+      if (kept) return { account: name, result: 'saved-is-newer' };
+      return { account: name, result: 'error', error: 'the login in the folder could not be kept' };
     }
   }
   if (!_capturekeep.cliVerdict(prev, cur).ok) return { account: name, result: 'refused' };
-  // The one that is replaced is kept where a person may have put it there.
-  if (prev && (nameless || atStart || upgrade) && !_capturekeep.backupCli(ctx, name, prev))
+  const theirs = !!(opts && opts.keep) && !derived; // saved by somebody while the session ran
+  if (prev && (nameless || upgrade || theirs) && !keepCopy(() => _capturekeep.backupCli(ctx, name, prev)))
     return { account: name, result: 'error', error: 'the login it replaces could not be kept' };
   try {
     ctx.store.setProfile(name, cur);
@@ -491,6 +500,7 @@ function endSession(ctx, name, opts) {
     nameless: true,
     atStart: !!(opts && opts.atStart),
     overOneYear: true,
+    keep: true,
     known: isKnown(dir, blob),
   });
   // At the start the folder is written over next, and noted then; a run cut before that finds the login again.
