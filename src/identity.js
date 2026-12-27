@@ -35,7 +35,7 @@ const PROFILE_SCOPE = 'user:profile';
 const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
 const CACHE_FILE = '.identity-cache.json';
 const CACHE_MAX = 64;
-const LABEL_NOTE = '.live-account-'; // + which Claude folder: the account keyflip put there last
+const LABEL_NOTE = '.live-account-'; // + which live place: the account keyflip put there last
 const MISS_TTL_MS = 10 * 60 * 1000; // re-ask the endpoint about an unknown token at most this often
 
 let VERSION = '0.0.0';
@@ -208,19 +208,38 @@ function noteLabel(ctx, name) {
   try {
     atomicWrite(file, JSON.stringify({ name: name }), 0o600);
   } catch (e) {
-    fs.rmSync(file, { force: true }); // an old note would name another account
+    try {
+      fs.rmSync(file, { force: true }); // an old note would name another account
+    } catch (e2) {
+      /* neither written nor removed: the switch itself is done */
+    }
   }
 }
 function notedLabel(ctx) {
   try {
-    return JSON.parse(fs.readFileSync(labelNotePath(ctx), 'utf8')).name || null;
+    const name = JSON.parse(fs.readFileSync(labelNotePath(ctx), 'utf8')).name;
+    return profiles.isValidName(name) ? name : null;
   } catch (e) {
     return null;
   }
 }
-// Every Claude folder (CLAUDE_CONFIG_DIR) has its own live place, so each has a file of its own.
 function labelNotePath(ctx) {
-  return path.join(ctx.configDir, LABEL_NOTE + fp(path.resolve(ctx.claudeConfigPath)) + '.json');
+  return path.join(ctx.configDir, LABEL_NOTE + fp(livePlace(ctx)) + '.json');
+}
+// Where the live login is. The Keychain has one item for every Claude folder (CLAUDE_CONFIG_DIR); a credentials file is
+// one file, by whichever path its folder is reached.
+function livePlace(ctx) {
+  const file = ctx.store.type === 'file' && ctx.store.credsFilePath;
+  if (!file) return 'keychain';
+  try {
+    return fs.realpathSync.native(file);
+  } catch (e) {
+    try {
+      return path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file));
+    } catch (e2) {
+      return path.resolve(file);
+    }
+  }
 }
 
 // Saved profiles whose stored credential (the normal login or its one-year token) carries the live

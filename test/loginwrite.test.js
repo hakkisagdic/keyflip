@@ -22,7 +22,7 @@ import * as profiles from '../src/profiles.js';
 import * as session from '../src/session.js';
 import * as transfer from '../src/transfer.js';
 import * as tui from '../src/tui.js';
-import { FileStore, HybridStore } from '../src/stores/index.js';
+import { FileStore, HybridStore, MemoryStore } from '../src/stores/index.js';
 import { main } from '../src/cli.js';
 import { makeCtx, tmpdir, writeClaude } from './helpers.js';
 
@@ -541,24 +541,38 @@ test('two organizations of one person, both saved without it: keyflip knows for 
   assert.deepStrictEqual([has(ctx, 'old'), kept(ctx, 'old')], [login('old', 4), [renewed]]);
 });
 
-test('two Claude folders: each has its own live account', function () {
-  const one = makeCtx();
-  const two = Object.assign({}, one, {
-    claudeConfigPath: path.join(one.home, 'two', '.claude.json'),
-    store: Object.create(one.store),
-  });
-  let live = null;
-  two.store.getLive = () => live;
-  two.store.setLive = (blob) => (live = blob);
-  fs.mkdirSync(path.dirname(two.claudeConfigPath), { recursive: true });
-  save(one, 'a', who('work'), login('a', 4));
-  save(one, 'b', who('work', 'org-b'), login('b', 4));
-  core.performSwitch(one, 'a');
-  core.performSwitch(two, 'b');
-  const renewed = login('a-renewed', 9);
-  one.store.setLive(renewed);
-  assert.strictEqual(core.addCurrent(one).name, 'a');
-  assert.deepStrictEqual([one.store.getProfile('a'), one.store.getProfile('b')], [renewed, login('b', 4)]);
+test('the note of the live account belongs to the place of the login, however its folder is reached', function () {
+  // `one` switches to b, then `two` to a, and Claude renews the login of `two`. here: which account `one` has now.
+  const check = (what, one, two, here) => {
+    for (const n of ['a', 'b']) save(one, n, who('work'), login(n, 4)); // two organizations, saved without them
+    core.performSwitch(one, 'b');
+    core.performSwitch(two, 'a');
+    const renewed = login('a-renewed', 9);
+    two.store.setLive(renewed);
+    assert.strictEqual(core.addCurrent(one).name, here, what);
+    assert.strictEqual(core.addCurrent(two).name, 'a', what);
+    assert.deepStrictEqual([one.store.getProfile('a'), one.store.getProfile('b')], [renewed, login('b', 4)], what);
+  };
+  const folder = (base, dir, keychain) => {
+    const claudeDir = path.join(base.home, dir);
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const credsFilePath = path.join(claudeDir, '.credentials.json');
+    const files = new FileStore({ credsFilePath, profileCredDir: path.join(base.configDir, 'creds') });
+    const store = keychain ? new HybridStore(keychain, files) : files;
+    return Object.assign({}, base, { claudeDir, credsFilePath, claudeConfigPath: claudeDir + '/.claude.json', store });
+  };
+  let base = makeCtx();
+  check('two folders', folder(base, 'one'), folder(base, 'two'), 'b');
+  base = makeCtx();
+  const keychain = new MemoryStore();
+  check('two folders, one Keychain item', folder(base, 'one', keychain), folder(base, 'two', keychain), 'a');
+  base = makeCtx();
+  const real = folder(base, 'real');
+  fs.symlinkSync(real.claudeDir, path.join(base.home, 'link'), 'junction');
+  check('a link to the folder', folder(base, 'link'), real, 'a');
+  base = makeCtx();
+  const lower = folder(base, 'real');
+  if (fs.existsSync(path.join(base.home, 'REAL'))) check('another spelling', folder(base, 'REAL'), lower, 'a');
 });
 
 test('a check that waits for the account server does not undo what a switch noted meanwhile', async function () {
