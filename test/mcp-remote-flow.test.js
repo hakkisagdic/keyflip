@@ -631,7 +631,7 @@ test('remote MCP tools: no exposed tool lets out a planted token, password or e-
   assert.strictEqual(seen.keyflip_run_status.job.id, runId);
   assert.deepStrictEqual(
     [0, 2, 3, 5].map((i) => seen.keyflip_run_status.job.cmd[i]),
-    ['env', 'sync', '--password', '-H'],
+    ['env', '[REDACTED:secret]', '--password', '-H'],
   );
 });
 
