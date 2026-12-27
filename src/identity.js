@@ -106,17 +106,39 @@ function nowOf(opts) {
   return opts && opts.nowMs !== undefined ? opts.nowMs : Date.now();
 }
 
+const differ = (x, y) => !!x && !!y && x !== y;
+
+// What is kept about an account beside its login. prev: what is saved for it. sure: what the account server or the sign-in
+// itself said of it ({ email, accountUuid, org }), or null. label: the oauthAccount of ~/.claude.json, or null.
+// The label only adds. It is left out when it names another account or organization, and nothing that says less takes away
+// the ids that tell two accounts apart. -> { oauthAccount, byLabel }
+function accountInfo(prev, sure, label) {
+  const ids = ['emailAddress', 'accountUuid', 'organizationUuid'];
+  const given = function (o) {
+    const out = Object.assign({}, o);
+    for (const k of ids) if (!out[k]) delete out[k];
+    return out;
+  };
+  const said = given(sure && { emailAddress: sure.email, accountUuid: sure.accountUuid, organizationUuid: sure.org });
+  const known = Object.assign({}, given(prev), said);
+  const l = given(label);
+  const other =
+    differ(known.accountUuid, l.accountUuid) ||
+    differ(known.organizationUuid, l.organizationUuid) ||
+    (!(known.accountUuid && l.accountUuid) && profiles.sameEmail(known.emailAddress, l.emailAddress) === false);
+  return { oauthAccount: Object.assign({}, given(prev), other ? null : l, said), byLabel: !!label && !other };
+}
+
 // Which saved account is `acct` (an oauthAccount: a label, or what the profile endpoint said)? By the account id, with the
 // organization id when both sides have one; then by the e-mail in any letter case, unless an id says otherwise. One
 // person can have the same e-mail, and the same account id, in two organizations.
-// Two saved names of one account (the same account id, organizations that do not differ) are no doubt: the one that holds
-// the live login (live: its fingerprints) is meant, else the first in the list.
+// Two saved names of one account (the same account id, organizations that do not differ; or the same e-mail in the same
+// organization) are no doubt: the one that holds the live login (live: its fingerprints) is meant, else the first.
 // -> { name, among, fits, likely, same }: name is null when none is certain. Then among names the saved accounts that come
 // near, fits says whether it can be one of them (false: an id says that it is none), and likely is the first of those it
 // can be: good enough to show an account as the active one, never to save a login there. same: all names of that account.
 function whichSaved(ctx, acct, live) {
   const a = acct || {};
-  const differ = (x, y) => !!x && !!y && x !== y;
   const near = profiles
     .list(ctx.configDir)
     .map(function (n) {
@@ -124,7 +146,9 @@ function whichSaved(ctx, acct, live) {
       const o = meta.oauthAccount || {};
       return {
         name: n,
+        uuid: o.accountUuid,
         org: o.organizationUuid,
+        email: meta.email || o.emailAddress,
         byId: !!a.accountUuid && o.accountUuid === a.accountUuid,
         byEmail: profiles.sameEmail(meta.email || o.emailAddress, a.emailAddress) === true,
         byOrg: !!a.organizationUuid && o.organizationUuid === a.organizationUuid,
@@ -132,16 +156,21 @@ function whichSaved(ctx, acct, live) {
       };
     })
     .filter((s) => s.byId || s.byEmail);
+  const oneAccount = (s, t) =>
+    !differ(s.uuid, t.uuid) &&
+    !differ(s.org, t.org) &&
+    ((!!s.uuid && s.uuid === t.uuid) || (!!s.org && s.org === t.org && profiles.sameEmail(s.email, t.email) === true));
+  const allOne = (list) => list.every((s, i) => list.slice(i + 1).every((t) => oneAccount(s, t)));
   const fits = near.filter((s) => !s.other);
   let hits = fits.filter((s) => s.byId);
+  // Beside another account with the same e-mail, the e-mail alone says nothing.
+  if (!hits.length) hits = allOne(near) ? fits : fits.filter((s) => s.byOrg);
   let same = [];
-  if (hits.length > 1 && !hits.some((s) => hits.some((t) => differ(s.org, t.org)))) {
+  if (hits.length > 1 && allOne(hits)) {
     same = hits.map((s) => s.name);
     const meant = holdersOf(ctx, live || {}, same)[0] || same[0];
     hits = hits.filter((s) => s.name === meant);
   }
-  // Beside another one with the same e-mail, the e-mail alone says nothing.
-  if (!hits.length) hits = near.length === 1 ? fits : fits.filter((s) => s.byOrg);
   for (const by of ['byOrg', 'byEmail']) {
     const closer = hits.filter((s) => s[by]);
     if (hits.length > 1 && closer.length) hits = closer;
@@ -298,7 +327,7 @@ function liveSync(ctx, opts) {
   if (named.among.length && named.fits) {
     r.email = hit.email || null;
     r.source = 'token-cache';
-    r.verified = true;
+    Object.assign(r, { verified: true, accountUuid: hit.accountUuid || null, org: hit.org || null });
     r.among = named.among;
     r.likely = named.likely;
     return finish(r, label);
@@ -308,19 +337,18 @@ function liveSync(ctx, opts) {
     r.name = owner;
     r.email = hit.email || profiles.email(ctx.configDir, owner) || null;
     r.source = 'token-cache';
-    r.verified = true;
+    Object.assign(r, { verified: true, accountUuid: hit.accountUuid || null, org: hit.org || null });
+    if (named.same.length) r.same = named.same;
     const wrongIn = (Array.isArray(hit.wrongIn) ? hit.wrongIn : []).filter((n) => named.same.indexOf(n) === -1);
     if (wrongIn.length) r.wrongCredentialIn = wrongIn;
     return finish(r, label);
   }
-  if (hit && hit.source === 'token-profile' && hit.email) {
+  if (hit && hit.source === 'token-profile' && (hit.email || hit.accountUuid)) {
     // The endpoint named an account keyflip has no profile for.
-    r.email = hit.email;
+    r.email = hit.email || null;
     r.source = 'token-cache';
-    r.verified = true;
+    Object.assign(r, { verified: true, accountUuid: hit.accountUuid || null, org: hit.org || null });
     r.unsaved = true;
-    r.accountUuid = hit.accountUuid || null;
-    r.org = hit.org || null;
     return finish(r, label);
   }
   // An unverified cache entry (a keyflip save) counts only while that profile still holds the token:
@@ -409,14 +437,12 @@ async function resolveLive(ctx, opts) {
   writeCache(ctx, cache);
   const label = labelOf(ctx, f);
   const out = { name: name, email: r.identity.email, source: 'token-profile', hasLive: true, verified: true };
+  Object.assign(out, { accountUuid: r.identity.accountUuid, org: r.identity.org });
+  if (saved.same.length) out.same = saved.same;
   if (s.sharedBy) out.sharedBy = s.sharedBy;
   if (wrongIn.length) out.wrongCredentialIn = wrongIn;
   if (saved.among.length && saved.fits) Object.assign(out, { among: saved.among, likely: saved.likely });
-  else if (!name) {
-    out.unsaved = true; // a real account keyflip has no profile for
-    out.accountUuid = r.identity.accountUuid;
-    out.org = r.identity.org;
-  }
+  else if (!name) out.unsaved = true; // a real account keyflip has no profile for
   return finish(out, label);
 }
 
@@ -725,6 +751,7 @@ function jobAccounts(ctx, alive) {
 }
 
 export {
+  accountInfo,
   whichSaved,
   wrongOwnerOf,
   isLoginOf,

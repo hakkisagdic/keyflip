@@ -603,6 +603,84 @@ test('keyflip add with an old label: a login goes where the profile endpoint say
   }
 });
 
+test('the ids of a label for another organization are never saved beside a login', async function () {
+  const orgs = (ctx) =>
+    profiles.list(ctx.configDir).map((n) => n + ' ' + profiles.read(ctx.configDir, n).oauthAccount.organizationUuid);
+  const says = (org) => async () => ({
+    status: 200,
+    ok: true,
+    json: async () => ({ account: { uuid: 'uuid-work', email: 'work@example.com' }, organization: { uuid: org } }),
+  });
+  // The live login is b's; ~/.claude.json names an organization nobody saved. The server is asked, or it is offline.
+  for (const online of [true, false])
+    for (const target of ['a', 'b', 'home']) {
+      const ctx = twoOrgs();
+      save(ctx, 'home', who('home', 'org-h'), login('home', 4));
+      ctx.store.setLive(login('b', 4));
+      writeClaude(ctx, { oauthAccount: who('work', 'org-d'), userID: 'u' });
+      if (online) ctx.fetch = says('org-b');
+      if (online) await core.prepareSwitch(ctx);
+      core.performSwitch(ctx, target);
+      assert.deepStrictEqual(orgs(ctx), ['a org-a', 'b org-b', 'home org-h']);
+      assert.deepStrictEqual(both(ctx), [login('a', 4), login('b', 4)]);
+    }
+  // keyflip add of a new account: with the ids the server named, whatever the label says and however many are saved.
+  for (const label of [who('work', 'org-x'), who('work'), { emailAddress: 'work@example.com' }])
+    for (const names of [[], ['a'], ['a', 'b']])
+      for (const name of [undefined, 'mine']) {
+        const ctx = makeCtx();
+        for (const n of names) save(ctx, n, who('work', 'org-' + n), login(n, 4));
+        ctx.store.setLive(login('c', 4));
+        writeClaude(ctx, { oauthAccount: label, userID: 'u' });
+        ctx.fetch = says('org-c');
+        await core.prepareSwitch(ctx);
+        const added = core.addCurrent(ctx, name).name;
+        assert.ok(!name || added === name);
+        assert.deepStrictEqual(
+          orgs(ctx),
+          names
+            .map((n) => n + ' org-' + n)
+            .concat(added + ' org-c')
+            .sort(),
+        );
+        assert.strictEqual(core.addCurrent(ctx).name, added);
+      }
+  // A label without the organization does not take away the saved one.
+  const ctx = makeCtx();
+  save(ctx, 'work', who('work', 'org-a'), login('work', 4));
+  ctx.store.setLive(login('work', 9));
+  writeClaude(ctx, { oauthAccount: { emailAddress: 'WORK@example.com' }, userID: 'u' });
+  assert.strictEqual(core.addCurrent(ctx).name, 'work');
+  assert.deepStrictEqual(orgs(ctx), ['work org-a']);
+});
+
+test('one account saved under two names is no doubt for a sign-in either', async function () {
+  const year = blob({ accessToken: 'AT-FAKE-year', expiresAt: NOW + 8760 * HOUR });
+  const mint = async () => ({ email: 'work@example.com', org: 'org', expiresAt: '2027-12-01', blob: year });
+  // Saved from Claude (with the account id) or by a sign-in (without).
+  for (const acct of [who('work', 'org'), { emailAddress: 'work@example.com', organizationUuid: 'org' }]) {
+    const make = () => {
+      const ctx = makeCtx();
+      for (const n of ['a', 'b']) save(ctx, n, acct, login(n, 4));
+      return ctx;
+    };
+    for (const org of ['org', null]) {
+      const ctx = make();
+      assert.strictEqual(signIn(ctx, org), 'a');
+      assert.strictEqual(ctx.store.getProfile('b'), login('b', 4));
+      assert.deepStrictEqual(profiles.read(ctx.configDir, 'a').oauthAccount, acct); // the ids stay
+      assert.strictEqual(signIn(ctx, org, { email: 'work@example.com' }), 'a');
+      assert.strictEqual(signIn(ctx, org, { name: 'b' }), 'b');
+    }
+    for (const opts of [{}, { email: 'work@example.com' }, { name: 'a' }]) {
+      const ctx = make();
+      const r = await loginmod.performLongLived(ctx, Object.assign({ mint: mint, now: NOW }, opts));
+      assert.strictEqual(r.name, 'a');
+      assert.deepStrictEqual(profiles.list(ctx.configDir), ['a', 'b']);
+    }
+  }
+});
+
 test('keyflip add of an account under two names saves it under the name that holds it, or the one the person gives', function () {
   const make = () => {
     const ctx = makeCtx();

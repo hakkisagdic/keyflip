@@ -223,7 +223,7 @@ function whichOfThem(email, names) {
   const e = /** @type {any} */ (
     new Error(
       email +
-        ' is saved for several organizations: ' +
+        ' is saved more than once: ' +
         names.join(', ') +
         '. Nothing was saved; name the one you mean, for example: keyflip login ' +
         names[0],
@@ -268,7 +268,8 @@ function captureFromIso(ctx, isoDir, env, opts) {
   const named = opts.name && profiles.exists(ctx.configDir, opts.name) ? opts.name : null;
   // The same e-mail can be saved for two organizations.
   const saved = savedForLogin(ctx, em, org);
-  if (named && want && saved.name !== named && !(saved.fits && saved.among.indexOf(named) !== -1)) {
+  const canBe = (saved.fits ? saved.among : []).concat(saved.same, saved.name || []);
+  if (named && want && canBe.indexOf(named) === -1) {
     const e = /** @type {any} */ (
       new Error(
         "'" +
@@ -290,13 +291,12 @@ function captureFromIso(ctx, isoDir, env, opts) {
     throw e;
   }
   _loginwrite.writeSaved(ctx, finalName, blob, { keepNew: true });
-  const oa = {};
-  if (org) oa.organizationUuid = org;
-  if (em) oa.emailAddress = em;
+  const prev = (existing && profiles.read(ctx.configDir, existing)) || {};
   profiles.write(ctx.configDir, {
     name: finalName,
     email: em || '',
-    oauthAccount: oa,
+    // The sign-in does not name the account id; the saved one stays.
+    oauthAccount: _identity.accountInfo(prev.oauthAccount, { email: em, org: org }, null).oauthAccount,
     userID: '',
     savedAt: ctx.now(),
     viaLogin: true,
