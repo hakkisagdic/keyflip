@@ -358,9 +358,62 @@ function maskStart(s, max, prose, before, spans, cutEnd) {
 const ends = (x) => (x.length > 130 ? x.slice(0, 30) + ' ' + x.slice(-100) : x);
 
 // `room`: { left: characters this answer may still hold, cut: something was left out, names: keys masked already,
-// open: what tools were given and printed is sent too (src/remoteview.js) }
+// open: what tools were given and printed is sent too (src/remoteview.js), named: in a chat that is sent as JSON text, what
+// is known of its names and short values already (see isGivenAway) }
 function newRoom(max, open) {
-  return { left: max, cut: false, names: new Map(), open: open === true };
+  return { left: max, cut: false, names: new Map(), open: open === true, named: null };
+}
+
+// Do the rules for free text hide the value in `"name": value`? A chat as JSON text is a text too: whoever reads it sees a
+// name in front of each value, and the rules know more names than SECRET_FIELD, and values that only a name gives away.
+// `shown`: what is left of the value on its own. `pair`: the name is the `name` of { name: …, value: … }.
+function isGivenAway(key, v, shown, room, pair) {
+  // keyflip's own count (src/convexport.js) says how many are gone, and is none.
+  if (key === undefined || v === null || v === '' || (key === 'redactedSecrets' && typeof v === 'number')) return false;
+  const name = JSON.stringify(key.length > 400 ? key.slice(0, 200) + key.slice(-200) : key);
+  const head = pair ? '"name": ' + name + ',\n"value": ' : name + ': ';
+  const hides = function (value, left) {
+    const line = head + JSON.stringify(value);
+    let known = room.named.get(line);
+    if (known === undefined) {
+      known = !maskRemote(line, true).endsWith(': ' + JSON.stringify(left));
+      if (line.length < 1000 && room.named.size < 1000) room.named.set(line, known);
+    }
+    return known;
+  };
+  // Words that say nothing themselves: when one is hidden, the name did it, and then every value under that name is one. A
+  // text of more words has been read as free text already; behind a name its quotes would be escaped, and all of it would go.
+  if (!_secretscan.isEnvRefOrEmpty(v) && (hides('word', 'word') || hides('word1', 'word1'))) return true;
+  return !/\s/.test(String(v).slice(0, 2000)) && hides(v, shown);
+}
+
+// The places in a text that the rules for free text find in its JSON line. In that line the name stands in front, a
+// line break is the two characters \\n, and so the value that a name gives away can stand further on than over a line break.
+function spansInLine(key, text) {
+  const head = key === undefined ? '' : JSON.stringify(key.slice(-500)) + ': ';
+  const line = head + JSON.stringify(text);
+  const spans = _outboundmask.outboundSpans(line).concat(_commandmask.commandSpans(line));
+  if (!spans.length) return spans;
+  spans.sort((a, b) => a.start - b.start);
+  // From places in the line to places in the text.
+  let at = head.length + 1;
+  let i = 0;
+  const place = function (to) {
+    while (at < to && i < text.length) {
+      at += line[at] !== '\\' ? 1 : line[at + 1] === 'u' ? 6 : 2;
+      i++;
+    }
+    return i;
+  };
+  const found = [];
+  let last = 0;
+  for (const sp of spans) {
+    if (sp.end <= Math.max(last, head.length + 1)) continue;
+    const start = place(Math.max(last, sp.start));
+    const end = place((last = sp.end));
+    if (end > start) found.push({ start: start, end: end });
+  }
+  return found;
 }
 
 // A field that holds a command line, whole or in pieces: only the program and what is harmless in it is shown. What
@@ -397,16 +450,19 @@ function redactResult(v, depth, key, room, before, program, spans) {
     if (key !== undefined && LINE_FIELD.test(key) && !ownCommand(v))
       v = _commandmask.maskLine(v, PROGRAM_FIRST.test(key));
     if (secret && !_secretscan.isEnvRefOrEmpty(v)) return _secretscan.REDACTED;
-    const prose = key !== undefined && PROSE_FIELD.test(key);
-    const r = maskStart(v, Math.max(0, room.left), prose, before, spans, mayBeCut(key, v));
+    const prose = !!room.named || (key !== undefined && PROSE_FIELD.test(key));
+    const max = Math.max(0, room.left);
+    if (room.named) spans = spansInLine(key, v.slice(0, max + MARGIN)).concat(spans || []);
+    const r = maskStart(v, max, prose, before, spans, mayBeCut(key, v));
     // A cut (here, or before in a tool) can leave half an emoji, and a strict JSON reader refuses the whole answer for it.
     const text = r.text.toWellFormed();
+    if (room.named && isGivenAway(key, r.cut ? r.text : v, text, room)) return _secretscan.REDACTED;
     room.left -= text.length;
     if (!r.cut) return text;
     room.cut = true;
     return text + CUT;
   }
-  if (!v || typeof v !== 'object') return v;
+  if (v === null || typeof v !== 'object') return room.named && isGivenAway(key, v, v, room) ? _secretscan.REDACTED : v;
   if (depth > 64) return null; // nothing leaves unread
   if (Array.isArray(v)) {
     const command = v.some((x) => typeof x === 'string' && OPTION.test(x));
@@ -462,9 +518,20 @@ function redactResult(v, depth, key, room, before, program, spans) {
     }
     // A key can be an account's address too ({ groups: { <account>: [...] } }).
     let name = room.names.get(k);
-    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, false).text.toWellFormed()));
+    if (name === undefined) room.names.set(k, (name = maskStart(k, 1000, !!room.named).text.toWellFormed()));
     while (Object.hasOwn(out, name)) name += '′'; // two addresses can look the same once masked
     room.left -= name.length;
+    const json = !secret && !values && k === 'content' && v.format === 'json' ? jsonOf(v[k]) : null;
+    if (json) {
+      // Its quotes and indents are characters of this answer too.
+      const max = Math.max(0, room.left);
+      const inner = jsonRoom(max, room.open);
+      const text = asJson(redactResult(json, depth + 1, undefined, inner));
+      room.left = Math.max(0, Math.min(inner.left, max - text.length));
+      if (inner.cut || text.length > max) room.cut = true;
+      out[name] = text.length > max ? text.slice(0, cutAt(text, max)) + CUT : text;
+      continue;
+    }
     const field = secret
       ? key
       : values || (isOne && k === 'value')
@@ -475,8 +542,84 @@ function redactResult(v, depth, key, room, before, program, spans) {
             ? last
             : k; // `password: { value: … }`: all of it is the secret
     out[name] = redactResult(v[k], depth + 1, field, room, undefined, entry && k !== entry ? entry : command);
+    // { name: 'signing_key', value: … }: the name of this value stands beside it
+    if (room.named && k === 'value' && typeof label === 'string' && Object(v[k]) !== v[k])
+      if ([false, true].some((pair) => isGivenAway(label, v[k], out[name], room, pair)))
+        out[name] = _secretscan.REDACTED;
   }
   return out;
+}
+
+// A chat that a tool gives as JSON text (`{ format: 'json', content: '{ … }' }`) is masked as the value it encodes. The
+// rules for free text take the number behind `"redactedSecrets":` or a quote at the end of a value, and nobody can parse
+// what is left. -> the value, or null for text that is no whole JSON object: that is masked like any text.
+function jsonOf(s) {
+  if (typeof s !== 'string' || !/^\s*\{/.test(s)) return null;
+  try {
+    return hideSplitKeys(JSON.parse(s), s);
+  } catch {
+    return null;
+  }
+}
+
+// A private key that begins in one text and ends in another (one message for each line, a list of lines): no line shows by
+// itself what it is, so all texts between its first and its last line go.
+const KEY_BEGIN = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
+const KEY_END = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
+const KEY_ENDS = new RegExp(KEY_END, 'g');
+// Who wrote a message and when is no line of a key.
+const NO_KEY_LINE = /^(?:user|assistant|system|tool|\d{4}-\d\d-\d\dT[\d:.]+Z)$/;
+function hideSplitKeys(value, json) {
+  // Another program may write any letter as an escape, so only a text without the words and without escapes is let by.
+  if (!json.includes('PRIVATE KEY') && !json.includes('\\u')) return value;
+  const texts = []; // { of: the object or list that holds the text, k: its place there }
+  const walk = function (v) {
+    for (const k of Object.keys(v))
+      if (typeof v[k] === 'string') texts.push({ of: v, k: k });
+      else if (v[k] && typeof v[k] === 'object') walk(v[k]);
+  };
+  walk(value);
+  // Read once from the start: which texts end a key, and how many characters stand before each text.
+  const ends = [];
+  const before = [0];
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i].of[texts[i].k];
+    if (KEY_END.test(text)) ends.push(i);
+    before.push(before[i] + text.length);
+  }
+  for (let i = 0, e = 0; i < texts.length; i++) {
+    while (e < ends.length && ends[e] <= i) e++;
+    if (e === ends.length) break; // no key ends after this text: a first line is masked by itself
+    const j = ends[e];
+    const first = texts[i].of[texts[i].k];
+    // What ended in this text began in it. Only the end of a private key counts: "-----END NOTE-----" ends none.
+    let from = 0;
+    for (const m of first.matchAll(KEY_ENDS)) from = m.index + m[0].length;
+    const begin = KEY_BEGIN.exec(first.slice(from));
+    if (!begin) continue;
+    const start = from + begin.index;
+    if (first.length - start + before[j] - before[i + 1] >= MARGIN) continue; // too far away to be the end of this key
+    texts[i].of[texts[i].k] = first.slice(0, start) + _secretscan.REDACTED;
+    for (let t = i + 1; t < j; t++)
+      if (!NO_KEY_LINE.test(texts[t].of[texts[t].k])) texts[t].of[texts[t].k] = _secretscan.REDACTED;
+    const last = texts[j].of[texts[j].k];
+    const end = KEY_END.exec(last);
+    texts[j].of[texts[j].k] = _secretscan.REDACTED + last.slice(end.index + end[0].length);
+    i = j - 1;
+  }
+  return value;
+}
+const jsonRoom = (max, open) => Object.assign(newRoom(max, open), { named: new Map() });
+const asJson = (v) => JSON.stringify(v, null, 2) + '\n';
+
+// maskStart() for such a text. What is longer than `max` is cut like any text, and is no JSON then.
+function maskJson(s, max, open) {
+  const v = jsonOf(s);
+  if (!v) return maskStart(s, max, true);
+  const room = jsonRoom(max + MARGIN, open);
+  const all = asJson(redactResult(v, 0, undefined, room));
+  const cut = room.cut || all.length > max;
+  return { text: cut ? all.slice(0, cutAt(all, max)) : all, cut: cut };
 }
 
 // The text block of a tool result is its structuredContent as JSON. It is masked as the value it encodes: in the
@@ -546,4 +689,4 @@ function redactResponse(r, total, open) {
   return out;
 }
 
-export { maskRemote, maskTitle, maskStart, cutShown, keyHeads, partOf, redactResponse, MAX_ANSWER, CUT };
+export { maskRemote, maskTitle, maskStart, maskJson, cutShown, keyHeads, partOf, redactResponse, MAX_ANSWER, CUT };
