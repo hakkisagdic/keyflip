@@ -1,0 +1,326 @@
+// Background switches of the desktop app on a Mac without the Keychain key (desktop.switchWithoutKeychain, FAB-4800).
+// Made-up accounts and values only. A stub stands for sqlite3: a cookie file here is one line of text that says when its
+// sessionKey was made. The one thing that must never happen: a login saved under another account's name.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { makeCtx, writeClaude } from './helpers.js';
+import * as appauth from '../src/appauth.js';
+import * as appsignin from '../src/appsignin.js';
+import * as config from '../src/config.js';
+import * as desktoprestart from '../src/desktoprestart.js';
+import * as journal from '../src/kfagent/journal.js';
+import * as profiles from '../src/profiles.js';
+
+delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
+delete process.env.KEYFLIP_SAFE_STORAGE_PW;
+
+const DAY = 86400e3;
+const NOW = Date.now();
+const uuid = (c, n) => [c.repeat(8), c.repeat(4), '4' + c.repeat(3), '8' + c.repeat(3), String(n).repeat(12)].join('-');
+const IDS = {
+  'acct-a': { org: uuid('a', 1), account: uuid('a', 2) },
+  'acct-b': { org: uuid('b', 1), account: uuid('b', 2) },
+};
+const AGE = { 'acct-a': 5, 'acct-b': 3 };
+const madeAt = (n) => NOW - AGE[n] * DAY;
+const jar = (at, rest) => 'sessionKey FAKE made=' + at + (rest || '');
+const token = (n) => Buffer.from('v10 FAKE token of ' + n).toString('base64');
+
+function sqlite(args) {
+  const all = args.join(' ');
+  const copy = /^(.*) \.backup "(.*)"$/.exec(all);
+  if (copy) {
+    fs.copyFileSync(copy[1], copy[2]);
+    return { code: 0, stdout: '', stderr: '' };
+  }
+  const made = /made=(\d+)/.exec(fs.readFileSync(/file:(.*?)\?mode=ro/.exec(all)[1], 'utf8'));
+  const us = (ms) => String((ms + 11644473600e3) * 1000);
+  let out = '';
+  if (/count\(\*\)/.test(all)) out = made ? '1' : '0';
+  else if (made && /creation_utc/.test(all)) out = us(+made[1]) + '\t' + us(+made[1] + 28 * DAY);
+  else if (made) out = 'sessionKey\t' + us(+made[1] + 28 * DAY);
+  return { code: 0, stdout: out + '\n', stderr: '' };
+}
+function stamp(ms) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  const day = [d.getFullYear(), p(d.getMonth() + 1), p(d.getDate())].join('-');
+  return day + ' ' + [p(d.getHours()), p(d.getMinutes()), p(d.getSeconds())].join(':');
+}
+const listLine = (n, org) =>
+  '[info] [LocalSessionManager] Initialization succeeded \u2014 accountId=' +
+  IDS[n].account +
+  ', orgId=' +
+  (org || IDS[n].org) +
+  ', existingSessions=0';
+const moveLine = (n) =>
+  n
+    ? '[info] [account] Login-state transition (loggedOut: true \u2192 false, uuid: null \u2192 ' + IDS[n].account + ')'
+    : '[info] [account] Login-state transition (loggedOut: false \u2192 true, uuid: ' +
+      IDS['acct-a'].account +
+      ' \u2192 null)';
+
+// The app is open and on acct-a; both accounts are saved. The app's token is newer than the saved one.
+function mac(t, o) {
+  o = Object.assign({ on: true }, o);
+  const s = { asked: 0, told: [], quits: 0, running: true, sessions: [] };
+  const ctx = makeCtx({
+    platform: 'darwin',
+    appDataDir: true,
+    run: function (cmd, args) {
+      if (/security$/.test(cmd)) s.asked++;
+      return cmd === 'sqlite3' ? sqlite(args) : { code: 1, stdout: '', stderr: '' };
+    },
+  });
+  ctx.fetch = null;
+  ctx.claudeLogPath = path.join(ctx.home, 'main.log');
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  writeClaude(ctx, { oauthAccount: { emailAddress: 'b@example.test' }, userID: 'u-b' });
+  if (o.on) config.set(ctx, 'desktop.switchWithoutKeychain', true);
+  fs.mkdirSync(path.join(ctx.configDir, 'app'), { recursive: true });
+  fs.mkdirSync(ctx.appDataDir, { recursive: true });
+  for (const n of Object.keys(IDS)) {
+    profiles.write(ctx.configDir, {
+      name: n,
+      email: n + '@example.test',
+      userID: 'u-' + n,
+      oauthAccount: { organizationUuid: IDS[n].org, accountUuid: IDS[n].account },
+    });
+    fs.writeFileSync(appauth.profilePath(ctx, n), JSON.stringify({ 'oauth:tokenCacheV2': token(n) }));
+    fs.writeFileSync(appauth.profileCookiesPath(ctx, n), jar(madeAt(n)));
+  }
+  s.ctx = ctx;
+  s.live = path.join(ctx.appDataDir, 'Cookies');
+  s.config = path.join(ctx.appDataDir, 'config.json');
+  s.log = (ms, line) => fs.appendFileSync(ctx.claudeLogPath, stamp(ms) + ' ' + line + '\n');
+  s.uses = function (n, ms) {
+    const cfg = JSON.parse(fs.readFileSync(s.config, 'utf8'));
+    cfg['dxt:allowlistLastUpdated:' + IDS[n].org] = new Date(ms).toISOString();
+    fs.writeFileSync(s.config, JSON.stringify(cfg));
+  };
+  fs.writeFileSync(s.config, JSON.stringify({ 'oauth:tokenCacheV2': token('acct-a renewed') }));
+  fs.writeFileSync(s.live, jar(madeAt('acct-a'), ' renewed'));
+  s.uses('acct-b', NOW - 2 * DAY);
+  s.uses('acct-a', NOW - 3600e3);
+  s.log(NOW - 2 * DAY, listLine('acct-b'));
+  s.log(NOW - DAY, moveLine('acct-a'));
+  s.log(NOW - 3600e3, listLine('acct-a'));
+  s.saved = () =>
+    Object.keys(IDS).map((n) =>
+      [appauth.profilePath(ctx, n), appauth.profileCookiesPath(ctx, n)].map((f) => fs.readFileSync(f, 'utf8')),
+    );
+  s.appFiles = () => [s.config, s.live].map((f) => fs.readFileSync(f, 'utf8'));
+  s.request = (more) =>
+    desktoprestart.request(
+      ctx,
+      Object.assign(
+        { kind: 'account', target: 'acct-b', reason: 'app quota', source: 'desktop-quota', from: 'acct-a' },
+        more,
+      ),
+    );
+  s.pass = (more) =>
+    desktoprestart.processPending(
+      ctx,
+      Object.assign(
+        {
+          notify: async (_event, message) => void s.told.push(message),
+          gate: false,
+          ui: null,
+          resume: null,
+          notice: null,
+          waitMs: 1,
+          openWaitMs: 1,
+          pollMs: 1,
+          toldPolls: 2,
+          toldPollMs: 1,
+          signedIn: async () => true,
+          isRunning: () => s.running,
+          quit: async function () {
+            s.quits++;
+            s.running = false;
+            if (o.atQuit) o.atQuit(s);
+          },
+          open: async function () {
+            s.running = true;
+            if (o.atOpen) return o.atOpen(s);
+            const on = /token of acct-b/.test(Buffer.from(JSON.parse(s.appFiles()[0])['oauth:tokenCacheV2'], 'base64'))
+              ? 'acct-b'
+              : 'acct-a';
+            s.log(Date.now(), listLine(on));
+            s.uses(on, Date.now());
+          },
+        },
+        more,
+      ),
+    );
+  s.work = function (status) {
+    const dir = path.join(ctx.home, '.claude', 'sessions');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, process.pid + '.json'),
+      JSON.stringify({ pid: process.pid, entrypoint: 'claude-desktop', status: status, hostSessionId: 'local_x' }),
+    );
+  };
+  return s;
+}
+
+// What makes it uncertain which account the app is on.
+const DOUBTS = {
+  'a sign-in that is not saved': (s) => fs.writeFileSync(s.live, jar(NOW - 1000)),
+  'one sign-in saved for two accounts': (s) =>
+    fs.writeFileSync(appauth.profileCookiesPath(s.ctx, 'acct-b'), jar(madeAt('acct-a'))),
+  'a log that says nothing': (s) => fs.writeFileSync(s.ctx.claudeLogPath, ''),
+  'a log without the organization': (s) => s.log(NOW - 1000, moveLine('acct-a')),
+  'another account in the log': (s) => s.log(NOW - 1000, listLine('acct-b')),
+  'another account, and the cookies are not written yet': (s) => s.log(NOW - 1000, moveLine('acct-b')),
+  'signed out in the log': (s) => s.log(NOW - 1000, moveLine(null)),
+  'another organization of the same account in the log': (s) => s.log(NOW - 1000, listLine('acct-a', uuid('c', 1))),
+  'another account of the same organization in the log': (s) =>
+    s.log(NOW - 1000, listLine('acct-b', IDS['acct-a'].org)),
+  'another organization in the log and in the list': function (s) {
+    s.log(NOW - 1000, listLine('acct-a', uuid('c', 1)));
+    IDS.other = { org: uuid('c', 1) };
+    s.uses('other', NOW - 1000);
+    delete IDS.other;
+  },
+  'another organization in the app\u2019s list': (s) => s.uses('acct-b', NOW - 1000),
+  'a saved account without an id': (s) =>
+    profiles.write(s.ctx.configDir, { name: 'acct-a', email: 'a@example.test', userID: 'u-a', oauthAccount: {} }),
+};
+
+test('the account is named only when the sign-in, the log and the list of organizations agree', function (t) {
+  assert.deepStrictEqual(appsignin.certainAccount(mac(t).ctx), { account: 'acct-a' });
+  for (const [what, make] of Object.entries(DOUBTS)) {
+    const s = mac(t);
+    make(s);
+    const r = appsignin.certainAccount(s.ctx);
+    assert.strictEqual(r.account, undefined, what);
+    assert.ok(r.why && !/acct-|FAKE|[0-9a-f]{8}-/.test(r.why), what + ': ' + r.why);
+  }
+});
+
+test('off by default: the app is left alone and the Keychain is not asked', async function (t) {
+  const s = mac(t, { on: false });
+  const before = [s.saved(), s.appFiles()];
+  s.request();
+  const r = await s.pass();
+  assert.strictEqual(s.quits, 0, JSON.stringify(r));
+  assert.deepStrictEqual([s.saved(), s.appFiles()], before);
+  assert.strictEqual(s.asked, 0);
+  assert.strictEqual(desktoprestart.canCheckDesktop(s.ctx), false);
+  assert.strictEqual(desktoprestart.desktopAccountNow(s.ctx), null);
+});
+
+test('on and certain: saved to its own account, switched and checked, without one question to the Keychain', async function (t) {
+  const s = mac(t);
+  assert.strictEqual(desktoprestart.desktopAccountNow(s.ctx), 'acct-a');
+  s.request();
+  const r = await s.pass();
+  assert.strictEqual(r.state, 'restarted', JSON.stringify(r));
+  assert.strictEqual(s.quits, 1);
+  assert.strictEqual(s.asked, 0, 'neither the read nor the write needs the key');
+  const [a, b] = s.saved();
+  assert.deepStrictEqual(a, [
+    JSON.stringify({ 'oauth:tokenCacheV2': token('acct-a renewed') }, null, 2),
+    jar(madeAt('acct-a'), ' renewed'),
+  ]);
+  assert.deepStrictEqual(b, [JSON.stringify({ 'oauth:tokenCacheV2': token('acct-b') }), jar(madeAt('acct-b'))]);
+  assert.strictEqual(s.appFiles()[1], jar(madeAt('acct-b')));
+  assert.strictEqual(desktoprestart.readDesktopAccountCache(s.ctx).account, 'acct-b');
+});
+
+test('on and not certain: Claude is not closed, nothing is saved under any name, and the message says why', async function (t) {
+  for (const [what, make] of Object.entries(DOUBTS)) {
+    const s = mac(t);
+    make(s);
+    const before = [s.saved(), s.appFiles()];
+    s.request();
+    const r = await s.pass();
+    assert.strictEqual(s.quits, 0, what + ': ' + JSON.stringify(r));
+    assert.deepStrictEqual([s.saved(), s.appFiles()], before, what);
+    assert.match(s.told.join('\n'), /could not tell for certain which account the desktop app is on/, what);
+    assert.strictEqual(s.told.length, 1, what);
+    assert.strictEqual(s.asked, 0, what);
+  }
+});
+
+test('the app writes another sign-in while it closes: it is not saved to the account before, and Claude comes back', async function (t) {
+  const s = mac(t, {
+    atQuit: (own) => fs.writeFileSync(own.live, jar(NOW - 5000)),
+    atOpen: () => undefined,
+  });
+  const before = s.saved();
+  s.request();
+  const r = await s.pass();
+  assert.strictEqual(s.quits, 1, JSON.stringify(r));
+  assert.deepStrictEqual(s.saved(), before, 'no saved login was touched');
+  assert.strictEqual(s.appFiles()[1], jar(NOW - 5000), 'the app keeps the sign-in it has');
+  assert.strictEqual(s.running, true);
+  assert.match(s.told.join('\n'), /could not tell for certain/);
+});
+
+test('a working session is never cut: one line, and the switch comes when it is done', async function (t) {
+  const s = mac(t);
+  s.request({ exhausted: true }); // even for a spent account, whose grace is short otherwise
+  for (const status of ['busy', 'waiting']) {
+    s.work(status);
+    for (const min of [0, 5, 60, 24 * 60]) {
+      const r = await s.pass({ nowMs: NOW + min * 60e3, turnWaitSeconds: 1, exhaustedGraceMinutes: 0 });
+      assert.strictEqual(r.state, 'deferred', status + ' ' + min + ': ' + JSON.stringify(r));
+    }
+  }
+  assert.strictEqual(s.quits, 0);
+  assert.deepStrictEqual(s.told, ['Claude Desktop goes to acct-b when its 1 working session(s) are done.']);
+  s.work('idle');
+  const r = await s.pass({ nowMs: NOW + 25 * 3600e3 });
+  assert.strictEqual(r.state, 'restarted', JSON.stringify(r));
+  assert.strictEqual(s.quits, 1);
+});
+
+test('a chat or an agent-mode task that wrote a moment ago counts as work too', async function (t) {
+  const s = mac(t);
+  const dir = path.join(s.ctx.appDataDir, 'local-agent-mode-sessions', 'x');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'audit.jsonl'), '{}\n');
+  s.request();
+  assert.strictEqual((await s.pass()).state, 'deferred');
+  assert.strictEqual(s.quits, 0);
+});
+
+test('the log does not name the new account after the start: said as unverified, never as done', async function (t) {
+  const s = mac(t, { atOpen: () => undefined });
+  s.request();
+  const r = await s.pass();
+  assert.strictEqual(s.quits, 1);
+  assert.notStrictEqual(r.state, 'restarted', JSON.stringify(r));
+  assert.match(s.told.join('\n'), /could not be verified/);
+  assert.strictEqual(desktoprestart.readDesktopAccountCache(s.ctx).unknown, true);
+  assert.strictEqual(journal.listOpen(s.ctx).length, 0);
+});
+
+test('the restart that follows the CLI keeps to the same rules', async function (t) {
+  const s = mac(t);
+  s.work('busy');
+  const ask = () =>
+    desktoprestart.request(s.ctx, { kind: 'account', target: 'acct-b', reason: 'autoswitch', exhausted: true });
+  const deps = (min) => ({ nowMs: NOW + min * 60e3, exhaustedGraceMinutes: 0, desktopAccount: () => 'acct-a' });
+  ask();
+  for (const min of [0, 10]) await s.pass(deps(min));
+  assert.strictEqual(s.quits, 0);
+  const doubt = mac(t);
+  DOUBTS['another account in the log'](doubt);
+  const before = doubt.saved();
+  desktoprestart.request(doubt.ctx, { kind: 'account', target: 'acct-b', reason: 'autoswitch' });
+  await doubt.pass(deps(0));
+  assert.strictEqual(doubt.quits, 0);
+  assert.deepStrictEqual(doubt.saved(), before);
+});
+
+test('a switch that a person makes still asks for the key', function (t) {
+  const s = mac(t);
+  assert.strictEqual(desktoprestart.canCheckDesktop(s.ctx, { allowKeychainPrompt: true }), true);
+  s.log(NOW - 1000, listLine('acct-b'));
+  assert.strictEqual(desktoprestart.canCheckDesktop(s.ctx), false);
+});

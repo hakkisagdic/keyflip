@@ -161,6 +161,13 @@ SCHEMA['desktop.turnWaitSeconds'] = {
   max: 86400,
   help: 'Maximum seconds the desktop agent waits at a busy turn edge before proceeding to quit.',
 };
+SCHEMA['desktop.switchWithoutKeychain'] = {
+  type: 'bool',
+  default: false,
+  help:
+    'Let background switches of the Claude desktop app go on without the Keychain key (macOS): only when the ' +
+    "app's sign-in, its log and its organization list all name the same saved account, and only while no session works.",
+};
 SCHEMA['desktop.forceAfterSeconds'] = {
   type: 'int',
   default: 0,

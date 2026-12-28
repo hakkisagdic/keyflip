@@ -2,10 +2,11 @@
 //
 // A claude.ai session cookie cannot be renewed without a person, and the server may refuse a saved one:
 // then the app drops it and shows its sign-in screen, although the switch put every file in place. This
-// module answers three questions, none of which opens a Keychain window by itself:
+// module answers four questions, none of which opens a Keychain window by itself:
 //   watch()    did the app keep the sign-in it was opened with, or was it refused?
 //   sameAs()   which saved account is this sign-in, when it is one keyflip saved or put there itself?
 //   saveNew()  a sign-in made by hand since then: save it to its account, when it is certain whose it is.
+//   certainAccount()  which saved account is the app on, for a pass that may not ask for the Keychain key?
 // Read: cookie names and times, the app's dated organization list, and the sign-in lines and account ids of its
 // log. Never read or printed: a cookie value or a token.
 import fs from 'fs';
@@ -218,6 +219,30 @@ function loggedAccount(ctx, signedInAt, opts) {
   return { account: account, org: orgs.size ? Array.from(orgs)[0] : null, at: last.at };
 }
 
+// The saved account the app is on, told without the Keychain key, or why that is not certain. A switch saves the login it
+// replaces under this name, so a guess is never good enough: every sign that keyflip can read has to name the same one.
+//   the cookie    made at the very moment of exactly one saved sign-in
+//   the app's log  its last line about an account names that one and its organization
+//   the app's list of organizations  its newest one is that organization (one sign-in can use several)
+// -> { account } or { why }, a few words without a name
+function certainAccount(ctx, opts) {
+  const live = ctx.appDataDir ? liveTimes(ctx) : null;
+  const name = live ? sameAs(ctx) : null;
+  if (!name) return { why: 'its sign-in is not exactly one that keyflip has saved' };
+  const own = accountOf(ctx, name);
+  if (!own.accountUuid || !own.organizationUuid) return { why: 'the saved account has no id to compare with' };
+  // Only the last line counts: a switch by keyflip leaves no line of a sign-out, just the first one of the next account.
+  const last = accountLines(ctx, live.signedInAt - SLACK_MS, opts).pop();
+  if (!last) return { why: "the app's log does not say which account it uses" };
+  if (last.id !== own.accountUuid.toLowerCase()) return { why: "the app's log names another account than its sign-in" };
+  if (last.org === undefined) return { why: "the app's log does not say which organization it uses yet" };
+  if (last.org !== own.organizationUuid.toLowerCase()) return { why: 'the app uses another organization' };
+  const dates = orgDates(ctx);
+  const newest = Object.keys(dates).sort((a, b) => (Date.parse(dates[b]) || 0) - (Date.parse(dates[a]) || 0))[0];
+  if (newest && newest.toLowerCase() !== last.org) return { why: 'the app last used another organization' };
+  return { account: name };
+}
+
 function accountOf(ctx, name) {
   return (profiles.read(ctx.configDir, name) || {}).oauthAccount || {};
 }
@@ -387,6 +412,7 @@ export {
   watch,
   refusedInLog,
   sameAs,
+  certainAccount,
   usedSinceSaved,
   loggedAccount,
   isNew,

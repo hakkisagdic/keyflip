@@ -15,6 +15,7 @@ A switch of the **desktop app itself** always runs through the journaled flow be
 - `desktop.exhaustedGraceMinutes` (`3` default, `0`–`60`) — when the app's account is at 100% used (it cannot call the model at all), busy sessions defer the restart only this long; after it the restart proceeds. Below 100% the busy deferral stays unbounded as before.
 - `desktop.forceAfterSeconds` (`0` default, off) — for background switches: how long a working session is waited for before the notification that it will be cut; see [An agent whose turn hangs](#an-agent-whose-turn-hangs---force-after). With it on, a restart that follows a CLI switch also goes through the journaled flow.
 - `desktop.resumeAfterSwitch` (`true` default) — record the Desktop session ids a restart interrupted, so the Desktop scheduled task can offer to resume them (see [Desktop resume after an exhausted-account restart](#desktop-resume-after-an-exhausted-account-restart)).
+- `desktop.switchWithoutKeychain` (`false` default, off; macOS) — let background switches go on without the Keychain key; see [Background switches without the Keychain](#background-switches-without-the-keychain).
 - `desktop.ignoreBusyTaskNames` (`['keyflip-desktop-resume']` default) — session names that never count as busy Desktop work. Used as a fallback when a scheduled-task run cannot be told apart by its session record.
 - `desktop.minSwitchIntervalHours` (`12` default) — cooldown window after a completed switch or a `stopped` mismatch. A 100%-used app account does not wait for this interval when another account has room: the request is recorded with `exhausted: interval overridden`; below 100% the interval applies unchanged.
 
@@ -54,13 +55,29 @@ The login the switch replaces is saved into its own profile first, so its accoun
 | Read of the current login | Started by hand (`--only app`) | Background (autoswitch, a recorded `keyflip_switch`) |
 | --- | --- | --- |
 | full | saved, then switched | saved, then switched |
-| partial, Keychain key not read | asks for the key; with it saved, then switched; without it not switched, the reason is printed | no dialog, not switched; the reason goes to a notification, the log and the ledger |
+| partial, Keychain key not read | asks for the key; with it saved, then switched; without it not switched, the reason is printed | no dialog, not switched; the reason goes to a notification, the log and the ledger (but see [without the Keychain](#background-switches-without-the-keychain)) |
 | partial for another reason | not switched, the reason is printed | not switched, the reason is shown as above |
 | full, but it fits several saved accounts of one organization | not switched, the reason is printed | not switched, the reason is shown as above |
 
 This is checked before Claude is closed and again at the swap. A refused request is dropped. A signed-out app has no login to save and is switched as usual, with one exception: without the Keychain key the background agent does not restart an open app, because it could not check the result. The same goes for a flow that a closed terminal left waiting (journal result `not-checked`); a flow that already quit Claude is finished.
 
 Without the key the app's own quota cannot be followed either. The autoswitch service then says so once a day in a notification (`desktop-unchecked`) and in its log on every pass, if there are at least two saved desktop logins.
+
+### Background switches without the Keychain
+
+macOS keeps the key to the app's token under the Keychain item `Claude Safe Storage`. keyflip never asks for it in the background, and allowing the item for good is not the way: "Always Allow" gives it to `/usr/bin/security`, that is, to every program of the user. With `desktop.switchWithoutKeychain` on, a background switch goes by what it can read without the key, and only when every sign names the same saved account:
+
+1. the app's session cookie was made at the very moment of exactly one saved sign-in (only its time is read);
+2. the last line about an account in the app's log (`~/Library/Logs/Claude/main.log`) names that account and its organization;
+3. the newest entry of the app's own list of organizations is that organization.
+
+If one of them is missing or says something else, keyflip says that it could not tell which account the app is on, and why. Claude is not closed and nothing is saved. All of it is read again when Claude is closed, right before its login is saved: a sign-in that came to disk only then ends the switch, and Claude is opened again as it was. After the switch the same signs have to name the new account (its log is waited for up to a minute); otherwise the result is `unverified`, never `completed`.
+
+Saving and writing a login need no key: the app's files are copied as they are, still encrypted.
+
+Such a switch never cuts a session. It waits without a time limit until no session works, `desktop.exhaustedGraceMinutes` and `desktop.turnWaitSeconds` included, and says so once. A chat or an agent-mode task that wrote within `desktop.idleQuietSeconds` counts as work. `desktop.forceAfterSeconds`, when you set it, still asks and cuts as described above. A switch that you start yourself asks for the key as before.
+
+What this rests on is the wording of the app's log. An app version that writes other lines ends in "could not tell", not in a wrong name. Tested with made-up sign-ins and a stand-in app; not yet in a live window.
 
 "Already on this account" is only said of a login that was read. `keyflip <account>` with the CLI already there and an app it could not read leaves the app alone, says so and exits 1.
 

@@ -650,7 +650,7 @@ async function runSteps(ctx, opts, hold) {
     const graceMs = graceMinutes * 60 * 1000;
     let graceStartedAt = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
     let graceExpired = false;
-    if (exhausted && busyCount > 0) {
+    if (exhausted && busyCount > 0 && !opts.onlyIdle) {
       if (graceStartedAt === null) {
         graceStartedAt = tNow;
         _log.log(
@@ -694,12 +694,16 @@ async function runSteps(ctx, opts, hold) {
       if (forced) {
         k2.choice = forced === 'cut' ? 'now' : 'wait';
         k2.rule = 'force-after-' + forced;
+      } else if (opts.onlyIdle) {
+        k2.choice = 'wait'; // no time limit: this switch never cuts a session
+        k2.rule = 'only-idle';
       }
     } else {
       if (opts.force) opts.force.asker.close();
       _forceafter.dropQuestion(ctx, rec.id);
     }
     if (k2.choice === 'wait') {
+      const sayWait = k2.rule === 'only-idle' && !(rec.decisions && rec.decisions.idleNotice); // once per switch
       const waitReason =
         forced === 'keep'
           ? 'waiting until the ' +
@@ -707,18 +711,24 @@ async function runSteps(ctx, opts, hold) {
             ' busy session(s) are done, as you chose (to stop the switch: keyflip agent abort)'
           : forced === 'unasked'
             ? _forceafter.UNASKED
-            : exhausted && busyCount > 0
-              ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
-              : 'waiting at turn edge (' + busyCount + ' busy session(s))';
+            : k2.rule === 'only-idle'
+              ? 'waiting until ' + busyCount + ' working session(s) are done; none is cut'
+              : exhausted && busyCount > 0
+                ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
+                : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',
         nextStep: 'turn_edge',
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
         exhaustedGraceStartedAt: graceStartedAt,
-        decisions: { K2: k2 },
+        decisions: k2.rule === 'only-idle' ? { K2: k2, idleNotice: true } : { K2: k2 },
         reason: waitReason,
       });
+      if (sayWait)
+        await sendNotice(
+          'Claude Desktop goes to ' + rec.target + ' when its ' + busyCount + ' working session(s) are done.',
+        );
       return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: waitReason, journal: rec };
     }
     // Before the answer is written down: while the lock is busy the next pass looks at the sessions again. A turn that
@@ -1141,7 +1151,7 @@ async function runSteps(ctx, opts, hold) {
           turnWaitMs: Math.max(0, turnWaitSeconds) * 1000,
           target: rec.previous,
         });
-        if (k2.choice === 'wait')
+        if (k2.choice === 'wait' || opts.onlyIdle)
           return waitForTurns(
             'wrong account after open; the way back waits at the turn edge (' + working.count + ' busy session(s))',
           );
