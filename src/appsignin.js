@@ -11,6 +11,7 @@
 // log. Never read or printed: a cookie value or a token.
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import * as appauth from './appauth.js';
 import { atomicWrite } from './fsutil.js';
 import * as profiles from './profiles.js';
@@ -248,23 +249,74 @@ function certainAccount(ctx, opts) {
   if (orgs.some((org) => at(org) === newest && org.toLowerCase() !== last.org))
     return { why: 'the app last used another organization' };
   if (hasTokenOfAnother(ctx, name)) return { why: "the app's token is the one of another saved account" };
+  // The app writes its cookies later than its token. After a sign-in to another account the token can be that one's, while
+  // the app was started again with the cookies it had.
+  if (otherSincePut(ctx, own.accountUuid.toLowerCase(), opts) && !hasTokenOf(ctx, name))
+    return { why: 'the app was on another account since, and its token is not the saved one' };
   return { account: name };
+}
+
+// The last login that keyflip put into the app: { id, line }. line: the last one about an account that the app had logged
+// before that (its key), or null. Told by that line and not by the time, because a clock can be set back.
+function putFile(ctx) {
+  return path.join(ctx.configDir, 'app', '.last-put');
+}
+const keyOf = (l) =>
+  crypto
+    .createHash('sha256')
+    .update([l.at, l.id, l.org].join(' '))
+    .digest('hex')
+    .slice(0, 16);
+function lastPut(ctx) {
+  try {
+    const p = JSON.parse(fs.readFileSync(putFile(ctx), 'utf8'));
+    return p && typeof p.id === 'string' ? p : null;
+  } catch {
+    return null;
+  }
+}
+function notePut(ctx) {
+  try {
+    const last = accountLines(ctx, 0).pop();
+    const put = { id: crypto.randomUUID(), line: last ? keyOf(last) : null };
+    atomicWrite(putFile(ctx), JSON.stringify(put) + '\n', 0o600);
+  } catch {
+    /* an older note only makes certainAccount() more careful */
+  }
+}
+
+// Does the log name another account than `own` (or none: signed out) since the last login keyflip put into the app, with
+// no sign-in to `own` after it? Before the first such note only the lines of a sign-in count: a switch of an older
+// keyflip leaves none.
+function otherSincePut(ctx, own, opts) {
+  const put = lastPut(ctx);
+  let lines = accountLines(ctx, 0, opts);
+  if (put) lines = lines.slice(lines.map(keyOf).lastIndexOf(put.line) + 1);
+  const moves = (l) => l.org === undefined;
+  const last = lines.findLastIndex((l) => l.id !== own && (put || moves(l)));
+  return last !== -1 && !lines.slice(last).some((l) => l.id === own && moves(l));
 }
 
 // Is the token in the app byte for byte the saved one of another account? Its cookies are then not of the same sign-in.
 function hasTokenOfAnother(ctx, name) {
-  const tokens = function (file) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
-      return appauth.KEYS.map((k) => cfg[k]).filter((v) => typeof v === 'string' && v);
-    } catch {
-      return [];
-    }
-  };
-  const live = tokens(appauth.configPath(ctx));
+  const live = tokensIn(appauth.configPath(ctx));
   return profiles
     .list(ctx.configDir)
-    .some((n) => n !== name && tokens(appauth.profilePath(ctx, n)).some((v) => live.includes(v)));
+    .some((n) => n !== name && tokensIn(appauth.profilePath(ctx, n)).some((v) => live.includes(v)));
+}
+// Are all tokens in the app byte for byte the saved ones of this account?
+function hasTokenOf(ctx, name) {
+  const saved = tokensIn(appauth.profilePath(ctx, name));
+  const live = tokensIn(appauth.configPath(ctx));
+  return live.length > 0 && live.every((v) => saved.includes(v));
+}
+function tokensIn(file) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return appauth.KEYS.map((k) => cfg[k]).filter((v) => typeof v === 'string' && v);
+  } catch {
+    return [];
+  }
 }
 
 function accountOf(ctx, name) {
@@ -437,6 +489,8 @@ export {
   refusedInLog,
   sameAs,
   certainAccount,
+  notePut,
+  lastPut,
   usedSinceSaved,
   loggedAccount,
   isNew,

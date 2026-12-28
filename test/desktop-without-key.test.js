@@ -107,6 +107,10 @@ function mac(t, o) {
   s.log(NOW - 2 * DAY, listLine('acct-b'));
   s.log(NOW - DAY, moveLine('acct-a'));
   s.log(NOW - 3600e3, listLine('acct-a'));
+  s.token = function (what) {
+    const cfg = JSON.parse(fs.readFileSync(s.config, 'utf8'));
+    fs.writeFileSync(s.config, JSON.stringify(Object.assign(cfg, { 'oauth:tokenCacheV2': token(what) })));
+  };
   s.saved = () =>
     Object.keys(IDS).map((n) =>
       [appauth.profilePath(ctx, n), appauth.profileCookiesPath(ctx, n)].map((f) => fs.readFileSync(f, 'utf8')),
@@ -202,6 +206,13 @@ const DOUBTS = {
     const cfg = JSON.parse(fs.readFileSync(s.config, 'utf8'));
     fs.writeFileSync(s.config, JSON.stringify(Object.assign(cfg, { 'oauth:tokenCacheV2': token('acct-b') })));
   },
+  // A person signed in to the other account; the app went on with the cookies it had, beside a token nobody saved.
+  'a sign-in to another account that the cookies know nothing of': function (s) {
+    s.log(NOW - 600e3, moveLine('acct-b'));
+    s.log(NOW - 590e3, listLine('acct-b'));
+    s.token('acct-b by hand');
+    s.log(NOW - 300e3, listLine('acct-a'));
+  },
   'two organizations with the same date': (s) => s.uses('acct-b', NOW - 3600e3),
   'a saved account without an id': (s) =>
     profiles.write(s.ctx.configDir, { name: 'acct-a', email: 'a@example.test', userID: 'u-a', oauthAccount: {} }),
@@ -215,6 +226,39 @@ test('the account is named only when the sign-in, the log and the list of organi
     const r = appsignin.certainAccount(s.ctx);
     assert.strictEqual(r.account, undefined, what);
     assert.ok(r.why && !/acct-|FAKE|[0-9a-f]{8}-/.test(r.why), what + ': ' + r.why);
+  }
+});
+
+test('another account in the log before the last switch or sign-in is no doubt, one after it is', async function (t) {
+  const named = (s) => appsignin.certainAccount(s.ctx).account;
+  const byHand = function (s, ms) {
+    s.log(ms, moveLine('acct-b'));
+    s.log(ms, listLine('acct-b'));
+    s.token('acct-b by hand');
+    s.log(ms + 5000, listLine('acct-a'));
+  };
+  const s = mac(t);
+  byHand(s, NOW - 600e3);
+  assert.strictEqual(named(s), undefined);
+  s.log(NOW - 100e3, moveLine('acct-a'));
+  s.log(NOW - 100e3, listLine('acct-a'));
+  assert.strictEqual(named(s), 'acct-a', 'the person signed in to it again');
+
+  const same = mac(t);
+  byHand(same, NOW - 600e3);
+  same.token('acct-a');
+  assert.strictEqual(named(same), 'acct-a', 'the token is the saved one of the same account');
+
+  for (const back of [0, 3600e3]) {
+    const p = mac(t);
+    byHand(p, NOW - 600e3);
+    assert.strictEqual(appauth.applyFromProfile(p.ctx, 'acct-a').ok, true);
+    p.log(NOW - 60e3, listLine('acct-a'));
+    p.token('acct-a renewed again');
+    p.uses('acct-a', NOW);
+    assert.strictEqual(named(p), 'acct-a', 'keyflip put it there after that');
+    byHand(p, NOW - back); // also with a clock that was set back
+    assert.strictEqual(named(p), undefined, 'a sign-in after the switch, ' + back);
   }
 });
 

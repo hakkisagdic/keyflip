@@ -33,7 +33,7 @@ export const OTHER = {
     applyFromProfile: 2,
     signOutApp: 3,
   },
-  'appsignin.js': { noteVerdict: 1 }, // the list of refused sign-ins
+  'appsignin.js': { noteVerdict: 1, notePut: 1 }, // the list of refused sign-ins, the note of the last switch
   'autoswitch.js': {
     writeState: 1,
     writeWarn: 1,
