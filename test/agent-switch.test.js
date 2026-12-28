@@ -260,6 +260,8 @@ test('the setting is read from its own file only, which no history and no backup
 test('what makes keyflip change the account by itself has the same gate', async function (t) {
   const calls = [
     ['keyflip_autoswitch_service', { action: 'install', confirm: true }],
+    ['keyflip_autoswitch_service', { confirm: true }],
+    ['keyflip_autoswitch_service', { action: 'set up', confirm: true }],
     ['keyflip_config_set', { key: 'autoswitch.threshold', value: '1', confirm: true }],
     ['keyflip_config_set', { key: ' autoswitch.appThreshold', value: '1', confirm: true }],
     ['keyflip_config_set', { key: 'pace.switchOnLimit', value: 'true', confirm: true }],
@@ -295,6 +297,34 @@ test('what makes keyflip change the account by itself has the same gate', async 
     ])
       assert.doesNotMatch(text(await mcp.handle(ctx, msg(tool, args), opts)), /over (remote )?MCP/, tool);
   }
+});
+
+test('an action that a tool does not have does nothing, whatever the tool', async function (t) {
+  const ctx = machine(t, { allow: 'local' });
+  const run = [];
+  ctx.run = function (cmd, args) {
+    run.push(cmd + ' ' + args.join(' '));
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const own = JSON.stringify({ statusLine: { type: 'command', command: 'keyflip statusline' }, model: 'opus' });
+  fs.mkdirSync(path.dirname(ctx.claudeSettingsPath), { recursive: true });
+  fs.writeFileSync(ctx.claudeSettingsPath, own);
+  const tools = mcp.TOOLS.filter((x) => x.inputSchema.properties && (x.inputSchema.properties.action || {}).enum);
+  assert.ok(tools.length >= 9, String(tools.length));
+  for (const tool of tools)
+    for (const action of [undefined, '', 'set up', 'Install', ['status']]) {
+      if (action === undefined && tool.name === 'keyflip_failover') continue;
+      const r = await mcp.handle(
+        ctx,
+        msg(tool.name, { action: action, key: 'model', path: 'x.json', confirm: true }),
+        {},
+      );
+      assert.strictEqual(r.result.isError, true, tool.name);
+      assert.match(text(r), /action must be one of: /, tool.name);
+    }
+  assert.deepStrictEqual(run, []);
+  assert.strictEqual(fs.readFileSync(ctx.claudeSettingsPath, 'utf8'), own);
+  assert.doesNotMatch(text(await mcp.handle(ctx, msg('keyflip_failover', {}), {})), /action must be/);
 });
 
 test('a connected program changes the account three times in five hours, whatever its tool; a person is not counted', async function (t) {

@@ -8059,11 +8059,22 @@ function toolDescriptor(t) {
   };
 }
 
+// An action that the tool does not have must not end up as the one it does when nothing else fits.
+function requireKnownAction(tool, args) {
+  const schema = tool.inputSchema || {};
+  const known = ((schema.properties || {}).action || {}).enum;
+  const action = args ? args.action : undefined;
+  if (!known || known.includes(action)) return;
+  if (action === undefined && tool.name === 'keyflip_failover') return; // it takes that for "status"
+  throw new Error('action must be one of: ' + known.join(', '));
+}
+
 async function executeTool(ctx, tool, args, deps) {
   // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
   _license.requireForName(ctx, tool.name);
   const no = _agentswitch.refusal(ctx, tool.name, args, deps);
   if (no) throw new Error(no);
+  requireKnownAction(tool, args);
   const turn = await _agentswitch.takeTurn(ctx, tool.name, args, deps);
   const kcMark = _keychainwait.mark();
   _callcount.called(ctx, 'mcp', tool.name);

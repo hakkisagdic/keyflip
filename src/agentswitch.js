@@ -48,7 +48,7 @@ const switches = (tool, args) => SWITCH_TOOLS.has(tool) || (tool === 'keyflip_fl
 
 // The person's word is needed for these too, but they change no account themselves.
 const setsUp = (tool, args) =>
-  (tool === 'keyflip_autoswitch_service' && !!args && args.action === 'install') ||
+  (tool === 'keyflip_autoswitch_service' && !(args && (args.action === 'status' || args.action === 'remove'))) ||
   (CONFIG_TOOLS.has(tool) && !!args && AUTO_KEYS.test(String(args.key).trim()));
 
 /** Why this MCP call is not made, or null. deps: remote (HTTP), agent (set by call() below, never by a client). */
