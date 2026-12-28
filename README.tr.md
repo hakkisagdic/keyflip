@@ -2058,6 +2058,17 @@ keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okum
 - **Eklenti kancaları.** Claude Code eklentisi bir `SessionStart` kancası
   (oturumun hesabı ve hızı bağlam olarak) ve bir `StopFailure` kancası (429'u
   türüyle kaydeder) ekler. Çalışan bir oturumun girişini asla değiştirmez.
+- **Limitte duran oturum geçişten sonra devam eder**
+  (`keyflip config set pace.resumeAfterSwitch true`, varsayılan kapalı). Açık
+  bir terminal oturumu yeni hesabı sıradaki isteğinde kullanır; kullanım
+  limitinde bekleyen oturum ise istek göndermez, beklemesini bitirir ve siz
+  yazana kadar durur. Ayar açıkken eklentinin ikinci `StopFailure` kancası arka
+  planda bekler ve keyflip girişi taşıyınca oturumu tek bildirimle sürdürür.
+  Çalışan oturuma dokunmaz, beş saatte en çok iki kez sürdürür ve oturumun
+  limitine takıldığı hesaba geri dönmez. Masaüstü uygulaması, düzenleyiciler,
+  `claude -p` ve kendi ayar klasörü olan oturumlar kapsam dışıdır; Claude
+  ayarlarındaki `autoContinueAtUsageLimit: false` bunu da kapatır. Eklenti
+  güncellenmeden önce açılmış oturumlar yeniden başlatılmalıdır.
 - Ayarlar: `pace.hardStopPct` (98), `pace.reservePct` (5),
   `pace.jobBurnPctPerHour` (2), `pace.takeMorePct` (20), `pace.urgencyHours`
   (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),

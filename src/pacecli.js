@@ -29,7 +29,7 @@ const PACE_USAGE = [
   '       keyflip pace --watch [--interval S]          (a terminal view: quota bars and reset countdowns)',
   '       keyflip pace note <account> quota|rate        (record a 429: quota = spent, rate = per-minute)',
   '       keyflip pace clear <account>|--all            (remove the spent and rate marks of one or every account)',
-  '       keyflip pace hook session-start|stop-failure  (Claude Code plugin hooks; read the hook JSON on stdin)',
+  '       keyflip pace hook session-start|stop-failure|resume-wait  (Claude Code plugin hooks; read the hook JSON on stdin)',
   '  Per account: used, left, hours to reset, burn per hour, the safe rate per hour and the',
   '  recommendation (take more, normal, slow down, rest). Also which account takes the next',
   '  `keyflip run --account auto` job, and where the desktop app should be (it is only recommended).',
@@ -99,11 +99,42 @@ async function sessionAccount(ctx, env) {
   }
 }
 
+// See limitresume.js. Nothing is read, the login's name included, while the setting is off.
+async function resumeWait(ctx, data, env, deps) {
+  const lr = await import('./limitresume.js');
+  if (!lr.enabled(ctx) || !data) return;
+  // A session with a config directory of its own keeps the login of that directory.
+  if (env.CLAUDE_CONFIG_DIR && path.resolve(env.CLAUDE_CONFIG_DIR) !== path.join(ctx.home, '.claude')) return;
+  const accountNow = function () {
+    return sessionAccount(ctx, env);
+  };
+  const text = JSON.stringify(data);
+  const ls = await import('./limitswitch.js');
+  const r = await lr.run(
+    ctx,
+    {
+      sessionId: typeof data.session_id === 'string' ? data.session_id : null,
+      transcript: typeof data.transcript_path === 'string' ? data.transcript_path : null,
+      text: text,
+      entrypoint: env.CLAUDE_CODE_ENTRYPOINT,
+      pid: Number(env.CLAUDE_PID) || undefined,
+      account: await accountNow(),
+      untilMs: ls.detect(text).untilMs,
+    },
+    Object.assign({ accountNow: accountNow }, deps.resume || {}),
+  );
+  if (!r.resume) return;
+  (deps.stderr || process.stderr).write(lr.WAKE_TEXT + '\n');
+  process.exitCode = 2;
+}
+
 // Claude Code hooks. They never block a session: any failure prints nothing and exits 0.
 //  session-start  adds one line of context: the session's account and its pace (cached readings only)
 //  stop-failure   a turn ended on an API error: a 429 is recorded against the session's account (quota:
 //                 the next job goes elsewhere; rate: pace on it). The credential is never swapped: other
 //                 sessions and the headless jobs keep their accounts.
+//  resume-wait    the same event, in the background: waits until keyflip moved the login and lets the session go
+//                 on (limitresume.js). Exit code 2 is what wakes it, and only this event ever sets it.
 async function hook(ctx, event, io, deps) {
   deps = deps || {};
   const env = deps.env || process.env;
@@ -114,6 +145,7 @@ async function hook(ctx, event, io, deps) {
   } catch {
     data = null;
   }
+  if (event === 'resume-wait') return resumeWait(ctx, data, env, deps);
   const account = await sessionAccount(ctx, env);
   if (event === 'session-start') {
     if (!account) return;

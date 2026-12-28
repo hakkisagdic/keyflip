@@ -2073,6 +2073,18 @@ keyflip quota --live         # every provider: a reading with source and age, or
 - **Plugin hooks.** The Claude Code plugin adds a `SessionStart` hook (the
   session's account and its pace as context) and a `StopFailure` hook (records
   a 429 by kind). It never swaps the credential of a running session.
+- **A session that stopped at a limit goes on after the switch**
+  (`keyflip config set pace.resumeAfterSwitch true`, off by default). An open
+  terminal session uses the new account from its next request on, but one that
+  waits at a usage limit sends none: it ends its wait and stands until you write
+  something. With the setting on, the plugin's second `StopFailure` hook waits
+  in the background and lets the session go on once keyflip moved the login,
+  with one notice. It touches no session that works, goes on at most twice in
+  five hours, and never on an account at whose limit the session stopped
+  before. Not for the desktop app, an editor, `claude -p`, or a session with a
+  config directory of its own; `autoContinueAtUsageLimit: false` in your Claude
+  settings turns it off too. Sessions that were open before the plugin was
+  updated need a restart.
 - Settings: `pace.hardStopPct` (98), `pace.reservePct` (5),
   `pace.jobBurnPctPerHour` (2), `pace.takeMorePct` (20), `pace.urgencyHours`
   (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),
