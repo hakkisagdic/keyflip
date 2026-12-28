@@ -2,6 +2,7 @@
 // Output-boundary secret masking for conversation search, show, and RAG context.
 // Runs only on text leaving convindex/cli/mcp/convexport; never modifies files on disk.
 import * as _secretscan from './secretscan.js';
+import * as _namedsecrets from './namedsecrets.js';
 
 const TOKEN_CANDIDATE_RE = /[A-Za-z0-9_+/.-]{30,}={0,2}/g;
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -54,7 +55,7 @@ function isExemptToken(core) {
 }
 
 /**
- * Mask known secret shapes and long high-entropy / pure-base64 tokens in conversation output.
+ * Mask secrets that a name gives away, known secret shapes and long high-entropy / pure-base64 tokens in conversation output.
  * Preserves UUIDs, 40/64-hex git SHAs, file/URL paths, keyflip IDs, and low-entropy prose.
  * @param {string | null | undefined} text
  * @returns {{ text: string, count: number }}
@@ -63,7 +64,9 @@ function maskConvOutput(text) {
   if (text == null || text === '') {
     return { text: text == null ? '' : String(text), count: 0 };
   }
-  const first = _secretscan.maskSecrets(String(text), { includeGenericHex: false });
+  // By name first: a shape can take a part of a value, and the rest would stand there.
+  const named = _namedsecrets.maskNamed(String(text));
+  const first = _secretscan.maskSecrets(named.text, { includeGenericHex: false });
   let extraCount = 0;
   const out = first.text.replace(TOKEN_CANDIDATE_RE, function (match) {
     const leadMatch = /^(?!\.{1,2}\/)(\.+)/.exec(match);
@@ -86,7 +89,7 @@ function maskConvOutput(text) {
     }
     return match;
   });
-  return { text: out, count: first.count + extraCount };
+  return { text: out, count: named.count + first.count + extraCount };
 }
 
 /**
