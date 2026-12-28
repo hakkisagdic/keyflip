@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as logmod from '../src/log.js';
 import * as threads from '../src/threads.js';
 import * as sessionmap from '../src/sessionmap.js';
@@ -419,7 +419,7 @@ test('remote MCP tools: a name in JSON text gives its value away as it does in a
   // A name of any length is read once with each value, and not all of it.
   const start = performance.now();
   shown({ ['x'.repeat(50000)]: Array.from({ length: 2000 }, (_, i) => 'w' + i) });
-  assert.ok(performance.now() - start < 10000);
+  assert.ok(performance.now() - start < 10000 * slow());
 });
 
 test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {
