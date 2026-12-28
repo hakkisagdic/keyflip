@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { execFile } from 'child_process';
 import { Readable, Writable } from 'stream';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as agentswitch from '../src/agentswitch.js';
@@ -266,6 +267,9 @@ test('what makes keyflip change the account by itself has the same gate', async 
     ['keyflip_config_set', { key: ' autoswitch.appThreshold', value: '1', confirm: true }],
     ['keyflip_config_set', { key: 'pace.switchOnLimit', value: 'true', confirm: true }],
     ['keyflip_config_set', { key: 'desktop.switchWithoutKeychain', value: 'true', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.turnWaitSeconds', value: '0', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.exhaustedGraceMinutes', value: '0', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.idleQuietSeconds', value: '0', confirm: true }],
     ['keyflip_config_unset', { key: 'autoswitch.group', confirm: true }],
   ];
   for (const [allow, opts, open] of [
@@ -382,6 +386,27 @@ test('many calls at once get no more than that, and nothing goes when it cannot 
   fs.writeFileSync(path.join(shut.configDir, 'ledger'), 'not a folder');
   assert.match(text(await mcp.handle(shut, msg('keyflip_switch', asked()), {})), /ledger cannot be/);
   assert.strictEqual(live(shut), 'acct-a');
+});
+
+test('several keyflip processes at the same moment share the same three', async function (t) {
+  const ctx = machine(t, { allow: 'local' });
+  const at = (f) => JSON.stringify(new URL('../src/' + f, import.meta.url).href);
+  const code =
+    `const { takeTurn } = await import(${at('agentswitch.js')});` +
+    `await new Promise((ok) => setTimeout(ok, ${Date.now() + 1500} - Date.now()));` +
+    `let n = 0; for (let i = 0; i < 3; i++) await takeTurn(${JSON.stringify({ configDir: ctx.configDir, home: ctx.home })},` +
+    ` 'keyflip_next', { confirm: true }, {}).then(() => n++, (e) => { if (!/3 times/.test(e.message)) throw e; });` +
+    `console.log(n);`;
+  const one = () =>
+    new Promise((ok, no) =>
+      execFile(process.execPath, ['--input-type=module', '-e', code], (e, out) => (e ? no(e) : ok(Number(out)))),
+    );
+  const got = await Promise.all(Array.from({ length: 6 }, one));
+  assert.strictEqual(
+    got.reduce((a, b) => a + b),
+    3,
+    got.join(' '),
+  );
 });
 
 test('over the threshold the agent moves Claude Code to the account with room, once, and says so in one line', async function (t) {

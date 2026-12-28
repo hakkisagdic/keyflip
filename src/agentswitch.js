@@ -27,7 +27,7 @@ const SETTING = 'mcp.accountSwitch';
 const SWITCH_TOOLS = new Set(['keyflip_switch', 'keyflip_next', 'keyflip_autoswitch_tick', 'keyflip_fleet_switch']);
 const CONFIG_TOOLS = new Set(['keyflip_config_set', 'keyflip_config_unset']);
 const AUTO_KEYS =
-  /^(autoswitch\..*|pace\.switchOnLimit|desktop\.(agent|autoRestart|switchWithoutKeychain|forceAfterSeconds|minSwitchIntervalHours))$/;
+  /^(autoswitch\..*|pace\.switchOnLimit|desktop\.(agent|autoRestart|switchWithoutKeychain|forceAfterSeconds|minSwitchIntervalHours|turnWaitSeconds|exhaustedGraceMinutes|idleQuietSeconds))$/;
 // Going back and forth: at most this many switches of Claude Code (whoever made them) in this time before the agent
 // makes another one by itself, and never to an account that was left within it.
 const WINDOW_MS = 5 * 60 * 60 * 1000;
