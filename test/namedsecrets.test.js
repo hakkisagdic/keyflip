@@ -36,7 +36,10 @@ test('a value after the name of a secret is masked, in English and Turkish', fun
     'API anahtarı: ' + P,
     'gizli anahtarımız ' + P,
     'şifre Kedi.' + '2024',
-    'şifre: Kedi ' + '2024',
+    'admin şifresi şu şekilde:\n' + P,
+    'şifre:\n\n' + P,
+    'şifre bu\n' + P,
+    'API anahtarını da ekle\n' + P + '\nsonra testleri çalıştır',
     'pass: ' + P,
     'token: ' + P,
     '<b>şifre</b>: ' + P,
@@ -50,8 +53,6 @@ test('a value after the name of a secret is masked, in English and Turkish', fun
     const again = convmask.maskConvOutput(r.text);
     assert.deepStrictEqual(again, { text: r.text, count: 0 }, text);
   }
-  // A plain word too, when it stands alone after the colon.
-  assert.strictEqual(mask('şifre: kedikedi\nparola: "kedi kopek"'), 'şifre: ' + M + '\nparola: ' + M);
   assert.strictEqual(mask('şifreyi ' + P + ' yap, sonra menüyü ekle.'), 'şifreyi ' + M + ' yap, sonra menüyü ekle.');
   assert.strictEqual(mask('Şifre: Kedi2024. Sonra gir.'), 'Şifre: ' + M + '. Sonra gir.');
 });
@@ -62,6 +63,8 @@ test('PINs, codes, card numbers and IBANs are masked', function () {
   assert.strictEqual(mask('PIN: 48' + '21, dene'), 'PIN: ' + M + ', dene');
   assert.strictEqual(mask("PIN'im 48" + '21'), "PIN'im " + M);
   assert.strictEqual(mask('pin kodu 48' + '21'), 'pin kodu ' + M);
+  assert.strictEqual(mask('şifre 482' + '193'), 'şifre ' + M);
+  assert.strictEqual(mask('şifre: 48' + '21'), 'şifre: ' + M);
   assert.strictEqual(mask('doğrulama kodu 482 913 geldi'), 'doğrulama kodu ' + M + ' geldi');
   for (const text of [iban, iban.replace(/ /g, ''), iban.toLowerCase()]) {
     assert.strictEqual(mask(text + ' hesabına at'), M + ' hesabına at');
@@ -76,6 +79,41 @@ test('PINs, codes, card numbers and IBANs are masked', function () {
 test('sentences and code about secrets stay as they are', function () {
   for (const text of [
     'şifre sıfırlama ekranını ekle',
+    "FAB-5823 anahtarı: a1b2c3d commit'iyle indi",
+    "parola 77820c5 commit'inde düzeldi",
+    'parola düzeltmesi:\n77820c5\nindi',
+    "parola: 77820c5'te düzeldi",
+    'Şifre: Hayır',
+    'Şifre: Hayır!',
+    'Şifre: yok',
+    'parola: kaldırıldı',
+    'API anahtarı: yenilendi',
+    'Supabase anahtarı: "Hayır, eskisinin yedeği dursun. 2 gün sonra bakarız."',
+    'i18n anahtarı: "odeme_basarili"',
+    "anahtar: 'davetler'",
+    "WHERE anahtar='vaka_schema' AND anahtar='adim_2'",
+    '"pass" | "degraded" | "fail"',
+    'parola|gizle|redact2',
+    'Şifre | Rol | Durum',
+    '| Şifre | OAuth12 | Durum |\n| --- | --- | --- |',
+    'parola: str',
+    'parola: veri.parola',
+    'şifre: SHA-256 ile, parola: 90 gün, password: bcrypt12',
+    'token = tokens[0] ?? list(TOKEN)[1];',
+    'api_key=byok_1, pin: 297 operations',
+    'CLIENT_SECRET=x\nAPI_PATH="$ROOT/v1"',
+    'secret: !!meta.secret, loadAPIKey: @Sendable',
+    "raise Error(f'geçersiz kart anahtarı: {card_key!r}')",
+    'Yeni parolanızı belirleyin</h1>',
+    'otpauth://totp?secret=%s&issuer=%s',
+    'fatura AKC2026' + '000115629 geldi',
+    '2026-10-16-' + '174730-55cdb07.md',
+    'cd $PWD PYTHON_FLAG=1 MACOS_PASSWORD API_KEY_P8 set',
+    'one clean pass: `python3 -I a.py`',
+    'pin 5432 portuna bağlan',
+    'güvenlik kodu 404 dönüyor',
+    'doğrulama kodu 600 saniye geçerli',
+    'onay kodu 2026-12-28 günü değişti',
     'Şifre: ekranı yeniden yap',
     'şifre ekranı FAB-5840 ile geldi',
     'anahtar: değer çiftleri',
