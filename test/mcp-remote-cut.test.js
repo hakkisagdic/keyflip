@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { makeCtx, slow } from './helpers.js';
 import * as logmod from '../src/log.js';
 import * as threads from '../src/threads.js';
 import * as sessionmap from '../src/sessionmap.js';
@@ -16,7 +16,7 @@ import * as _mcpstale from '../src/mcpstale.js';
 import { seam } from '../src/convmine.js';
 import { cutText } from '../src/transcript.js';
 import * as convwrites from '../src/convwrites.js';
-import { cutShown, keyHeads, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
+import { MAX_ANSWER, cutShown, keyHeads, maskJson, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
 
 // The mask knows the first value by the `@` behind it, and the second one by a word far in front of it.
 const LOGIN = 'https://user:FAKEkirazagaci@host.example/';
@@ -318,6 +318,118 @@ test('remote MCP tools: keyflip_conv_show masks a message before it makes a form
     assert.ok(r.content.includes('zebra notes') && r.content.includes('last line'), format);
     assert.ok(!/FAKEkiraz|agaci|mango/.test(r.content), format + ': ' + r.content.slice(-400));
   }
+});
+
+test('remote MCP tools: a chat asked for as JSON can be parsed, and holds no secret', async function (t) {
+  const ctx = mkctx(t);
+  const texts = [
+    'zebra, nothing to hide',
+    'zebra\npassword = "FAKEkiraz agaci mango" and "the rest"',
+    'zebra `mysql -u root -p"FAKEkiraz" db` \\ "now"',
+    'zebra {"password": "FAKEkiraz", "port": 5432}',
+    'zebra\n{\n  "password": "FAKEkiraz"\n}\nmail owner@example.com',
+  ];
+  texts.forEach((text, i) => writeChat(ctx, i + 1, text));
+  writeChat(ctx, 9, 'zebra password: FAKEkiraz '.repeat(2000));
+  writeChat(ctx, 8, '語'.repeat(60000));
+  await buildIndex(ctx);
+  for (const [i, text] of texts.entries()) {
+    const r = await call(ctx, 'keyflip_conv_show', { id: sidOf(i + 1), format: 'json' }, true);
+    assert.ok(!/FAKEkiraz|agaci|mango|owner@/.test(r.content), text);
+    const chat = JSON.parse(r.content);
+    assert.equal(r.truncated, false);
+    assert.equal(typeof chat.redactedSecrets, 'number');
+    assert.ok(chat.conversation.id.endsWith(sidOf(i + 1)));
+    assert.ok(chat.conversation.messages[0].text.includes('zebra'), text);
+    assert.deepEqual(chat.conversation.counts, r.counts);
+  }
+  const long = await call(ctx, 'keyflip_conv_show', { id: sidOf(9), format: 'json', max_chars: 5000 }, true);
+  assert.equal(long.truncated, true);
+  assert.ok(long.content.length < 5100 && !long.content.includes('FAKEkiraz'));
+  // One long word, as in a language that is written without spaces, is cut like any other text.
+  const word = await call(ctx, 'keyflip_conv_show', { id: sidOf(8), format: 'json', max_chars: 5000 }, true);
+  assert.equal(word.truncated, true);
+  assert.ok(word.content.includes('語'.repeat(1000)) && word.content.length < 5100);
+});
+
+test('remote MCP tools: JSON text in an answer keeps the size limit, and a secret field stays hidden', function () {
+  const answer = (sc) => _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: sc } }).result;
+  for (const field of ['env', 'headers', 'password']) {
+    const sc = { [field]: { format: 'json', content: '{"note":"FAKEkiraz"}' } };
+    assert.ok(!JSON.stringify(answer(sc)).includes('FAKEkiraz'), field);
+  }
+  const messages = Array.from({ length: 5000 }, () => ({ role: 'user', text: '"\\'.repeat(50) }));
+  const small = answer({
+    format: 'json',
+    content: JSON.stringify({ messages: messages.slice(0, 9) }),
+  }).structuredContent;
+  assert.deepEqual(JSON.parse(small.content).messages, messages.slice(0, 9));
+  const big = answer({ format: 'json', content: JSON.stringify({ messages: messages }) }).structuredContent;
+  assert.ok(big.content.length < MAX_ANSWER + 100, String(big.content.length));
+  assert.ok(big.answerTruncated);
+});
+
+test('remote MCP tools: a name in JSON text gives its value away as it does in any text', function () {
+  const shown = function (value) {
+    const sc = { format: 'json', content: JSON.stringify({ exporter: 'keyflip', redactedSecrets: 3, chat: value }) };
+    const answer = _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: sc } });
+    return answer.result.structuredContent.content;
+  };
+  const KEY = { BEGIN: '-----BEGIN RSA ' + 'PRIVATE KEY-----', END: '-----END RSA ' + 'PRIVATE KEY-----' };
+  const NAMES = ['secret_key', 'secretKey', 'signing_key', 'pass', 'auth', 'token_value', 'parola'];
+  const hidden = NAMES.flatMap((name) => [
+    { [name]: 'FAKEkiraz' },
+    { [name]: 'FAKEkiraz agaci' },
+    { [name]: ['one', 'FAKEkiraz'] },
+    { name: name, value: 'FAKEkiraz' },
+    { key: name, value: 'FAKEkiraz agaci' },
+  ]).concat([
+    { metadata: 'password:FAKEkiraz' },
+    { metadata: ['password:FAKEkiraz'] },
+    { pass: '<FAKEkiraz>' },
+    { 'password hint': 'try FAKEkiraz2024! ok' },
+    { name: 'creds_live', value: 'FAKEkiraz' },
+    { text: 'here is the password\nFAKEkiraz2024!' },
+    { text: '| user | password |\n|---|---|\n| ali | FAKEkiraz2024! |' },
+    { lines: [KEY.BEGIN, 'FAKEkiraz', 'agaci', KEY.END] },
+    { messages: [KEY.BEGIN, 'FAKEkiraz', KEY.END].map((text) => ({ role: 'user', text: text })) },
+    { 'password:FAKEkiraz': 1 },
+    { 'password:FAKEkiraz': { x: 'y' } },
+  ]);
+  for (const value of hidden) assert.ok(!shown(value).includes('FAKEkiraz'), JSON.stringify(value));
+  for (const value of [{ password: 918273645 }, { pass: 918273645 }, { name: 'auth', value: 918273645 }])
+    assert.ok(!shown(value).includes('918273645'), JSON.stringify(value));
+  const plain = {
+    id: 'claude:local:' + sidOf(1),
+    cwd: '/work/proj',
+    title: 'the password page',
+    ts: '2026-01-01T10:00:00.000Z',
+    messages: [{ role: 'user', text: 'is "auth" a word? "yes"', tools: ['Bash', 'mcp__files__read'] }],
+    counts: { messages: 1, user: 1 },
+    pass: '$PASS',
+  };
+  assert.deepEqual(JSON.parse(shown(plain)), { exporter: 'keyflip', redactedSecrets: 3, chat: plain });
+  const talk = ['my key', KEY.BEGIN + '\nFAKEkiraz', KEY.END + ' and thanks'].map((text) => ({
+    role: 'user',
+    text: text,
+  }));
+  const kept = JSON.parse(shown(talk)).chat;
+  assert.deepEqual(kept[0], talk[0]);
+  assert.ok(kept[1].role === 'user' && kept[2].text.endsWith(' and thanks'));
+  // The end of something else ends no key, and another program may write a letter of the last line as an escape.
+  const split = [KEY.BEGIN + '\nx\n-----END NOTE-----', 'FAKEkiraz', KEY.END];
+  const escaped = JSON.stringify([KEY.BEGIN, 'FAKEkiraz', KEY.END]).replace('-----END', '\\u002d----END');
+  assert.ok(!shown(split).includes('FAKEkiraz'));
+  assert.ok(!maskJson('{"lines":' + escaped + '}', 10000).text.includes('FAKEkiraz'));
+  // Many first lines before many empty texts are read once, not once for each first line.
+  const many = JSON.stringify({ e: KEY.END, b: Array(1400).fill(KEY.BEGIN), p: Array(100000).fill('') });
+  let start = performance.now();
+  maskJson(many, 10000);
+  assert.ok(performance.now() - start < 1500 * slow());
+  // A name of any length is read once with each value, and not all of it.
+  start = performance.now();
+  shown({ ['x'.repeat(50000)]: Array.from({ length: 2000 }, (_, i) => 'w' + i) });
+  assert.ok(performance.now() - start < 10000 * slow());
 });
 
 test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {

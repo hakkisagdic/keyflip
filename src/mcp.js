@@ -2204,7 +2204,10 @@ const TOOLS = [
       let truncated = r.content.length > cap;
       let content = truncated ? r.content.slice(0, cap) : r.content;
       if (away) {
-        const start = _remotemask.maskStart(r.content, cap, true);
+        const start =
+          format === 'json'
+            ? _remotemask.maskJson(r.content, cap, toolContent)
+            : _remotemask.maskStart(r.content, cap, true);
         truncated = start.cut || away.cut;
         content = start.text;
       }
