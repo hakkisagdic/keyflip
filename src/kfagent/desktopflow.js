@@ -19,7 +19,7 @@ import * as _lock from '../lock.js';
 import * as _guard from '../desktopguard.js';
 import * as _desktoprestart from '../desktoprestart.js'; // imports this file too: use it inside functions only
 import { ownerLive } from '../lockowner.js';
-import { writeResumeRecord } from '../resumerecord.js';
+import { pruneResume, writeResumeRecord } from '../resumerecord.js';
 import { stoppedAtLimit } from '../limitstopped.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
@@ -854,6 +854,7 @@ async function runSteps(ctx, opts, hold) {
           });
         if (!(await cutAgents())) return NOT_ASKED;
         clear();
+        pruneResume(ctx, { nowMs: now() });
         const limitSessions = stoppedAtLimit(ctx, { isIgnored: opts.isIgnoredSession, nowMs: now() });
         if (limitSessions.length)
           rec = _journal.advance(ctx, rec.id, 'turn_edge', {

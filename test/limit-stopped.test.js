@@ -8,7 +8,7 @@ import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as desktoprestart from '../src/desktoprestart.js';
 import { MAX_AGE_MS, stoppedAtLimit } from '../src/limitstopped.js';
-import { readResume } from '../src/resumerecord.js';
+import { pruneResume, readResume, writeResumeRecord } from '../src/resumerecord.js';
 
 const NOW = Date.now();
 const LIMIT = 'You\u2019ve hit your session limit \u00b7 resets 3pm'.replace('\u2019', "'");
@@ -119,4 +119,95 @@ test('after a switch they are in the record, with the new account; after one tha
       } else assert.strictEqual(rec, null, what);
     }
   }
+});
+
+test('a session that its person took over after the switch is not in the list any more', function (t) {
+  const after = (o) => Object.assign({}, o, { timestamp: iso(Date.now() + 1000) });
+  const took = {
+    'a prompt': [after(asks('something else'))],
+    'an interrupt': [after(asks('[Request interrupted by user]'))],
+    'an answer that ended': [after(asks('go on')), after(says('done'))],
+  };
+  const did = {
+    nothing: [],
+    'what the switch itself left': [
+      Object.assign(asks('[Request interrupted by user]'), { timestamp: iso(Date.now()) }),
+    ],
+    'a line of the program': [
+      after(says('No response requested.', { message: { model: '<synthetic>', stop_reason: 'end_turn' } })),
+    ],
+    'a line that ends no turn': [after(says('working', { message: { stop_reason: 'tool_use', content: [] } }))],
+  };
+  // told by the live process, or by the app's own record once that is gone
+  for (const from of ['process', 'app']) {
+    for (const [lines, waits] of [
+      [took, false],
+      [did, true],
+    ])
+      for (const [what, more] of Object.entries(lines)) {
+        const m = mac(t);
+        m.add('local_one', [limit()].concat(what.startsWith('what the switch') ? more : []));
+        if (from === 'process') m.write(0);
+        else {
+          const dir = path.join(m.ctx.appDataDir, 'claude-code-sessions', 'acc', 'org');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'local_one.json'), JSON.stringify({ cliSessionId: 'sess-1', cwd: '/w' }));
+        }
+        writeResumeRecord(m.ctx, { sessions: ['local_one', 'local_unknown'], from: 'acct-a', to: 'acct-b' });
+        const file = path.join(m.ctx.claudeDir, 'projects', '-w', 'sess-1.jsonl');
+        if (!what.startsWith('what the switch')) more.forEach((l) => fs.appendFileSync(file, JSON.stringify(l) + '\n'));
+        const want = waits ? ['local_one', 'local_unknown'] : ['local_unknown'];
+        const msg = from + ': ' + what;
+        assert.deepStrictEqual(desktoprestart.resumePending(m.ctx, {}).sessions, want, msg);
+        // An ack of the other one leaves nothing that would come back.
+        const left = desktoprestart.resumePending(m.ctx, { ack: ['local_unknown'] }).sessions;
+        assert.deepStrictEqual(left, waits ? ['local_one'] : [], msg);
+        assert.deepStrictEqual((readResume(m.ctx).record || { sessions: [] }).sessions, left, msg);
+      }
+  }
+});
+
+test('a second switch keeps only what still waits', async function (t) {
+  for (const source of ['desktop-quota', undefined]) {
+    const m = mac(t);
+    m.add('was-at-limit', [limit()]);
+    m.write(0);
+    writeResumeRecord(m.ctx, { sessions: ['was-at-limit', 'elsewhere'], from: 'acct-a', to: 'acct-b' });
+    const done = Object.assign(says('done'), { timestamp: iso(Date.now() + 1000) });
+    fs.appendFileSync(path.join(m.ctx.claudeDir, 'projects', '-w', 'sess-1.jsonl'), JSON.stringify(done) + '\n');
+    let running = true;
+    desktoprestart.request(m.ctx, { kind: 'account', target: 'acct-c', reason: 'autoswitch', source: source });
+    const r = await desktoprestart.processPending(m.ctx, {
+      notify: async () => {},
+      gate: false,
+      ui: null,
+      resume: null,
+      notice: null,
+      waitMs: 1,
+      openWaitMs: 1,
+      pollMs: 1,
+      turnWaitSeconds: 0,
+      detector: { check: () => ({ busy: false, reason: 'idle' }) },
+      desktopAccount: source ? undefined : () => 'acct-b',
+      isRunning: () => running,
+      quit: async function () {
+        running = false; // its process goes, and its session file with it
+        fs.rmSync(path.join(m.ctx.home, '.claude', 'sessions'), { recursive: true });
+      },
+      open: async () => void (running = true),
+      kinds: { account: async () => ({ ok: true }) },
+      signedIn: async () => true,
+    });
+    assert.strictEqual(r.state, 'restarted', JSON.stringify(r));
+    assert.deepStrictEqual(readResume(m.ctx).record.sessions, ['elsewhere'], String(source));
+  }
+  // one that is cut again waits again
+  const m = mac(t);
+  m.add('one', [limit(), Object.assign(asks('go on'), { timestamp: iso(Date.now() + 1000) })]);
+  m.write(0);
+  writeResumeRecord(m.ctx, { sessions: ['one', 'two'], to: 'acct-b' });
+  writeResumeRecord(m.ctx, { sessions: ['one'], to: 'acct-c' });
+  assert.deepStrictEqual(readResume(m.ctx).record.sessions, ['one', 'two']);
+  pruneResume(m.ctx);
+  assert.deepStrictEqual(readResume(m.ctx).record.sessions, ['two'], 'its prompt is newer than the record');
 });

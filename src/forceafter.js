@@ -108,9 +108,9 @@ function isTurnEdge(line) {
   return !Array.isArray(c) || !c.some((b) => b && b.type === 'tool_result');
 }
 
-// The last such line at the end of a transcript, parsed, or null.
+// The last such line at the end of a transcript, parsed, or null. counts(line): leave others out.
 const EDGE_BYTES = 512 * 1024;
-function lastEdge(file) {
+function lastEdge(file, counts) {
   const fd = fs.openSync(file, 'r');
   let text;
   try {
@@ -120,8 +120,11 @@ function lastEdge(file) {
   } finally {
     fs.closeSync(fd);
   }
-  const line = text.split('\n').filter(isTurnEdge).pop();
-  return line === undefined ? null : JSON.parse(line);
+  const edges = text
+    .split('\n')
+    .filter(isTurnEdge)
+    .map((l) => JSON.parse(l));
+  return (counts ? edges.filter(counts) : edges).pop() || null;
 }
 
 function readBytes(file, from, to) {

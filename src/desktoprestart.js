@@ -45,6 +45,8 @@ import {
   cleanSessionIds,
   skippedCount,
   readResume,
+  stillWaiting,
+  pruneResume,
   writeResumeRecord,
   takeBackResume,
 } from './resumerecord.js';
@@ -590,6 +592,7 @@ function resumePending(ctx, opts) {
   const got = readResume(ctx, { nowMs: now });
   if (got.damaged) return { damaged: true };
   let rec = got.record;
+  if (rec) rec.sessions = stillWaiting(ctx, rec);
   if (rec && acks.length) {
     const keep = rec.sessions.filter(function (id) {
       return acks.indexOf(id) === -1;
@@ -2298,6 +2301,7 @@ async function processPendingFollow(ctx, deps, after) {
     keep = await keptOpen(ctx, gateMeta.account);
     if (keep) return null;
     clear();
+    pruneResume(ctx, { nowMs: now });
     early = interruptedIds.length ? writeResumeRecord(ctx, cut, { nowMs: now, early: true }) : null;
     atLimit = stoppedAtLimit(ctx, { isIgnored: (s) => isIgnoredBusySession(ctx, s), nowMs: now });
     return await quit();
