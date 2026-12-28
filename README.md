@@ -1756,6 +1756,13 @@ Agents shouldn't have to guess the CLI — keyflip speaks **MCP**:
 claude mcp add keyflip -- keyflip mcp     # or see: keyflip mcp --setup
 ```
 
+**Changing the account over MCP** is off by default. `keyflip config set mcp.accountSwitch agent` opens it for keyflip's own
+agent only: when an account is over `autoswitch.threshold` (the desktop app: `autoswitch.appThreshold`) the agent calls
+`keyflip_switch` through keyflip's MCP server and moves to the account with the most room. It waits while a session works,
+does nothing when it cannot tell which account is live, and makes at most two changes in five hours. `keyflip agent switch`
+and `keyflip agent ask "switch to work"` do it when you ask. `local` opens it for every program connected on this machine,
+which was the rule before; HTTP never gets it. Reading (`keyflip_status`, `keyflip_list`, `keyflip_switch_plan`) stays open.
+
 **The full CLI surface is exposed as 160+ MCP tools**, so an agent can do
 everything without shelling out — accounts (`keyflip_status/list/switch/next/add/account_remove`),
 providers (`keyflip_providers`, `keyflip_provider_use/add/remove`, `keyflip_test_provider`,
@@ -1822,7 +1829,7 @@ keyflip mcp token revoke <id>
 By default (`--tools readonly`) only read-only tools that were reviewed for remote use are exposed, not the ones that
 touch credentials, read caller-named files or spend a key. What tools were given and what they printed is not sent (only
 `--tool-content` on the server's command line changes that), and known secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
-it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
+it: `--tools readonly,keyflip_refresh`; one that changes the Claude account is refused over HTTP in any case. `--tools all` adds every mutating tool but still never a denylisted
 one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to
 the action log (time, client, tool; never arguments). Details and the full denylist with reasons:
@@ -2007,6 +2014,8 @@ keyflip run --account work --model fable -- claude -p "…"  # a named account (
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # no account free: a provider profile
 keyflip agent install        # once: keyflip's own supervision loop under launchd (dev.keyflip.agent)
 keyflip agent run --once     # one pass by hand
+keyflip config set mcp.accountSwitch agent   # once: the agent may change the account (off by default)
+keyflip agent switch [<account>] [--surface cli|app|all]   # have it change the account now; default: the one with room
 keyflip quota --live         # every provider: a reading with source and age, or why there is none
 ```
 

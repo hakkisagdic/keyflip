@@ -61,6 +61,7 @@ import * as _identity from './identity.js';
 import * as _failover from './failover.js';
 import * as _desktoprestart from './desktoprestart.js';
 import * as _resumetask from './resumetask.js';
+import * as _agentswitch from './agentswitch.js';
 import * as _desktophold from './desktophold.js';
 import * as _guard from './desktopguard.js';
 import * as _agents from './agents.js';
@@ -553,6 +554,7 @@ const TOOLS = [
           stale: mcpServer.stale,
           staleSince: mcpServer.staleSince,
         },
+        accountSwitch: await _agentswitch.state(ctx),
       };
     },
   },
@@ -944,7 +946,7 @@ const TOOLS = [
     name: 'keyflip_switch',
     title: 'Switch Claude account',
     description:
-      'Switch the active Claude account (CLI credential + desktop-app login) to a saved profile. Other tools have their own flows: keyflip_instances / keyflip_instance_* manage isolated desktop instances for claude, kiro, chatgpt and cursor; keyflip_chatgpt* manage the ONE shared ChatGPT.app/Codex CLI login. This call never closes the desktop app itself: Claude Code picks up the new account on its next request, while Claude Desktop keeps its old login until it restarts — so the desktop part is RECORDED as a pending switch, which the desktop agent performs later (autoswitch service, or `keyflip <name> --only app`), at a turn edge, with a notification. Use surface=app to move only the desktop app, surface=cli for only the CLI credential; "already active" is judged per surface. Tell the user that when asking. IMPORTANT: this changes which account is billed and rate-limited. Ask the user before calling, then set confirm=true. Call keyflip_switch_plan FIRST when it is not obvious that the target works — a clean return value has repeatedly hidden a switch that did not produce a usable machine, so this one reads itself back: `verified` says usable now / usable, decaying / NOT usable.',
+      'Switch the active Claude account (CLI credential + desktop-app login) to a saved profile. Other tools have their own flows: keyflip_instances / keyflip_instance_* manage isolated desktop instances for claude, kiro, chatgpt and cursor; keyflip_chatgpt* manage the ONE shared ChatGPT.app/Codex CLI login. This call never closes the desktop app itself: Claude Code picks up the new account on its next request, while Claude Desktop keeps its old login until it restarts — so the desktop part is RECORDED as a pending switch, which the desktop agent performs later (autoswitch service, or `keyflip <name> --only app`), at a turn edge, with a notification. Use surface=app to move only the desktop app, surface=cli for only the CLI credential; "already active" is judged per surface. Tell the user that when asking. IMPORTANT: this changes which account is billed and rate-limited. It answers only when the owner allowed it on this machine (setting mcp.accountSwitch, off by default; keyflip_status shows it as accountSwitch.allowed), and never over HTTP. Ask the user before calling, then set confirm=true. Call keyflip_switch_plan FIRST when it is not obvious that the target works — a clean return value has repeatedly hidden a switch that did not produce a usable machine, so this one reads itself back: `verified` says usable now / usable, decaying / NOT usable.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -980,6 +982,7 @@ const TOOLS = [
       let did = { cli: false };
       let desktopRestart = null;
       let appAsked = false;
+      let desktopUnknown; // `all`: the app was left alone, because its account could not be told
       // Everything the switch depends on is read under the lock: whoever held it may have switched an account.
       const asked = Date.now();
       const l = await lock.acquire(ctx.configDir);
@@ -1004,8 +1007,26 @@ const TOOLS = [
               ' --app',
           );
         const wantApp = !!(appState && appState.hasLogin);
+        const agent = deps && deps.agent;
+        if (agent) {
+          const on = core.listProfiles(ctx).find((e) => e.active);
+          const why = _agentswitch.hold(
+            ctx,
+            {
+              name: name,
+              surface: surface,
+              live: on ? on.name : null,
+              appKnown: !!appState && (appState.current !== null || !appauth.mayHoldLogin(ctx)),
+              appRefusal: () => _desktoprestart.refuseByAgent(ctx, name, appState.current, agent),
+            },
+            agent,
+          );
+          if (why) return { held: why };
+        }
         // `all` keeps its old reading of "cannot tell which account the app is on": nothing to move.
         const appOn = !wantApp || (surface === 'all' ? appState.current === null || appState.on : appState.on);
+        const appUnknown = wantApp && appState.current === null && appauth.mayHoldLogin(ctx);
+        if (appUnknown && surface === 'all') desktopUnknown = true;
         cliDone = surface === 'app' || cliOn;
         if (!(cliDone && surface === 'app' && appOn)) _policy.enforce(ctx, { cwd: process.cwd(), account: name }); // org policy: agents can't dodge it
         // Of the two logins of the account, the live and the saved one, the switch keeps the better one.
@@ -1032,6 +1053,7 @@ const TOOLS = [
             });
           if (!wantApp || appState.current !== null) return same;
           return Object.assign(same, {
+            desktopUnknown: true,
             desktopApp:
               "unknown: the desktop app's account could not be confirmed, so it was left alone; to move it: keyflip " +
               name +
@@ -1052,10 +1074,17 @@ const TOOLS = [
             const action = { kind: 'account', target: name, email: em || null, reason: 'keyflip_switch' };
             if (surface === 'app') action.source = _desktoprestart.DESKTOP_MANUAL_SOURCE;
             const at = Date.now();
+            // Nobody asked for it: like one of the autoswitch service, with its limits, and no choice of a person.
+            const byItself = agent && !agent.person;
+            if (byItself) {
+              action.reason = 'app quota';
+              action.source = _desktoprestart.DESKTOP_QUOTA_SOURCE;
+              if (agent.spent) action.exhausted = true;
+            }
             _desktoprestart.request(ctx, action, { nowMs: at });
             // A person agreed to this switch: like one from the CLI, no automatic switch undoes it, and a desktop
             // switch to another account that is under way gives way to it.
-            _desktophold.recordManual(ctx, name, { nowMs: at, by: 'mcp', asked: asked });
+            if (!byItself) _desktophold.recordManual(ctx, name, { nowMs: at, by: 'mcp', asked: asked });
             appAsked = true;
             desktopRestart =
               'pending: Claude Desktop is switched to this account by the desktop agent (autoswitch service, or `keyflip ' +
@@ -1220,6 +1249,7 @@ const TOOLS = [
         cliEmailAfterSwitch: cliEmail,
         note: 'Desktop apps not touched; running AI tools apply the new account on their next request.',
         desktopRestart: desktopRestart || undefined,
+        desktopUnknown: desktopUnknown,
         suggestions: suggestions.length > 0 ? suggestions : undefined,
         autoConsolidate: consolidateRan ? true : undefined, // Signal that consolidate ran automatically
       };
@@ -8032,12 +8062,15 @@ function toolDescriptor(t) {
 async function executeTool(ctx, tool, args, deps) {
   // Paywall gate (NO-OP unless KEYFLIP_LICENSING is enabled): map the tool to its tier + block if insufficient.
   _license.requireForName(ctx, tool.name);
+  const no = _agentswitch.refusal(ctx, tool.name, args, deps);
+  if (no) throw new Error(no);
   const kcMark = _keychainwait.mark();
   _callcount.called(ctx, 'mcp', tool.name);
   let result;
   try {
     if (tool.name === 'keyflip_status') result = await tool.run(ctx, args, deps);
     else if (deps && deps.remote) result = await tool.run(ctx, args, { remote: true, toolContent: !!deps.toolContent });
+    else if (deps && deps.agent) result = await tool.run(ctx, args, { agent: deps.agent });
     else result = await tool.run(ctx, args);
   } catch (e) {
     _callcount.failed(ctx, 'mcp', tool.name);
@@ -8236,7 +8269,7 @@ async function handle(ctx, msg, opts) {
         serverInfo: { name: 'keyflip', title: 'Keyflip', version: VERSION },
         instructions:
           "Manage the machine's saved Claude accounts. Use keyflip_status/keyflip_list to inspect; " +
-          'keyflip_switch/keyflip_next change the active account and REQUIRE confirm=true after asking the user. ' +
+          'keyflip_switch/keyflip_next change the active account and REQUIRE confirm=true after asking the user; they are off unless the owner set mcp.accountSwitch (accountSwitch.allowed in keyflip_status). ' +
           'Switching is in-place: a running Claude Code continues on the new account, and the switch itself never closes the desktop app. Claude Desktop follows only after a restart: the autoswitch service (if installed) restarts it later, only while it is idle, with a notification (config desktop.autoRestart). When every account is out, the autoswitch service may move Claude Code onto the paid API failover (capped; keyflip failover status). ' +
           'Ask keyflip_state for what is going on now (accounts per tool, runner jobs and critical sections, a pending switch, recent ledger events); start long jobs with keyflip_run_start so they live outside the app.',
       });
@@ -8293,7 +8326,9 @@ async function handle(ctx, msg, opts) {
       const tracker = (opts && opts.staleTracker) || getDefaultTracker(staleMode === 'off');
       const staleState = tracker.check(staleMode);
 
-      if (staleState.stale && staleMode === 'delegate') {
+      // The agent is no client: its call stays in this process, for the child could not know that it is one.
+      const agent = (opts && opts.agent) || null;
+      if (staleState.stale && staleMode === 'delegate' && !agent) {
         const delegatedCount = typeof tracker.recordDelegation === 'function' ? tracker.recordDelegation() : 1;
         const delRes = await _mcpstale.delegateCall(toolName, params.arguments || {}, {
           binPath: _mcpstale.binPathFor(tracker),
@@ -8374,6 +8409,7 @@ async function handle(ctx, msg, opts) {
           staleTracker: tracker,
           remote: !!(opts && opts.remote),
           toolContent: !!(opts && opts.toolContent),
+          agent: agent,
         };
         const result = await executeTool(ctx, tool, params.arguments || {}, deps);
         const content = [{ type: 'text', text: JSON.stringify(result, null, 2) }];

@@ -658,7 +658,8 @@ const CATALOG = [
     name: 'agent',
     group: 'orchestration',
     safe: false,
-    usage: 'keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort|ab>',
+    usage:
+      'keyflip agent <status [--json]|rehearse [--to <acct>] [--dry-run]|abort|ab|switch [<account>]|ask "<request>">',
     desc: 'Desktop switch agent control, rehearsal and A/B replay.',
   },
   {

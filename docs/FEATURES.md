@@ -170,7 +170,7 @@ the `confirm` gate or its preview. Every mutating tool requires `confirm: true`.
 | --- | --- | --- | --- | --- |
 | mcp | `keyflip_status` | Active account per surface, by token; `identityVerified`, `labelMismatch`. | mcp, identity | `tested` — fixed 12 Nov |
 | mcp | `keyflip_list` | Saved accounts, capture flags, active (by token), optional usage. | mcp, usage | `tested` — fixed 12 Nov |
-| mcp | `keyflip_switch` | Switch the CLI (and record the Desktop follow-up). | mcp, identity, desktoprestart | `tested` — fixed 12 Nov: asks the endpoint first, says Desktop follows through an idle restart. |
+| mcp | `keyflip_switch` | Switch the CLI (and record the Desktop follow-up). Off unless `mcp.accountSwitch` allows it. | mcp, identity, desktoprestart | `tested` — fixed 12 Nov: asks the endpoint first, says Desktop follows through an idle restart. |
 | mcp | `keyflip_switch_plan` | Dry run of a switch. | mcp, switchfacts, sessionage | `tested` |
 | mcp | `keyflip_next` | Rotate, optionally by quota. | listed; usage, policy | `partly-tested` |
 | mcp | `keyflip_autoswitch_tick` | One tick (switch / failover / Desktop record). Threshold clamped 50–100. | failover (MCP clamp), autoswitch | `tested` — fixed 12 Nov |

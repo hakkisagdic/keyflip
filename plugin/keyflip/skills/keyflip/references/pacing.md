@@ -54,6 +54,12 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
 - `keyflip agent install` (launchd `dev.keyflip.agent`), `keyflip agent run --once`, `keyflip agent supervisor`.
 - Every 10 minutes: health, renewals, account-directory sync, 429 scan, pace, desktop advice; `agent.tick` in the
   ledger, the last tick in `keyflip state` (`agent`).
+- With `mcp.accountSwitch` set to `agent` (off by default) it also leaves an account that is over its threshold, through
+  the MCP tool `keyflip_switch`: not while a session works, not when the live account is not certain, at most twice in
+  five hours. `keyflip agent switch [<account>]` and `keyflip agent ask "<request>"` do it when a person asks.
+- That setting holds for every MCP client: `keyflip_switch` and the other tools that change the Claude account are `off`
+  by default, `agent` opens them for keyflip's own agent, `local` for every program on this machine, HTTP never. Only the
+  owner changes it, in a terminal. When the tool refuses, use `keyflip <name> --force` after consent.
 - Its model runs on keysmith (`agent.model`, default `cheap`; key in the `agent.provider` profile) or a Claude API
   key, never on a subscription login. A model that cannot be reached stops nothing else.
 

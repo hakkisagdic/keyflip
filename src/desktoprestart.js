@@ -2462,6 +2462,16 @@ function appSurface(ctx, target, deps) {
   return { hasLogin: hasLogin, current: current, on: current === target && !_appauth.switchUnfinished(ctx) };
 }
 
+// Why keyflip's agent must not move the app to `target` by itself, or null: the rules of the autoswitch service.
+function refuseByAgent(ctx, target, current, agent) {
+  const nowMs = agent.nowMs !== undefined ? agent.nowMs : Date.now();
+  const minHours = cfg(ctx, 'desktop.minSwitchIntervalHours', 12);
+  return (
+    _desktophold.refuseAuto(ctx, target, { nowMs: nowMs, minHours: minHours, current: current }) ||
+    _desktopflow.checkCooldown(ctx, target, nowMs, minHours, { skipInterval: agent.spent === true })
+  );
+}
+
 // Move the desktop app (alone) to `target` through the agent and wait for the outcome, bounded by
 // desktop.turnWaitSeconds plus a short slack. The CLI credential is never touched. The request is
 // recorded first, so a crash or a quit that never succeeds leaves a visible pending switch and an open
@@ -2593,6 +2603,7 @@ export {
   desktopAccountNow,
   detectDesktopLive,
   canCheckDesktop,
+  refuseByAgent,
   notifyAutoOff,
   readDesktopAccountCache,
   writeDesktopAccountCache,

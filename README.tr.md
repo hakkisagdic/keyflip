@@ -1746,6 +1746,13 @@ Agent'lar CLI'ı tahmin etmek zorunda kalmasın — keyflip **MCP** konuşur:
 claude mcp add keyflip -- keyflip mcp     # veya: keyflip mcp --setup
 ```
 
+**Hesabı MCP üzerinden değiştirmek** varsayılan olarak kapalıdır. `keyflip config set mcp.accountSwitch agent` bunu yalnız
+keyflip'in kendi ajanına açar: bir hesap `autoswitch.threshold` sınırını (masaüstünde `autoswitch.appThreshold`) geçince ajan
+keyflip'in MCP sunucusundaki `keyflip_switch` aracını çağırır ve en çok yeri olan hesaba geçer. Çalışan oturum varken bekler,
+hangi hesabın açık olduğunu anlayamazsa hiçbir şey yapmaz, beş saatte en çok iki kez değiştirir. `keyflip agent switch` ve
+`keyflip agent ask "iş hesabına geç"` siz isteyince değiştirir. `local` bunu bu makinede bağlı her programa açar (eski kural
+buydu); HTTP'ye hiç açılmaz. Okuma (`keyflip_status`, `keyflip_list`, `keyflip_switch_plan`) serbesttir.
+
 **Tüm CLI yüzeyi 160+ MCP aracı olarak sunulur** — agent hiçbir şeyi kabuğa
 dökmeden yapabilir: hesaplar (`keyflip_status/list/switch/next/add/account_remove`), provider'lar
 (`keyflip_providers`, `keyflip_provider_use/add/remove`, `keyflip_test_provider`, `keyflip_speedtest`),
@@ -1813,7 +1820,7 @@ keyflip mcp token revoke <id>
 
 Varsayılan (`--tools readonly`) yalnız salt okunur araçları açar; kimlik bilgisine dokunan, çağıranın
 verdiği dosyayı okuyan ya da bir anahtarı harcayan salt okunur araçlar bir ret listesiyle dışarıda kalır.
-Değişiklik yapan bir araç yalnız adı verilirse açılır: `--tools readonly,keyflip_switch`. `--tools all`
+Değişiklik yapan bir araç yalnız adı verilirse açılır: `--tools readonly,keyflip_refresh`; Claude hesabını değiştiren araçlar HTTP üzerinden her durumda reddedilir. `--tools all`
 değişiklik yapan bütün araçları açar ama ret listesindekileri asla; onlar yalnız tam adıyla açılır. Host/Origin
 başlıkları izin listesine göre denetlenir (DNS rebinding koruması; `--allow-host` ile ad eklenir), yanlış
 parola bekletir ve kilitler, her uzak çağrı eylem günlüğüne yazılır (zaman, istemci, araç; argümanlar asla).
@@ -1991,6 +1998,8 @@ keyflip run --account work --model fable -- claude -p "…"  # adı verilen hesa
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # boş hesap yoksa sağlayıcı profili
 keyflip agent install        # bir kez: keyflip'in kendi gözetim döngüsü (launchd dev.keyflip.agent)
 keyflip agent run --once     # elle tek tur
+keyflip config set mcp.accountSwitch agent   # bir kez: ajan hesabı değiştirebilir (varsayılan kapalı)
+keyflip agent switch [<hesap>] [--surface cli|app|all]   # hesabı şimdi değiştirsin; varsayılan: yeri olan hesap
 keyflip quota --live         # her sağlayıcı: kaynağı ve yaşıyla bir okuma ya da neden olmadığı
 ```
 

@@ -39,6 +39,8 @@ const AGENT_USAGE = [
   'usage: keyflip agent run [--once] [--json]   the supervision loop (every agent.intervalMinutes)',
   '       keyflip agent install | uninstall      the launchd agent ' + sup.LABEL,
   '       keyflip agent supervisor [--json]      is the loop running, and its last tick',
+  '       keyflip agent switch [<account>] [--surface cli|app|all]   change the account (default: the one with room)',
+  '       keyflip agent ask "<request>"          the same in your own words, through the model of the agent',
 ].join('\n');
 
 function flag(rest, name) {
@@ -324,6 +326,54 @@ async function paceCli(ctx, rest, io, deps) {
   io.print(pace.renderText(p, { pools: rest.indexOf('--pools') !== -1 }));
 }
 
+// `keyflip agent switch|ask`: a person asks the agent to change the account. One line comes back.
+async function agentAccount(ctx, rest, io, deps, asJson) {
+  const words = [];
+  let surface;
+  for (let i = 1; i < rest.length; i++) {
+    if (rest[i] === '--json') continue;
+    if (rest[i] === '--surface') surface = rest[++i];
+    else if (rest[i].indexOf('--surface=') === 0) surface = rest[i].slice('--surface='.length);
+    else if (rest[i][0] === '-') return io.fail('unknown option: ' + rest[i] + '\n' + AGENT_USAGE);
+    else words.push(rest[i]);
+  }
+  const ask = rest[0] === 'ask';
+  if ((ask && !words.length) || (!ask && words.length > 1) || (ask && surface !== undefined))
+    return io.fail(AGENT_USAGE);
+  if (surface !== undefined && ['cli', 'app', 'all'].indexOf(surface) === -1)
+    return io.fail("--surface must be cli, app or all, not '" + surface + "'");
+  let r;
+  if (ask) {
+    const tl = await import('./kfagent/toolloop.js');
+    const a = await tl.runSkill(ctx, {
+      skill: 'switch-account',
+      input: words.join(' '),
+      person: true,
+      post: deps.post,
+      provider: deps.provider,
+      deps: deps.tools,
+    });
+    // What was done is told in keyflip's own words, not in the model's.
+    const did = a.calls.filter((c) => c.line).pop();
+    r = did
+      ? { ok: did.ok, line: did.line }
+      : {
+          ok: false,
+          line: a.ok
+            ? 'Nothing was changed. ' + a.text.split('\n')[0].slice(0, 200)
+            : 'Nothing was changed: the model gave no answer (' +
+              a.reason +
+              '). Without it: keyflip agent switch [<account>]',
+        };
+  } else {
+    const as = await import('./agentswitch.js');
+    r = await as.asked(ctx, { name: words[0], surface: surface }, deps.account);
+  }
+  if (!r.ok) process.exitCode = 1;
+  if (asJson) return io.JSON_MODE ? io.jsonOut(r) : process.stdout.write(JSON.stringify(r) + '\n');
+  io.print(r.line);
+}
+
 async function agentCli(ctx, rest, io, deps) {
   deps = deps || {};
   const sub = rest[0];
@@ -340,6 +390,7 @@ async function agentCli(ctx, rest, io, deps) {
         io.print(
           'desktop: ' + t.desktop.action + (t.desktop.to ? ' to ' + t.desktop.to : '') + ' — ' + t.desktop.reason,
         );
+      (t.switches || []).forEach((s) => io.print(s.line));
       if (t.advice && t.advice.ok) io.print('advice: ' + t.advice.text);
       return;
     }
@@ -356,6 +407,7 @@ async function agentCli(ctx, rest, io, deps) {
     if (!r.ok) io.print('a keyflip agent loop is already running (pid ' + r.pid + '); nothing to do');
     return;
   }
+  if (sub === 'switch' || sub === 'ask') return agentAccount(ctx, rest, io, deps, asJson);
   if (sub === 'install') {
     const r = sup.install(ctx, {});
     if (asJson) return io.jsonOut(r);
@@ -391,7 +443,7 @@ async function agentCli(ctx, rest, io, deps) {
 }
 
 function isSupervisorCommand(sub) {
-  return sub === 'run' || sub === 'install' || sub === 'uninstall' || sub === 'supervisor';
+  return ['run', 'install', 'uninstall', 'supervisor', 'switch', 'ask'].indexOf(sub) !== -1;
 }
 
 export { paceCli, agentCli, hook, sessionAccount, isSupervisorCommand, PACE_USAGE, AGENT_USAGE };

@@ -233,6 +233,7 @@ async function tick(ctx, deps) {
     desktop: null,
     limits: [],
     tools: [],
+    switches: [],
     advice: null,
   };
   const step = async function (name, fn) {
@@ -327,6 +328,20 @@ async function tick(ctx, deps) {
     out.desktop = p.desktop;
   }
 
+  // 4a. an account over its threshold is left for one with room, through keyflip's own MCP tool; only when the owner
+  // opened that (mcp.accountSwitch, agentswitch.js)
+  const went = await step('switch', async function () {
+    if (deps.switchAccount) return deps.switchAccount(ctx, p);
+    return (await import('./agentswitch.js')).pass(ctx, p, { nowMs: nowMs });
+  });
+  out.switches = (went || []).map((s) => ({ ok: s.ok, line: s.line }));
+  for (const s of (went || []).filter((x) => x.ok)) {
+    await step('switchNotice', async function () {
+      const send = deps.notify || (await import('./notify.js')).send;
+      return send(ctx, 'switch', { message: 'keyflip: ' + s.line });
+    });
+  }
+
   // 4b. the tools that have a switch path but no automatic one (Kiro, Codex): at a fresh spent reading the
   // agent moves them to the next saved account, never while the tool runs (toolswitch.js, `switch` events)
   const moved = await step('tools', async function () {
@@ -379,6 +394,7 @@ async function tick(ctx, deps) {
     reason:
       (out.next && out.next.account ? 'next job: ' + out.next.account : 'no account free') +
       (out.tools && out.tools.length ? '; tools: ' + out.tools.map((m) => m.tool + ' ' + m.state).join(', ') : '') +
+      out.switches.map((s) => '; ' + s.line).join('') +
       (out.desktop ? '; desktop: ' + out.desktop.action + (out.desktop.to ? ' to ' + out.desktop.to : '') : '') +
       // whose key the model ran on: "ok" alone does not say which account paid
       (out.advice && out.advice.ok

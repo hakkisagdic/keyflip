@@ -47,6 +47,7 @@ const KINDS = [
   'account.refresh',
   'autoswitch.tick',
   'agent.tick',
+  'agent.switch',
   'pace.limit',
   'pace.clear',
   'limit.switch',

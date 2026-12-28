@@ -1121,6 +1121,15 @@ SCHEMA['backups.trashAfterDays'] = {
   max: 365,
   help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
 };
+SCHEMA['mcp.accountSwitch'] = {
+  type: 'enum',
+  values: ['off', 'agent', 'local'],
+  default: 'off',
+  help:
+    'Who may change the account over MCP (keyflip_switch and the other switching tools): off (nobody), agent (only ' +
+    "keyflip's own agent, which then also leaves an account that is over its threshold), or local (every program " +
+    'connected on this machine too). Never over HTTP. Can only be changed in a terminal.',
+};
 SCHEMA['mcp.staleCode'] = {
   type: 'enum',
   values: ['delegate', 'refuse', 'warn', 'off'],

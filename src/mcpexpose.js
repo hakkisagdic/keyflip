@@ -11,7 +11,8 @@
 //   readonly            the safe read-only set (default for --http)
 //   all                 every tool EXCEPT the denylist and read-only tools nobody has reviewed (mutating ones included)
 //   <tool name>         that exact tool, whatever its annotations (the only way to reach a denylisted tool)
-// Tokens combine: `readonly,keyflip_switch` = the safe set plus one mutating tool.
+// Tokens combine: `readonly,keyflip_refresh` = the safe set plus one mutating tool. A tool that changes the account is
+// refused over HTTP even when it is named (agentswitch.js).
 
 // name -> one-line reason. Kept in sync with docs/REMOTE-MCP.md (a test checks every entry names a
 // real read-only tool, so a renamed tool cannot silently fall out of the list).

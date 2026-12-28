@@ -11230,12 +11230,18 @@ async function cmdAgent(ctx, rest) {
     print('  keyflip agent install | uninstall              The launchd agent dev.keyflip.agent for that loop');
     print('  keyflip agent supervisor [--json]              Is the loop running, and its last tick');
     print(
+      '  keyflip agent switch [<account>] [--surface cli|app|all]  Change the account (default: the one with room)',
+    );
+    print(
+      '  keyflip agent ask "<request>"                  The same in your own words, through the model of the agent',
+    );
+    print(
       '  keyflip agent ab [--log <file>] [--arms A,B,C,D] [--endpoint <url>] [--mismatches <file>] [--k4 <file>] [--json]',
     );
     return;
   }
   return fail(
-    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | wait | ab | run [--once] | install | uninstall | supervisor>',
+    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | wait | ab | run [--once] | install | uninstall | supervisor | switch [<account>] | ask "<request>">',
   );
 }
 
