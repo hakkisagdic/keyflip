@@ -364,6 +364,40 @@ test('remote MCP tools: JSON text in an answer keeps the size limit, and a secre
   assert.ok(big.answerTruncated);
 });
 
+test('remote MCP tools: a name in JSON text gives its value away as it does in any text', function () {
+  const shown = function (value) {
+    const sc = { format: 'json', content: JSON.stringify({ exporter: 'keyflip', redactedSecrets: 3, chat: value }) };
+    const answer = _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: sc } });
+    return answer.result.structuredContent.content;
+  };
+  const NAMES = ['secret_key', 'secretKey', 'signing_key', 'pass', 'auth', 'token_value', 'parola'];
+  const hidden = NAMES.flatMap((name) => [
+    { [name]: 'FAKEkiraz' },
+    { [name]: 'FAKEkiraz agaci' },
+    { [name]: ['one', 'FAKEkiraz'] },
+    { name: name, value: 'FAKEkiraz' },
+    { key: name, value: 'FAKEkiraz agaci' },
+  ]).concat([
+    { metadata: 'password:FAKEkiraz' },
+    { metadata: ['password:FAKEkiraz'] },
+    { 'password:FAKEkiraz': 1 },
+    { 'password:FAKEkiraz': { x: 'y' } },
+  ]);
+  for (const value of hidden) assert.ok(!shown(value).includes('FAKEkiraz'), JSON.stringify(value));
+  for (const value of [{ password: 918273645 }, { pass: 918273645 }, { name: 'auth', value: 918273645 }])
+    assert.ok(!shown(value).includes('918273645'), JSON.stringify(value));
+  const plain = {
+    id: 'claude:local:' + sidOf(1),
+    cwd: '/work/proj',
+    title: 'the password page',
+    ts: '2026-01-01T10:00:00.000Z',
+    messages: [{ role: 'user', text: 'is "auth" a word? "yes"', tools: ['Bash', 'mcp__files__read'] }],
+    counts: { messages: 1, user: 1 },
+    pass: '$PASS',
+  };
+  assert.deepEqual(JSON.parse(shown(plain)), { exporter: 'keyflip', redactedSecrets: 3, chat: plain });
+});
+
 test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {
   const ctx = mkctx(t);
   writeChat(ctx, 1, 'release notes and a longer text, password: FAKEkiraz');
