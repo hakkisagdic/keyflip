@@ -211,3 +211,48 @@ test('a second switch keeps only what still waits', async function (t) {
   pruneResume(m.ctx);
   assert.deepStrictEqual(readResume(m.ctx).record.sessions, ['two'], 'its prompt is newer than the record');
 });
+
+test('Claude opened by hand between two closes: a session that went on meanwhile is not in the list', async function (t) {
+  for (const wentOn of [true, false]) {
+    const m = mac(t);
+    m.add('at-limit', [limit()]);
+    m.write(0);
+    let running = true;
+    let closes = 0;
+    desktoprestart.request(m.ctx, {
+      kind: 'account',
+      target: 'acct-b',
+      reason: 'autoswitch',
+      source: 'desktop-quota',
+    });
+    const deps = {
+      notify: async () => {},
+      gate: false,
+      ui: null,
+      resume: null,
+      notice: null,
+      waitMs: 1,
+      openWaitMs: 1,
+      pollMs: 1,
+      turnWaitSeconds: 0,
+      detector: { check: () => ({ busy: false, reason: 'idle' }) },
+      isRunning: () => running,
+      quit: async function () {
+        running = false;
+        if (++closes === 1) throw new Error('made-up crash'); // Claude is closed, and keyflip is cut off right there
+      },
+      open: async () => void (running = true),
+      kinds: { account: async () => ({ ok: true }) },
+      signedIn: async () => true,
+    };
+    await assert.rejects(desktoprestart.processPending(m.ctx, deps), /made-up crash/);
+    running = true; // its person opens Claude
+    if (wentOn) {
+      const done = Object.assign(says('done'), { timestamp: iso(Date.now() + 1000) });
+      fs.appendFileSync(path.join(m.ctx.claudeDir, 'projects', '-w', 'sess-1.jsonl'), JSON.stringify(done) + '\n');
+    }
+    const r = await desktoprestart.processPending(m.ctx, deps);
+    assert.deepStrictEqual([r.state, closes], ['restarted', 2], JSON.stringify(r));
+    assert.deepStrictEqual((readResume(m.ctx).record || { sessions: [] }).sessions, wentOn ? [] : ['at-limit']);
+  }
+});

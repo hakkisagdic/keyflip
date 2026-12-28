@@ -896,14 +896,13 @@ async function runSteps(ctx, opts, hold) {
         if (!(await cutAgents())) return NOT_ASKED;
         clear();
         pruneResume(ctx, { nowMs: now() });
-        const limitSessions = stoppedAtLimit(ctx, { isIgnored: opts.isIgnoredSession, nowMs: now() });
-        if (limitSessions.length)
-          rec = _journal.advance(ctx, rec.id, 'turn_edge', {
-            status: 'done',
-            nextStep: 'quit',
-            nowMs: now(),
-            limitSessions: limitSessions,
-          });
+        // Also when there is none: a close before this one may have noted some that went on since.
+        rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+          status: 'done',
+          nextStep: 'quit',
+          nowMs: now(),
+          limitSessions: stoppedAtLimit(ctx, { isIgnored: opts.isIgnoredSession, nowMs: now() }),
+        });
         return await quit();
       });
       if (shut.answer !== 'go') return await heldBack(shut);
