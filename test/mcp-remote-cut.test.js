@@ -331,6 +331,7 @@ test('remote MCP tools: a chat asked for as JSON can be parsed, and holds no sec
   ];
   texts.forEach((text, i) => writeChat(ctx, i + 1, text));
   writeChat(ctx, 9, 'zebra password: FAKEkiraz '.repeat(2000));
+  writeChat(ctx, 8, '語'.repeat(60000));
   await buildIndex(ctx);
   for (const [i, text] of texts.entries()) {
     const r = await call(ctx, 'keyflip_conv_show', { id: sidOf(i + 1), format: 'json' }, true);
@@ -345,6 +346,10 @@ test('remote MCP tools: a chat asked for as JSON can be parsed, and holds no sec
   const long = await call(ctx, 'keyflip_conv_show', { id: sidOf(9), format: 'json', max_chars: 5000 }, true);
   assert.equal(long.truncated, true);
   assert.ok(long.content.length < 5100 && !long.content.includes('FAKEkiraz'));
+  // One long word, as in a language that is written without spaces, is cut like any other text.
+  const word = await call(ctx, 'keyflip_conv_show', { id: sidOf(8), format: 'json', max_chars: 5000 }, true);
+  assert.equal(word.truncated, true);
+  assert.ok(word.content.includes('語'.repeat(1000)) && word.content.length < 5100);
 });
 
 test('remote MCP tools: JSON text in an answer keeps the size limit, and a secret field stays hidden', function () {
@@ -370,6 +375,7 @@ test('remote MCP tools: a name in JSON text gives its value away as it does in a
     const answer = _mcphttp.redactResponse({ jsonrpc: '2.0', id: 1, result: { structuredContent: sc } });
     return answer.result.structuredContent.content;
   };
+  const KEY = { BEGIN: '-----BEGIN RSA ' + 'PRIVATE KEY-----', END: '-----END RSA ' + 'PRIVATE KEY-----' };
   const NAMES = ['secret_key', 'secretKey', 'signing_key', 'pass', 'auth', 'token_value', 'parola'];
   const hidden = NAMES.flatMap((name) => [
     { [name]: 'FAKEkiraz' },
@@ -380,6 +386,13 @@ test('remote MCP tools: a name in JSON text gives its value away as it does in a
   ]).concat([
     { metadata: 'password:FAKEkiraz' },
     { metadata: ['password:FAKEkiraz'] },
+    { pass: '<FAKEkiraz>' },
+    { 'password hint': 'try FAKEkiraz2024! ok' },
+    { name: 'creds_live', value: 'FAKEkiraz' },
+    { text: 'here is the password\nFAKEkiraz2024!' },
+    { text: '| user | password |\n|---|---|\n| ali | FAKEkiraz2024! |' },
+    { lines: [KEY.BEGIN, 'FAKEkiraz', 'agaci', KEY.END] },
+    { messages: [KEY.BEGIN, 'FAKEkiraz', KEY.END].map((text) => ({ role: 'user', text: text })) },
     { 'password:FAKEkiraz': 1 },
     { 'password:FAKEkiraz': { x: 'y' } },
   ]);
@@ -396,6 +409,17 @@ test('remote MCP tools: a name in JSON text gives its value away as it does in a
     pass: '$PASS',
   };
   assert.deepEqual(JSON.parse(shown(plain)), { exporter: 'keyflip', redactedSecrets: 3, chat: plain });
+  const talk = ['my key', KEY.BEGIN + '\nFAKEkiraz', KEY.END + ' and thanks'].map((text) => ({
+    role: 'user',
+    text: text,
+  }));
+  const kept = JSON.parse(shown(talk)).chat;
+  assert.deepEqual(kept[0], talk[0]);
+  assert.ok(kept[1].role === 'user' && kept[2].text.endsWith(' and thanks'));
+  // A name of any length is read once with each value, and not all of it.
+  const start = performance.now();
+  shown({ ['x'.repeat(50000)]: Array.from({ length: 2000 }, (_, i) => 'w' + i) });
+  assert.ok(performance.now() - start < 10000);
 });
 
 test('remote MCP tools: the word search gives a hit only for words it shows, and no score', async function (t) {
