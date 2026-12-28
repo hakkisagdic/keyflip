@@ -308,14 +308,22 @@ test('conv search, conv status and the MCP tools name the store that answered', 
   assert.deepStrictEqual(JSON.parse(await cli('context', 'banana', '--json')).semanticFallback, fell);
   assert.ok((await cli('status')).includes(', active: ' + dead.model + ', falls back to ' + old.model + ')'));
 
-  const call = async function (name, remote) {
+  const call = async function (name, remote, of = ctx) {
     const msg = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: name, arguments: { query: 'banana' } } };
     const opts = { remote: remote, staleTracker: mcpstale.createTracker({ disabled: true }) };
-    const r = await mcp.handleEnvelope(ctx, msg, opts);
+    const r = await mcp.handleEnvelope(of, msg, opts);
     return (remote ? mcphttp.redactResponse(r) : r).result.structuredContent.semanticFallback;
   };
   for (const name of ['keyflip_conv_search', 'keyflip_conv_context']) {
     assert.deepStrictEqual(await call(name, false), fell);
     assert.deepStrictEqual(await call(name, true), { from: '(hidden)', to: old.model, reason: 'embed-failed' });
+  }
+  const shown = ['hf.co/EXAMPLE/embed-GGUF:Q8_0', 'embed:0.6b'];
+  const hidden = ['gpu.example:8080?key=FAKE', '10.0.0.5/v1', 'C:/models/embed.gguf'];
+  for (const model of shown.concat(hidden)) {
+    const other = await indexed(t, { old: old, now: Object.assign({}, dead, { model: model }) });
+    assert.strictEqual((await call('keyflip_conv_search', false, other)).from, model);
+    const from = (await call('keyflip_conv_search', true, other)).from;
+    assert.strictEqual(from, shown.includes(model) ? model : '(hidden)');
   }
 });

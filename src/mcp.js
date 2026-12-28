@@ -377,12 +377,14 @@ const CONV_PARTIAL = {
   partial: true,
   note: 'not every match was read, so more can be there: narrow it with app, cwd or since, or use a rarer word',
 };
-// The other vector store answered: model names and the reason only. A name that is an address or a path stays here for a
-// remote client.
+// `bge-m3`, `qwen3-embedding:0.6b`, `hf.co/org/model-GGUF:Q8_0`. Not a path, an address or a port (a tag of digits only).
+const MODEL_NAME =
+  /^(?!localhost(?:$|[/:])|\d+(?:\.\d+){3}(?:$|[/:]))[a-z0-9][\w.-]*(?:\/[\w.-]+)*(?::(?!\d{2,5}$)[\w.-]+)?$/i;
+// The other vector store answered: model names and the reason only. A remote client gets a name only when it reads as one.
 const convFallback = function (r, remote) {
   const f = r.semanticFallback;
   if (!f) return {};
-  const name = (s) => (remote && /^[/~.]|^[a-z]:\\|:\/\/|:\d{4,5}(?:\/|$)/i.test(String(s)) ? '(hidden)' : s);
+  const name = (s) => (remote && !MODEL_NAME.test(String(s)) ? '(hidden)' : s);
   return { semanticFallback: { from: name(f.from), to: name(f.to), reason: f.reason } };
 };
 // A conversation for a remote client, for an answer of at most `cap` characters. Each message is masked as it was written: a
