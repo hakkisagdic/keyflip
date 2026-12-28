@@ -8,6 +8,7 @@ import { Readable, Writable } from 'stream';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as agentswitch from '../src/agentswitch.js';
 import * as appauth from '../src/appauth.js';
+import * as backup from '../src/backup.js';
 import * as breaker from '../src/breaker.js';
 import * as config from '../src/config.js';
 import * as core from '../src/core.js';
@@ -20,6 +21,7 @@ import * as pacecli from '../src/pacecli.js';
 import * as profiles from '../src/profiles.js';
 import * as sup from '../src/kfsupervisor.js';
 import * as toolloop from '../src/kfagent/toolloop.js';
+import * as vcs from '../src/vcs.js';
 
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
 delete process.env.KEYFLIP_SAFE_STORAGE_PW;
@@ -190,6 +192,166 @@ test('the setting cannot be changed over MCP', async function (t) {
       assert.match(text(await mcp.handle(ctx, msg(tool, args), {})), /cannot be changed over MCP/);
     assert.strictEqual(config.get(ctx, 'mcp.accountSwitch'), allow || 'off');
   }
+});
+
+test('nothing that brings old files back changes the setting', async function (t) {
+  const ways = {
+    keyflip_undo: () => ({}),
+    keyflip_restore: (ctx, was) => ({ ref: was.ref }),
+    keyflip_backup_restore: (ctx, was) => ({ which: was.backup }),
+  };
+  for (const [tool, args] of Object.entries(ways)) {
+    for (const [then, now] of [
+      ['local', 'off'],
+      ['agent', 'off'],
+      ['off', 'agent'],
+    ]) {
+      const ctx = machine(t, { allow: null });
+      config.set(ctx, 'mcp.accountSwitch', then);
+      config.set(ctx, 'autoswitch.threshold', 90);
+      vcs.autoCommit(ctx, 'then');
+      const was = { ref: vcs.readLog(ctx, 1)[0].ref, backup: backup.create(ctx, { keep: Infinity }).name };
+      // The copies of an older keyflip hold it in config.json.
+      const old = path.join(ctx.configDir, 'backups', was.backup, 'config.json');
+      fs.writeFileSync(old, JSON.stringify({ 'mcp.accountSwitch': then, 'autoswitch.threshold': 90 }));
+      config.set(ctx, 'mcp.accountSwitch', now);
+      config.set(ctx, 'autoswitch.threshold', 80);
+      vcs.autoCommit(ctx, 'now');
+      const r = await mcp.handle(ctx, msg(tool, Object.assign({ confirm: true }, args(ctx, was))), {});
+      const what = [tool, then, now, text(r)].join(' ');
+      assert.strictEqual(r.result.isError, false, what);
+      assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), 90, what);
+      assert.strictEqual(config.get(ctx, 'mcp.accountSwitch'), now, what);
+    }
+  }
+});
+
+test('the setting is read from its own file only, which no history and no backup holds', function (t) {
+  const ctx = machine(t, { allow: 'agent' });
+  const at = (n) => path.join(ctx.configDir, n);
+  config.set(ctx, 'autoswitch.threshold', 90);
+  vcs.autoCommit(ctx, 'one');
+  assert.strictEqual(vcs.tracked(ctx).includes('.config-owner.json'), false);
+  assert.strictEqual(vcs.tracked(ctx).includes('config.json'), true);
+  const snap = backup.create(ctx, { keep: Infinity });
+  assert.strictEqual(fs.existsSync(path.join(ctx.configDir, 'backups', snap.name, '.config-owner.json')), false);
+  assert.strictEqual(fs.statSync(at('.config-owner.json')).mode & 0o777, 0o600);
+  assert.doesNotMatch(fs.readFileSync(at('config.json'), 'utf8'), /accountSwitch/);
+  fs.writeFileSync(at('config.json'), JSON.stringify({ 'mcp.accountSwitch': 'local', 'autoswitch.threshold': 70 }));
+  assert.strictEqual(config.get(ctx, 'mcp.accountSwitch'), 'agent');
+  assert.strictEqual(config.getAll(ctx)['mcp.accountSwitch'], 'agent');
+  // Another setting is changed: the one of the owner stays, and the stray copy goes.
+  config.set(ctx, 'autoswitch.threshold', 75);
+  assert.doesNotMatch(fs.readFileSync(at('config.json'), 'utf8'), /accountSwitch/);
+  assert.strictEqual(config.get(ctx, 'mcp.accountSwitch'), 'agent');
+  // Not readable: it opens nothing, the other settings are read as before, and no write goes over it.
+  fs.writeFileSync(at('.config-owner.json'), '{ broken');
+  assert.strictEqual(agentswitch.mode(ctx), 'off');
+  assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), 75);
+  assert.throws(() => config.set(ctx, 'mcp.accountSwitch', 'local'));
+  assert.strictEqual(config.set(ctx, 'autoswitch.threshold', 76), 76);
+  fs.writeFileSync(at('.config-owner.json'), JSON.stringify({ 'autoswitch.threshold': 55 }));
+  assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), 76, 'that file holds the settings of the owner only');
+  config.set(ctx, 'mcp.accountSwitch', 'local');
+  assert.strictEqual(config.unset(ctx, 'mcp.accountSwitch'), true);
+  assert.strictEqual(config.get(ctx, 'mcp.accountSwitch'), 'off');
+});
+
+test('what makes keyflip change the account by itself has the same gate', async function (t) {
+  const calls = [
+    ['keyflip_autoswitch_service', { action: 'install', confirm: true }],
+    ['keyflip_config_set', { key: 'autoswitch.threshold', value: '1', confirm: true }],
+    ['keyflip_config_set', { key: ' autoswitch.appThreshold', value: '1', confirm: true }],
+    ['keyflip_config_set', { key: 'pace.switchOnLimit', value: 'true', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.switchWithoutKeychain', value: 'true', confirm: true }],
+    ['keyflip_config_unset', { key: 'autoswitch.group', confirm: true }],
+  ];
+  for (const [allow, opts, open] of [
+    [null, {}, false],
+    ['agent', {}, false],
+    ['agent', { agent: { person: true } }, false],
+    ['local', { remote: true }, false],
+    ['local', {}, true],
+  ]) {
+    const ctx = machine(t, { allow: allow });
+    const run = [];
+    ctx.run = function (cmd, args) {
+      run.push(cmd + ' ' + args.join(' '));
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    for (const [tool, args] of calls) {
+      const said = text(await mcp.handle(ctx, msg(tool, args), opts));
+      const what = JSON.stringify([allow, opts, tool, args.key]) + ' ' + said;
+      if (open) assert.doesNotMatch(said, /over (remote )?MCP/, what);
+      else assert.match(said, /over (remote )?MCP/, what);
+    }
+    assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), open ? 1 : 95);
+    if (!open) assert.deepStrictEqual(run, [], 'no service was set up');
+    // Looking, taking the service away, and every other setting stay as they were.
+    for (const [tool, args] of [
+      ['keyflip_autoswitch_service', { action: 'status', confirm: true }],
+      ['keyflip_autoswitch_service', { action: 'remove', confirm: true }],
+      ['keyflip_config_set', { key: 'conv.embedBatch', value: '8', confirm: true }],
+    ])
+      assert.doesNotMatch(text(await mcp.handle(ctx, msg(tool, args), opts)), /over (remote )?MCP/, tool);
+  }
+});
+
+test('a connected program changes the account three times in five hours, whatever its tool; a person is not counted', async function (t) {
+  const ctx = machine(t, { allow: 'local' });
+  const go = (name, more) => mcp.handle(ctx, msg('keyflip_switch', asked(Object.assign({ name: name }, more))), {});
+  // By hand, as often as the person wants.
+  for (const n of ['acct-b', 'acct-c', 'acct-b', 'acct-a']) core.performSwitch(ctx, n);
+  // What changes nothing does not count: already there, no such account, no yes.
+  for (let i = 0; i < 4; i++) {
+    assert.strictEqual((await go('acct-a')).result.isError, false);
+    assert.match(text(await go('nobody')), /no such account/);
+    assert.match(text(await go('acct-b', { confirm: false })), /confirmation required/);
+  }
+  assert.strictEqual((await go('acct-b')).result.isError, false);
+  assert.strictEqual((await mcp.handle(ctx, msg('keyflip_next', { confirm: true }), {})).result.isError, false);
+  assert.strictEqual(live(ctx), 'acct-c');
+  assert.strictEqual((await go('acct-a')).result.isError, false);
+  for (const [tool, args] of [
+    ['keyflip_switch', asked()],
+    ['keyflip_switch', asked({ surface: 'app' })],
+    ['keyflip_next', { confirm: true }],
+    ['keyflip_autoswitch_tick', { confirm: true }],
+    ['keyflip_fleet_switch', { machine: 'm', account: 'acct-b', passphrase_file: 'none', confirm: true }],
+    ['keyflip_fleet_push', { passphrase_file: 'none', apply: true, confirm: true }],
+  ]) {
+    const said = text(await mcp.handle(ctx, msg(tool, args), {}));
+    assert.match(said, /3 times in the last 5 hours.*keyflip <account>/s, tool);
+  }
+  assert.strictEqual(live(ctx), 'acct-a');
+  // The person goes on: by hand, and by telling keyflip's own agent.
+  core.performSwitch(ctx, 'acct-b');
+  assert.strictEqual((await agentswitch.asked(ctx, { name: 'acct-c', surface: 'cli' }, {})).ok, true);
+  assert.strictEqual(live(ctx), 'acct-c');
+  // Five hours later there is room again.
+  const file = path.join(ctx.configDir, 'ledger', ledger.monthOf(Date.now()) + '.jsonl');
+  const earlier = (l) => l.replace(/"ts":"[^"]*"/, '"ts":"' + new Date(Date.now() - 6 * 3600e3).toISOString() + '"');
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').split('\n').map(earlier).join('\n'));
+  assert.strictEqual((await go('acct-a')).result.isError, false);
+});
+
+test('many calls at once get no more than that, and nothing goes when it cannot be counted', async function (t) {
+  const ctx = machine(t, { allow: 'local' });
+  const names = Array.from({ length: 12 }, (_, i) => NAMES[(i + 1) % 3]);
+  const all = await Promise.all(names.map((n) => mcp.handle(ctx, msg('keyflip_switch', asked({ name: n })), {})));
+  const moved = ledger.query(ctx, {}).filter((e) => e.kind === 'switch.swap' && e.result === 'ok').length;
+  assert.ok(moved <= 3, moved + ' switches');
+  assert.ok(all.filter((r) => r.result.isError).length >= 9);
+
+  const blind = machine(t, { allow: 'local' });
+  fs.mkdirSync(path.join(blind.configDir, 'ledger'), { recursive: true });
+  fs.mkdirSync(path.join(blind.configDir, 'ledger', ledger.monthOf(Date.now()) + '.jsonl'));
+  assert.match(text(await mcp.handle(blind, msg('keyflip_switch', asked()), {})), /ledger cannot be/);
+  assert.strictEqual(live(blind), 'acct-a');
+  const shut = machine(t, { allow: 'local' });
+  fs.writeFileSync(path.join(shut.configDir, 'ledger'), 'not a folder');
+  assert.match(text(await mcp.handle(shut, msg('keyflip_switch', asked()), {})), /ledger cannot be/);
+  assert.strictEqual(live(shut), 'acct-a');
 });
 
 test('over the threshold the agent moves Claude Code to the account with room, once, and says so in one line', async function (t) {

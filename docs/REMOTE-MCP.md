@@ -133,7 +133,10 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 
 The tools that change the Claude account (`keyflip_switch`, `keyflip_next`, `keyflip_autoswitch_tick`,
 `keyflip_fleet_switch`, and `keyflip_fleet_push` with `apply`) are refused over HTTP even when they are named and
-whatever `mcp.accountSwitch` says: an account is changed from this machine only.
+whatever `mcp.accountSwitch` says. So are installing the autoswitch service and changing the settings that decide when it
+moves. One way stays: a tool that starts commands, such as `keyflip_run_start`, can start `keyflip <account>` too, and
+keyflip cannot tell which command does that. Expose such a tool (`--tools all`, or its name) only to a client that may do
+anything your user may do here.
 
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
 `redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call).

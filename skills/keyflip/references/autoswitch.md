@@ -32,7 +32,7 @@ is left alone for `desktop.minSwitchIntervalHours`.
 |---|---|
 | "show the plan" / "what happens when X fills up" | `keyflip autoswitch plan [--assume X=99]` (MCP `keyflip_autoswitch_plan`, read-only) |
 | "status" | `keyflip autoswitch status`, `keyflip state --json` (read-only) |
-| "turn it on" | after consent: `keyflip autoswitch install` (MCP `keyflip_autoswitch_service` install, confirm) |
+| "turn it on" | after consent: `keyflip autoswitch install` (MCP `keyflip_autoswitch_service` install, confirm; answers only when the owner set `mcp.accountSwitch` to `local`) |
 | "turn it off" | after consent: `keyflip autoswitch uninstall` (MCP remove, confirm) |
 | "switch now" | `keyflip <name> --dry-run`, then after consent `keyflip <name> --force` (Desktop too: `--restart`) |
 | "change the rule" | after consent: `keyflip config set autoswitch.threshold 98` |

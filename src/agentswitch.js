@@ -7,11 +7,17 @@
 // Over HTTP it is refused whatever the setting is, and the setting itself cannot be changed over MCP. Reading stays open.
 // This is a rule for MCP clients, not a wall: a program that may run commands here can also run `keyflip <account>`.
 //
+// What sets keyflip up to change the account by itself has the same gate: installing the autoswitch service and the
+// settings that decide whether and when it moves (AUTO_KEYS). And a connected program is not the person: something it read
+// may have told it to switch. So under `local` all of them together make CLIENT_SWITCHES changes in five hours, then the
+// person goes on by hand (`keyflip <account>`) or through keyflip's agent, which are not counted.
+//
 // The agent calls the same tool (keyflip_switch) through the same MCP handler as any client, so there is one way to
 // switch. hold() is what the tool asks before it moves anything for the agent. Account names only, never a login.
 import * as _config from './config.js';
 import * as _groups from './groups.js';
 import * as _ledger from './ledger.js';
+import * as _lock from './lock.js';
 import * as _log from './log.js';
 import * as _profiles from './profiles.js';
 import * as _warmcache from './warmcache.js';
@@ -20,10 +26,14 @@ import * as breaker from './breaker.js';
 const SETTING = 'mcp.accountSwitch';
 const SWITCH_TOOLS = new Set(['keyflip_switch', 'keyflip_next', 'keyflip_autoswitch_tick', 'keyflip_fleet_switch']);
 const CONFIG_TOOLS = new Set(['keyflip_config_set', 'keyflip_config_unset']);
+const AUTO_KEYS =
+  /^(autoswitch\..*|pace\.switchOnLimit|desktop\.(agent|autoRestart|switchWithoutKeychain|forceAfterSeconds|minSwitchIntervalHours))$/;
 // Going back and forth: at most this many switches of Claude Code (whoever made them) in this time before the agent
 // makes another one by itself, and never to an account that was left within it.
 const WINDOW_MS = 5 * 60 * 60 * 1000;
 const MAX_SWITCHES = 2;
+const CLIENT_SWITCHES = 3;
+const BY_HAND = 'the person switches with `keyflip <account>` or `keyflip agent switch` in a terminal';
 
 function mode(ctx) {
   try {
@@ -33,14 +43,24 @@ function mode(ctx) {
   }
 }
 
+// keyflip_fleet_push carries out the switches that other machines queued for this one when it is given `apply`.
+const switches = (tool, args) => SWITCH_TOOLS.has(tool) || (tool === 'keyflip_fleet_push' && !!(args && args.apply));
+
+// The person's word is needed for these too, but they change no account themselves.
+const setsUp = (tool, args) =>
+  (tool === 'keyflip_autoswitch_service' && !!args && args.action === 'install') ||
+  (CONFIG_TOOLS.has(tool) && !!args && AUTO_KEYS.test(String(args.key).trim()));
+
 /** Why this MCP call is not made, or null. deps: remote (HTTP), agent (set by call() below, never by a client). */
 function refusal(ctx, tool, args, deps) {
   deps = deps || {};
   if (CONFIG_TOOLS.has(tool) && args && String(args.key).trim() === SETTING)
     return SETTING + ' cannot be changed over MCP; the owner changes it in a terminal: keyflip config set ' + SETTING;
-  // keyflip_fleet_push carries out the switches that other machines queued for this one when it is given `apply`.
-  if (!SWITCH_TOOLS.has(tool) && !(tool === 'keyflip_fleet_push' && args && args.apply)) return null;
-  if (deps.remote) return 'the account is not changed over remote MCP, only from this machine';
+  if (!switches(tool, args) && !setsUp(tool, args)) return null;
+  if (deps.remote)
+    return SWITCH_TOOLS.has(tool) || tool === 'keyflip_fleet_push'
+      ? 'the account is not changed over remote MCP, only from this machine'
+      : 'automatic account switches are not set up over remote MCP, only from this machine';
   const m = mode(ctx);
   if (m === 'local' || (m === 'agent' && deps.agent && tool === 'keyflip_switch')) return null;
   return (
@@ -53,10 +73,62 @@ function refusal(ctx, tool, args, deps) {
   );
 }
 
+const inWindow = (ctx, nowMs) => _ledger.query(ctx, { since: new Date(nowMs - WINDOW_MS).toISOString(), nowMs: nowMs });
+
+/**
+ * A connected program is about to change the account: takes one of its CLIENT_SWITCHES, or throws when there is none left.
+ * Taken before the call, under the lock, so that calls at the same time cannot all find the same one free. -> done(result):
+ * gives it back when the call changed nothing (result: what the tool answered, undefined when it threw); null for a call
+ * that is not counted.
+ */
+async function takeTurn(ctx, tool, args, deps) {
+  if (!switches(tool, args) || (deps && deps.agent) || !args || args.confirm !== true) return null;
+  const note = (result) =>
+    _ledger.append(ctx, { kind: 'mcp.switch', tool: 'claude', result: result, reason: tool.replace(/^keyflip_/, '') });
+  const l = await _lock.acquire(ctx.configDir);
+  let from;
+  try {
+    let n = 0;
+    try {
+      for (const e of inWindow(ctx, Date.now()))
+        if (e.kind === 'mcp.switch') n += e.result === 'taken' ? 1 : e.result === 'given-back' ? -1 : 0;
+    } catch {
+      throw new Error('the ledger cannot be read, so it is not known how often the account was changed; ' + BY_HAND);
+    }
+    if (n >= CLIENT_SWITCHES)
+      throw new Error(
+        'connected programs changed the account ' + n + ' times in the last 5 hours, nothing was changed; ' + BY_HAND,
+      );
+    if (!note('taken'))
+      throw new Error('the ledger cannot be written, so this change could not be counted; ' + BY_HAND);
+    from = Date.now();
+  } finally {
+    l.release();
+  }
+  return function (result) {
+    // A call that threw may have moved the login first.
+    let changed = result ? moved(tool, result) : true;
+    if (!result)
+      try {
+        changed = recentSwitches(ctx, Date.now()).some((s) => s.ms >= from);
+      } catch {
+        /* not known: it stays counted */
+      }
+    if (!changed) note('given-back');
+  };
+}
+
+// Did the answer of a switching tool come with a change, or with one that was asked for?
+function moved(tool, r) {
+  if (tool === 'keyflip_switch') return !r.alreadyActive && !r.held;
+  if (tool === 'keyflip_autoswitch_tick') return !!r.switchedTo;
+  if (tool === 'keyflip_fleet_push') return (r.applied || []).some((a) => a.ok && a.applied === 'switch');
+  return true;
+}
+
 // The switches of Claude Code in the window, oldest first: [{ account, ms }]. Throws when the ledger cannot be read.
 function recentSwitches(ctx, nowMs) {
-  return _ledger
-    .query(ctx, { since: new Date(nowMs - WINDOW_MS).toISOString(), nowMs: nowMs })
+  return inWindow(ctx, nowMs)
     .filter((e) => e.kind === 'switch.swap' && e.surface === 'cli' && e.result === 'ok')
     .map((e) => ({ account: e.account, ms: Date.parse(e.ts) }));
 }
@@ -262,4 +334,18 @@ async function asked(ctx, o, deps) {
   return call(ctx, { name: name, surface: surface }, { person: true, nowMs: deps.nowMs }, deps);
 }
 
-export { SETTING, SWITCH_TOOLS, WINDOW_MS, MAX_SWITCHES, mode, refusal, hold, state, call, pass, asked };
+export {
+  SETTING,
+  SWITCH_TOOLS,
+  WINDOW_MS,
+  MAX_SWITCHES,
+  CLIENT_SWITCHES,
+  mode,
+  refusal,
+  takeTurn,
+  hold,
+  state,
+  call,
+  pass,
+  asked,
+};

@@ -1760,8 +1760,13 @@ claude mcp add keyflip -- keyflip mcp     # or see: keyflip mcp --setup
 agent only: when an account is over `autoswitch.threshold` (the desktop app: `autoswitch.appThreshold`) the agent calls
 `keyflip_switch` through keyflip's MCP server and moves to the account with the most room. It waits while a session works,
 does nothing when it cannot tell which account is live, and makes at most two changes in five hours. `keyflip agent switch`
-and `keyflip agent ask "switch to work"` do it when you ask. `local` opens it for every program connected on this machine,
-which was the rule before; HTTP never gets it. Reading (`keyflip_status`, `keyflip_list`, `keyflip_switch_plan`) stays open.
+and `keyflip agent ask "switch to work"` do it when you ask. `local` opens it for every program connected on this machine;
+together they make three changes in five hours, then `keyflip <account>` and `keyflip agent switch` go on, which are not
+counted. HTTP never gets it. Installing the autoswitch service and changing the settings that decide when it moves need
+`local` too. The setting is changed in a terminal only: it is in no history and no backup, so `undo`, `restore` and
+`backup restore` leave it as it is. It is a rule for the account tools, not a wall: a program that may run commands
+(a shell, or `keyflip_run_start`) can run `keyflip <account>`. Reading (`keyflip_status`, `keyflip_list`,
+`keyflip_switch_plan`) stays open.
 
 **The full CLI surface is exposed as 160+ MCP tools**, so an agent can do
 everything without shelling out — accounts (`keyflip_status/list/switch/next/add/account_remove`),

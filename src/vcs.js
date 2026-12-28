@@ -35,6 +35,8 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     // machines that were carried out here (src/fleet.js): one that is forgotten can run again. See GOES_BACK
     'desktop-manual.json',
     'fleet-applied.json',
+    // what the owner allows on this machine (src/config.js): an older answer must not come back
+    '.config-owner.json',
     '.failover-state.json',
     '.failover-txn.json',
     '.failover-env.json',
