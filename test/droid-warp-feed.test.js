@@ -282,6 +282,62 @@ test('conv feed --whole: no prompt is cut and none is missing, and what is secre
   assert.ok(!JSON.stringify(all).includes(token));
 });
 
+test('conv feed --whole: every conversation that is not given is counted, by reason', async () => {
+  const h = home();
+  seedDroid(h);
+  const claude = (id, entry, texts) =>
+    write(
+      h,
+      '.claude/projects/-p/' + id + '.jsonl',
+      lines(
+        texts.map((text) => ({
+          type: 'user',
+          sessionId: id,
+          entrypoint: entry,
+          cwd: '/p',
+          timestamp: '2026-12-24T09:00:00.000Z',
+          message: { role: 'user', content: text },
+        })),
+      ),
+    );
+  claude('tek', 'cli', ['menüyü düzelt']);
+  claude('iki', 'cli', ['menüyü düzelt', 'aramayı da ekle']);
+  claude('robot', 'sdk-cli', ['otomatik iş', 'devamı']);
+  claude('makine', 'cli', ['<task-notification>bitti</task-notification>']);
+  claude('dev', 'cli', ['x'.repeat(200001) + ' en sonda menüyü düzelt', 'kısa istek']);
+  const old = claude('eski', 'cli', ['eski konu']);
+  const past = new Date(Date.now() - 90 * 86400000);
+  fs.utimesSync(old, past, past);
+  // A file with the name of a chat, and nothing in it that can be opened.
+  fs.mkdirSync(path.join(h, '.codex/sessions/2026/12/24'), { recursive: true });
+  const bad = write(h, '.codex/sessions/2026/12/24/rollout-2026-12-24T09-00-00-bozuk.jsonl.zst', 'bozuk');
+  assert.ok(fs.existsSync(bad));
+
+  const gone = claude('silinen', 'cli', ['dosyası silinen sohbet']);
+  claude('unutulan', 'cli', ['unutulması istenen sohbet']);
+  const ctx = makeCtx({ home: h, configDir: path.join(h, 'cfg') });
+  await convindex.build(ctx, { embed: false });
+  convindex.forget(ctx, 'claude:local:unutulan', { confirm: true });
+  fs.rmSync(gone);
+
+  const r = runFeed(h, ['--whole', '--min-turns', '2']);
+  const { feed } = r.rows.pop();
+  assert.deepEqual(feed, r.left);
+  assert.deepEqual(r.rows.map((x) => [x.id, x.whole]).sort(), [
+    ['claude:local:dev', false],
+    ['claude:local:iki', true],
+  ]);
+  assert.equal(feed.rows, 2);
+  // Every one but `iki` and `dev`: `tek` and the chat of Droid are short.
+  assert.deepEqual([feed.short, feed.empty, feed.scripted, feed.older, feed.forgotten, feed.gone], [2, 1, 1, 1, 1, 1]);
+  assert.equal(feed.unreadable, 1);
+  assert.ok(feed.subagents > 0);
+  const one = runFeed(h, ['--whole', '--cwd', '/baska']);
+  // `tek`, `iki`, `dev`, `makine` and the chat of Droid.
+  assert.equal(one.rows.pop().feed.elsewhere, 5);
+  assert.deepEqual(one.rows, []);
+});
+
 test(
   'warp: a cloud copy is listed for the local chat only when it says all that is here',
   { skip: SQLITE_SKIP },
