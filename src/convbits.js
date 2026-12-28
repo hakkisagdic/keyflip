@@ -441,9 +441,10 @@ function heapPop(heap) {
   return top;
 }
 
-// `active` is the ordered list of sources to rank: strings, or { id, place }
-// where `place` is the source's position in the search list (`keys`). With plain
-// strings the array order is the place.
+// `active` is the ordered list of sources to rank: strings, or { id, place, rows }
+// where `place` is the source's position in the search list (`keys`) and only the
+// first `rows` records are ranked (all when it is absent). With plain strings the
+// array order is the place.
 function select(bits, queryVec, active, want) {
   if (!bits || !bits.recordCount) return [];
   const tables = queryTables(queryVec, bits.dims);
@@ -455,7 +456,8 @@ function select(bits, queryVec, active, want) {
     const place = typeof entry === 'string' ? a : entry && entry.place != null ? entry.place : a;
     const s = bits.byId.get(id);
     if (!s || !s.count) continue;
-    for (let i = 0; i < s.count; i++) {
+    const rows = entry.rows == null ? s.count : Math.min(s.count, entry.rows);
+    for (let i = 0; i < rows; i++) {
       const score = scoreRecord(tables, bytes, (s.offset + i) * RECORD_SIZE);
       // Nearly every record of a large file ends here: no object is made for it.
       if (heap.length >= want && score < heap[0].score) continue;
