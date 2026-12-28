@@ -11,6 +11,7 @@ import * as appsignin from '../src/appsignin.js';
 import * as config from '../src/config.js';
 import * as desktoprestart from '../src/desktoprestart.js';
 import * as journal from '../src/kfagent/journal.js';
+import * as lock from '../src/lock.js';
 import * as profiles from '../src/profiles.js';
 
 delete process.env.KEYFLIP_ALLOW_KEYCHAIN_PROMPT;
@@ -428,5 +429,64 @@ test('the same for the restart that follows the CLI', async function (t) {
     assert.doesNotMatch(s.told.join('\n'), /not switched|could not/);
     assert.strictEqual(s.appFiles()[1], jar(madeAt('acct-b')));
     assert.strictEqual(desktoprestart.readPending(s.ctx), null);
+  }
+});
+
+test('another switch that comes in while the new account is being checked: one answer, and nobody is told two things', async function (t) {
+  const unknown = { atOpen: () => undefined }; // the app does not say yet which account it uses
+  const closing = (s) => s.told.filter((m) => /verified|wrong account|rolled back|failed/.test(m));
+
+  // It is still at work: this one says nothing and looks again later.
+  const busy = mac(t, unknown);
+  busy.request();
+  let held = null;
+  const other = { signedIn: async () => ((held = await lock.acquire(busy.ctx.configDir, { timeoutMs: 0 })), true) };
+  const wait = await busy.pass(other);
+  assert.strictEqual(wait.state, 'deferred', JSON.stringify(wait));
+  assert.deepStrictEqual(closing(busy), []);
+  held.release();
+  busy.log(Date.now(), listLine('acct-b'));
+  busy.uses('acct-b', Date.now());
+  const done = await busy.pass();
+  assert.strictEqual(done.state, 'restarted', JSON.stringify(done));
+  assert.deepStrictEqual(closing(busy), []);
+
+  // It is done: what the app shows now is its work.
+  for (const target of ['acct-a', 'acct-b']) {
+    const s = mac(t, unknown);
+    s.request();
+    const r = await s.pass({
+      signedIn: async function () {
+        assert.strictEqual(appauth.applyFromProfile(s.ctx, target).ok, true);
+        if (target === 'acct-a') s.log(Date.now(), listLine('acct-a'));
+        if (target === 'acct-a') s.uses('acct-a', Date.now());
+        return true;
+      },
+    });
+    assert.strictEqual(s.quits, 1, target + ' stays: ' + JSON.stringify(r));
+    assert.deepStrictEqual(closing(s), [], target);
+    assert.strictEqual(journal.listOpen(s.ctx).length, 0);
+    assert.match(journal.listAll(s.ctx).pop().reason, /another switch/);
+  }
+});
+
+test('a switch that another keyflip finished while this one looked keeps that answer', async function (t) {
+  for (const result of ['completed', 'stopped']) {
+    const s = mac(t);
+    s.request();
+    let end = 0;
+    const r = await s.pass({
+      detect: async function (ctx) {
+        const flow = journal.listOpen(ctx)[0];
+        if (!flow || flow.step !== 'verify') return { org: null, profile: 'acct-a', source: 'live', fallback: false };
+        journal.close(ctx, flow.id, result, { reason: 'told by the other one' });
+        end++;
+        return null;
+      },
+    });
+    assert.strictEqual(end, 1);
+    assert.strictEqual(r.state, result === 'completed' ? 'restarted' : 'apply-failed', JSON.stringify(r));
+    assert.strictEqual(journal.listAll(s.ctx).pop().result, result);
+    assert.ok(!s.told.some((m) => /verified/.test(m)), s.told.join('\n'));
   }
 });

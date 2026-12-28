@@ -2034,7 +2034,7 @@ async function processPendingAgent(ctx, deps) {
   ) {
     writeDesktopAccountUnknown(ctx, cacheOpts);
   }
-  if (out && out.result === 'completed' && !mapped.alreadyOn) {
+  if (out && out.result === 'completed' && !mapped.alreadyOn && !out.elsewhere) {
     const j = out.journal || {};
     const left = (j.limitSessions || []).concat(
       j.busySessions || [],

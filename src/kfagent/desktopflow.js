@@ -7,6 +7,7 @@
 // resume wakes every owner that waited or was cut. opts.gate === false turns the gate off (tests of the
 // other steps); opts.gate may also be an object with the switchgate functions to fake.
 import * as _appauth from '../appauth.js';
+import * as _appsignin from '../appsignin.js';
 import * as _sessionage from '../sessionage.js';
 import * as _appsessions from '../appsessions.js';
 import * as _config from '../config.js';
@@ -244,8 +245,8 @@ function checkCooldown(ctx, target, nowMs, minHours, opts) {
   return null;
 }
 
-// Longer than the look at the reopened app takes (appsignin.watch).
-const WATCH_HOLD_MS = 60000;
+// Longer than each of the two looks at the reopened app takes (appsignin.watch, desktoprestart.detectOnceTold).
+const WATCH_HOLD_MS = 90000;
 
 async function pollUntil(pred, waitMs, pollMs) {
   let waited = 0;
@@ -506,6 +507,29 @@ async function runSteps(ctx, opts, hold) {
     const moved = stepDone(rec, 'open') ? null : movedByHand();
     return moved ? await stopForPerson(moved) : null;
   }
+
+  // Another process ended the flow (`keyflip agent abort`, or a pass that went on with it): its answer stands.
+  function endedElsewhere() {
+    const seen = _journal.read(ctx, rec.id);
+    if (!seen || seen.status === 'open') return null;
+    const result = seen.result === 'completed' ? 'completed' : 'stopped';
+    return { result, step: seen.step, target: seen.target, reason: seen.reason, journal: seen, elsewhere: true };
+  }
+
+  // Did another switch come in between since this one put its login into the app, or is one at work? -> the answer of this
+  // pass, or null: go on, locked.
+  async function overtaken() {
+    const ended = endedElsewhere();
+    if (ended) return ended;
+    const out = await lockOut();
+    if (out) return endedElsewhere() || out;
+    const moved = movedByHand();
+    if (moved) return closeFlow('stopped', moved);
+    if (rec.put !== undefined && rec.put !== putNow())
+      return closeFlow('stopped', 'another switch of the desktop app came in between');
+    return null;
+  }
+  const putNow = () => (_appsignin.lastPut(ctx) || { id: null }).id;
 
   async function stopForPerson(why) {
     if (stepDone(rec, 'quit') && !isRunning()) await open();
@@ -1047,6 +1071,7 @@ async function runSteps(ctx, opts, hold) {
     }
     rec = _journal.advance(ctx, rec.id, 'swap', {
       status: 'done',
+      put: putNow(),
       nextStep: 'open',
       nowMs: now(),
     });
@@ -1102,10 +1127,8 @@ async function runSteps(ctx, opts, hold) {
     hold.release();
     const accepted =
       typeof opts.signedIn === 'function' ? await opts.signedIn(ctx, { since: openedAt, target: rec.target }) : null;
-    // `keyflip agent abort` can have ended the flow meanwhile: its answer stands.
-    const seen = _journal.read(ctx, rec.id);
-    if (seen && seen.status !== 'open')
-      return { result: 'stopped', step: seen.step, target: seen.target, reason: seen.reason, journal: seen };
+    const ended = endedElsewhere();
+    if (ended) return ended;
     const moved = movedByHand();
     if (moved) return closeFlow('stopped', moved);
     if (accepted === false)
@@ -1116,6 +1139,7 @@ async function runSteps(ctx, opts, hold) {
           rec.target +
           ' is no longer accepted. Sign in once.',
       );
+    if (typeof opts.signedIn === 'function') _journal.watching(ctx, rec.id, WATCH_HOLD_MS);
     let rawDet = null;
     try {
       rawDet = await detectRaw(ctx);
@@ -1123,7 +1147,11 @@ async function runSteps(ctx, opts, hold) {
       rawDet = null;
     }
     const det = normalizeDetect(rawDet, ctx, opts.profileForOrg);
-    if (det.fallback || det.shared || (!det.org && !det.profile)) {
+    const unknown = det.fallback || det.shared || (!det.org && !det.profile);
+    // The lock was free all the time: what the app shows can be the work of another switch, which gives its own answer.
+    const other = unknown || det.profile !== rec.target ? await overtaken() : endedElsewhere();
+    if (other) return other;
+    if (unknown) {
       return closeFlow(
         'unverified',
         det.fallback || det.shared

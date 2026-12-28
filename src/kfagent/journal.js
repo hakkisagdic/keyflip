@@ -190,6 +190,7 @@ function advance(ctx, id, step, update) {
   const reasonBefore = rec.reason;
   rec.steps[step] = entry;
   rec.step = update.nextStep || step;
+  if (update.put !== undefined) rec.put = update.put; // which login keyflip put into the app (appsignin.lastPut)
   if (update.previous !== undefined) rec.previous = update.previous;
   if (update.previousOrg !== undefined) rec.previousOrg = update.previousOrg;
   if (update.turnWaitStartedAt !== undefined) rec.turnWaitStartedAt = update.turnWaitStartedAt;
