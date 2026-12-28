@@ -304,6 +304,9 @@ test('a log that does not reach back to the last known sign-in is no proof, what
   fs.appendFileSync(long.ctx.claudeLogPath, (stamp(NOW - 1800e3) + ' [info] ' + 'x'.repeat(1000) + '\n').repeat(3000));
   long.log(NOW - 60e3, listLine('acct-a'));
   assert.strictEqual(named(long), 'acct-a');
+  // Nor is the last line about an account lost when the app has written 3 MB about other things since.
+  fs.appendFileSync(long.ctx.claudeLogPath, (stamp(NOW - 30e3) + ' [info] ' + 'x'.repeat(1000) + '\n').repeat(3000));
+  assert.strictEqual(named(long), 'acct-a');
 });
 
 test('off by default: the app is left alone and the Keychain is not asked', async function (t) {

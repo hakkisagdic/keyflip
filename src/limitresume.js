@@ -20,7 +20,7 @@
 //  - at most MAX_WAKES in WINDOW_MS for a session, and one that ended at a limit within WOKEN_MS of a wake waits for
 //    another switch.
 // Two saved copies of one account have the same limits, so they count as one. The state names accounts by their keyflip
-// name, as pace-state.json does. Of a login only the names of two variables are looked for; no value is kept or printed.
+// name, as pace-state.json does. Of a login only the names in OWN_LOGIN are looked for; no value is kept or printed.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -409,7 +409,8 @@ async function run(ctx, o, deps) {
   if (since <= start + 2000 && since > start - SETTLE_MS.darwin && !(last !== null && start - last < WOKEN_MS)) {
     const sent = sentAt(o.transcript);
     if (sent !== null && sent < since) justMoved = true;
-    else if (sent === null || mac) justMoved = !!(o.account && deps.hasRoom && (await deps.hasRoom(o.account)));
+    else if (sent === null || mac)
+      justMoved = !!(o.account && deps.hasRoom && (await deps.hasRoom(o.account).catch(() => false)));
   }
   const hit = justMoved ? liveBefore(ctx, o.account, start) : o.account;
   if (hit) st.hits[hit] = o.untilMs && o.untilMs > start ? o.untilMs : start + WINDOW_MS;
@@ -425,7 +426,10 @@ async function run(ctx, o, deps) {
     if (!alive(pid)) return no('the session has ended');
     if (readState(ctx, id).waiter !== st.waiter) return no('a later stop of this session waits');
     const at = readLiveSince(ctx) || 0;
-    if (at !== since) changed = true;
+    if (at !== since) {
+      changed = true;
+      justMoved = false; // another switch: what was said about the one before does not hold for this account
+    }
     if (!changed) continue;
     since = at;
     const rest = since + settle - now();

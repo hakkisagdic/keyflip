@@ -86,7 +86,7 @@ function noteOnSet(ctx, key, value) {
       RECORD +
       ' true'
     );
-  if (key !== SETTING || value !== true) return null;
+  if ((key !== SETTING && key !== RECORD) || value !== true || !on(SETTING)) return null;
   return taskNote(
     ctx,
     _profiles.list(ctx.configDir).filter((n) => _appauth.hasProfile(ctx, n)),

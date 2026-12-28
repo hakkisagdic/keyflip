@@ -237,7 +237,7 @@ function certainAccount(ctx, opts) {
   if (!own.accountUuid || !own.organizationUuid) return { why: 'the saved account has no id to compare with' };
   // Only the last line counts: a switch by keyflip leaves no line of a sign-out, just the first one of the next account.
   // The last one written, whatever its time: after the clock was set back it is older than lines before it.
-  const last = accountLines(ctx, 0, opts).pop();
+  const last = accountLines(ctx, 0, Object.assign({ bytes: WHOLE_LOG }, opts)).pop();
   if (!last || !(last.at >= Math.floor((live.signedInAt - SLACK_MS) / 1000) * 1000))
     return { why: "the app's log does not say which account it uses since its sign-in" };
   if (last.id !== own.accountUuid.toLowerCase()) return { why: "the app's log names another account than its sign-in" };

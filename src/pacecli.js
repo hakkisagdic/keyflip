@@ -72,7 +72,8 @@ async function readStdin(deps) {
 }
 
 // Which saved account a Claude Code session runs on: its CLAUDE_CONFIG_DIR is an account directory
-// (keyflip run --account), else the live login's account.
+// (keyflip run --account), else the live login's account. null for a session that was started with a login of its own:
+// its limit is not the one of the live account.
 async function sessionAccount(ctx, env) {
   if (
     env.KEYFLIP_ACCOUNT &&
@@ -91,6 +92,8 @@ async function sessionAccount(ctx, env) {
     return null;
   }
   try {
+    const { ownLogin } = await import('./limitresume.js');
+    if (ownLogin(ctx, Number(env.CLAUDE_PID) || undefined, env)) return null;
     const identity = await import('./identity.js');
     const id = await identity.resolveLive(ctx, { network: false });
     return (id && (id.name || id.likely)) || null;

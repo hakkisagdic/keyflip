@@ -160,6 +160,16 @@ test('the setting does nothing while desktop.resumeAfterSwitch is off, and that 
   assert.match(await set('desktop.resumeAfterSwitch', 'false'), /desktop\.resumeAfterSwitch is off/);
 });
 
+test('switching the record on last says that the scheduled task is missing, too', async function (t) {
+  const m = mac(t);
+  const set = (key, value) => run(m.ctx, ['config', 'set', key, value]);
+  await set('desktop.resumeAfterSwitch', 'false');
+  assert.match(await set('desktop.resumeAtLimit', 'true'), /desktop\.resumeAfterSwitch is off/);
+  assert.match(await set('desktop.resumeAfterSwitch', 'true'), /will not go on by themselves/);
+  await set('desktop.resumeAtLimit', 'false');
+  assert.doesNotMatch(await set('desktop.resumeAfterSwitch', 'true'), /go on/);
+});
+
 test('after a switch one line says how many sessions wait, and nothing when the task is there or nobody waits', async function (t) {
   for (const source of ['desktop-quota', undefined]) {
     for (const [ready, waits] of [

@@ -338,6 +338,14 @@ test('a limit that arrives right after the switch belongs to the old account', a
   assert.deepStrictEqual(lr.readState(w.ctx, ID).hits, {});
 });
 
+test('another switch before the first look: the mark on that account counts again', async function () {
+  const w = world({ 0.05: (x) => x.switchTo('third') });
+  w.switchTo('fresh');
+  w.nowMs += 10000;
+  await pace.noteLimit(w.ctx, 'third', 'quota', { nowMs: w.nowMs, untilMs: T0 + 3 * HOUR });
+  assert.strictEqual((await w.go({ untilMs: T0 + HOUR })).resume, false);
+});
+
 test('a limit of the new account, right after the switch, is waited out like any other', async function () {
   const at = {
     20: function (x) {

@@ -270,6 +270,10 @@ test('what makes keyflip change the account by itself has the same gate', async 
     ['keyflip_config_set', { key: 'desktop.turnWaitSeconds', value: '0', confirm: true }],
     ['keyflip_config_set', { key: 'desktop.exhaustedGraceMinutes', value: '0', confirm: true }],
     ['keyflip_config_set', { key: 'desktop.idleQuietSeconds', value: '0', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.ignoreBusyTaskNames', value: '["work"]', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.cpuBusyPercent', value: '800', confirm: true }],
+    ['keyflip_config_set', { key: 'desktop.pendingMaxHours', value: '0', confirm: true }],
+    ['keyflip_config_unset', { key: 'desktop.criticalWaitSeconds', confirm: true }],
     ['keyflip_config_unset', { key: 'autoswitch.group', confirm: true }],
   ];
   for (const [allow, opts, open] of [
@@ -298,6 +302,8 @@ test('what makes keyflip change the account by itself has the same gate', async 
       ['keyflip_autoswitch_service', { action: 'status', confirm: true }],
       ['keyflip_autoswitch_service', { action: 'remove', confirm: true }],
       ['keyflip_config_set', { key: 'conv.embedBatch', value: '8', confirm: true }],
+      ['keyflip_config_set', { key: 'desktop.resumeAfterSwitch', value: 'true', confirm: true }],
+      ['keyflip_config_set', { key: 'desktop.resumeAtLimit', value: 'false', confirm: true }],
     ])
       assert.doesNotMatch(text(await mcp.handle(ctx, msg(tool, args), opts)), /over (remote )?MCP/, tool);
   }
