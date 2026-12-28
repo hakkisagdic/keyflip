@@ -190,6 +190,7 @@ function advance(ctx, id, step, update) {
   const reasonBefore = rec.reason;
   rec.steps[step] = entry;
   rec.step = update.nextStep || step;
+  if (update.put !== undefined) rec.put = update.put; // which login keyflip put into the app (appsignin.lastPut)
   if (update.previous !== undefined) rec.previous = update.previous;
   if (update.previousOrg !== undefined) rec.previousOrg = update.previousOrg;
   if (update.turnWaitStartedAt !== undefined) rec.turnWaitStartedAt = update.turnWaitStartedAt;
@@ -218,6 +219,12 @@ function advance(ctx, id, step, update) {
       .filter(Boolean)
       .slice(0, 100);
   }
+  // Ids of open sessions that stood at a usage limit when Claude was closed (limitstopped.js).
+  if (Array.isArray(update.limitSessions))
+    rec.limitSessions = update.limitSessions
+      .filter((s) => typeof s === 'string' && s)
+      .map((s) => sanitizeText(s, home))
+      .slice(0, 100);
   if (update.busySkipped !== undefined) {
     const n = Number(update.busySkipped);
     rec.busySkipped = isFinite(n) && n > 0 ? Math.floor(n) : 0;

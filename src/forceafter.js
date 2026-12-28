@@ -108,6 +108,25 @@ function isTurnEdge(line) {
   return !Array.isArray(c) || !c.some((b) => b && b.type === 'tool_result');
 }
 
+// The last such line at the end of a transcript, parsed, or null. counts(line): leave others out.
+const EDGE_BYTES = 512 * 1024;
+function lastEdge(file, counts) {
+  const fd = fs.openSync(file, 'r');
+  let text;
+  try {
+    const size = fs.fstatSync(fd).size;
+    const buf = Buffer.alloc(Math.min(size, EDGE_BYTES));
+    text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, size - buf.length)).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  const edges = text
+    .split('\n')
+    .filter(isTurnEdge)
+    .map((l) => JSON.parse(l));
+  return (counts ? edges.filter(counts) : edges).pop() || null;
+}
+
 function readBytes(file, from, to) {
   const fd = fs.openSync(file, 'r');
   try {
@@ -653,6 +672,9 @@ export {
   UNASKED,
   REQUEST,
   inTurn,
+  isTurnEdge,
+  lastEdge,
+  transcriptOf,
   parse,
   describe,
   identify,

@@ -170,6 +170,7 @@ import * as _apicredits from './apicredits.js';
 import * as _recall from './recall.js';
 import * as _llm from './llm.js';
 import * as _keyfile from './keyfile.js';
+import * as _resumetask from './resumetask.js';
 import * as _leakscan from './leakscan.js';
 import * as _secretpolicy from './secretpolicy.js';
 import * as _chains from './chains.js';
@@ -5600,13 +5601,16 @@ function cmdConfig(ctx, rest) {
       }
       // A key-file PATH: say whether the file passes the checks (opened and stat'ed, never read).
       const kf = key === 'llm.key_file' && val ? _keyfile.check(val) : null;
+      const note = _resumetask.noteOnSet(ctx, key, val);
       if (JSON_MODE) {
         const out = { key: key, value: val };
         if (kf) Object.assign(out, { usable: kf.ok, reason: kf.ok ? null : kf.reason });
+        if (note) out.note = note;
         jsonOut({ set: out });
         return;
       }
       print(style.ok('✅') + ' ' + key + ' = ' + JSON.stringify(val));
+      if (note) print(style.warn('·') + ' ' + note);
       if (kf) print(kf.ok ? style.ok('✓') + ' usable' : style.warn('·') + ' not usable: ' + kf.message);
       return;
     }
@@ -11226,12 +11230,18 @@ async function cmdAgent(ctx, rest) {
     print('  keyflip agent install | uninstall              The launchd agent dev.keyflip.agent for that loop');
     print('  keyflip agent supervisor [--json]              Is the loop running, and its last tick');
     print(
+      '  keyflip agent switch [<account>] [--surface cli|app|all]  Change the account (default: the one with room)',
+    );
+    print(
+      '  keyflip agent ask "<request>"                  The same in your own words, through the model of the agent',
+    );
+    print(
       '  keyflip agent ab [--log <file>] [--arms A,B,C,D] [--endpoint <url>] [--mismatches <file>] [--k4 <file>] [--json]',
     );
     return;
   }
   return fail(
-    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | wait | ab | run [--once] | install | uninstall | supervisor>',
+    'usage: keyflip agent <status [--json] | rehearse [--to <account>] [--dry-run] | abort | wait | ab | run [--once] | install | uninstall | supervisor | switch [<account>] | ask "<request>">',
   );
 }
 

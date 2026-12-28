@@ -129,7 +129,14 @@ The server stops on Ctrl-C (SIGINT) or SIGTERM. Run it under your own service ma
 - `all`: every tool, mutating ones included, still minus the denylist and minus read-only tools nobody has reviewed. Those
   are never opened by `all`; they are reachable only by their exact name.
 - an exact tool name: that tool, whatever its annotations. This is the only way to expose a mutating tool
-  next to `readonly`, or a denylisted tool: `--tools readonly,keyflip_switch`.
+  next to `readonly`, or a denylisted tool: `--tools readonly,keyflip_refresh`.
+
+The tools that change the Claude account (`keyflip_switch`, `keyflip_next`, `keyflip_autoswitch_tick`,
+`keyflip_fleet_switch`, and `keyflip_fleet_push` with `apply`) are refused over HTTP even when they are named and
+whatever `mcp.accountSwitch` says. So are installing the autoswitch service and changing the settings that decide when it
+moves. One way stays: a tool that starts commands, such as `keyflip_run_start`, can start `keyflip <account>` too, and
+keyflip cannot tell which command does that. Expose such a tool (`--tools all`, or its name) only to a client that may do
+anything your user may do here.
 
 A tool outside the set is missing from `tools/list` and a call to it answers `unknown tool`. Over HTTP,
 `redact: false` is refused, and so is `answer: true` of `keyflip_recall` (it spends a model call).

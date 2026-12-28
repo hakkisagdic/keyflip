@@ -14,11 +14,13 @@ only when the restart actually went ahead and at least one id was known:
   "from": "work@example.com",
   "to": "backup@example.com",
   "sessions": ["local_0123…", "local_4567…"],
+  "since": { "local_0123…": 1765500000000, "local_4567…": 1765500000000 },
   "skipped": 1
 }
 ```
 
 `at` is epoch milliseconds, `sessions` holds `hostSessionId` values (`local_<uuid>`),
+`since` says when each of them was recorded (a session whose conversation went on after that is left out),
 and `skipped` counts working sessions that had no `hostSessionId` and therefore cannot
 be messaged. A second restart within 24 h merges its ids into the unacked ones; the
 record expires after 24 h. `to` is `null` when Claude was restarted but the account was
@@ -43,6 +45,27 @@ this instruction:
 >   that one id. If an ack fails, stop and leave the remaining ids for the next run.
 >
 > Never list, read, or send anything from the interrupted conversations themselves.
+
+## Setting it up, once for every account
+
+keyflip cannot make this task. The app documents one file, `~/.claude/scheduled-tasks/<name>/SKILL.md`, and
+that file holds the instructions only: "Schedule, folder, and enabled state are not in this file: change them
+through the Edit form or ask Claude" ([Desktop scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks)).
+The rest is in the app's own store, without a documented form and with the permissions of the task in it, so
+keyflip never writes there.
+
+Claude can do it: in a local session of the desktop app, ask it to create a scheduled task named
+`keyflip-desktop-resume` that runs every 10 minutes with the instruction above. Then press **Run now** once and
+allow what it asks for, or its first real run waits for that permission.
+
+The app keeps the list of tasks in a folder per account
+(`<appData>/claude-code-sessions/<account>/<org>/scheduled-tasks.json`; seen, not documented). A task that was
+set up while the app was on one account may therefore be missing after a switch to another: do it on each.
+
+keyflip looks at both files, without changing them, and says so when the task is missing, paused or not listed
+for an account, or when it cannot tell: when `desktop.resumeAtLimit` is switched on (all saved accounts with a
+desktop login), and in one notification after a switch that left such sessions waiting (the new account).
+"Switched on" does not mean that the runs may send: that is not in the file.
 
 ## Checking by hand
 

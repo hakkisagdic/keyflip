@@ -6,6 +6,8 @@ import fs from 'fs';
 import path from 'path';
 import { atomicWrite } from './fsutil.js';
 import * as _config from './config.js';
+import { readDefaultSessions } from './desktopguard.js';
+import { lastEdge, transcriptOf } from './forceafter.js';
 import * as _ledger from './ledger.js';
 import * as _log from './log.js';
 
@@ -33,6 +35,40 @@ function cleanSessionIds(list) {
   });
   return out.slice(0, RESUME_MAX_SESSIONS);
 }
+// Where the transcript of a Desktop session is: its live process says so, else the app's own record of it.
+function transcriptById(ctx, id, live) {
+  const s = live.find((x) => x.hostSessionId === id);
+  if (s) return transcriptOf(ctx, s);
+  if (!ctx.appDataDir || !/^[A-Za-z0-9_-]+$/.test(id)) return null;
+  const root = path.join(ctx.appDataDir, 'claude-code-sessions');
+  const under = (dir) => fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory());
+  for (const a of under(root))
+    for (const o of under(path.join(root, a.name))) {
+      const file = path.join(root, a.name, o.name, id + '.json');
+      if (!fs.existsSync(file)) continue;
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return transcriptOf(ctx, { sessionId: j.cliSessionId, cwd: j.cwd });
+    }
+  return null;
+}
+
+// Which of the ids in a record still wait? One whose conversation went on since it was written down (a prompt, an
+// answer, an interrupt) belongs to its person again, or is done. One that nothing is known about waits.
+function stillWaiting(ctx, rec) {
+  const live = readDefaultSessions(ctx);
+  return rec.sessions.filter(function (id) {
+    const since = rec.since && rec.since[id];
+    if (typeof since !== 'number') return true;
+    try {
+      const file = transcriptById(ctx, id, live);
+      const last = file && lastEdge(file, (o) => o.message.model !== '<synthetic>'); // that one Claude Code wrote itself
+      return !(last && Date.parse(last.timestamp) > since);
+    } catch {
+      return true;
+    }
+  });
+}
+
 function skippedCount(d) {
   const n = d && d.skipped;
   return typeof n === 'number' && isFinite(n) && n > 0 ? Math.floor(n) : 0;
@@ -85,12 +121,13 @@ function readResume(ctx, opts) {
       to: rec.to === undefined ? null : rec.to,
       sessions: rec.sessions.slice(),
       skipped: rec.skipped === undefined ? 0 : Math.floor(rec.skipped),
+      since: rec.since && typeof rec.since === 'object' && !Array.isArray(rec.since) ? rec.since : {},
     },
   };
 }
 // Write only for a restart with at least one id. Never throws: a full disk or a bad config
 // must not undo a restart that already happened. A second restart inside 24 h keeps the ids of the
-// first that were not acked yet (a live union, never a replacement that drops work).
+// first that were not acked yet and still wait (a live union, never a replacement that drops work).
 // opts.early: written before the quit, so that a process killed on the way loses nothing. The caller writes it again
 // when the restart is done, or takes it back (takeBackResume) when Claude stayed open.
 function writeResumeRecord(ctx, data, opts) {
@@ -98,13 +135,18 @@ function writeResumeRecord(ctx, data, opts) {
   if (!wanted(ctx)) return null;
   const at = opts.nowMs !== undefined ? opts.nowMs : Date.now();
   const prev = readResume(ctx, { nowMs: at });
-  const previous = prev.record ? cleanSessionIds(prev.record.sessions) : [];
-  const ids = cleanSessionIds(previous.concat(data && data.sessions ? data.sessions : []));
+  const cut = cleanSessionIds(data && data.sessions);
+  const wait = prev.record ? cut.concat(stillWaiting(ctx, prev.record)) : [];
+  const previous = prev.record ? prev.record.sessions.filter((id) => wait.indexOf(id) !== -1) : [];
+  const ids = cleanSessionIds(previous.concat(cut));
   if (!ids.length) return null;
   const skipped = (prev.record ? prev.record.skipped || 0 : 0) + skippedCount(data);
   const to = data && typeof data.to === 'string' && data.to ? data.to : null;
   const from = data && typeof data.from === 'string' && data.from ? data.from : null;
-  const rec = { at: at, from: from, to: to, sessions: ids, skipped: skipped };
+  // Counted from now, not from when the restart began: what the quit itself wrote into a transcript is no sign of a person.
+  const since = {};
+  ids.forEach((id) => (since[id] = cut.indexOf(id) !== -1 ? Date.now() : prev.record.since[id]));
+  const rec = { at: at, from: from, to: to, sessions: ids, skipped: skipped, since: since };
   try {
     atomicWrite(resumePath(ctx), JSON.stringify(rec, null, 2) + '\n', 0o600);
   } catch (e) {
@@ -130,6 +172,21 @@ function writeResumeRecord(ctx, data, opts) {
   return rec;
 }
 
+// Right before Claude is closed: take out what does not wait any more, while the sessions still say who they are.
+function pruneResume(ctx, opts) {
+  const rec = readResume(ctx, opts).record;
+  if (!rec) return;
+  const left = stillWaiting(ctx, rec);
+  if (left.length === rec.sessions.length) return;
+  try {
+    if (left.length)
+      atomicWrite(resumePath(ctx), JSON.stringify(Object.assign(rec, { sessions: left }), null, 2) + '\n', 0o600);
+    else fs.rmSync(resumePath(ctx), { force: true });
+  } catch {
+    /* the reader looks again */
+  }
+}
+
 // Undo an early record: Claude did not quit, so nothing was cut. `before` is the record there was before it (or null);
 // what was acked since stays acked.
 function takeBackResume(ctx, before, opts) {
@@ -150,4 +207,13 @@ function takeBackResume(ctx, before, opts) {
   }
 }
 
-export { resumePath, cleanSessionIds, skippedCount, readResume, writeResumeRecord, takeBackResume };
+export {
+  resumePath,
+  cleanSessionIds,
+  skippedCount,
+  readResume,
+  stillWaiting,
+  pruneResume,
+  writeResumeRecord,
+  takeBackResume,
+};

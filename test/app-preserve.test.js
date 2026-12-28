@@ -165,6 +165,7 @@ test('the files of two accounts that a failed switch left are not saved, until a
 
   assert.strictEqual(appauth.applyFromProfile(ctx, 'other').ok, true);
   assert.deepStrictEqual(fs.readdirSync(path.dirname(appJson(ctx))).sort(), [
+    '.last-put',
     'other.cookies',
     'other.json',
     'yahoo.cookies',

@@ -1756,6 +1756,18 @@ Agents shouldn't have to guess the CLI — keyflip speaks **MCP**:
 claude mcp add keyflip -- keyflip mcp     # or see: keyflip mcp --setup
 ```
 
+**Changing the account over MCP** is off by default. `keyflip config set mcp.accountSwitch agent` opens it for keyflip's own
+agent only: when an account is over `autoswitch.threshold` (the desktop app: `autoswitch.appThreshold`) the agent calls
+`keyflip_switch` through keyflip's MCP server and moves to the account with the most room. It waits while a session works,
+does nothing when it cannot tell which account is live, and makes at most two changes in five hours. `keyflip agent switch`
+and `keyflip agent ask "switch to work"` do it when you ask. `local` opens it for every program connected on this machine;
+together they make three changes in five hours, then `keyflip <account>` and `keyflip agent switch` go on, which are not
+counted. HTTP never gets it. Installing the autoswitch service and changing the settings that decide when it moves need
+`local` too. The setting is changed in a terminal only: it is in no history and no backup, so `undo`, `restore` and
+`backup restore` leave it as it is. It is a rule for the account tools, not a wall: a program that may run commands
+(a shell, or `keyflip_run_start`) can run `keyflip <account>`. Reading (`keyflip_status`, `keyflip_list`,
+`keyflip_switch_plan`) stays open.
+
 **The full CLI surface is exposed as 160+ MCP tools**, so an agent can do
 everything without shelling out — accounts (`keyflip_status/list/switch/next/add/account_remove`),
 providers (`keyflip_providers`, `keyflip_provider_use/add/remove`, `keyflip_test_provider`,
@@ -1822,7 +1834,7 @@ keyflip mcp token revoke <id>
 By default (`--tools readonly`) only read-only tools that were reviewed for remote use are exposed, not the ones that
 touch credentials, read caller-named files or spend a key. What tools were given and what they printed is not sent (only
 `--tool-content` on the server's command line changes that), and known secrets and e-mail addresses are masked in every answer. A mutating tool is reachable only when you name
-it: `--tools readonly,keyflip_switch`. `--tools all` adds every mutating tool but still never a denylisted
+it: `--tools readonly,keyflip_refresh`; one that changes the Claude account is refused over HTTP in any case. `--tools all` adds every mutating tool but still never a denylisted
 one; a denylisted tool opens only by its exact name. Host/Origin headers are checked against an allow-list (DNS-rebinding
 guard; add hosts with `--allow-host`), wrong passwords back off and lock, and every remote call is written to
 the action log (time, client, tool; never arguments). Details and the full denylist with reasons:
@@ -2007,6 +2019,8 @@ keyflip run --account work --model fable -- claude -p "…"  # a named account (
 keyflip run --account auto --fallback keysmith-free -- claude -p "…"  # no account free: a provider profile
 keyflip agent install        # once: keyflip's own supervision loop under launchd (dev.keyflip.agent)
 keyflip agent run --once     # one pass by hand
+keyflip config set mcp.accountSwitch agent   # once: the agent may change the account (off by default)
+keyflip agent switch [<account>] [--surface cli|app|all]   # have it change the account now; default: the one with room
 keyflip quota --live         # every provider: a reading with source and age, or why there is none
 ```
 
@@ -2064,6 +2078,23 @@ keyflip quota --live         # every provider: a reading with source and age, or
 - **Plugin hooks.** The Claude Code plugin adds a `SessionStart` hook (the
   session's account and its pace as context) and a `StopFailure` hook (records
   a 429 by kind). It never swaps the credential of a running session.
+- **A session that stopped at a limit goes on after the switch**
+  (`keyflip config set pace.resumeAfterSwitch true`, off by default). An open
+  terminal session uses the new account from its next request on, but one that
+  waits at a usage limit sends none: it ends its wait and stands until you write
+  something. With the setting on, the plugin's second `StopFailure` hook waits
+  in the background and lets the session go on once keyflip moved the login,
+  with one notice. It touches no session that works, goes on at most twice in
+  five hours, and never on an account at whose limit the session stopped
+  before. A limit that comes in within seconds of a switch wakes it only when it
+  was still the old account's; otherwise it waits for the next switch. It goes on only while the session still shows the conversation that
+  stopped: after `/clear`, `/resume` or `/rewind` it is left alone, and so it is
+  when only a subagent met the limit. Not for the desktop app, an editor,
+  `claude -p`, or a session with a config directory or a login of its own
+  (`CLAUDE_CODE_OAUTH_TOKEN`). Two saved copies of one account count as one.
+  `autoContinueAtUsageLimit: false` turns it off too, in any Claude settings that
+  hold for the session, `--settings` included. Sessions that were open before the plugin was
+  updated need a restart.
 - Settings: `pace.hardStopPct` (98), `pace.reservePct` (5),
   `pace.jobBurnPctPerHour` (2), `pace.takeMorePct` (20), `pace.urgencyHours`
   (48), `pace.burnWindowHours` (24), `agent.intervalMinutes` (10),

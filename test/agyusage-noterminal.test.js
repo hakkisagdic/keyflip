@@ -63,10 +63,11 @@ function alive(pid) {
     return e.code === 'EPERM';
   }
   // A container whose first process reaps nothing keeps a killed process as a zombie: it is gone, only its row is left.
+  // A row that cannot be read any more was removed after the signal above: gone too. macOS has no such rows at all.
   try {
     return !/^\d+ \(.*\) Z /s.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'));
   } catch {
-    return true;
+    return !fs.existsSync('/proc/self/stat');
   }
 }
 

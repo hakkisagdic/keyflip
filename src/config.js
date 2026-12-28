@@ -8,6 +8,10 @@
 // single seam. A tampered/hand-edited file can never inject an unknown key, a
 // dangerous type, or a prototype-polluting key: every map is Object.create(null)
 // and every stored value is re-validated against the SCHEMA on read.
+//
+// A setting marked `ownerOnly` is a permission of the owner on this machine. It lives in <configDir>/.config-owner.json,
+// which no history and no backup holds (vcs.js, backup.js), and counts from there only: undo, restore and a restored
+// backup cannot give it an older value.
 import path from 'path';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import { DEFAULT_CATEGORIES as PII_DEFAULT_CATEGORIES } from './pii.js';
@@ -146,6 +150,13 @@ SCHEMA['desktop.resumeAfterSwitch'] = {
     'After a restart of Claude Desktop for an exhausted account, record the Desktop session ids it ' +
     'interrupted so a scheduled task can offer to resume them (`keyflip desktop resume-pending`).',
 };
+SCHEMA['desktop.resumeAtLimit'] = {
+  type: 'bool',
+  default: false,
+  help:
+    'Also record the open Desktop sessions that stand at a usage limit when a switch restarts Claude Desktop, so that ' +
+    'the same scheduled task lets them go on with the new account.',
+};
 SCHEMA['desktop.ignoreBusyTaskNames'] = {
   type: 'stringArray',
   default: ['keyflip-desktop-resume'],
@@ -160,6 +171,13 @@ SCHEMA['desktop.turnWaitSeconds'] = {
   min: 0,
   max: 86400,
   help: 'Maximum seconds the desktop agent waits at a busy turn edge before proceeding to quit.',
+};
+SCHEMA['desktop.switchWithoutKeychain'] = {
+  type: 'bool',
+  default: false,
+  help:
+    'Let background switches of the Claude desktop app go on without the Keychain key (macOS): only when the ' +
+    "app's sign-in, its log and its organization list all name the same saved account, and only while no session works.",
 };
 SCHEMA['desktop.forceAfterSeconds'] = {
   type: 'int',
@@ -687,6 +705,11 @@ SCHEMA['pace.switchOnLimit'] = {
   default: false,
   help: 'Run every account to its real usage limit: no % threshold, reserve or safe-rate job cap (an account rests only at 100 %), and a usage-limit answer switches (headless jobs resume on the next account; the daemon and the StopFailure hook swap the CLI login). KEYFLIP_SWITCH_ON_LIMIT=1|0 overrides.',
 };
+SCHEMA['pace.resumeAfterSwitch'] = {
+  type: 'bool',
+  default: false,
+  help: 'A terminal session of Claude Code that stopped at a usage limit goes on by itself after keyflip moved the login to another account (needs the Claude Code plugin; at most twice in 5 hours for a session, never back on an account it stopped on).',
+};
 SCHEMA['pace.jobBurnPctPerHour'] = {
   type: 'int',
   default: 2,
@@ -1107,6 +1130,17 @@ SCHEMA['backups.trashAfterDays'] = {
   max: 365,
   help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
 };
+SCHEMA['mcp.accountSwitch'] = {
+  type: 'enum',
+  values: ['off', 'agent', 'local'],
+  default: 'off',
+  ownerOnly: true,
+  help:
+    'Who may change the account over MCP (keyflip_switch and the other switching tools): off (nobody), agent (only ' +
+    "keyflip's own agent, which then also leaves an account that is over its threshold), or local (every program " +
+    'connected on this machine too, together three times in five hours). Never over HTTP. Can only be changed in a ' +
+    'terminal, and undo, restore or a backup never bring an older value back.',
+};
 SCHEMA['mcp.staleCode'] = {
   type: 'enum',
   values: ['delegate', 'refuse', 'warn', 'off'],
@@ -1474,32 +1508,42 @@ function normalize(parsed) {
   return out;
 }
 
+const OWNER_FILE = '.config-owner.json';
+const isOwnerOnly = (key) => !!(hasKey(key) && SCHEMA[key] && SCHEMA[key].ownerOnly);
+const fileFor = (ctx, ownerOnly) => (ownerOnly ? path.join(ctx.configDir, OWNER_FILE) : configPath(ctx));
+
+// The stored settings of one of the two files. A MISSING file is empty, a CORRUPT one THROWS, so a
+// read-modify-write never silently clobbers the user's real config.
+function load(ctx, ownerOnly) {
+  const map = normalize(readJsonForWrite(fileFor(ctx, ownerOnly)));
+  Object.keys(map).forEach(function (k) {
+    if (isOwnerOnly(k) !== ownerOnly) delete map[k];
+  });
+  return map;
+}
+
 // Guarded read (never throws): missing OR corrupt -> empty overrides. Returns the
 // null-prototype map of STORED overrides only (not merged with defaults).
 function readAll(ctx) {
-  let parsed;
-  try {
-    parsed = readJsonForWrite(configPath(ctx));
-  } catch (e) {
-    return Object.create(null);
-  }
-  return normalize(parsed);
+  const out = Object.create(null);
+  [false, true].forEach(function (ownerOnly) {
+    try {
+      Object.assign(out, load(ctx, ownerOnly));
+    } catch {
+      /* the settings of that file have their defaults */
+    }
+  });
+  return out;
 }
 
-// Read-for-write: a MISSING file is empty, but a CORRUPT file THROWS so a
-// read-modify-write never silently clobbers the user's real config.
-function loadForWrite(ctx) {
-  return normalize(readJsonForWrite(configPath(ctx)));
-}
-
-function save(ctx, map) {
+function save(ctx, map, ownerOnly) {
   const out = {}; // key-sorted for stable diffs
   Object.keys(map)
     .sort()
     .forEach(function (k) {
       out[k] = map[k];
     });
-  atomicWrite(configPath(ctx), JSON.stringify(out, null, 2), 0o600);
+  atomicWrite(fileFor(ctx, ownerOnly), JSON.stringify(out, null, 2), 0o600);
 }
 
 // get(ctx, key) -> the stored value if present (and valid), else the schema default.
@@ -1533,18 +1577,18 @@ function set(ctx, key, rawValue) {
   const src = parkPatternSource(key);
   if (src !== null) {
     const value = coerceStringArray(rawValue);
-    const map = loadForWrite(ctx); // throws (no write) if the file is corrupt
+    const map = load(ctx, false); // throws (no write) if the file is corrupt
     const next = clonePatternMap(map['pools.parkPatterns']);
     next[src] = value.slice();
     map['pools.parkPatterns'] = clonePatternMap(next);
-    save(ctx, map);
+    save(ctx, map, false);
     return value.slice();
   }
   const schema = schemaFor(key);
   const value = coerce(schema, rawValue);
-  const map = loadForWrite(ctx); // throws (no write) if the file is corrupt
+  const map = load(ctx, isOwnerOnly(key)); // throws (no write) if the file is corrupt
   map[key] = cloneValue(schema, value);
-  save(ctx, map);
+  save(ctx, map, isOwnerOnly(key));
   return cloneValue(schema, value);
 }
 
@@ -1553,7 +1597,7 @@ function set(ctx, key, rawValue) {
 function unset(ctx, key) {
   const src = parkPatternSource(key);
   if (src !== null) {
-    const map = loadForWrite(ctx);
+    const map = load(ctx, false);
     const pm = map['pools.parkPatterns'];
     const had = !!(pm && Object.prototype.hasOwnProperty.call(pm, src));
     if (had) {
@@ -1561,16 +1605,16 @@ function unset(ctx, key) {
       delete next[src];
       if (Object.keys(next).length) map['pools.parkPatterns'] = next;
       else delete map['pools.parkPatterns'];
-      save(ctx, map);
+      save(ctx, map, false);
     }
     return had;
   }
   schemaFor(key);
-  const map = loadForWrite(ctx);
+  const map = load(ctx, isOwnerOnly(key));
   const had = Object.prototype.hasOwnProperty.call(map, key);
   if (had) {
     delete map[key];
-    save(ctx, map);
+    save(ctx, map, isOwnerOnly(key));
   }
   return had;
 }

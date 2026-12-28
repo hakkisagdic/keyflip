@@ -794,7 +794,9 @@ test('skills: the task skills load with their allowed tools; keyflip skill is th
   const reg = toolloop.registry(ctx, {});
   Object.keys(s.tasks).forEach(function (n) {
     s.tasks[n].allowedTools.forEach(function (t) {
-      assert.ok(toolloop.permitted(s.tasks[n], reg, t).ok, n + ': ' + t);
+      // switch_account answers a person only (agent-switch.test.js)
+      const opts = { person: t === 'switch_account' };
+      assert.ok(toolloop.permitted(s.tasks[n], reg, t, opts).ok, n + ': ' + t);
     });
   });
   // an owner skill overrides by name
@@ -873,6 +875,11 @@ test('tool loop: allowed tools run, others are denied, no tool can spend money o
   // no registered tool is of a money class
   const reg = toolloop.registry(ctx, {});
   Object.keys(reg).forEach(function (k) {
+    if (reg[k].risk === 'switch') {
+      // and one that changes the account runs for no skill of the loop
+      assert.strictEqual(toolloop.permitted({ allowedTools: [k] }, reg, k).ok, false, k);
+      return;
+    }
     assert.ok(['read', 'recommend', 'renew'].indexOf(reg[k].risk) !== -1, k);
   });
 });

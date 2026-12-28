@@ -2,14 +2,16 @@
 //
 // A claude.ai session cookie cannot be renewed without a person, and the server may refuse a saved one:
 // then the app drops it and shows its sign-in screen, although the switch put every file in place. This
-// module answers three questions, none of which opens a Keychain window by itself:
+// module answers four questions, none of which opens a Keychain window by itself:
 //   watch()    did the app keep the sign-in it was opened with, or was it refused?
 //   sameAs()   which saved account is this sign-in, when it is one keyflip saved or put there itself?
 //   saveNew()  a sign-in made by hand since then: save it to its account, when it is certain whose it is.
+//   certainAccount()  which saved account is the app on, for a pass that may not ask for the Keychain key?
 // Read: cookie names and times, the app's dated organization list, and the sign-in lines and account ids of its
 // log. Never read or printed: a cookie value or a token.
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import * as appauth from './appauth.js';
 import { atomicWrite } from './fsutil.js';
 import * as profiles from './profiles.js';
@@ -27,6 +29,8 @@ const SLACK_MS = 2000;
 // A cookie file that is still behind the log after this long will not catch up by itself: the person is told.
 const STALE_MS = 10 * 60000;
 const LOG_BYTES = 2 * 1024 * 1024;
+// To find the line of the last switch, which can be weeks old.
+const WHOLE_LOG = 64 * 1024 * 1024;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
 const nap = (ms) =>
@@ -37,7 +41,8 @@ const nap = (ms) =>
 // The lines the app logged from `since` (epoch ms) on. The log has one-second stamps.
 function logLines(ctx, since, opts) {
   const file = sessionage.claudeLogPath(ctx);
-  const text = opts && opts.log !== undefined ? opts.log : file ? sessionage.tail(file, LOG_BYTES) : '';
+  const text =
+    opts && opts.log !== undefined ? opts.log : file ? sessionage.tail(file, (opts && opts.bytes) || LOG_BYTES) : '';
   const from = Math.floor(since / 1000) * 1000;
   let on = false;
   return String(text || '')
@@ -218,6 +223,108 @@ function loggedAccount(ctx, signedInAt, opts) {
   return { account: account, org: orgs.size ? Array.from(orgs)[0] : null, at: last.at };
 }
 
+// The saved account the app is on, told without the Keychain key, or why that is not certain. A switch saves the login it
+// replaces under this name, so a guess is never good enough: every sign that keyflip can read has to name the same one.
+//   the cookie    made at the very moment of exactly one saved sign-in
+//   the app's log  its last line about an account names that one and its organization
+//   the app's list of organizations  its newest one is that organization (one sign-in can use several)
+// -> { account } or { why }, a few words without a name
+function certainAccount(ctx, opts) {
+  const live = ctx.appDataDir ? liveTimes(ctx) : null;
+  const name = live ? sameAs(ctx) : null;
+  if (!name) return { why: 'its sign-in is not exactly one that keyflip has saved' };
+  const own = accountOf(ctx, name);
+  if (!own.accountUuid || !own.organizationUuid) return { why: 'the saved account has no id to compare with' };
+  // Only the last line counts: a switch by keyflip leaves no line of a sign-out, just the first one of the next account.
+  // The last one written, whatever its time: after the clock was set back it is older than lines before it.
+  const last = accountLines(ctx, 0, Object.assign({ bytes: WHOLE_LOG }, opts)).pop();
+  if (!last || !(last.at >= Math.floor((live.signedInAt - SLACK_MS) / 1000) * 1000))
+    return { why: "the app's log does not say which account it uses since its sign-in" };
+  if (last.id !== own.accountUuid.toLowerCase()) return { why: "the app's log names another account than its sign-in" };
+  if (last.org === undefined) return { why: "the app's log does not say which organization it uses yet" };
+  if (last.org !== own.organizationUuid.toLowerCase()) return { why: 'the app uses another organization' };
+  // The app keeps this list itself. Without it, or without a date in it, one sign is missing, and that is not certain.
+  const dates = orgDates(ctx);
+  const at = (org) => Date.parse(dates[org]) || 0;
+  const orgs = Object.keys(dates).filter(at);
+  if (!orgs.length) return { why: "the app's list of organizations is missing or cannot be read" };
+  const newest = Math.max(...orgs.map(at));
+  if (orgs.some((org) => at(org) === newest && org.toLowerCase() !== last.org))
+    return { why: 'the app last used another organization' };
+  if (hasTokenOfAnother(ctx, name)) return { why: "the app's token is the one of another saved account" };
+  // The app writes its cookies later than its token. After a sign-in to another account the token can be that one's, while
+  // the app was started again with the cookies it had.
+  const doubt = hasTokenOf(ctx, name) ? null : otherSinceKnown(ctx, own.accountUuid.toLowerCase(), opts);
+  if (doubt) return { why: doubt + ', and its token is not the saved one' };
+  return { account: name };
+}
+
+// The last login that keyflip put into the app: { id, line }. line: the last one about an account that the app had logged
+// before that (its key), or null. Told by that line and not by the time, because a clock can be set back.
+function putFile(ctx) {
+  return path.join(ctx.configDir, 'app', '.last-put');
+}
+const keyOf = (l) => crypto.createHash('sha256').update([l.at, l.id, l.org].join(' ')).digest('hex').slice(0, 16);
+function lastPut(ctx) {
+  try {
+    const p = JSON.parse(fs.readFileSync(putFile(ctx), 'utf8'));
+    return p && typeof p.id === 'string' ? p : null;
+  } catch {
+    return null;
+  }
+}
+function notePut(ctx) {
+  try {
+    const last = accountLines(ctx, 0, { bytes: WHOLE_LOG }).pop();
+    const put = { id: crypto.randomUUID(), line: last ? keyOf(last) : null };
+    atomicWrite(putFile(ctx), JSON.stringify(put) + '\n', 0o600);
+  } catch {
+    /* without a note certainAccount() is more careful */
+  }
+}
+
+// Can the app have been on another account than `own` since its sign-in was last known to be of that one: put there by
+// keyflip, or made by a person (the log says so)? -> why, or null. The app cuts its log now and then, so one in which
+// neither of the two is left proves nothing, whatever it names.
+function otherSinceKnown(ctx, own, opts) {
+  const lines = accountLines(ctx, 0, Object.assign({ bytes: WHOLE_LOG }, opts));
+  const put = lastPut(ctx);
+  const known = Math.max(
+    put && put.line ? lines.map(keyOf).lastIndexOf(put.line) : -1,
+    lines.findLastIndex((l) => l.org === undefined && l.id === own),
+  );
+  if (known === -1) return "the app's log does not reach back to its last known sign-in";
+  return lines.slice(known + 1).some((l) => l.id !== own) ? 'the app was on another account since' : null;
+}
+
+// Does the app hold the saved login of this account already, just as a switch puts it there? Its cookies are the ones that
+// were saved, and so are its tokens, or a switch was cut off between the two files.
+function isPut(ctx, name) {
+  return sameAs(ctx) === name && (hasTokenOf(ctx, name) || appauth.switchUnfinished(ctx));
+}
+
+// Is the token in the app byte for byte the saved one of another account? Its cookies are then not of the same sign-in.
+function hasTokenOfAnother(ctx, name) {
+  const live = tokensIn(appauth.configPath(ctx));
+  return profiles
+    .list(ctx.configDir)
+    .some((n) => n !== name && tokensIn(appauth.profilePath(ctx, n)).some((v) => live.includes(v)));
+}
+// Are all tokens in the app byte for byte the saved ones of this account?
+function hasTokenOf(ctx, name) {
+  const saved = tokensIn(appauth.profilePath(ctx, name));
+  const live = tokensIn(appauth.configPath(ctx));
+  return live.length > 0 && live.every((v) => saved.includes(v));
+}
+function tokensIn(file) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return appauth.KEYS.map((k) => cfg[k]).filter((v) => typeof v === 'string' && v);
+  } catch {
+    return [];
+  }
+}
+
 function accountOf(ctx, name) {
   return (profiles.read(ctx.configDir, name) || {}).oauthAccount || {};
 }
@@ -387,6 +494,10 @@ export {
   watch,
   refusedInLog,
   sameAs,
+  certainAccount,
+  notePut,
+  isPut,
+  lastPut,
   usedSinceSaved,
   loggedAccount,
   isNew,

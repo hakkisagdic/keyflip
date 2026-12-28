@@ -240,6 +240,31 @@ test('hook: stop-failure swaps in place only in run-to-limit mode', async functi
   assert.deepStrictEqual(calls, ['late']);
 });
 
+test('hook: the limit of a session with a login of its own is not put on the live account', async function () {
+  const stdin = JSON.stringify({ hook_event_name: 'StopFailure', error: "You've hit your weekly limit" });
+  for (const [own, counts] of [
+    [{}, true],
+    [{ ANTHROPIC_AUTH_TOKEN: 'FAKE-not-a-token' }, false],
+    [{ CLAUDE_CODE_OAUTH_TOKEN: 'FAKE-not-a-token' }, false],
+  ]) {
+    const ctx = seed(NAMES);
+    ctx.store.setLive(blob('spent'));
+    const calls = [];
+    await pacecli.paceCli(
+      ctx,
+      ['hook', 'stop-failure'],
+      { print() {}, fail() {} },
+      {
+        env: Object.assign({ KEYFLIP_SWITCH_ON_LIMIT: '1' }, own),
+        stdin: stdin,
+        limit: Object.assign(deps(), { activeAccount: 'spent', performSwitch: (c, n) => calls.push(n) }),
+      },
+    );
+    assert.deepStrictEqual(calls, counts ? ['late'] : [], Object.keys(own).join());
+    assert.strictEqual(!!(pace.readState(ctx).spent || {}).spent, counts, Object.keys(own).join());
+  }
+});
+
 test('watch: a transcript limit line on the live login swaps once; the same line never swaps twice', async function () {
   const ctx = seed(NAMES);
   const calls = [];

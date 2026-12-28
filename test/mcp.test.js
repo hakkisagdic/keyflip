@@ -250,6 +250,11 @@ test('MCP tools: status/list read state; switch requires confirm and then switch
     JSON.stringify({ oauthAccount: { emailAddress: 'bob@example.com' }, userID: 'u2' }),
   );
   cliRun(home, ['add']); // bob (active)
+  // Off until the owner opens it for the programs on this machine (mcp.accountSwitch, agent-switch.test.js).
+  const call = { name: 'keyflip_switch', arguments: { name: 'alice', confirm: true } };
+  const shut = await mcpSession(home, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: call }], [1]);
+  assert.match(shut[1].result.content[0].text, /changing the account over MCP is off/);
+  assert.strictEqual(cliRun(home, ['config', 'set', 'mcp.accountSwitch', 'local']).status, 0);
 
   const got = await mcpSession(
     home,

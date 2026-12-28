@@ -54,6 +54,12 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
 - `keyflip agent install` (launchd `dev.keyflip.agent`), `keyflip agent run --once`, `keyflip agent supervisor`.
 - Every 10 minutes: health, renewals, account-directory sync, 429 scan, pace, desktop advice; `agent.tick` in the
   ledger, the last tick in `keyflip state` (`agent`).
+- With `mcp.accountSwitch` set to `agent` (off by default) it also leaves an account that is over its threshold, through
+  the MCP tool `keyflip_switch`: not while a session works, not when the live account is not certain, at most twice in
+  five hours. `keyflip agent switch [<account>]` and `keyflip agent ask "<request>"` do it when a person asks.
+- That setting holds for every MCP client: `keyflip_switch` and the other tools that change the Claude account are `off`
+  by default, `agent` opens them for keyflip's own agent, `local` for every program on this machine, HTTP never. Only the
+  owner changes it, in a terminal. When the tool refuses, use `keyflip <name> --force` after consent.
 - Its model runs on keysmith (`agent.model`, default `cheap`; key in the `agent.provider` profile) or a Claude API
   key, never on a subscription login. A model that cannot be reached stops nothing else.
 
@@ -82,5 +88,9 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
   reading hits 100 %. The next turn runs on the new login. The desktop app's Code tab is NOT reached: its engine holds its
   own OAuth token (CLAUDE_CODE_OAUTH_TOKEN in the process environment) for as long as it lives; move the app with
   `keyflip <account> --only app` and start a new session / restart it.
+- A session that already waits at a limit sends no next request, so the switch alone does not move it. With
+  `pace.resumeAfterSwitch` on (default off) the plugin's background StopFailure hook (`keyflip pace hook resume-wait`)
+  waits for the switch and lets the session go on: ledger kind `limit.resume`, at most twice in 5 hours, never on an
+  account at whose limit it stopped. Terminal sessions only, and only while the session still shows that conversation.
 - Never the paid API: only saved subscription accounts are candidates; `KEYFLIP_FALLBACK=never` stays.
 - `keyflip limit status|next|detect|switch|watch`.

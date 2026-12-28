@@ -1086,6 +1086,7 @@ function applyFromProfile(ctx, name, opts) {
       return Object.assign(notPut(e, lost.length ? notPutBack(lost, cp, copy) : UNTOUCHED), { half: !!lost.length });
     }
     dropFile(journal); // a stale journal of the cookies before
+    if (!inst) _appsignin.notePut(ctx);
     dropFile(mark);
     return { ok: true };
   });

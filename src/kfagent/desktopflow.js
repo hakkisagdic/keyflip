@@ -7,6 +7,7 @@
 // resume wakes every owner that waited or was cut. opts.gate === false turns the gate off (tests of the
 // other steps); opts.gate may also be an object with the switchgate functions to fake.
 import * as _appauth from '../appauth.js';
+import * as _appsignin from '../appsignin.js';
 import * as _sessionage from '../sessionage.js';
 import * as _appsessions from '../appsessions.js';
 import * as _config from '../config.js';
@@ -19,7 +20,8 @@ import * as _lock from '../lock.js';
 import * as _guard from '../desktopguard.js';
 import * as _desktoprestart from '../desktoprestart.js'; // imports this file too: use it inside functions only
 import { ownerLive } from '../lockowner.js';
-import { writeResumeRecord } from '../resumerecord.js';
+import { pruneResume, writeResumeRecord } from '../resumerecord.js';
+import { stoppedAtLimit } from '../limitstopped.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
 
@@ -82,6 +84,13 @@ function endFlow(ctx, rec, result, closeOpts, isRunning) {
   const cut = rec.force && rec.force.cut; // recorded when it was done, without the new account
   if ((working && (wasQuit || (rec.step === 'quit' && !isRunning()))) || (cut && cut.sessions.length && onTarget))
     recordCut(ctx, rec, onTarget ? rec.target : null, closeOpts.nowMs);
+  // They can only go on once the app is known to be on the new account.
+  if (wasQuit && result === 'completed' && Array.isArray(rec.limitSessions) && rec.limitSessions.length)
+    writeResumeRecord(
+      ctx,
+      { sessions: rec.limitSessions, from: rec.previous, to: rec.target },
+      { nowMs: closeOpts.nowMs },
+    );
   return _journal.close(ctx, rec.id, result, closeOpts);
 }
 
@@ -236,8 +245,8 @@ function checkCooldown(ctx, target, nowMs, minHours, opts) {
   return null;
 }
 
-// Longer than the look at the reopened app takes (appsignin.watch).
-const WATCH_HOLD_MS = 60000;
+// Longer than each of the two looks at the reopened app takes (appsignin.watch, desktoprestart.detectOnceTold).
+const WATCH_HOLD_MS = 90000;
 
 async function pollUntil(pred, waitMs, pollMs) {
   let waited = 0;
@@ -499,6 +508,29 @@ async function runSteps(ctx, opts, hold) {
     return moved ? await stopForPerson(moved) : null;
   }
 
+  // Another process ended the flow (`keyflip agent abort`, or a pass that went on with it): its answer stands.
+  function endedElsewhere() {
+    const seen = _journal.read(ctx, rec.id);
+    if (!seen || seen.status === 'open') return null;
+    const result = seen.result === 'completed' ? 'completed' : 'stopped';
+    return { result, step: seen.step, target: seen.target, reason: seen.reason, journal: seen, elsewhere: true };
+  }
+
+  // Did another switch come in between since this one put its login into the app, or is one at work? -> the answer of this
+  // pass, or null: go on, locked.
+  async function overtaken() {
+    const ended = endedElsewhere();
+    if (ended) return ended;
+    const out = await lockOut();
+    if (out) return endedElsewhere() || out;
+    const moved = movedByHand();
+    if (moved) return closeFlow('stopped', moved);
+    if (rec.put !== undefined && rec.put !== putNow())
+      return closeFlow('stopped', 'another switch of the desktop app came in between');
+    return null;
+  }
+  const putNow = () => (_appsignin.lastPut(ctx) || { id: null }).id;
+
   async function stopForPerson(why) {
     if (stepDone(rec, 'quit') && !isRunning()) await open();
     return closeFlow('stopped', why);
@@ -650,7 +682,7 @@ async function runSteps(ctx, opts, hold) {
     const graceMs = graceMinutes * 60 * 1000;
     let graceStartedAt = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
     let graceExpired = false;
-    if (exhausted && busyCount > 0) {
+    if (exhausted && busyCount > 0 && !opts.onlyIdle) {
       if (graceStartedAt === null) {
         graceStartedAt = tNow;
         _log.log(
@@ -694,12 +726,16 @@ async function runSteps(ctx, opts, hold) {
       if (forced) {
         k2.choice = forced === 'cut' ? 'now' : 'wait';
         k2.rule = 'force-after-' + forced;
+      } else if (opts.onlyIdle) {
+        k2.choice = 'wait'; // no time limit: this switch never cuts a session
+        k2.rule = 'only-idle';
       }
     } else {
       if (opts.force) opts.force.asker.close();
       _forceafter.dropQuestion(ctx, rec.id);
     }
     if (k2.choice === 'wait') {
+      const sayWait = k2.rule === 'only-idle' && !(rec.decisions && rec.decisions.idleNotice); // once per switch
       const waitReason =
         forced === 'keep'
           ? 'waiting until the ' +
@@ -707,20 +743,43 @@ async function runSteps(ctx, opts, hold) {
             ' busy session(s) are done, as you chose (to stop the switch: keyflip agent abort)'
           : forced === 'unasked'
             ? _forceafter.UNASKED
-            : exhausted && busyCount > 0
-              ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
-              : 'waiting at turn edge (' + busyCount + ' busy session(s))';
+            : k2.rule === 'only-idle'
+              ? 'waiting until ' + busyCount + ' working session(s) are done; none is cut'
+              : exhausted && busyCount > 0
+                ? 'exhausted busy-session grace (' + busyCount + ' busy session(s), ' + graceMinutes + ' min)'
+                : 'waiting at turn edge (' + busyCount + ' busy session(s))';
       rec = _journal.advance(ctx, rec.id, 'turn_edge', {
         status: 'waiting',
         nextStep: 'turn_edge',
         nowMs: tNow,
         turnWaitStartedAt: waitStart,
         exhaustedGraceStartedAt: graceStartedAt,
-        decisions: { K2: k2 },
+        decisions: k2.rule === 'only-idle' ? { K2: k2, idleNotice: true } : { K2: k2 },
         reason: waitReason,
       });
+      if (sayWait)
+        await sendNotice(
+          'Claude Desktop goes to ' + rec.target + ' when its ' + busyCount + ' working session(s) are done.',
+        );
       return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: waitReason, journal: rec };
     }
+    // It may have waited for hours: is it still wanted?
+    const need = typeof opts.stillWanted === 'function' ? await opts.stillWanted(rec) : null;
+    if (need && need.wait) {
+      rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+        status: 'waiting',
+        nextStep: 'turn_edge',
+        nowMs: tNow,
+        turnWaitStartedAt: waitStart,
+        exhaustedGraceStartedAt: graceStartedAt,
+        reason: need.wait,
+      });
+      return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: need.wait, journal: rec };
+    }
+    if (need)
+      return closeFlow('not-needed', need.stop, 'Claude Desktop stays where it is, not switched: ' + need.stop, {
+        ledger: false,
+      });
     // Before the answer is written down: while the lock is busy the next pass looks at the sessions again. A turn that
     // began while this pass waited for the lock is seen by the guard of the quit.
     const out = await lockOut();
@@ -836,6 +895,14 @@ async function runSteps(ctx, opts, hold) {
           });
         if (!(await cutAgents())) return NOT_ASKED;
         clear();
+        pruneResume(ctx, { nowMs: now() });
+        // Also when there is none: a close before this one may have noted some that went on since.
+        rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+          status: 'done',
+          nextStep: 'quit',
+          nowMs: now(),
+          limitSessions: stoppedAtLimit(ctx, { isIgnored: opts.isIgnoredSession, nowMs: now() }),
+        });
         return await quit();
       });
       if (shut.answer !== 'go') return await heldBack(shut);
@@ -1020,6 +1087,7 @@ async function runSteps(ctx, opts, hold) {
     }
     rec = _journal.advance(ctx, rec.id, 'swap', {
       status: 'done',
+      put: putNow(),
       nextStep: 'open',
       nowMs: now(),
     });
@@ -1075,12 +1143,12 @@ async function runSteps(ctx, opts, hold) {
     hold.release();
     const accepted =
       typeof opts.signedIn === 'function' ? await opts.signedIn(ctx, { since: openedAt, target: rec.target }) : null;
-    // `keyflip agent abort` can have ended the flow meanwhile: its answer stands.
-    const seen = _journal.read(ctx, rec.id);
-    if (seen && seen.status !== 'open')
-      return { result: 'stopped', step: seen.step, target: seen.target, reason: seen.reason, journal: seen };
+    const ended = endedElsewhere();
+    if (ended) return ended;
     const moved = movedByHand();
     if (moved) return closeFlow('stopped', moved);
+    const instead = accepted === false ? await overtaken() : null;
+    if (instead) return instead;
     if (accepted === false)
       return closeFlow(
         'sign-in-needed',
@@ -1089,6 +1157,7 @@ async function runSteps(ctx, opts, hold) {
           rec.target +
           ' is no longer accepted. Sign in once.',
       );
+    if (typeof opts.signedIn === 'function') _journal.watching(ctx, rec.id, WATCH_HOLD_MS);
     let rawDet = null;
     try {
       rawDet = await detectRaw(ctx);
@@ -1096,7 +1165,11 @@ async function runSteps(ctx, opts, hold) {
       rawDet = null;
     }
     const det = normalizeDetect(rawDet, ctx, opts.profileForOrg);
-    if (det.fallback || det.shared || (!det.org && !det.profile)) {
+    const unknown = det.fallback || det.shared || (!det.org && !det.profile);
+    // The lock was free all the time: what the app shows can be the work of another switch, which gives its own answer.
+    const other = unknown || det.profile !== rec.target ? await overtaken() : endedElsewhere();
+    if (other) return other;
+    if (unknown) {
       return closeFlow(
         'unverified',
         det.fallback || det.shared
@@ -1141,7 +1214,7 @@ async function runSteps(ctx, opts, hold) {
           turnWaitMs: Math.max(0, turnWaitSeconds) * 1000,
           target: rec.previous,
         });
-        if (k2.choice === 'wait')
+        if (k2.choice === 'wait' || opts.onlyIdle)
           return waitForTurns(
             'wrong account after open; the way back waits at the turn edge (' + working.count + ' busy session(s))',
           );

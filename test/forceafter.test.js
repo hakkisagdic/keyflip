@@ -8,7 +8,7 @@ import { createInterface } from 'readline';
 import { PassThrough } from 'stream';
 import { spawn } from 'child_process';
 import { once } from 'events';
-import { makeCtx } from './helpers.js';
+import { roomThere, makeCtx } from './helpers.js';
 import * as cli from '../src/cli.js';
 import { emitNotice } from '../src/desktopnotice.js';
 import * as config from '../src/config.js';
@@ -105,6 +105,7 @@ function switching(ctx, o) {
         ),
       ),
     gate: gate,
+    usageFor: roomThere,
     pollMs: 1,
     waitMs: 1,
     openWaitMs: 1,

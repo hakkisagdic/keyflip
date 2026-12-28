@@ -6,6 +6,8 @@
 //   recommend  allowed when the skill lists the tool          desktop_recommend (writes a recommendation
 //                                                              and a "needs human" notice; moves nothing)
 //   renew      allowed when the skill lists the tool          renew_logins (the guarded renewal path)
+//   switch     only in an answer to a person (`keyflip agent ask`), when the skill lists the tool and
+//              mcp.accountSwitch is open: switch_account (through keyflip's own MCP tool, agentswitch.js)
 //   money      does not exist: no tool can spend money, buy, top up or switch to a paid failover
 // A tool call outside the skill's list, or to an unknown tool, is answered "denied" and recorded; the
 // loop goes on. The loop runs at most MAX_TURNS model turns.
@@ -101,6 +103,24 @@ function registry(ctx, deps) {
         return { ok: true, recorded: true };
       },
     },
+    switch_account: {
+      risk: 'switch',
+      description:
+        'Change the Claude account now, because the person asked for it. Leave `to` out for the account with the most ' +
+        'room. surface: cli (Claude Code), app (the desktop app) or all.',
+      parameters: {
+        type: 'object',
+        properties: { to: { type: 'string' }, surface: { type: 'string', enum: ['cli', 'app', 'all'] } },
+      },
+      run: async function (args) {
+        args = args || {};
+        const to = args.to ? String(args.to).slice(0, 64) : undefined;
+        const surface = ['cli', 'app', 'all'].indexOf(args.surface) === -1 ? 'all' : args.surface;
+        if (deps.switchAccount) return deps.switchAccount(ctx, { name: to, surface: surface });
+        const as = await import('../agentswitch.js');
+        return as.asked(ctx, { name: to, surface: surface });
+      },
+    },
     renew_logins: {
       risk: 'renew',
       description: 'Renew every login that can be renewed without a person (the guarded renewal path).',
@@ -116,18 +136,21 @@ function registry(ctx, deps) {
 
 const ALLOWED_RISKS = { read: 1, recommend: 1, renew: 1 };
 
-function permitted(skill, reg, name) {
+function permitted(skill, reg, name, opts) {
   const t = reg[name];
   if (!t) return { ok: false, reason: 'unknown tool' };
-  if (!ALLOWED_RISKS[t.risk]) return { ok: false, reason: 'tool class ' + t.risk + ' is never allowed' };
+  if (t.risk === 'switch') {
+    if (!(opts && opts.person)) return { ok: false, reason: 'only in an answer to a person' };
+    if (opts.done) return { ok: false, reason: 'one change for one request' };
+  } else if (!ALLOWED_RISKS[t.risk]) return { ok: false, reason: 'tool class ' + t.risk + ' is never allowed' };
   if (skill.allowedTools.indexOf(name) === -1) return { ok: false, reason: 'not in the skill allowed-tools' };
   return { ok: true };
 }
 
-function toolDefs(skill, reg) {
+function toolDefs(skill, reg, opts) {
   return skill.allowedTools
     .filter(function (n) {
-      return permitted(skill, reg, n).ok;
+      return permitted(skill, reg, n, opts).ok;
     })
     .map(function (n) {
       return {
@@ -152,7 +175,8 @@ async function runSkill(ctx, opts) {
   const skill = skills.tasks[opts.skill];
   if (!skill) return { ok: false, reason: 'no skill ' + opts.skill, calls: [] };
   const reg = registry(ctx, opts.deps);
-  const tools = toolDefs(skill, reg);
+  const may = { person: opts.person === true, done: false };
+  const tools = toolDefs(skill, reg, may);
   const messages = [
     { role: 'system', content: skillsMod.systemPrompt(skills, opts.skill) },
     { role: 'user', content: String(opts.input || 'Do the task now.') },
@@ -177,15 +201,21 @@ async function runSkill(ctx, opts) {
       } catch {
         args = {};
       }
-      const perm = permitted(skill, reg, name);
+      const perm = permitted(skill, reg, name, may);
       let result;
       if (!perm.ok) {
         result = { denied: true, reason: perm.reason };
         calls.push({ tool: name, result: 'denied: ' + perm.reason });
       } else {
         try {
+          if (reg[name].risk === 'switch') may.done = true;
           result = await reg[name].run(args);
-          calls.push({ tool: name, result: 'ok' });
+          calls.push(
+            Object.assign(
+              { tool: name, result: 'ok' },
+              result && result.line ? { line: result.line, ok: !!result.ok } : null,
+            ),
+          );
         } catch (e) {
           result = { error: String((e && e.message) || e).slice(0, 200) };
           calls.push({ tool: name, result: 'failed' });

@@ -31,6 +31,7 @@ import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _forceafter from './forceafter.js';
 import * as _switchgate from './switchgate.js';
+import * as _desktopneed from './desktopneed.js';
 import * as _desktophold from './desktophold.js';
 import * as _guard from './desktopguard.js';
 import * as _usage from './usage.js';
@@ -45,9 +46,13 @@ import {
   cleanSessionIds,
   skippedCount,
   readResume,
+  stillWaiting,
+  pruneResume,
   writeResumeRecord,
   takeBackResume,
 } from './resumerecord.js';
+import { stoppedAtLimit } from './limitstopped.js';
+import { TASK as RESUME_TASK, noteAfterSwitch } from './resumetask.js';
 import { pidAlive } from './pid.js';
 
 const PENDING_FILE = '.desktop-restart.json';
@@ -218,7 +223,7 @@ function cfg(ctx, key, dflt) {
 
 // ---- detectors -------------------------------------------------------------------------------
 
-const DEFAULT_IGNORE_TASK_NAMES = ['keyflip-desktop-resume'];
+const DEFAULT_IGNORE_TASK_NAMES = [RESUME_TASK];
 function ignoreTaskNamesOf(ctx, opts) {
   if (opts && Array.isArray(opts.ignoreTaskNames)) return opts.ignoreTaskNames;
   const v = cfg(ctx, 'desktop.ignoreBusyTaskNames', DEFAULT_IGNORE_TASK_NAMES);
@@ -588,6 +593,7 @@ function resumePending(ctx, opts) {
   const got = readResume(ctx, { nowMs: now });
   if (got.damaged) return { damaged: true };
   let rec = got.record;
+  if (rec) rec.sessions = stillWaiting(ctx, rec);
   if (rec && acks.length) {
     const keep = rec.sessions.filter(function (id) {
       return acks.indexOf(id) === -1;
@@ -638,6 +644,7 @@ function resumePending(ctx, opts) {
 
 const SEVERAL = 'several-accounts';
 const NOT_SAVED = 'not-saved';
+const CANNOT_TELL = 'cannot-tell';
 
 // The login a switch is about to replace. Only a full read names its account: with det.reason set, det.org is
 // the allowlist's guess and can be another account's. opts.allowKeychainPrompt (a switch a person started in the
@@ -661,13 +668,36 @@ function outgoingLogin(ctx, opts) {
     return owner === null ? { known: false, why: SEVERAL } : { known: true, profile: owner || null };
   }
   if (!_appauth.mayHoldLogin(ctx)) return { known: true, profile: null };
+  if (det && (det.reason === 'keychain-locked' || det.reason === 'no-desktop-config') && keyless(ctx, opts)) {
+    const told = toldWithoutKey(ctx);
+    return told.account ? { known: true, profile: told.account } : { known: false, why: CANNOT_TELL, detail: told.why };
+  }
   return { known: false, why: (det && det.reason) || 'unreadable' };
+}
+
+// desktop.switchWithoutKeychain: a background pass on a Mac that may not ask for the Keychain key goes by the signs it can
+// read without it, and only when they all name the same saved account (appsignin.certainAccount). A switch that a person
+// makes asks for the key as before.
+function keyless(ctx, deps) {
+  return (
+    ctx.platform === 'darwin' &&
+    !(deps && deps.allowKeychainPrompt === true) &&
+    cfg(ctx, 'desktop.switchWithoutKeychain', false) === true &&
+    !_appauth.canReadSafeStorage(ctx)
+  );
+}
+function toldWithoutKey(ctx) {
+  try {
+    return _appsignin.certainAccount(ctx);
+  } catch {
+    return { why: 'its files could not be read' };
+  }
 }
 
 // Why the login a switch would replace stops it, or null. opts.allowKeychainPrompt marks a switch a person makes: they
 // may leave a login keyflip has not saved; a background switch never takes the only copy of one away.
 function stopFor(ctx, out, opts) {
-  if (!out.known) return out.why;
+  if (!out.known) return out.detail ? out.why + ': ' + out.detail : out.why;
   return !out.profile && opts.allowKeychainPrompt !== true && _appauth.mayHoldLogin(ctx) ? NOT_SAVED : null;
 }
 
@@ -686,6 +716,7 @@ function unsavedReason(ctx, target, why, opts) {
       'first and the app was not switched. To keep it, save it with `keyflip add <account> --app`; then sign out in ' +
       'Claude and try again'
     );
+  if (why.indexOf(CANNOT_TELL) === 0) return cannotTell(target, why.slice(CANNOT_TELL.length + 2));
   let hint =
     'Open Claude and let it finish signing in, then try again; if that login need not be kept, sign out in Claude first';
   if (why === 'keychain-locked') {
@@ -818,6 +849,8 @@ const KINDS = {
     if (!_appauth.hasProfile(ctx, target)) return { ok: false, reason: 'no saved desktop login for this profile' };
     const out = outgoingLogin(ctx, opts);
     const why = opts.rollback ? null : stopFor(ctx, out, opts);
+    // The switch that did this was cut off before it could write that down. It had saved the login before already.
+    if (why && _appsignin.isPut(ctx, target)) return loginPut(ctx, _appauth.applyFromProfile(ctx, target));
     if (why && !opts.leaveUnknown)
       return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
     // The login of the target itself too: the person may have signed in to it by hand after a switch that failed (the
@@ -848,6 +881,7 @@ function outgoingBlock(ctx, rec, kinds, applyOpts, now) {
   const problem = _appauth.savedLoginProblem(ctx, a.target);
   if (problem) return problem;
   const why = stopFor(ctx, outgoingLogin(ctx, applyOpts), applyOpts);
+  if (why && _appsignin.isPut(ctx, a.target)) return null;
   if (why) return unsavedReason(ctx, a.target, why, applyOpts);
   // Only a closed Claude shows whether its login can be saved. When it could not, an automatic switch does not close it
   // again and again for the same answer.
@@ -1225,17 +1259,40 @@ function cacheLiveRead(ctx, det) {
 // full read did not name it. Cached: see cacheLiveRead.
 function desktopAccountNow(ctx) {
   try {
-    return cacheLiveRead(ctx, _appauth.detectAppAccount(ctx)) || null;
+    const det = _appauth.detectAppAccount(ctx);
+    return cacheLiveRead(ctx, det) || cacheTold(ctx, det) || null;
   } catch (e) {
     return null;
   }
 }
+// The same without the Keychain key, where that is switched on and certain; or null.
+function cacheTold(ctx, det) {
+  if (!det || det.reason !== 'keychain-locked' || !keyless(ctx)) return null;
+  const told = toldWithoutKey(ctx).account || null;
+  if (told) writeDesktopAccountCache(ctx, told);
+  return told;
+}
 // Can this pass tell which account the app is on? On macOS that takes the Keychain, which only a switch a
 // person started may ask for (deps.allowKeychainPrompt, set by switchViaAgent) or KEYFLIP_ALLOW_KEYCHAIN_PROMPT=1.
 function canCheckDesktop(ctx, deps) {
-  return !!(deps && deps.allowKeychainPrompt === true) || _appauth.canReadSafeStorage(ctx);
+  return (
+    !!(deps && deps.allowKeychainPrompt === true) ||
+    _appauth.canReadSafeStorage(ctx) ||
+    (keyless(ctx, deps) && !!toldWithoutKey(ctx).account)
+  );
 }
-function uncheckedReason(target) {
+// Nothing was changed because it is not certain which account the app is on.
+function cannotTell(target, why) {
+  return (
+    'keyflip could not tell for certain which account the desktop app is on' +
+    (why ? ' (' + why + ')' : '') +
+    ', so nothing was saved and the app was not switched. To switch it by hand: keyflip ' +
+    target +
+    ' --only app'
+  );
+}
+function uncheckedReason(ctx, target, deps) {
+  if (keyless(ctx, deps)) return cannotTell(target, toldWithoutKey(ctx).why);
   return (
     'keyflip may not check on this Mac which account the app is on without the Keychain. Run `keyflip ' +
     target +
@@ -1245,9 +1302,10 @@ function uncheckedReason(target) {
 // The automatic switch of the app's own quota is off as long as its account cannot be read: said at most once a
 // day, by the service, to someone it could have switched. -> { sent }
 function notifyAutoOff(ctx, notify, nowMs, opts) {
-  const message =
-    'The Claude desktop app is not switched automatically: on this Mac keyflip may not check which account it is on ' +
-    'without the Keychain. Switch it by hand: keyflip <account> --only app';
+  const message = keyless(ctx)
+    ? 'The Claude desktop app: ' + cannotTell('<account>', toldWithoutKey(ctx).why)
+    : 'The Claude desktop app is not switched automatically: on this Mac keyflip may not check which account it is on ' +
+      'without the Keychain. Switch it by hand: keyflip <account> --only app';
   return notifyOncePerEpisode(
     ctx,
     'desktop-unchecked',
@@ -1259,6 +1317,23 @@ function notifyAutoOff(ctx, notify, nowMs, opts) {
     { nowMs: nowMs, cooldownMs: UNCHECKED_NOTIFY_COOLDOWN_MS },
   );
 }
+// The same after Claude was opened for a switch that has no Keychain key: its log says which account it uses only once
+// its window is up, so that is waited for. deps null: no wait.
+const TOLD_STEPS = 60;
+async function detectOnceTold(ctx, deps) {
+  const steps = !deps
+    ? 1
+    : deps.toldPolls !== undefined
+      ? deps.toldPolls
+      : process.env.KEYFLIP_TEST_CLAUDE
+        ? 1
+        : TOLD_STEPS;
+  for (let i = 1; ; i++) {
+    const r = detectDesktopLive(ctx);
+    if ((r && !r.fallback) || i >= steps) return r;
+    await new Promise((resolve) => setTimeout(resolve, deps.toldPollMs !== undefined ? deps.toldPollMs : 1000));
+  }
+}
 // Live detection for desktopflow: status/token path first; allowlist fallback is marked fallback: true.
 function detectDesktopLive(ctx) {
   try {
@@ -1266,6 +1341,8 @@ function detectDesktopLive(ctx) {
     const owner = cacheLiveRead(ctx, det);
     if (det && det.org && !det.reason)
       return { org: det.org, profile: owner || null, source: 'live', fallback: owner === null, exact: true };
+    const told = cacheTold(ctx, det);
+    if (told) return { org: null, profile: told, source: 'live', fallback: false, exact: true };
   } catch {
     /* fall through to allowlist fallback */
   }
@@ -1425,6 +1502,32 @@ function dropRefusedAuto(ctx, rec, deps, now) {
   return updatePending(ctx, rec, { actions: keep });
 }
 
+// Ask the quota again for an automatic request that waited long (desktopneed.js). r: { target, trigger, since, blind }.
+function neededNow(ctx, r, current, deps, now) {
+  const mock = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : null;
+  const what = { current: current, nowMs: now, live: currentCliAccount(ctx), usageFor: deps.usageFor };
+  return _desktopneed.askAgain(
+    ctx,
+    Object.assign(what, r, { readOpts: Object.assign({ fetch: deps.fetch || ctx.fetch || undefined }, mock) }),
+  );
+}
+const isBlind = (a) => /last resort/.test(String((a && a.reason) || ''));
+
+// The same for a pending request that no flow carries out. -> the answer of the tick, or null: go on.
+async function heldByQuota(ctx, rec, current, deps, now, notify) {
+  const a = accountActionOf(rec);
+  if (!a || !_desktophold.isAutomatic(a)) return null;
+  const r = { target: a.target, trigger: triggerOf(a), since: rec.since, blind: isBlind(a) };
+  const need = await neededNow(ctx, r, current, deps, now);
+  if (!need) return null;
+  if (need.wait) return deferredOut(ctx, { state: 'deferred', reason: need.wait, pending: rec }, now);
+  noteDropped(ctx, a, need.stop);
+  clearPending(ctx, rec);
+  if (rec.notified)
+    await notify('desktop-restart', 'Claude Desktop stays where it is, not switched: ' + need.stop + '.');
+  return { state: 'none', dropped: true, reason: need.stop };
+}
+
 function noteDropped(ctx, a, why) {
   const kind = _desktophold.isAutomatic(a) ? 'an automatic switch' : 'the requested switch';
   _log.log('desktop: dropped ' + kind + ' to ' + a.target + ': ' + why);
@@ -1512,6 +1615,7 @@ function mapAgentOutcome(out, rec) {
       pending: rec || undefined,
     };
   }
+  if (out.result === 'not-needed') return { state: 'none', dropped: true, reason: out.reason };
   // The switch gate timed out on a critical job: nothing was quit or swapped; the reason names the job.
   if (out.result === 'critical-timeout') return { state: 'critical-timeout', reason: out.reason, blocker: out.blocker };
   return { state: 'apply-failed', reason: out.reason || out.result };
@@ -1680,6 +1784,8 @@ async function processPendingAgent(ctx, deps) {
   if (!openFlows.length && rec) {
     let what = describe(rec);
     if (!isRunning()) {
+      const stays = await heldByQuota(ctx, rec, once(), deps, now, notify);
+      if (stays) return stays;
       return await underLock(ctx, rec, now, async function () {
         // Another keyflip may have carried out or replaced this request since it was read.
         if (!sameRequest(readPending(ctx), rec)) return { state: 'none' };
@@ -1761,7 +1867,7 @@ async function processPendingAgent(ctx, deps) {
         pending: rec || undefined,
         quiet: true,
       };
-    const why = uncheckedReason(target);
+    const why = uncheckedReason(ctx, target, deps);
     if (flow) _desktopflow.endFlow(ctx, flow, 'not-checked', { nowMs: now, reason: why, ledger: false }, isRunning);
     return await refused(why);
   }
@@ -1819,6 +1925,7 @@ async function processPendingAgent(ctx, deps) {
     byPerson: byPerson,
     exhausted: exhausted,
     exhaustedGraceMinutes: exhaustedGraceMinutes,
+    onlyIdle: deps.onlyIdle !== undefined ? deps.onlyIdle : keyless(ctx, deps),
     force: force,
     // With force the agents have until the end of the question; the notice they get counts down to it.
     turnWaitSeconds: force
@@ -1861,6 +1968,16 @@ async function processPendingAgent(ctx, deps) {
       return typeof deps.hasDesktopLogin === 'function' || customKinds ? null : _appauth.savedLoginProblem(c, t);
     },
     reportsUnsaved: true,
+    stillWanted:
+      !trigger || byPerson || hand || deps.hand
+        ? undefined
+        : async function (j) {
+            const since = carried ? carried.since : j.createdAt;
+            const r = { target: j.target, trigger: trigger, since: since, blind: isBlind(acctAction) };
+            const need = await neededNow(ctx, r, j.previous || null, deps, now);
+            // Its request is gone (desktop.pendingMaxHours): nobody waits for it any more.
+            return need && need.wait && !carried ? { stop: 'the quota could not be read again in time' } : need;
+          },
     signedIn: watchSignIn,
     apply: async function (c, t, o) {
       const fn = kinds.account;
@@ -1885,7 +2002,13 @@ async function processPendingAgent(ctx, deps) {
       return appliedFakeTarget ? { org: null, profile: appliedFakeTarget, source: 'live', fallback: false } : null;
     };
   } else {
+    let opened = false;
+    flowOpts.open = function () {
+      opened = true;
+      return open();
+    };
     flowOpts.detect = function (c) {
+      if (keyless(c, deps)) return detectOnceTold(c, opened ? deps : null);
       if (deps.allowKeychainPrompt !== true) return detectDesktopLive(c);
       return detectDesktopLive(Object.assign({}, c, { allowKeychainPrompt: true, safeStorageMemo: deps.keyMemo }));
     };
@@ -1896,6 +2019,14 @@ async function processPendingAgent(ctx, deps) {
   } else if (deps.detector && typeof deps.detector.check === 'function') {
     flowOpts.sessions = function (c) {
       return detectedSessions(deps.detector.check(c));
+    };
+  } else if (flowOpts.onlyIdle && !force) {
+    // A chat or an agent-mode task writes no session file: what it leaves behind counts here too.
+    flowOpts.sessions = function (c) {
+      const working = _desktopflow.readDefaultSessions(c);
+      return working.some((s) => _forceafter.inTurn(s) && !isIgnoredBusySession(c, s))
+        ? working
+        : working.concat(detectedSessions(defaultDetector(c, { run: deps.run || c.run }).check(c)));
     };
   }
 
@@ -1942,6 +2073,15 @@ async function processPendingAgent(ctx, deps) {
         out.journal.steps.swap.status === 'done'))
   ) {
     writeDesktopAccountUnknown(ctx, cacheOpts);
+  }
+  if (out && out.result === 'completed' && !mapped.alreadyOn && !out.elsewhere) {
+    const j = out.journal || {};
+    const left = (j.limitSessions || []).concat(
+      j.busySessions || [],
+      (j.force && j.force.cut && j.force.cut.sessions) || [],
+    );
+    const waiting = noteAfterSwitch(ctx, out.target, left);
+    if (waiting) await notify('desktop-restart', waiting);
   }
   // The app was there already: a choice only when a person asked (deps.person), not each time a script does.
   if (out && out.result === 'completed' && (!mapped.alreadyOn || deps.person)) recordChoice(ctx, acctAction, now, deps);
@@ -2065,6 +2205,8 @@ async function processPendingFollow(ctx, deps, after) {
   const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   // Closed app: nothing to interrupt — apply now, it starts on the new state.
   if (!isRunning()) {
+    const stays = await heldByQuota(ctx, rec, once(), deps, now, notify);
+    if (stays) return stays;
     const put = await applyClosed();
     if (put.answer !== 'go') return heldBack(ctx, rec, put, now);
     const a = put.value;
@@ -2115,7 +2257,7 @@ async function processPendingFollow(ctx, deps, after) {
     const legacyAcct = rec.actions.find(function (a) {
       return a.kind === 'account';
     });
-    if (legacyAcct && legacyAcct.exhausted) {
+    if (legacyAcct && legacyAcct.exhausted && !keyless(ctx, deps)) {
       const graceMinutes = exhaustedGraceMinutesOf(ctx, deps);
       const graceMs = graceMinutes * 60 * 1000;
       let started = typeof rec.exhaustedGraceStartedAt === 'number' ? rec.exhaustedGraceStartedAt : null;
@@ -2183,11 +2325,14 @@ async function processPendingFollow(ctx, deps, after) {
       gateState = Object.assign({}, g.gate, { owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)) });
     };
   }
+  const stays = await heldByQuota(ctx, rec, onDesktop, deps, now, notify);
+  if (stays) return stays;
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what + '.');
   // This path has no journal: what the quit cuts is written down before it, and again below with the new account.
   const cut = { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: null };
   const resumeBefore = readResume(ctx, { nowMs: now }).record;
   let early = null;
+  let atLimit = []; // open sessions that stand at a usage limit
   const known = detectedSessions(d);
   const turns = {
     seen: await _guard.turnsNow(ctx, {
@@ -2203,7 +2348,9 @@ async function processPendingFollow(ctx, deps, after) {
     keep = await keptOpen(ctx, gateMeta.account);
     if (keep) return null;
     clear();
+    pruneResume(ctx, { nowMs: now });
     early = interruptedIds.length ? writeResumeRecord(ctx, cut, { nowMs: now, early: true }) : null;
+    atLimit = stoppedAtLimit(ctx, { isIgnored: (s) => isIgnoredBusySession(ctx, s), nowMs: now });
     return await quit();
   });
   if (shut.answer !== 'go') return heldBack(ctx, rec, shut, now);
@@ -2299,9 +2446,14 @@ async function processPendingFollow(ctx, deps, after) {
   }
   clearPending(ctx, rec);
   if (acct0 && acct0.target) writeDesktopAccountUnknown(ctx, cacheOpts);
-  const landed = function () {
+  // kept: the app was seen to keep the sign-in. Sessions at a limit can go on only then.
+  const landed = async function (kept) {
     _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
     recordChoice(ctx, acct0, now, deps);
+    if (kept && atLimit.length && acct0)
+      writeResumeRecord(ctx, { sessions: atLimit, from: onDesktop, to: acct0.target }, { nowMs: now });
+    const waiting = acct0 && noteAfterSwitch(ctx, acct0.target, (kept ? atLimit : []).concat(interruptedIds));
+    if (waiting) await notify('desktop-restart', waiting);
     return { state: 'restarted' };
   };
   // An app that did not come up says nothing about the sign-in: its cookies lie there untouched.
@@ -2315,7 +2467,7 @@ async function processPendingFollow(ctx, deps, after) {
   }
   // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
   const watchSignIn = acct0 && acct0.target ? signInWatchOf(deps) : undefined;
-  if (!watchSignIn) return landed();
+  if (!watchSignIn) return landed(false);
   after.look = async function () {
     const kept = await watchSignIn(ctx, { since: openedAt, target: acct0.target });
     // The lock was free meanwhile. What the app shows after another switch by hand is no answer about this one.
@@ -2324,7 +2476,7 @@ async function processPendingFollow(ctx, deps, after) {
       _log.log('desktop: restarted to ' + what + '; a person chose ' + chosen + ' since');
       return { state: 'restarted' };
     }
-    if (kept !== false) return landed();
+    if (kept !== false) return landed(kept === true);
     const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target + a.note;
     _log.log('desktop: restarted to ' + what + ', but ' + reason);
     await notify(
@@ -2360,6 +2512,16 @@ function appSurface(ctx, target, deps) {
   })();
   // The token of one account beside the cookies of another is not "on" it: the switch has to be done again.
   return { hasLogin: hasLogin, current: current, on: current === target && !_appauth.switchUnfinished(ctx) };
+}
+
+// Why keyflip's agent must not move the app to `target` by itself, or null: the rules of the autoswitch service.
+function refuseByAgent(ctx, target, current, agent) {
+  const nowMs = agent.nowMs !== undefined ? agent.nowMs : Date.now();
+  const minHours = cfg(ctx, 'desktop.minSwitchIntervalHours', 12);
+  return (
+    _desktophold.refuseAuto(ctx, target, { nowMs: nowMs, minHours: minHours, current: current }) ||
+    _desktopflow.checkCooldown(ctx, target, nowMs, minHours, { skipInterval: agent.spent === true })
+  );
 }
 
 // Move the desktop app (alone) to `target` through the agent and wait for the outcome, bounded by
@@ -2493,6 +2655,7 @@ export {
   desktopAccountNow,
   detectDesktopLive,
   canCheckDesktop,
+  refuseByAgent,
   notifyAutoOff,
   readDesktopAccountCache,
   writeDesktopAccountCache,

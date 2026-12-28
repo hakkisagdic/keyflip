@@ -29,7 +29,7 @@ const PACE_USAGE = [
   '       keyflip pace --watch [--interval S]          (a terminal view: quota bars and reset countdowns)',
   '       keyflip pace note <account> quota|rate        (record a 429: quota = spent, rate = per-minute)',
   '       keyflip pace clear <account>|--all            (remove the spent and rate marks of one or every account)',
-  '       keyflip pace hook session-start|stop-failure  (Claude Code plugin hooks; read the hook JSON on stdin)',
+  '       keyflip pace hook session-start|stop-failure|resume-wait  (Claude Code plugin hooks; read the hook JSON on stdin)',
   '  Per account: used, left, hours to reset, burn per hour, the safe rate per hour and the',
   '  recommendation (take more, normal, slow down, rest). Also which account takes the next',
   '  `keyflip run --account auto` job, and where the desktop app should be (it is only recommended).',
@@ -39,6 +39,8 @@ const AGENT_USAGE = [
   'usage: keyflip agent run [--once] [--json]   the supervision loop (every agent.intervalMinutes)',
   '       keyflip agent install | uninstall      the launchd agent ' + sup.LABEL,
   '       keyflip agent supervisor [--json]      is the loop running, and its last tick',
+  '       keyflip agent switch [<account>] [--surface cli|app|all]   change the account (default: the one with room)',
+  '       keyflip agent ask "<request>"          the same in your own words, through the model of the agent',
 ].join('\n');
 
 function flag(rest, name) {
@@ -70,7 +72,8 @@ async function readStdin(deps) {
 }
 
 // Which saved account a Claude Code session runs on: its CLAUDE_CONFIG_DIR is an account directory
-// (keyflip run --account), else the live login's account.
+// (keyflip run --account), else the live login's account. null for a session that was started with a login of its own:
+// its limit is not the one of the live account.
 async function sessionAccount(ctx, env) {
   if (
     env.KEYFLIP_ACCOUNT &&
@@ -89,6 +92,8 @@ async function sessionAccount(ctx, env) {
     return null;
   }
   try {
+    const { ownLogin } = await import('./limitresume.js');
+    if (ownLogin(ctx, Number(env.CLAUDE_PID) || undefined, env)) return null;
     const identity = await import('./identity.js');
     const id = await identity.resolveLive(ctx, { network: false });
     return (id && (id.name || id.likely)) || null;
@@ -97,11 +102,51 @@ async function sessionAccount(ctx, env) {
   }
 }
 
+// See limitresume.js. Nothing is read, the login's name included, while the setting is off.
+async function resumeWait(ctx, data, env, deps) {
+  const lr = await import('./limitresume.js');
+  if (!lr.enabled(ctx) || !data) return;
+  // A session with a config directory of its own keeps the login of that directory.
+  if (env.CLAUDE_CONFIG_DIR && path.resolve(env.CLAUDE_CONFIG_DIR) !== path.join(ctx.home, '.claude')) return;
+  const accountNow = function () {
+    return sessionAccount(ctx, env);
+  };
+  // By the last reading; the mark that the other hook is making now says nothing about a login that has just moved.
+  const hasRoom = async function (name) {
+    const p = await pace.pace(ctx, Object.assign({ cached: true, desktopAccount: null }, deps.pace || {}));
+    const row = p.accounts.find((r) => r.account === name);
+    return !!row && typeof row.used === 'number' && row.used < 100 && !(row.fiveHour >= 100);
+  };
+  const text = JSON.stringify(data);
+  const ls = await import('./limitswitch.js');
+  const r = await lr.run(
+    ctx,
+    {
+      sessionId: typeof data.session_id === 'string' ? data.session_id : null,
+      transcript: typeof data.transcript_path === 'string' ? data.transcript_path : null,
+      text: text,
+      entrypoint: env.CLAUDE_CODE_ENTRYPOINT,
+      pid: Number(env.CLAUDE_PID) || undefined,
+      cwd: typeof data.cwd === 'string' ? data.cwd : null,
+      projectDir: env.CLAUDE_PROJECT_DIR || (typeof data.cwd === 'string' ? data.cwd : null),
+      agentId: data.agent_id,
+      account: await accountNow(),
+      untilMs: ls.detect(text).untilMs,
+    },
+    Object.assign({ accountNow: accountNow, hasRoom: hasRoom, env: env }, deps.resume || {}),
+  );
+  if (!r.resume) return;
+  (deps.stderr || process.stderr).write(lr.WAKE_TEXT + '\n');
+  process.exitCode = 2;
+}
+
 // Claude Code hooks. They never block a session: any failure prints nothing and exits 0.
 //  session-start  adds one line of context: the session's account and its pace (cached readings only)
 //  stop-failure   a turn ended on an API error: a 429 is recorded against the session's account (quota:
 //                 the next job goes elsewhere; rate: pace on it). The credential is never swapped: other
 //                 sessions and the headless jobs keep their accounts.
+//  resume-wait    the same event, in the background: waits until keyflip moved the login and lets the session go
+//                 on (limitresume.js). Exit code 2 is what wakes it, and only this event ever sets it.
 async function hook(ctx, event, io, deps) {
   deps = deps || {};
   const env = deps.env || process.env;
@@ -112,6 +157,7 @@ async function hook(ctx, event, io, deps) {
   } catch {
     data = null;
   }
+  if (event === 'resume-wait') return resumeWait(ctx, data, env, deps);
   const account = await sessionAccount(ctx, env);
   if (event === 'session-start') {
     if (!account) return;
@@ -324,6 +370,54 @@ async function paceCli(ctx, rest, io, deps) {
   io.print(pace.renderText(p, { pools: rest.indexOf('--pools') !== -1 }));
 }
 
+// `keyflip agent switch|ask`: a person asks the agent to change the account. One line comes back.
+async function agentAccount(ctx, rest, io, deps, asJson) {
+  const words = [];
+  let surface;
+  for (let i = 1; i < rest.length; i++) {
+    if (rest[i] === '--json') continue;
+    if (rest[i] === '--surface') surface = rest[++i];
+    else if (rest[i].indexOf('--surface=') === 0) surface = rest[i].slice('--surface='.length);
+    else if (rest[i][0] === '-') return io.fail('unknown option: ' + rest[i] + '\n' + AGENT_USAGE);
+    else words.push(rest[i]);
+  }
+  const ask = rest[0] === 'ask';
+  if ((ask && !words.length) || (!ask && words.length > 1) || (ask && surface !== undefined))
+    return io.fail(AGENT_USAGE);
+  if (surface !== undefined && ['cli', 'app', 'all'].indexOf(surface) === -1)
+    return io.fail("--surface must be cli, app or all, not '" + surface + "'");
+  let r;
+  if (ask) {
+    const tl = await import('./kfagent/toolloop.js');
+    const a = await tl.runSkill(ctx, {
+      skill: 'switch-account',
+      input: words.join(' '),
+      person: true,
+      post: deps.post,
+      provider: deps.provider,
+      deps: deps.tools,
+    });
+    // What was done is told in keyflip's own words, not in the model's.
+    const did = a.calls.filter((c) => c.line).pop();
+    r = did
+      ? { ok: did.ok, line: did.line }
+      : {
+          ok: false,
+          line: a.ok
+            ? 'Nothing was changed. ' + a.text.split('\n')[0].slice(0, 200)
+            : 'Nothing was changed: the model gave no answer (' +
+              a.reason +
+              '). Without it: keyflip agent switch [<account>]',
+        };
+  } else {
+    const as = await import('./agentswitch.js');
+    r = await as.asked(ctx, { name: words[0], surface: surface }, deps.account);
+  }
+  if (!r.ok) process.exitCode = 1;
+  if (asJson) return io.JSON_MODE ? io.jsonOut(r) : process.stdout.write(JSON.stringify(r) + '\n');
+  io.print(r.line);
+}
+
 async function agentCli(ctx, rest, io, deps) {
   deps = deps || {};
   const sub = rest[0];
@@ -340,6 +434,7 @@ async function agentCli(ctx, rest, io, deps) {
         io.print(
           'desktop: ' + t.desktop.action + (t.desktop.to ? ' to ' + t.desktop.to : '') + ' — ' + t.desktop.reason,
         );
+      (t.switches || []).forEach((s) => io.print(s.line));
       if (t.advice && t.advice.ok) io.print('advice: ' + t.advice.text);
       return;
     }
@@ -356,6 +451,7 @@ async function agentCli(ctx, rest, io, deps) {
     if (!r.ok) io.print('a keyflip agent loop is already running (pid ' + r.pid + '); nothing to do');
     return;
   }
+  if (sub === 'switch' || sub === 'ask') return agentAccount(ctx, rest, io, deps, asJson);
   if (sub === 'install') {
     const r = sup.install(ctx, {});
     if (asJson) return io.jsonOut(r);
@@ -391,7 +487,7 @@ async function agentCli(ctx, rest, io, deps) {
 }
 
 function isSupervisorCommand(sub) {
-  return sub === 'run' || sub === 'install' || sub === 'uninstall' || sub === 'supervisor';
+  return ['run', 'install', 'uninstall', 'supervisor', 'switch', 'ask'].indexOf(sub) !== -1;
 }
 
 export { paceCli, agentCli, hook, sessionAccount, isSupervisorCommand, PACE_USAGE, AGENT_USAGE };
