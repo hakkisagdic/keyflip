@@ -69,8 +69,9 @@ Without the key the app's own quota cannot be followed either. The autoswitch se
 macOS keeps the key to the app's token under the Keychain item `Claude Safe Storage`. keyflip never asks for it in the background, and allowing the item for good is not the way: "Always Allow" gives it to `/usr/bin/security`, that is, to every program of the user. With `desktop.switchWithoutKeychain` on, a background switch goes by what it can read without the key, and only when every sign names the same saved account:
 
 1. the app's session cookie was made at the very moment of exactly one saved sign-in (only its time is read);
-2. the last line about an account in the app's log (`~/Library/Logs/Claude/main.log`) names that account and its organization;
-3. the newest entry of the app's own list of organizations is that organization. A list that is missing, has no date or cannot be read is a missing sign.
+2. the last line about an account in the app's log (`~/Library/Logs/Claude/main.log`) names that account and its organization, and is not older than the sign-in (it is after the clock was set back);
+3. the newest entry of the app's own list of organizations is that organization. A list that is missing, has no date or cannot be read is a missing sign;
+4. the app's token is not the saved one of another account.
 
 If one of them is missing or says something else, keyflip says that it could not tell which account the app is on, and why. Claude is not closed and nothing is saved. All of it is read again when Claude is closed, right before its login is saved: a sign-in that came to disk only then ends the switch, and Claude is opened again as it was. After the switch the same signs have to name the new account (its log is waited for up to a minute); otherwise the result is `unverified`, never `completed`.
 

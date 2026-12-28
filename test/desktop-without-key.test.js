@@ -193,6 +193,15 @@ const DOUBTS = {
       JSON.stringify({ 'oauth:tokenCacheV2': token('x'), ['dxt:allowlistLastUpdated:' + IDS['acct-a'].org]: 'soon' }),
     ),
   'a list that is damaged': (s) => fs.writeFileSync(s.config, fs.readFileSync(s.config, 'utf8').slice(0, -20)),
+  // The clock was set back: what the log says last has an older time than the sign-in.
+  'a last line that is older than the sign-in': (s) =>
+    s.log(madeAt('acct-a') - 3600e3, listLine('acct-a', uuid('c', 1))),
+  'the same account in the log, but only before the sign-in': (s) =>
+    s.log(madeAt('acct-a') - 3600e3, listLine('acct-a')),
+  'the token of another saved account beside the cookies': function (s) {
+    const cfg = JSON.parse(fs.readFileSync(s.config, 'utf8'));
+    fs.writeFileSync(s.config, JSON.stringify(Object.assign(cfg, { 'oauth:tokenCacheV2': token('acct-b') })));
+  },
   'two organizations with the same date': (s) => s.uses('acct-b', NOW - 3600e3),
   'a saved account without an id': (s) =>
     profiles.write(s.ctx.configDir, { name: 'acct-a', email: 'a@example.test', userID: 'u-a', oauthAccount: {} }),

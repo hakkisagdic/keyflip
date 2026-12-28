@@ -232,8 +232,10 @@ function certainAccount(ctx, opts) {
   const own = accountOf(ctx, name);
   if (!own.accountUuid || !own.organizationUuid) return { why: 'the saved account has no id to compare with' };
   // Only the last line counts: a switch by keyflip leaves no line of a sign-out, just the first one of the next account.
-  const last = accountLines(ctx, live.signedInAt - SLACK_MS, opts).pop();
-  if (!last) return { why: "the app's log does not say which account it uses" };
+  // The last one written, whatever its time: after the clock was set back it is older than lines before it.
+  const last = accountLines(ctx, 0, opts).pop();
+  if (!last || !(last.at >= Math.floor((live.signedInAt - SLACK_MS) / 1000) * 1000))
+    return { why: "the app's log does not say which account it uses since its sign-in" };
   if (last.id !== own.accountUuid.toLowerCase()) return { why: "the app's log names another account than its sign-in" };
   if (last.org === undefined) return { why: "the app's log does not say which organization it uses yet" };
   if (last.org !== own.organizationUuid.toLowerCase()) return { why: 'the app uses another organization' };
@@ -245,7 +247,24 @@ function certainAccount(ctx, opts) {
   const newest = Math.max(...orgs.map(at));
   if (orgs.some((org) => at(org) === newest && org.toLowerCase() !== last.org))
     return { why: 'the app last used another organization' };
+  if (hasTokenOfAnother(ctx, name)) return { why: "the app's token is the one of another saved account" };
   return { account: name };
+}
+
+// Is the token in the app byte for byte the saved one of another account? Its cookies are then not of the same sign-in.
+function hasTokenOfAnother(ctx, name) {
+  const tokens = function (file) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return appauth.KEYS.map((k) => cfg[k]).filter((v) => typeof v === 'string' && v);
+    } catch {
+      return [];
+    }
+  };
+  const live = tokens(appauth.configPath(ctx));
+  return profiles
+    .list(ctx.configDir)
+    .some((n) => n !== name && tokens(appauth.profilePath(ctx, n)).some((v) => live.includes(v)));
 }
 
 function accountOf(ctx, name) {
