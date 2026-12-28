@@ -48,6 +48,7 @@ import {
   writeResumeRecord,
   takeBackResume,
 } from './resumerecord.js';
+import { stoppedAtLimit } from './limitstopped.js';
 import { pidAlive } from './pid.js';
 
 const PENDING_FILE = '.desktop-restart.json';
@@ -2271,6 +2272,7 @@ async function processPendingFollow(ctx, deps, after) {
   const cut = { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: null };
   const resumeBefore = readResume(ctx, { nowMs: now }).record;
   let early = null;
+  let atLimit = []; // open sessions that stand at a usage limit
   const known = detectedSessions(d);
   const turns = {
     seen: await _guard.turnsNow(ctx, {
@@ -2287,6 +2289,7 @@ async function processPendingFollow(ctx, deps, after) {
     if (keep) return null;
     clear();
     early = interruptedIds.length ? writeResumeRecord(ctx, cut, { nowMs: now, early: true }) : null;
+    atLimit = stoppedAtLimit(ctx, { isIgnored: (s) => isIgnoredBusySession(ctx, s), nowMs: now });
     return await quit();
   });
   if (shut.answer !== 'go') return heldBack(ctx, rec, shut, now);
@@ -2385,6 +2388,8 @@ async function processPendingFollow(ctx, deps, after) {
   const landed = function () {
     _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
     recordChoice(ctx, acct0, now, deps);
+    if (atLimit.length && acct0)
+      writeResumeRecord(ctx, { sessions: atLimit, from: onDesktop, to: acct0.target }, { nowMs: now });
     return { state: 'restarted' };
   };
   // An app that did not come up says nothing about the sign-in: its cookies lie there untouched.

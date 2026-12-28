@@ -653,6 +653,8 @@ export {
   UNASKED,
   REQUEST,
   inTurn,
+  isTurnEdge,
+  transcriptOf,
   parse,
   describe,
   identify,

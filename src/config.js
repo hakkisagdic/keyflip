@@ -146,6 +146,13 @@ SCHEMA['desktop.resumeAfterSwitch'] = {
     'After a restart of Claude Desktop for an exhausted account, record the Desktop session ids it ' +
     'interrupted so a scheduled task can offer to resume them (`keyflip desktop resume-pending`).',
 };
+SCHEMA['desktop.resumeAtLimit'] = {
+  type: 'bool',
+  default: false,
+  help:
+    'Also record the open Desktop sessions that stand at a usage limit when a switch restarts Claude Desktop, so that ' +
+    'the same scheduled task lets them go on with the new account.',
+};
 SCHEMA['desktop.ignoreBusyTaskNames'] = {
   type: 'stringArray',
   default: ['keyflip-desktop-resume'],

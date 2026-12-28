@@ -20,6 +20,7 @@ import * as _guard from '../desktopguard.js';
 import * as _desktoprestart from '../desktoprestart.js'; // imports this file too: use it inside functions only
 import { ownerLive } from '../lockowner.js';
 import { writeResumeRecord } from '../resumerecord.js';
+import { stoppedAtLimit } from '../limitstopped.js';
 
 const STEPS = ['prepare', 'notice', 'turn_edge', 'quit', 'swap', 'open', 'verify', 'resume', 'close'];
 
@@ -82,6 +83,13 @@ function endFlow(ctx, rec, result, closeOpts, isRunning) {
   const cut = rec.force && rec.force.cut; // recorded when it was done, without the new account
   if ((working && (wasQuit || (rec.step === 'quit' && !isRunning()))) || (cut && cut.sessions.length && onTarget))
     recordCut(ctx, rec, onTarget ? rec.target : null, closeOpts.nowMs);
+  // They can only go on once the app is known to be on the new account.
+  if (wasQuit && result === 'completed' && Array.isArray(rec.limitSessions) && rec.limitSessions.length)
+    writeResumeRecord(
+      ctx,
+      { sessions: rec.limitSessions, from: rec.previous, to: rec.target },
+      { nowMs: closeOpts.nowMs },
+    );
   return _journal.close(ctx, rec.id, result, closeOpts);
 }
 
@@ -846,6 +854,14 @@ async function runSteps(ctx, opts, hold) {
           });
         if (!(await cutAgents())) return NOT_ASKED;
         clear();
+        const limitSessions = stoppedAtLimit(ctx, { isIgnored: opts.isIgnoredSession, nowMs: now() });
+        if (limitSessions.length)
+          rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+            status: 'done',
+            nextStep: 'quit',
+            nowMs: now(),
+            limitSessions: limitSessions,
+          });
         return await quit();
       });
       if (shut.answer !== 'go') return await heldBack(shut);

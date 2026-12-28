@@ -218,6 +218,12 @@ function advance(ctx, id, step, update) {
       .filter(Boolean)
       .slice(0, 100);
   }
+  // Ids of open sessions that stood at a usage limit when Claude was closed (limitstopped.js).
+  if (Array.isArray(update.limitSessions))
+    rec.limitSessions = update.limitSessions
+      .filter((s) => typeof s === 'string' && s)
+      .map((s) => sanitizeText(s, home))
+      .slice(0, 100);
   if (update.busySkipped !== undefined) {
     const n = Number(update.busySkipped);
     rec.busySkipped = isFinite(n) && n > 0 ? Math.floor(n) : 0;
