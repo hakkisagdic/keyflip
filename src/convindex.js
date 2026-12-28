@@ -2040,8 +2040,21 @@ function settleOldVec(ctx, id, row, rows) {
 
 function usableOldVec(ctx, id, entry) {
   const old = entry.vec ? null : entry.oldVec;
-  if (!old || !old.vec || !Array.isArray(old.chunkHashes)) return null;
+  if (!old || !old.vec || !(Array.isArray(old.chunkHashes) || old.usable > 0)) return null;
   return vectorFileAt(ctx, id) === old.mtimeMs ? old : null;
+}
+
+// The vectors the legacy store holds of this source, and how many of them belong to its present text: all of them, or
+// after a change of the text those of its unchanged beginning. -> { row, usable } or null
+function legacyRowOf(ctx, id, src) {
+  if (src.vec) return src.vec.dim && src.vec.count ? { row: src.vec, usable: src.vec.count } : null;
+  const old = usableOldVec(ctx, id, src);
+  if (!old || !old.vec.dim || !old.vec.count) return null;
+  // The search summary has the number ready, in place of the hashes.
+  if (old.usable) return { row: old.vec, usable: Math.min(old.usable, old.vec.count) };
+  const row = Object.assign({}, old.vec, { chunkHashes: old.chunkHashes });
+  const usable = _convsummary.usableOf(row, src);
+  return usable ? { row: row, usable: usable } : null;
 }
 
 function removePartialFiles(vecFile, metaFile) {
@@ -4065,13 +4078,7 @@ async function runEmbedPhase({
         return needVec || !vectorFileOk(ctx, id, entry.vec);
       }
       const sRow = spaceRows[id];
-      const hashesOk =
-        sRow &&
-        Array.isArray(sRow.chunkHashes) &&
-        Array.isArray(entry.chunkHashes) &&
-        sRow.chunkHashes.length === entry.chunkHashes.length &&
-        sRow.chunkHashes.every((h, idx) => h === entry.chunkHashes[idx]);
-      const needVec = !sRow || sRow.count !== entry.chunks || !hashesOk;
+      const needVec = !sRow || sRow.count !== entry.chunks || _convsummary.usableOf(sRow, entry) !== entry.chunks;
       return needVec || !spaceVectorFileOk(ctx, space.hash, id, sRow, 'f32');
     })
     .sort((a, b) => {
@@ -7083,19 +7090,21 @@ function inspectLayerSpaces(lctx, meta, buildSpace, opts) {
           if (!staleLegacyModel && v.model) staleLegacyModel = v.model;
         }
       }
-    } else if (s && s.vec && vectorFileOk(lctx, id, s.vec)) {
-      if (!legEmb || s.vec.space === legEmb.space) {
-        const cov = Math.min(n, s.vec.count || 0);
+    } else {
+      const own = s && legacyRowOf(lctx, id, s);
+      if (!own || !vectorFileOk(lctx, id, own.row)) continue;
+      const v = own.row;
+      if (!legEmb || v.space === legEmb.space) {
         legSources++;
-        legChunks += s.vec.count || 0;
-        legCov.set(id, cov);
-        if (!legDim) legDim = s.vec.dim || 0;
-        legVecBytes += (s.vec.count || 0) * (s.vec.dim || 0) * 4;
-        if (!legFirstVec) legFirstVec = s.vec;
-      } else {
+        legChunks += own.usable;
+        legCov.set(id, Math.min(n, own.usable));
+        if (!legDim) legDim = v.dim;
+        legVecBytes += v.count * v.dim * 4;
+        if (!legFirstVec) legFirstVec = v;
+      } else if (s.vec) {
         staleLegacySources++;
-        staleLegacyChunks += s.vec.count || 0;
-        if (!staleLegacyModel && s.vec.model) staleLegacyModel = s.vec.model;
+        staleLegacyChunks += v.count;
+        if (!staleLegacyModel && v.model) staleLegacyModel = v.model;
       }
     }
   }
@@ -7175,16 +7184,11 @@ function inspectLayerSpaces(lctx, meta, buildSpace, opts) {
         spVecBytes += (r.count || 0) * r.dim * 2;
       } else {
         if (!spaceVectorFileOk(lctx, hash, id, r, 'f32')) continue;
-        const hashesMatch =
-          Array.isArray(r.chunkHashes) &&
-          Array.isArray(s.chunkHashes) &&
-          r.chunkHashes.length === s.chunkHashes.length &&
-          r.chunkHashes.every((h, idx) => h === s.chunkHashes[idx]);
-        if (!hashesMatch) continue;
-        const cov = Math.min(n, r.count || 0);
+        const usable = _convsummary.usableOf(r, s);
+        if (!usable) continue;
         spSources++;
-        spChunks += r.count || 0;
-        spCov.set(id, cov);
+        spChunks += usable;
+        spCov.set(id, Math.min(n, usable));
         if (!spDim) spDim = r.dim;
         spVecBytes += (r.count || 0) * r.dim * 4;
       }
@@ -7309,10 +7313,10 @@ function listedSpaces(ctx, meta, build, reads) {
     if (checked) n = checked.legacy;
     else {
       for (const id of ids) {
-        const v = meta.sources[id].vec;
-        if (!v || v.space !== emb.space || !v.dim || !v.count) continue;
-        n.chunks += v.count;
-        if (!n.dims) n.dims = v.dim;
+        const own = legacyRowOf(ctx, id, meta.sources[id]);
+        if (!own || own.row.space !== emb.space) continue;
+        n.chunks += own.usable;
+        if (!n.dims) n.dims = own.row.dim;
       }
     }
     const url = resolveLegacySpaceUrl(emb, isBuild ? build : null);
@@ -7334,9 +7338,9 @@ function listedSpaces(ctx, meta, build, reads) {
     for (const id of ids) {
       const r = doc.rows[id];
       if (!r || !r.dim || !r.count) continue;
-      const sum = _convsummary.rowSum(r);
-      if (!sum || sum !== _convsummary.rowSum(meta.sources[id])) continue;
-      n.chunks += r.count;
+      const usable = _convsummary.usableOf(r, meta.sources[id]);
+      if (!usable) continue;
+      n.chunks += usable;
       if (!n.dims) n.dims = r.dim;
     }
   }
@@ -10228,39 +10232,21 @@ function spaceRowsOf(ctx, chosen, isRaw, inLegacy) {
   return rows;
 }
 
-// Do the vectors of this row belong to the present chunks? Two rows of which one keeps no chunk hashes are not compared.
-function sameHashes(row, src) {
-  if (Array.isArray(row.chunkHashes) && Array.isArray(src.chunkHashes)) {
-    return (
-      row.chunkHashes.length === src.chunkHashes.length && row.chunkHashes.every((h, i) => h === src.chunkHashes[i])
-    );
-  }
-  const a = _convsummary.rowSum(row);
-  const b = _convsummary.rowSum(src);
-  return !a || !b || a === b;
-}
-
-function sourceRowOk(meta, id, isRaw, inLegacy, spRows) {
+// The row behind a source's vectors in the chosen space, and how many of these belong to the present chunks: only an
+// index below `usable` may be scored or shown, one after it stands for another text. -> { row, usable } or null
+function presentRowOf(ctx, meta, id, isRaw, inLegacy, spRows, chosenHash) {
   const src = meta.sources[id];
   if (!src) return null;
   if (inLegacy) {
-    const vec = src.vec;
-    if (!vec || !vec.dim || !vec.count) return null;
-    return vec;
+    const own = legacyRowOf(ctx, id, src);
+    return own && own.row.space === chosenHash ? own : null;
   }
   const r = spRows && spRows[id];
   if (!r || !r.dim || !r.count) return null;
-  if (!isRaw && !sameHashes(r, src)) return null;
-  return r;
-}
-
-// The row behind a source's vectors, when it belongs to the chosen space. Unlike
-// sourceRowOk this also requires the legacy store's `vec.space` to match.
-function presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash) {
-  const row = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
-  if (!row) return null;
-  if (inLegacy && row.space !== chosenHash) return null;
-  return row;
+  // The raw layer keeps no chunk hashes: its rows are only added to, and `count` is what they hold.
+  const usable = isRaw ? null : _convsummary.usableOf(r, src);
+  if (usable === 0) return null;
+  return { row: r, usable: usable === null ? r.count : usable };
 }
 
 function chunkHashesOf(meta, id, row) {
@@ -10270,16 +10256,18 @@ function chunkHashesOf(meta, id, row) {
 
 // The present sources of the chosen space, with the values that decide a bits
 // entry's validity. This reads meta and the space rows only, never a vector file.
-function presentOf(meta, keys, isRaw, inLegacy, spRows, chosenHash) {
+function presentOf(ctx, meta, keys, isRaw, inLegacy, spRows, chosenHash) {
   const out = [];
   for (let place = 0; place < keys.length; place++) {
     const id = keys[place];
-    const row = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosenHash);
-    if (!row) continue;
+    const own = presentRowOf(ctx, meta, id, isRaw, inLegacy, spRows, chosenHash);
+    if (!own) continue;
+    const row = own.row;
     out.push({
       id: id,
       dim: row.dim,
-      count: row.count,
+      count: row.count, // of the vector file, like the sig: an entry of the bits file stays valid when the text grows
+      usable: own.usable,
       chunkHashes: chunkHashesOf(meta, id, row),
       sig: sigInSummary(meta.sources[id], row),
       place: place, // in the order of the search list, which decides between equal scores
@@ -10309,7 +10297,7 @@ function presentSig(entry, chosenHash) {
 function buildBitsForLayer(ctx, meta, chosen, isRaw, inLegacy, eqOpts) {
   const file = bitsFile(ctx, chosen.hash);
   const spRows = spaceRowsOf(ctx, chosen, isRaw, inLegacy);
-  const present = presentOf(meta, Object.keys(meta.sources), isRaw, inLegacy, spRows, chosen.hash);
+  const present = presentOf(ctx, meta, Object.keys(meta.sources), isRaw, inLegacy, spRows, chosen.hash);
   const want = {
     spaceHash: chosen.hash,
     layer: isRaw ? 'raw' : 'main',
@@ -10322,8 +10310,9 @@ function buildBitsForLayer(ctx, meta, chosen, isRaw, inLegacy, eqOpts) {
     },
     now: (eqOpts && eqOpts.now) || (ctx.now && ctx.now()) || new Date().toISOString(),
     readSource: function (id) {
-      const r = presentRowOf(meta, id, isRaw, inLegacy, spRows, chosen.hash);
-      if (!r) return null;
+      const own = presentRowOf(ctx, meta, id, isRaw, inLegacy, spRows, chosen.hash);
+      if (!own) return null;
+      const r = own.row;
       if (inLegacy) {
         const vecs = loadVectors(ctx, id, r);
         return vecs ? { dim: r.dim, vectors: vecs } : null;
@@ -10376,25 +10365,14 @@ function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, wan
     const id = typeof entry === 'string' ? entry : entry && entry.id;
     const place = typeof entry === 'string' ? k : entry && entry.place != null ? entry.place : k;
     if (!id) continue;
-    const src = meta.sources[id];
-    if (!src) continue;
-    let dim = 0;
-    let count = 0;
-    let vecs = null;
-    if (inLegacy) {
-      if (!src.vec || src.vec.space !== chosen.hash || !src.vec.dim) continue;
-      vecs = loadVectors(ctx, id, src.vec);
-      dim = src.vec.dim;
-      count = src.vec.count;
-    } else {
-      const r = spRows[id];
-      if (!r || !r.dim || !r.count) continue;
-      if (!isRaw && !sameHashes(r, src)) continue;
-      vecs = loadSpaceVectors(ctx, chosen.hash, id, r, isRaw ? 'f16' : 'f32');
-      dim = r.dim;
-      count = r.count;
-    }
+    const own = presentRowOf(ctx, meta, id, isRaw, inLegacy, spRows, chosen.hash);
+    if (!own) continue;
+    const vecs = inLegacy
+      ? loadVectors(ctx, id, own.row)
+      : loadSpaceVectors(ctx, chosen.hash, id, own.row, isRaw ? 'f16' : 'f32');
     if (!vecs) continue;
+    const dim = own.row.dim;
+    const count = own.usable;
     if (!observedDim) observedDim = dim;
     covered++;
     scanned += count;
@@ -10437,16 +10415,16 @@ function scoreFullScan(ctx, meta, keys, chosen, qv, inLegacy, isRaw, spRows, wan
 }
 
 function vecSpecOf(ctx, meta, chosen, id, isRaw, inLegacy, spRows) {
-  const r = sourceRowOk(meta, id, isRaw, inLegacy, spRows);
-  if (!r) return null;
+  const own = presentRowOf(ctx, meta, id, isRaw, inLegacy, spRows, chosen.hash);
+  if (!own) return null;
+  const r = own.row;
   if (inLegacy) {
-    if (!r.space || r.space !== chosen.hash) return null;
-    return { file: vecFileOf(ctx, id, r), dim: r.dim, count: r.count, dtype: r.dtype === 'f16' ? 'f16' : 'f32' };
+    return { file: vecFileOf(ctx, id, r), dim: r.dim, count: own.usable, dtype: r.dtype === 'f16' ? 'f16' : 'f32' };
   }
   return {
     file: spaceVectorPath(ctx, chosen.hash, id, isRaw ? 'f16' : 'f32'),
     dim: r.dim,
-    count: r.count,
+    count: own.usable,
     dtype: isRaw ? 'f16' : 'f32',
   };
 }
@@ -10646,10 +10624,10 @@ async function semantic(ctx, query, opts) {
       else delete spRows[id];
     });
   }
-  const present = presentOf(meta, keys, isRaw, inLegacy, spRows, chosen.hash);
+  const present = presentOf(ctx, meta, keys, isRaw, inLegacy, spRows, chosen.hash);
   if (!present.length) return { ok: false, reason: 'no-vectors', hits: [] };
   let totalVectors = 0;
-  for (const p of present) totalVectors += p.count;
+  for (const p of present) totalVectors += p.usable;
   if (!totalVectors) return { ok: false, reason: 'no-vectors', hits: [] };
   let totalChunks = 0; // of the searched sources, with or without a vector
   for (const id of keys) totalChunks += meta.sources[id].chunks || 0;
@@ -10672,8 +10650,8 @@ async function semantic(ctx, query, opts) {
       for (const p of present) {
         const e = bits.byId.get(p.id);
         if (e && e.count === p.count && e.sig === presentSig(p, chosen.hash)) {
-          validIds.push({ id: p.id, place: p.place });
-          validVectors += p.count;
+          validIds.push({ id: p.id, place: p.place, rows: p.usable });
+          validVectors += p.usable;
         } else {
           invalid.push(p);
         }
