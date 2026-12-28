@@ -76,6 +76,8 @@ const RESERVED_FILES = [
   'codexbar-usage',
   'usage-panel',
   'limit-watch',
+  // the sessions that wait at a limit for a switch (limitresume.js)
+  'limit-resume',
   // the per-source Claude usage reading cache (claudesources.js)
   'usage-sources',
   // the Kiro / Codex exhaustion rotator's state (toolswitch.js)

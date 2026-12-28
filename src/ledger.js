@@ -50,6 +50,7 @@ const KINDS = [
   'pace.limit',
   'pace.clear',
   'limit.switch',
+  'limit.resume',
   'desktop.switch',
   'desktop.resume-pending',
   'desktop.quit-press',

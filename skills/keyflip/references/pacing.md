@@ -82,5 +82,9 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
   reading hits 100 %. The next turn runs on the new login. The desktop app's Code tab is NOT reached: its engine holds its
   own OAuth token (CLAUDE_CODE_OAUTH_TOKEN in the process environment) for as long as it lives; move the app with
   `keyflip <account> --only app` and start a new session / restart it.
+- A session that already waits at a limit sends no next request, so the switch alone does not move it. With
+  `pace.resumeAfterSwitch` on (default off) the plugin's background StopFailure hook (`keyflip pace hook resume-wait`)
+  waits for the switch and lets the session go on: ledger kind `limit.resume`, at most twice in 5 hours, never on an
+  account at whose limit it stopped. Terminal sessions only.
 - Never the paid API: only saved subscription accounts are candidates; `KEYFLIP_FALLBACK=never` stays.
 - `keyflip limit status|next|detect|switch|watch`.

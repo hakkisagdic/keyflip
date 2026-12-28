@@ -1,5 +1,5 @@
 {
-  "description": "keyflip pacing hooks: a new session learns its account's pace; a turn that ends on a 429 records it (spent quota: the next job goes to another account; per-minute limit: pace on this one). No credential is swapped: other sessions and the headless jobs keep their accounts.",
+  "description": "keyflip pacing hooks: a new session learns its account's pace; a turn that ends on a 429 records it (spent quota: the next job goes to another account; per-minute limit: pace on this one). No credential is swapped: other sessions and the headless jobs keep their accounts. With pace.resumeAfterSwitch on, a terminal session that stopped at a usage limit goes on after keyflip moved the login (exit code 2 of the background hook).",
   "hooks": {
     "SessionStart": [
       {
@@ -19,6 +19,12 @@
             "type": "command",
             "command": "command -v keyflip >/dev/null 2>&1 && keyflip pace hook stop-failure || true",
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "command -v keyflip >/dev/null 2>&1 || exit 0; keyflip pace hook resume-wait; [ $? -eq 2 ] && exit 2; exit 0",
+            "asyncRewake": true,
+            "timeout": 21600
           }
         ]
       }
