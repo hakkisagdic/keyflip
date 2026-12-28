@@ -16,9 +16,11 @@
 // Off by default (`pace.resumeAfterSwitch`). What keeps it from going round in circles:
 //  - never on an account at whose limit this session already stopped, until that limit is over, nor on one that pace
 //    has marked spent;
-//  - at most MAX_WAKES in WINDOW_MS for a session, and no second one when the first ended at a limit within
-//    NOT_FOLLOWED_MS (the session holds a login of its own, and a switch does not reach it).
-// The state names accounts by their keyflip name, as pace-state.json does. No login, token or e-mail is read for it.
+//  - never a session that was started with a login of its own (ownLogin): no switch reaches it;
+//  - at most MAX_WAKES in WINDOW_MS for a session, and one that ended at a limit within WOKEN_MS of a wake waits for
+//    another switch.
+// Two saved copies of one account have the same limits, so they count as one. The state names accounts by their keyflip
+// name, as pace-state.json does. Of a login only the names of two variables are looked for; no value is kept or printed.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -28,6 +30,7 @@ import { lastEdge } from './forceafter.js';
 import * as ledger from './ledger.js';
 import * as pace from './pace.js';
 import { pidAlive } from './pid.js';
+import * as profiles from './profiles.js';
 import { readLiveSince } from './livesince.js';
 
 const LIMIT_RESUME_DIR = 'limit-resume';
@@ -35,14 +38,17 @@ const HOUR_MS = 3600 * 1000;
 const POLL_MS = 5000;
 const MAX_WAKES = 2;
 const WINDOW_MS = 5 * HOUR_MS;
-const NOT_FOLLOWED_MS = 2 * 60000;
+const WOKEN_MS = 2 * 60000;
 // Under the hook's own timeout (6 h, plugin/keyflip/hooks/hooks.json), so that it ends by itself.
 const MAX_WAIT_MS = 6 * HOUR_MS - 5 * 60000;
 // Claude Code keeps what it read from the macOS Keychain for 30 s (its 2.1.86 release notes); the credentials file it
 // reads again for every request.
 const SETTLE_MS = { darwin: 35000, other: 3000 };
+// A login that a session gets from its environment comes before the one keyflip moves.
+const OWN_LOGIN = ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR', 'ANTHROPIC_AUTH_TOKEN'];
 const SESSION_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const TAIL_MAX = 4 * 1024 * 1024;
+const OWN = 'the session has a login of its own';
 const WAKE_TEXT =
   'keyflip moved the Claude login of this computer to another saved account, so the usage limit that stopped you no ' +
   'longer applies. Go on with the task where it stopped.';
@@ -151,6 +157,35 @@ function stoppedInError(file) {
   }
 }
 
+// When was the request sent that failed? Right after the last line before the error -> epoch ms, or null.
+function sentAt(file) {
+  try {
+    const size = fs.statSync(file).size;
+    const buf = Buffer.alloc(Math.min(size, TAIL_MAX));
+    const fd = fs.openSync(file, 'r');
+    try {
+      fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buf.toString('utf8').split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let j;
+      try {
+        j = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      if (!j || j.isSidechain || j.isApiErrorMessage || (j.type !== 'user' && j.type !== 'assistant')) continue;
+      const at = Date.parse(j.timestamp);
+      return Number.isFinite(at) ? at : null;
+    }
+  } catch {
+    /* not known */
+  }
+  return null;
+}
+
 // The program's own record of the conversation it shows: null when it shows another one (/clear, /resume) or does not
 // say. `touched` changes with every turn and every dialog (/rewind leaves no other trace), not with a changed login.
 function shown(ctx, pid, sessionId) {
@@ -174,6 +209,23 @@ function argsOf(ctx, pid) {
   }
   const r = ctx.run('ps', ['-ww', '-o', 'args=', '-p', String(pid)]);
   return r && r.code === 0 && r.stdout ? String(r.stdout).trimEnd() : null;
+}
+
+// Was the program started with a login of its own? Claude Code takes the token out of what its hooks get, so the process
+// is asked. false also when the system does not show it: then the count of wakes is what ends it.
+function ownLogin(ctx, pid, env) {
+  if (OWN_LOGIN.some((k) => env && env[k])) return true;
+  try {
+    let all;
+    if (ctx.platform === 'linux') all = fs.readFileSync('/proc/' + pid + '/environ', 'utf8').split('\0');
+    else if (ctx.platform === 'darwin') {
+      const r = ctx.run('ps', ['-E', '-ww', '-o', 'command=', '-p', String(pid)]);
+      all = r && r.code === 0 ? String(r.stdout || '').split(/\s+/) : [];
+    } else return false;
+    return all.some((v) => OWN_LOGIN.some((k) => v.startsWith(k + '=') && v.length > k.length + 1));
+  } catch {
+    return false;
+  }
 }
 
 const SETTINGS_FLAG = '--settings';
@@ -211,10 +263,12 @@ function managedDir(ctx) {
   return ctx.platform === 'win32' ? 'C:\\Program Files\\ClaudeCode' : '/etc/claude-code';
 }
 
-// May this session go on unattended? `autoContinueAtUsageLimit` as Claude Code reads it: managed settings, --settings and
-// the user's own file; where none of them has the key, a project that sets it turns it off. One `false` is enough for
-// a no here, and so is a file that cannot be read.
-function unattendedAllowed(ctx, o) {
+// Why the settings of this session stop it from going on unattended, or null. `autoContinueAtUsageLimit` as Claude Code
+// reads it: managed settings, --settings and the user's own file; where none of them has the key, a project that sets it
+// turns it off. One `false` is enough for a no here, and so is a file that cannot be read. A login in `env` is one of
+// the session's own.
+function stoppedBySettings(ctx, o) {
+  const OFF = 'autoContinueAtUsageLimit is off';
   const readFile = function (file) {
     let text;
     try {
@@ -240,26 +294,56 @@ function unattendedAllowed(ctx, o) {
       path.join(ctx.claudeDir, 'remote-settings.json'),
       ctx.claudeSettingsPath,
     ];
-    const set = files.map(readFile).concat(flagSettings(o.args, o.cwd)).map(key);
-    if (set.some((v) => v !== undefined)) return set.every((v) => v === undefined || v === true);
-    const project = ['settings.json', 'settings.local.json'].map((f) => path.join(o.projectDir || '', '.claude', f));
-    return (
-      !o.projectDir ||
-      project
-        .map(readFile)
-        .map(key)
-        .every((v) => v === undefined)
-    );
+    const all = files.map(readFile).concat(flagSettings(o.args, o.cwd));
+    const project = o.projectDir
+      ? ['settings.json', 'settings.local.json'].map((f) => readFile(path.join(o.projectDir, '.claude', f)))
+      : [];
+    if (all.concat(project).some((j) => j && j.env && OWN_LOGIN.some((k) => j.env[k]))) return OWN;
+    const set = all.map(key);
+    if (set.some((v) => v !== undefined)) return set.every((v) => v === undefined || v === true) ? null : OFF;
+    return project.map(key).every((v) => v === undefined) ? null : OFF;
   } catch {
-    return false;
+    return OFF;
   }
 }
 
 // ---- the wait ------------------------------------------------------------------------------------------
 
-function spentUntil(ctx, account) {
-  const m = (pace.readState(ctx).spent || {})[account];
-  return m && typeof m.untilMs === 'number' ? m.untilMs : 0;
+// Are these two saved names one account? Its limits are then the same.
+function oneAccount(ctx, a, b) {
+  if (a === b) return true;
+  const who = (n) => (profiles.read(ctx.configDir, n) || {}).oauthAccount || {};
+  const [x, y] = [who(a), who(b)];
+  if (x.organizationUuid && y.organizationUuid && x.organizationUuid !== y.organizationUuid) return false;
+  if (x.accountUuid && y.accountUuid) return x.accountUuid === y.accountUuid;
+  return profiles.sameEmail(profiles.email(ctx.configDir, a), profiles.email(ctx.configDir, b)) === true;
+}
+
+// Is one of the marks (account -> epoch ms) for this account, under any of its names, still running?
+function marked(ctx, marks, account, nowMs) {
+  return Object.keys(marks).some((a) => marks[a] > nowMs && oneAccount(ctx, a, account));
+}
+
+function spent(ctx, account, nowMs) {
+  const marks = {};
+  Object.entries(pace.readState(ctx).spent || {}).forEach(function ([a, m]) {
+    marks[a] = m && typeof m.untilMs === 'number' ? m.untilMs : 0;
+  });
+  return marked(ctx, marks, account, nowMs);
+}
+
+// The account that was live before the one that is live now, by the ledger, or null.
+function liveBefore(ctx, live, nowMs) {
+  try {
+    const swaps = ledger
+      .query(ctx, { since: nowMs - 7 * 24 * HOUR_MS, kind: 'switch.swap', nowMs: nowMs })
+      .filter((e) => e.surface === 'cli' && e.result === 'ok');
+    const last = swaps.pop();
+    const before = swaps.pop();
+    return last && before && last.account === live ? before.account : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -268,7 +352,8 @@ function spentUntil(ctx, account) {
  * @param {{ sessionId?: string|null, transcript?: string|null, text?: string, entrypoint?: string, pid?: number,
  *   account?: string|null, untilMs?: number|null, projectDir?: string|null, cwd?: string|null, agentId?: string }} o
  *   account: the live account when the hook started. pid: the Claude Code that started it. agentId: only in a helper's.
- * @param {any} deps  now, sleep, accountNow (asked again after a switch), pidAlive, notify, platform, argsOf.
+ * @param {any} deps  now, sleep, accountNow (asked again after a switch), hasRoom(account) (by the last reading: true
+ *   only when it is known), pidAlive, notify, platform, argsOf, ownLogin. env: what the hook got.
  */
 async function run(ctx, o, deps) {
   const now = deps.now || Date.now;
@@ -292,22 +377,21 @@ async function run(ctx, o, deps) {
   if (pace.classify429(o.text) !== 'quota') return no('not a spent usage limit');
   if (!o.pid) return no('Claude Code did not say which process it is');
   const pid = o.pid;
-  const unattended = function () {
+  const stopped = function () {
     const args = (deps.argsOf || argsOf)(ctx, pid);
-    return unattendedAllowed(ctx, { args: args, cwd: o.cwd, projectDir: o.projectDir });
+    return stoppedBySettings(ctx, { args: args, cwd: o.cwd, projectDir: o.projectDir });
   };
-  if (!unattended()) return no('autoContinueAtUsageLimit is off');
+  const why = stopped();
+  if (why) return no(why);
+  if ((deps.ownLogin || ownLogin)(ctx, pid, deps.env)) return no(OWN);
 
   const id = o.sessionId;
   const start = now();
   const from = sizeOf(o.transcript);
   if (from === null) return no('no transcript');
-  const settle = (deps.platform || ctx.platform) === 'darwin' ? SETTLE_MS.darwin : SETTLE_MS.other;
+  const mac = (deps.platform || ctx.platform) === 'darwin';
+  const settle = mac ? SETTLE_MS.darwin : SETTLE_MS.other;
   let since = readLiveSince(ctx) || 0;
-  // The login moved while this request was still on its way (or the run-to-limit hook moved it just now): the limit is
-  // the old account's, and which one that was is not known here.
-  let justMoved = since > start - SETTLE_MS.darwin;
-
   prune(ctx, start);
   const st = readState(ctx, id);
   st.waiter = crypto.randomUUID();
@@ -318,9 +402,18 @@ async function run(ctx, o, deps) {
     if (!(st.hits[a] > start)) delete st.hits[a];
   });
   const last = st.wakes.length ? st.wakes[st.wakes.length - 1] : null;
-  if (o.account && !justMoved) st.hits[o.account] = o.untilMs && o.untilMs > start ? o.untilMs : start + WINDOW_MS;
+  // The login moved a moment ago (a time to come is no moment ago: the clock was set back). Is this limit the one of the
+  // account before, because the request was sent with that login? On macOS that goes on for a while after the switch, and
+  // then only a reading tells that the new account has room. When it is not known, the session waits for a switch.
+  let justMoved = false;
+  if (since <= start + 2000 && since > start - SETTLE_MS.darwin && !(last !== null && start - last < WOKEN_MS)) {
+    const sent = sentAt(o.transcript);
+    if (sent !== null && sent < since) justMoved = true;
+    else if (sent === null || mac) justMoved = !!(o.account && deps.hasRoom && (await deps.hasRoom(o.account)));
+  }
+  const hit = justMoved ? liveBefore(ctx, o.account, start) : o.account;
+  if (hit) st.hits[hit] = o.untilMs && o.untilMs > start ? o.untilMs : start + WINDOW_MS;
   writeState(ctx, id, st);
-  if (last !== null && start - last < NOT_FOLLOWED_MS) return no('the session did not follow the last switch');
   if (st.wakes.length >= MAX_WAKES) return no('woken ' + MAX_WAKES + ' times in 5 hours already');
 
   const end = Math.min(start + MAX_WAIT_MS, o.untilMs && o.untilMs > start ? o.untilMs : Infinity);
@@ -349,10 +442,10 @@ async function run(ctx, o, deps) {
     if (at2.touched !== before.touched) return no('somebody used the session meanwhile');
     const live = await deps.accountNow();
     // Right after a switch pace may have put this limit on the new account, so its mark says nothing then.
-    const spent = !justMoved && live && spentUntil(ctx, live) > now();
+    const rests = !justMoved && live && spent(ctx, live, now());
     justMoved = false;
-    if (!live || spent || st.hits[live] > now()) continue;
-    if (!enabled(ctx) || !unattended()) return no('switched off meanwhile');
+    if (!live || rests || marked(ctx, st.hits, live, now())) continue;
+    if (!enabled(ctx) || stopped()) return no('switched off meanwhile');
     st.wakes.push(now());
     writeState(ctx, id, st); // before the session goes on: a wake that is not counted could repeat for ever
     ledger.append(ctx, {
@@ -380,6 +473,7 @@ export {
   run,
   enabled,
   movedOn,
+  ownLogin,
   readState,
   statePath,
   LIMIT_RESUME_DIR,

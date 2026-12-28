@@ -121,6 +121,40 @@ test('after a switch they are in the record, with the new account; after one tha
   }
 });
 
+test('nobody can say whether the app kept the sign-in: the restart that follows the CLI writes no list', async function (t) {
+  for (const [kept, want] of [
+    [true, ['at-limit']],
+    [null, null],
+    [false, null],
+  ]) {
+    const m = mac(t);
+    m.add('at-limit', [limit()]);
+    m.write(0);
+    let running = true;
+    desktoprestart.request(m.ctx, { kind: 'account', target: 'acct-b', reason: 'autoswitch' });
+    await desktoprestart.processPending(m.ctx, {
+      notify: async () => {},
+      gate: false,
+      ui: null,
+      resume: null,
+      notice: null,
+      waitMs: 1,
+      openWaitMs: 1,
+      pollMs: 1,
+      turnWaitSeconds: 0,
+      detector: { check: () => ({ busy: false, reason: 'idle' }) },
+      desktopAccount: () => 'acct-a',
+      isRunning: () => running,
+      quit: async () => void (running = false),
+      open: async () => void (running = true),
+      kinds: { account: async () => ({ ok: true }) },
+      signedIn: async () => kept,
+    });
+    const rec = readResume(m.ctx).record;
+    assert.deepStrictEqual(rec && rec.sessions, want, String(kept));
+  }
+});
+
 test('a session that its person took over after the switch is not in the list any more', function (t) {
   const after = (o) => Object.assign({}, o, { timestamp: iso(Date.now() + 1000) });
   const took = {

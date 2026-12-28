@@ -269,6 +269,43 @@ test('another account in the log before the last switch or sign-in is no doubt, 
   }
 });
 
+test('a log that does not reach back to the last known sign-in is no proof, whatever it still says', async function (t) {
+  const named = (s) => appsignin.certainAccount(s.ctx).account;
+  const lines = (s) => fs.readFileSync(s.ctx.claudeLogPath, 'utf8').split('\n').filter(Boolean);
+  const keep = (s, from) => fs.writeFileSync(s.ctx.claudeLogPath, lines(s).slice(from).join('\n') + '\n');
+
+  // keyflip put acct-a there; a person used acct-b since; the log was cut, so that acct-b is not in it any more.
+  const cut = mac(t);
+  assert.strictEqual(appauth.applyFromProfile(cut.ctx, 'acct-a').ok, true);
+  cut.log(NOW - 1800e3, listLine('acct-b'));
+  cut.token('acct-b by hand');
+  cut.log(NOW - 60e3, listLine('acct-a'));
+  keep(cut, -1);
+  assert.strictEqual(named(cut), undefined);
+  cut.token('acct-a');
+  assert.strictEqual(named(cut), 'acct-a', 'the token is the saved one');
+
+  // No switch by this keyflip yet: a list of another account counts, and so does a log without a sign-in.
+  const old = mac(t);
+  fs.writeFileSync(old.ctx.claudeLogPath, '');
+  old.log(NOW - 1800e3, listLine('acct-b'));
+  old.log(NOW - 60e3, listLine('acct-a'));
+  assert.strictEqual(named(old), undefined);
+  keep(old, -1);
+  assert.strictEqual(named(old), undefined);
+  old.log(NOW - 50e3, moveLine('acct-a'));
+  old.log(NOW - 40e3, listLine('acct-a'));
+  assert.strictEqual(named(old), 'acct-a', 'signed in to it by hand');
+
+  // A long log is read back to the switch.
+  const long = mac(t);
+  assert.strictEqual(appauth.applyFromProfile(long.ctx, 'acct-a').ok, true);
+  long.token('acct-a renewed again');
+  fs.appendFileSync(long.ctx.claudeLogPath, (stamp(NOW - 1800e3) + ' [info] ' + 'x'.repeat(1000) + '\n').repeat(3000));
+  long.log(NOW - 60e3, listLine('acct-a'));
+  assert.strictEqual(named(long), 'acct-a');
+});
+
 test('off by default: the app is left alone and the Keychain is not asked', async function (t) {
   const s = mac(t, { on: false });
   const before = [s.saved(), s.appFiles()];

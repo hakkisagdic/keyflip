@@ -2446,12 +2446,13 @@ async function processPendingFollow(ctx, deps, after) {
   }
   clearPending(ctx, rec);
   if (acct0 && acct0.target) writeDesktopAccountUnknown(ctx, cacheOpts);
-  const landed = async function () {
+  // kept: the app was seen to keep the sign-in. Sessions at a limit can go on only then.
+  const landed = async function (kept) {
     _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
     recordChoice(ctx, acct0, now, deps);
-    if (atLimit.length && acct0)
+    if (kept && atLimit.length && acct0)
       writeResumeRecord(ctx, { sessions: atLimit, from: onDesktop, to: acct0.target }, { nowMs: now });
-    const waiting = acct0 && noteAfterSwitch(ctx, acct0.target, atLimit.concat(interruptedIds));
+    const waiting = acct0 && noteAfterSwitch(ctx, acct0.target, (kept ? atLimit : []).concat(interruptedIds));
     if (waiting) await notify('desktop-restart', waiting);
     return { state: 'restarted' };
   };
@@ -2466,7 +2467,7 @@ async function processPendingFollow(ctx, deps, after) {
   }
   // The files are in place, but claude.ai may refuse the saved sign-in: then the app shows its sign-in screen.
   const watchSignIn = acct0 && acct0.target ? signInWatchOf(deps) : undefined;
-  if (!watchSignIn) return landed();
+  if (!watchSignIn) return landed(false);
   after.look = async function () {
     const kept = await watchSignIn(ctx, { since: openedAt, target: acct0.target });
     // The lock was free meanwhile. What the app shows after another switch by hand is no answer about this one.
@@ -2475,7 +2476,7 @@ async function processPendingFollow(ctx, deps, after) {
       _log.log('desktop: restarted to ' + what + '; a person chose ' + chosen + ' since');
       return { state: 'restarted' };
     }
-    if (kept !== false) return landed();
+    if (kept !== false) return landed(kept === true);
     const reason = 'claude.ai refused the saved desktop sign-in of ' + acct0.target + a.note;
     _log.log('desktop: restarted to ' + what + ', but ' + reason);
     await notify(

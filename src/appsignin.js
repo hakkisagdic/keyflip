@@ -29,6 +29,8 @@ const SLACK_MS = 2000;
 // A cookie file that is still behind the log after this long will not catch up by itself: the person is told.
 const STALE_MS = 10 * 60000;
 const LOG_BYTES = 2 * 1024 * 1024;
+// To find the line of the last switch, which can be weeks old.
+const WHOLE_LOG = 64 * 1024 * 1024;
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 
 const nap = (ms) =>
@@ -39,7 +41,8 @@ const nap = (ms) =>
 // The lines the app logged from `since` (epoch ms) on. The log has one-second stamps.
 function logLines(ctx, since, opts) {
   const file = sessionage.claudeLogPath(ctx);
-  const text = opts && opts.log !== undefined ? opts.log : file ? sessionage.tail(file, LOG_BYTES) : '';
+  const text =
+    opts && opts.log !== undefined ? opts.log : file ? sessionage.tail(file, (opts && opts.bytes) || LOG_BYTES) : '';
   const from = Math.floor(since / 1000) * 1000;
   let on = false;
   return String(text || '')
@@ -251,8 +254,8 @@ function certainAccount(ctx, opts) {
   if (hasTokenOfAnother(ctx, name)) return { why: "the app's token is the one of another saved account" };
   // The app writes its cookies later than its token. After a sign-in to another account the token can be that one's, while
   // the app was started again with the cookies it had.
-  if (otherSincePut(ctx, own.accountUuid.toLowerCase(), opts) && !hasTokenOf(ctx, name))
-    return { why: 'the app was on another account since, and its token is not the saved one' };
+  const doubt = hasTokenOf(ctx, name) ? null : otherSinceKnown(ctx, own.accountUuid.toLowerCase(), opts);
+  if (doubt) return { why: doubt + ', and its token is not the saved one' };
   return { account: name };
 }
 
@@ -272,24 +275,26 @@ function lastPut(ctx) {
 }
 function notePut(ctx) {
   try {
-    const last = accountLines(ctx, 0).pop();
+    const last = accountLines(ctx, 0, { bytes: WHOLE_LOG }).pop();
     const put = { id: crypto.randomUUID(), line: last ? keyOf(last) : null };
     atomicWrite(putFile(ctx), JSON.stringify(put) + '\n', 0o600);
   } catch {
-    /* an older note only makes certainAccount() more careful */
+    /* without a note certainAccount() is more careful */
   }
 }
 
-// Does the log name another account than `own` (or none: signed out) since the last login keyflip put into the app, with
-// no sign-in to `own` after it? Before the first such note only the lines of a sign-in count: a switch of an older
-// keyflip leaves none.
-function otherSincePut(ctx, own, opts) {
+// Can the app have been on another account than `own` since its sign-in was last known to be of that one: put there by
+// keyflip, or made by a person (the log says so)? -> why, or null. The app cuts its log now and then, so one in which
+// neither of the two is left proves nothing, whatever it names.
+function otherSinceKnown(ctx, own, opts) {
+  const lines = accountLines(ctx, 0, Object.assign({ bytes: WHOLE_LOG }, opts));
   const put = lastPut(ctx);
-  let lines = accountLines(ctx, 0, opts);
-  if (put) lines = lines.slice(lines.map(keyOf).lastIndexOf(put.line) + 1);
-  const moves = (l) => l.org === undefined;
-  const last = lines.findLastIndex((l) => l.id !== own && (put || moves(l)));
-  return last !== -1 && !lines.slice(last).some((l) => l.id === own && moves(l));
+  const known = Math.max(
+    put && put.line ? lines.map(keyOf).lastIndexOf(put.line) : -1,
+    lines.findLastIndex((l) => l.org === undefined && l.id === own),
+  );
+  if (known === -1) return "the app's log does not reach back to its last known sign-in";
+  return lines.slice(known + 1).some((l) => l.id !== own) ? 'the app was on another account since' : null;
 }
 
 // Does the app hold the saved login of this account already, just as a switch puts it there? Its cookies are the ones that

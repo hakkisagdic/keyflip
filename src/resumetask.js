@@ -12,6 +12,7 @@ import * as _profiles from './profiles.js';
 
 const TASK = 'keyflip-desktop-resume';
 const SETTING = 'desktop.resumeAtLimit';
+const RECORD = 'desktop.resumeAfterSwitch'; // keeps the list that SETTING adds to (resumerecord.js)
 
 // The app's list for one account, or null when there is none or it has another form than the known ones.
 function listedTasks(ctx, name) {
@@ -75,6 +76,16 @@ const DOC = 'docs/desktop-resume-task.md';
 
 /** For whoever sets a setting: what has to be said when this one is switched on, or null. */
 function noteOnSet(ctx, key, value) {
+  const on = (k) => _config.get(ctx, k) === true;
+  if ((key === SETTING || key === RECORD) && on(SETTING) && !on(RECORD))
+    return (
+      SETTING +
+      ' does nothing while ' +
+      RECORD +
+      ' is off: no session is written down then. keyflip config set ' +
+      RECORD +
+      ' true'
+    );
   if (key !== SETTING || value !== true) return null;
   return taskNote(
     ctx,

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, assertPrivateMode } from './helpers.js';
 import * as config from '../src/config.js';
@@ -39,7 +40,10 @@ function world(at, over) {
   config.set(ctx, 'pace.resumeAfterSwitch', true);
   writeLiveSince(ctx, { nowMs: T0 - HOUR });
   const file = path.join(ctx.home, 't.jsonl');
-  fs.writeFileSync(file, JSON.stringify(LINES.prompt) + '\n' + JSON.stringify(LINES.stopped) + '\n');
+  // When the request that failed was sent: right after the last line before the error.
+  const sent = over && over.sent !== undefined ? over.sent : T0 - MIN;
+  const prompt = Object.assign({}, LINES.prompt, sent === null ? null : { timestamp: new Date(sent).toISOString() });
+  fs.writeFileSync(file, JSON.stringify(prompt) + '\n' + JSON.stringify(LINES.stopped) + '\n');
   ctx.managedSettingsDir = path.join(ctx.home, 'managed');
   const w = { ctx, file, live: 'spent', nowMs: T0, told: [], alive: true, asked: 0, args: ['claude', ''] };
   // What Claude Code writes about itself: the conversation on the screen, and when a turn or a dialog changed last.
@@ -98,6 +102,10 @@ function world(at, over) {
         argsOf: function () {
           return w.args;
         },
+        hasRoom: async function (name) {
+          return !!(over && over.room) && over.room === name;
+        },
+        ownLogin: over && over.ownLogin,
         notify: async function (_c, event, payload) {
           w.told.push([event, payload]);
         },
@@ -308,8 +316,6 @@ test('an account that pace has marked spent is waited out', async function () {
 test('at most two wakes in five hours, and none right after one that did not help', async function () {
   const w = world({ 1: toFresh });
   assert.strictEqual((await w.go()).resume, true);
-  w.nowMs += 20000;
-  assert.match((await w.go({ account: 'third' })).reason, /did not follow/);
 
   const x = world({ 1: toFresh });
   fs.mkdirSync(path.join(x.ctx.configDir, lr.LIMIT_RESUME_DIR), { recursive: true });
@@ -330,6 +336,129 @@ test('a limit that arrives right after the switch belongs to the old account', a
   const r = await w.go();
   assert.deepStrictEqual([r.resume, r.account], [true, 'fresh']);
   assert.deepStrictEqual(lr.readState(w.ctx, ID).hits, {});
+});
+
+test('a limit of the new account, right after the switch, is waited out like any other', async function () {
+  const at = {
+    20: function (x) {
+      x.switchTo('third');
+    },
+  };
+  for (const [what, over, wakes] of [
+    ['sent after the switch', { sent: T0 - 9000 }, false],
+    ['sent before it', { sent: T0 - 11000 }, true],
+    // macOS: Claude Code may still have used the login it had read before.
+    ['macOS, sent after it, no reading of the new account', { sent: T0 - 9000, platform: 'darwin' }, false],
+    ['macOS, sent after it, the new account has room', { sent: T0 - 9000, platform: 'darwin', room: 'fresh' }, true],
+    ['not known when it was sent', { sent: null }, false],
+    ['not known when, the new account has room', { sent: null, room: 'fresh' }, true],
+  ]) {
+    const w = world(at, over);
+    writeLiveSince(w.ctx, { nowMs: T0 - 10000 });
+    w.live = 'fresh';
+    const r = await w.go();
+    assert.deepStrictEqual([r.resume, r.account], [true, wakes ? 'fresh' : 'third'], what);
+    assert.strictEqual(w.nowMs < T0 + 5 * MIN, wakes, what);
+  }
+});
+
+test('stopped again right after it was woken: that is written down, and the next switch wakes it once more', async function () {
+  const w = world({ 1: toFresh });
+  assert.strictEqual((await w.go()).resume, true);
+  w.nowMs += 5000;
+  const next = world(
+    {
+      10: function (x) {
+        x.switchTo('spent');
+      },
+      20: function (x) {
+        x.switchTo('third');
+      },
+    },
+    { ctx: { home: w.ctx.home, configDir: w.ctx.configDir }, sent: null, room: 'fresh' },
+  );
+  writeLiveSince(w.ctx, { nowMs: w.nowMs - 9000 });
+  next.live = 'fresh';
+  const start = (next.nowMs = w.nowMs);
+  const r = await next.go();
+  assert.deepStrictEqual([r.resume, r.account], [true, 'third']);
+  assert.ok(next.nowMs >= start + 20 * MIN);
+  assert.deepStrictEqual(Object.keys(lr.readState(w.ctx, ID).hits).sort(), ['fresh', 'spent']);
+});
+
+test('a second saved copy of the same account is no other account', async function () {
+  const w = world({
+    10: function (x) {
+      x.switchTo('copy');
+    },
+    20: toFresh,
+  });
+  const who = (org) => ({ emailAddress: 'spent@example.test', accountUuid: 'u-1', organizationUuid: org });
+  profiles.write(w.ctx.configDir, { name: 'spent', oauthAccount: who('o-1') });
+  profiles.write(w.ctx.configDir, { name: 'copy', oauthAccount: who('o-1') });
+  assert.strictEqual((await w.go()).account, 'fresh');
+
+  // The limit came in right after that switch: the ledger still knows what was live before.
+  const x = world({ 20: toFresh });
+  ['spent', 'copy'].forEach(function (n, i) {
+    profiles.write(x.ctx.configDir, { name: n, oauthAccount: who('o-1') });
+    const swap = { kind: 'switch.swap', tool: 'claude', surface: 'cli', account: n, result: 'ok' };
+    ledger.append(x.ctx, swap, { nowMs: T0 - (i ? 10000 : HOUR) });
+  });
+  writeLiveSince(x.ctx, { nowMs: T0 - 10000 });
+  x.live = 'copy';
+  assert.strictEqual((await x.go()).account, 'fresh');
+
+  // another organization has limits of its own
+  const y = world({
+    10: function (z) {
+      z.switchTo('copy');
+    },
+  });
+  profiles.write(y.ctx.configDir, { name: 'spent', oauthAccount: who('o-1') });
+  profiles.write(y.ctx.configDir, { name: 'copy', oauthAccount: who('o-2') });
+  assert.strictEqual((await y.go()).account, 'copy');
+});
+
+test('a clock that was set back is no switch', async function () {
+  const w = world();
+  writeLiveSince(w.ctx, { nowMs: T0 + HOUR });
+  assert.strictEqual((await w.go({ untilMs: T0 + 3 * HOUR })).resume, false);
+  const x = world({ 20: toFresh });
+  writeLiveSince(x.ctx, { nowMs: T0 + HOUR });
+  assert.strictEqual((await x.go()).account, 'fresh');
+  assert.ok(x.nowMs < T0 + 21 * MIN);
+});
+
+test('a session with a login of its own is left alone: no switch reaches it', async function () {
+  const w = world({ 1: toFresh }, { ownLogin: () => true });
+  assert.match((await w.go()).reason, /login of its own/);
+  assert.strictEqual(w.nowMs, T0);
+
+  // Claude Code keeps the token from its hooks, so the process itself is asked, and the settings.
+  const ctx = makeCtx({ platform: 'linux' });
+  const with_ = (env) => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: env, stdio: 'ignore' });
+  const own = with_({ CLAUDE_CODE_OAUTH_TOKEN: 'FAKE' });
+  const none = with_({ PATH: '/usr/bin' });
+  try {
+    if (process.platform === 'linux') {
+      assert.strictEqual(lr.ownLogin(ctx, own.pid, {}), true);
+      assert.strictEqual(lr.ownLogin(ctx, none.pid, {}), false);
+    }
+  } finally {
+    own.kill();
+    none.kill();
+  }
+  assert.strictEqual(lr.ownLogin(ctx, 1 << 30, { ANTHROPIC_AUTH_TOKEN: 'FAKE' }), true);
+  const mac = (out) => makeCtx({ platform: 'darwin', run: () => ({ code: 0, stdout: out, stderr: '' }) });
+  assert.strictEqual(lr.ownLogin(mac('claude TERM=x CLAUDE_CODE_OAUTH_TOKEN=FAKE HOME=/h\n'), 77, {}), true);
+  assert.strictEqual(lr.ownLogin(mac('claude TERM=x HOME=/h\n'), 77, {}), false);
+  assert.strictEqual(lr.ownLogin(mac('claude TERM=x CLAUDE_CODE_OAUTH_TOKEN= HOME=/h\n'), 77, {}), false);
+
+  const s = world({ 1: toFresh });
+  fs.mkdirSync(path.dirname(s.ctx.claudeSettingsPath), { recursive: true });
+  fs.writeFileSync(s.ctx.claudeSettingsPath, JSON.stringify({ env: { CLAUDE_CODE_OAUTH_TOKEN: 'FAKE' } }));
+  assert.match((await s.go()).reason, /login of its own/);
 });
 
 test('only a terminal session, a spent limit, a real session id, and with automatic continue on', async function () {

@@ -144,6 +144,22 @@ test('switching the setting on says it, on the command line, as JSON and over MC
   assert.doesNotMatch(await run(m.ctx, set.concat('true')), /go on/);
 });
 
+test('the setting does nothing while desktop.resumeAfterSwitch is off, and that is said, whichever comes last', async function (t) {
+  const m = mac(t);
+  m.prompt();
+  ['acct-a', 'acct-b'].forEach((n) => m.list(n, [entry()]));
+  const set = async function (key, value) {
+    const params = { name: 'keyflip_config_set', arguments: { key: key, value: value, confirm: true } };
+    const r = await mcp.handle(m.ctx, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: params }, {});
+    return r.result.structuredContent.set.note;
+  };
+  assert.strictEqual(await set('desktop.resumeAfterSwitch', 'false'), undefined);
+  assert.match(await set('desktop.resumeAtLimit', 'true'), /desktop\.resumeAfterSwitch is off/);
+  assert.strictEqual(await set('desktop.resumeAfterSwitch', 'true'), undefined);
+  assert.strictEqual(await set('desktop.resumeAtLimit', 'true'), undefined);
+  assert.match(await set('desktop.resumeAfterSwitch', 'false'), /desktop\.resumeAfterSwitch is off/);
+});
+
 test('after a switch one line says how many sessions wait, and nothing when the task is there or nobody waits', async function (t) {
   for (const source of ['desktop-quota', undefined]) {
     for (const [ready, waits] of [

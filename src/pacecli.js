@@ -108,6 +108,12 @@ async function resumeWait(ctx, data, env, deps) {
   const accountNow = function () {
     return sessionAccount(ctx, env);
   };
+  // By the last reading; the mark that the other hook is making now says nothing about a login that has just moved.
+  const hasRoom = async function (name) {
+    const p = await pace.pace(ctx, Object.assign({ cached: true, desktopAccount: null }, deps.pace || {}));
+    const row = p.accounts.find((r) => r.account === name);
+    return !!row && typeof row.used === 'number' && row.used < 100 && !(row.fiveHour >= 100);
+  };
   const text = JSON.stringify(data);
   const ls = await import('./limitswitch.js');
   const r = await lr.run(
@@ -124,7 +130,7 @@ async function resumeWait(ctx, data, env, deps) {
       account: await accountNow(),
       untilMs: ls.detect(text).untilMs,
     },
-    Object.assign({ accountNow: accountNow }, deps.resume || {}),
+    Object.assign({ accountNow: accountNow, hasRoom: hasRoom, env: env }, deps.resume || {}),
   );
   if (!r.resume) return;
   (deps.stderr || process.stderr).write(lr.WAKE_TEXT + '\n');
