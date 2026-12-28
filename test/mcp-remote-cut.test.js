@@ -16,7 +16,7 @@ import * as _mcpstale from '../src/mcpstale.js';
 import { seam } from '../src/convmine.js';
 import { cutText } from '../src/transcript.js';
 import * as convwrites from '../src/convwrites.js';
-import { MAX_ANSWER, cutShown, keyHeads, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
+import { MAX_ANSWER, cutShown, keyHeads, maskJson, maskRemote, maskTitle, partOf } from '../src/remotemask.js';
 
 // The mask knows the first value by the `@` behind it, and the second one by a word far in front of it.
 const LOGIN = 'https://user:FAKEkirazagaci@host.example/';
@@ -416,6 +416,11 @@ test('remote MCP tools: a name in JSON text gives its value away as it does in a
   const kept = JSON.parse(shown(talk)).chat;
   assert.deepEqual(kept[0], talk[0]);
   assert.ok(kept[1].role === 'user' && kept[2].text.endsWith(' and thanks'));
+  // The end of something else ends no key, and another program may write a letter of the last line as an escape.
+  const split = [KEY.BEGIN + '\nx\n-----END NOTE-----', 'FAKEkiraz', KEY.END];
+  const escaped = JSON.stringify([KEY.BEGIN, 'FAKEkiraz', KEY.END]).replace('-----END', '\\u002d----END');
+  assert.ok(!shown(split).includes('FAKEkiraz'));
+  assert.ok(!maskJson('{"lines":' + escaped + '}', 10000).text.includes('FAKEkiraz'));
   // A name of any length is read once with each value, and not all of it.
   const start = performance.now();
   shown({ ['x'.repeat(50000)]: Array.from({ length: 2000 }, (_, i) => 'w' + i) });

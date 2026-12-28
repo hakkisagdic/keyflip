@@ -566,10 +566,12 @@ function jsonOf(s) {
 // itself what it is, so all texts between its first and its last line go.
 const KEY_BEGIN = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
 const KEY_END = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/;
+const KEY_ENDS = new RegExp(KEY_END, 'g');
 // Who wrote a message and when is no line of a key.
 const NO_KEY_LINE = /^(?:user|assistant|system|tool|\d{4}-\d\d-\d\dT[\d:.]+Z)$/;
 function hideSplitKeys(value, json) {
-  if (!KEY_END.test(json)) return value;
+  // Another program may write any letter as an escape, so only a text without the words and without escapes is let by.
+  if (!json.includes('PRIVATE KEY') && !json.includes('\\u')) return value;
   const texts = []; // { of: the object or list that holds the text, k: its place there }
   const walk = function (v) {
     for (const k of Object.keys(v))
@@ -579,7 +581,9 @@ function hideSplitKeys(value, json) {
   walk(value);
   for (let i = 0; i < texts.length; i++) {
     const first = texts[i].of[texts[i].k];
-    const from = Math.max(0, first.lastIndexOf('-----END ')); // what ended in this text began in it
+    // What ended in this text began in it. Only the end of a private key counts: "-----END NOTE-----" ends none.
+    let from = 0;
+    for (const m of first.matchAll(KEY_ENDS)) from = m.index + m[0].length;
     const begin = KEY_BEGIN.exec(first.slice(from));
     if (!begin) continue;
     const start = from + begin.index;
