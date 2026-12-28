@@ -421,8 +421,13 @@ test('remote MCP tools: a name in JSON text gives its value away as it does in a
   const escaped = JSON.stringify([KEY.BEGIN, 'FAKEkiraz', KEY.END]).replace('-----END', '\\u002d----END');
   assert.ok(!shown(split).includes('FAKEkiraz'));
   assert.ok(!maskJson('{"lines":' + escaped + '}', 10000).text.includes('FAKEkiraz'));
+  // Many first lines before many empty texts are read once, not once for each first line.
+  const many = JSON.stringify({ e: KEY.END, b: Array(1400).fill(KEY.BEGIN), p: Array(100000).fill('') });
+  let start = performance.now();
+  maskJson(many, 10000);
+  assert.ok(performance.now() - start < 1500 * slow());
   // A name of any length is read once with each value, and not all of it.
-  const start = performance.now();
+  start = performance.now();
   shown({ ['x'.repeat(50000)]: Array.from({ length: 2000 }, (_, i) => 'w' + i) });
   assert.ok(performance.now() - start < 10000 * slow());
 });

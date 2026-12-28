@@ -579,7 +579,18 @@ function hideSplitKeys(value, json) {
       else if (v[k] && typeof v[k] === 'object') walk(v[k]);
   };
   walk(value);
+  // Read once from the start: which texts end a key, and how many characters stand before each text.
+  const ends = [];
+  const before = [0];
   for (let i = 0; i < texts.length; i++) {
+    const text = texts[i].of[texts[i].k];
+    if (KEY_END.test(text)) ends.push(i);
+    before.push(before[i] + text.length);
+  }
+  for (let i = 0, e = 0; i < texts.length; i++) {
+    while (e < ends.length && ends[e] <= i) e++;
+    if (e === ends.length) break; // no key ends after this text: a first line is masked by itself
+    const j = ends[e];
     const first = texts[i].of[texts[i].k];
     // What ended in this text began in it. Only the end of a private key counts: "-----END NOTE-----" ends none.
     let from = 0;
@@ -587,11 +598,7 @@ function hideSplitKeys(value, json) {
     const begin = KEY_BEGIN.exec(first.slice(from));
     if (!begin) continue;
     const start = from + begin.index;
-    let size = first.length - start;
-    let j = i + 1;
-    while (j < texts.length && size < MARGIN && !KEY_END.test(texts[j].of[texts[j].k]))
-      size += texts[j].of[texts[j++].k].length;
-    if (j === texts.length || size >= MARGIN) continue; // it has no end: the first text is masked by itself
+    if (first.length - start + before[j] - before[i + 1] >= MARGIN) continue; // too far away to be the end of this key
     texts[i].of[texts[i].k] = first.slice(0, start) + _secretscan.REDACTED;
     for (let t = i + 1; t < j; t++)
       if (!NO_KEY_LINE.test(texts[t].of[texts[t].k])) texts[t].of[texts[t].k] = _secretscan.REDACTED;
