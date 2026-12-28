@@ -40,7 +40,15 @@ function world(at, over) {
   writeLiveSince(ctx, { nowMs: T0 - HOUR });
   const file = path.join(ctx.home, 't.jsonl');
   fs.writeFileSync(file, JSON.stringify(LINES.prompt) + '\n' + JSON.stringify(LINES.stopped) + '\n');
-  const w = { ctx, file, live: 'spent', nowMs: T0, told: [], alive: true, asked: 0 };
+  ctx.managedSettingsDir = path.join(ctx.home, 'managed');
+  const w = { ctx, file, live: 'spent', nowMs: T0, told: [], alive: true, asked: 0, args: ['claude', ''] };
+  // What Claude Code writes about itself: the conversation on the screen, and when a turn or a dialog changed last.
+  w.shows = function (sessionId, touched) {
+    const dir = path.join(ctx.claudeDir, 'sessions');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, '77.json'), JSON.stringify({ sessionId: sessionId, statusUpdatedAt: touched }));
+  };
+  w.shows(ID, T0 - 1000);
   w.say = function (name) {
     fs.appendFileSync(file, JSON.stringify(LINES[name]) + '\n');
   };
@@ -86,6 +94,9 @@ function world(at, over) {
         },
         pidAlive: function () {
           return w.alive;
+        },
+        argsOf: function () {
+          return w.args;
         },
         notify: async function (_c, event, payload) {
           w.told.push([event, payload]);
@@ -168,6 +179,74 @@ test('a session that is not known to stand still is left alone', async function 
     },
   });
   assert.strictEqual((await gone.go()).resume, false);
+});
+
+test('another conversation on the screen is never the one that goes on', async function () {
+  const acts = {
+    '/clear or /resume': (x) => x.shows(ID.replace(/^1/, '2'), T0 + 5 * MIN),
+    '/rewind, or any dialog': (x) => x.shows(ID, T0 + 5 * MIN),
+    'no record': (x) => fs.rmSync(path.join(x.ctx.claudeDir, 'sessions', '77.json')),
+  };
+  for (const [what, act] of Object.entries(acts)) {
+    const w = world({ 5: act, 10: toFresh });
+    const r = await w.go();
+    assert.strictEqual(r.resume, false, what);
+    assert.match(r.reason, /another conversation|used the session/, what);
+    assert.strictEqual(w.told.length, 0, what);
+    assert.strictEqual(ledger.query(w.ctx, { kind: 'limit.resume' }).length, 0, what);
+  }
+  const w = world({ 10: toFresh });
+  assert.match((await w.go({ pid: undefined })).reason, /which process/);
+});
+
+test('a conversation whose own last turn ended well is not woken by the limit of a helper', async function () {
+  const w = world({ 10: toFresh });
+  const done = Object.assign({}, LINES.answer, { message: { content: 'done', stop_reason: 'end_turn' } });
+  fs.writeFileSync(w.file, JSON.stringify(LINES.prompt) + '\n' + JSON.stringify(done) + '\n');
+  assert.match((await w.go()).reason, /did not end at the limit/);
+  assert.strictEqual((await world({ 10: toFresh }).go({ agentId: 'a1b2' })).reason, 'the limit of a subagent');
+});
+
+test('automatic continue that is off anywhere Claude Code reads it is off here', async function () {
+  const OFF = '{"autoContinueAtUsageLimit":false}';
+  const ON = '{"autoContinueAtUsageLimit":true}';
+  const put = function (w, rel, text) {
+    const f = path.join(w.ctx.home, rel);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, text);
+    return f;
+  };
+  const cases = [
+    [false, (w) => (w.args = ['claude', '--settings', OFF, ''])],
+    [false, (w) => (w.args = ['claude', '--settings=' + OFF, ''])],
+    [false, (w) => (w.args = ['claude', '--settings', put(w, 'my own.json', OFF), ''])],
+    [false, (w) => (w.args = ['claude', '--settings', '/no/such/file', ''])],
+    // macOS: one line, so where a value ends has to be found
+    [false, (w) => (w.args = 'claude --settings {"autoContinueAtUsageLimit": false} --model opus')],
+    [false, (w) => (w.args = 'claude --settings ' + put(w, 'my own.json', OFF) + ' --model opus')],
+    [false, (w) => (w.args = 'claude --settings /no/such/file --model opus')],
+    [false, (w) => (w.args = null)],
+    [false, (w) => put(w, 'managed/managed-settings.json', OFF)],
+    [false, (w) => put(w, 'managed/managed-settings.d/10-team.json', OFF)],
+    [false, (w) => put(w, '.claude/remote-settings.json', OFF)],
+    [false, (w) => put(w, 'work/.claude/settings.json', OFF)],
+    [false, (w) => put(w, 'work/.claude/settings.local.json', ON)], // a project cannot turn it on: this turns it off
+    [true, (w) => (w.args = 'claude --settings {"model": "a b"} --model opus')],
+    [true, (w) => (w.args = ['claude', '--settings', put(w, 'my own.json', '{}'), ''])],
+    [true, (w) => (w.args = 'claude --model opus')],
+    [true, (w) => put(w, 'work/.claude/settings.json', '{"model":"opus"}')],
+    [true, (w) => (put(w, '.claude/settings.json', ON), put(w, 'work/.claude/settings.json', OFF))],
+  ];
+  for (const [on, prepare] of cases) {
+    const w = world({ 1: toFresh });
+    prepare(w);
+    const r = await w.go({ projectDir: path.join(w.ctx.home, 'work'), cwd: w.ctx.home });
+    assert.strictEqual(r.resume, on, String(prepare));
+    if (!on) assert.strictEqual(r.reason, 'autoContinueAtUsageLimit is off');
+  }
+  // the program is asked again before the session goes on
+  const late = world({ 1: (x) => (toFresh(x), put(x, '.claude/settings.json', OFF)) });
+  assert.strictEqual((await late.go()).reason, 'switched off meanwhile');
 });
 
 test('an ended session, and a wait that a later stop replaced', async function () {
@@ -317,7 +396,7 @@ test('the hook: exit code 2 and a text without a name wake the session; anything
       { fail: assert.fail, print: assert.fail },
       Object.assign(
         {
-          env: { CLAUDE_CODE_ENTRYPOINT: 'cli', KEYFLIP_ACCOUNT: 'spent' },
+          env: { CLAUDE_CODE_ENTRYPOINT: 'cli', KEYFLIP_ACCOUNT: 'spent', CLAUDE_PID: '77' },
           stdin: JSON.stringify(Object.assign(JSON.parse(LIMIT), { session_id: ID, transcript_path: w.file })),
           stderr: { write: (s) => (err += s) },
           resume: {
@@ -328,6 +407,8 @@ test('the hook: exit code 2 and a text without a name wake the session; anything
               if (w.live === 'spent' && w.nowMs > T0 + MIN) w.switchTo('fresh');
             },
             accountNow: async () => w.live,
+            pidAlive: () => true,
+            argsOf: () => w.args,
             notify: async () => {},
           },
         },
@@ -346,6 +427,13 @@ test('the hook: exit code 2 and a text without a name wake the session; anything
   assert.strictEqual(r.code, 2);
   assert.strictEqual(r.err, lr.WAKE_TEXT + '\n');
   assert.deepStrictEqual(await call({ stdin: 'no json' }), { code: 0, err: '' });
+
+  // The limit of a helper in the background: the hook names it, and the conversation itself had ended well.
+  w.live = 'spent';
+  w.nowMs += 6 * HOUR;
+  const helper = { session_id: ID, transcript_path: w.file, agent_id: 'a1b2', agent_type: 'general-purpose' };
+  const stdin = JSON.stringify(Object.assign(JSON.parse(LIMIT), helper));
+  assert.deepStrictEqual(await call({ stdin: stdin }), { code: 0, err: '' });
 });
 
 test('the plugin starts the wait in the background, and only its exit code 2 comes through', function () {
