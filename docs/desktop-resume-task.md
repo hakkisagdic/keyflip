@@ -14,11 +14,13 @@ only when the restart actually went ahead and at least one id was known:
   "from": "work@example.com",
   "to": "backup@example.com",
   "sessions": ["local_0123…", "local_4567…"],
+  "since": { "local_0123…": 1765500000000, "local_4567…": 1765500000000 },
   "skipped": 1
 }
 ```
 
 `at` is epoch milliseconds, `sessions` holds `hostSessionId` values (`local_<uuid>`),
+`since` says when each of them was recorded (a session whose conversation went on after that is left out),
 and `skipped` counts working sessions that had no `hostSessionId` and therefore cannot
 be messaged. A second restart within 24 h merges its ids into the unacked ones; the
 record expires after 24 h. `to` is `null` when Claude was restarted but the account was

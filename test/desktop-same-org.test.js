@@ -6,7 +6,7 @@ import assert from 'node:assert';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx } from './helpers.js';
+import { roomThere, makeCtx } from './helpers.js';
 import * as appauth from '../src/appauth.js';
 import * as config from '../src/config.js';
 import * as cli from '../src/cli.js';
@@ -276,7 +276,10 @@ test('canReadSafeStorage: a key set on the context is the whole answer, also whe
 // One background pass that wants the app on c, with the app open or closed.
 async function backgroundPass(s, over) {
   dr.request(s.ctx, { kind: 'account', target: 'c', reason: 'autoswitch' }, { nowMs: 1000 });
-  return await dr.processPending(s.ctx, Object.assign({}, s.deps, { nowMs: 2000, enabled: true }, over));
+  return await dr.processPending(
+    s.ctx,
+    Object.assign({}, s.deps, { nowMs: 2000, enabled: true, usageFor: roomThere }, over),
+  );
 }
 
 test('a background switch does not take away a login keyflip has not saved; one by hand may', async function (t) {

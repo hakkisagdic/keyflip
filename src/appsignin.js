@@ -261,12 +261,7 @@ function certainAccount(ctx, opts) {
 function putFile(ctx) {
   return path.join(ctx.configDir, 'app', '.last-put');
 }
-const keyOf = (l) =>
-  crypto
-    .createHash('sha256')
-    .update([l.at, l.id, l.org].join(' '))
-    .digest('hex')
-    .slice(0, 16);
+const keyOf = (l) => crypto.createHash('sha256').update([l.at, l.id, l.org].join(' ')).digest('hex').slice(0, 16);
 function lastPut(ctx) {
   try {
     const p = JSON.parse(fs.readFileSync(putFile(ctx), 'utf8'));

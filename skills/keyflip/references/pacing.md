@@ -91,6 +91,6 @@ keyflip run --account auto --strategy use-it-or-lose-it --critical -- claude -p 
 - A session that already waits at a limit sends no next request, so the switch alone does not move it. With
   `pace.resumeAfterSwitch` on (default off) the plugin's background StopFailure hook (`keyflip pace hook resume-wait`)
   waits for the switch and lets the session go on: ledger kind `limit.resume`, at most twice in 5 hours, never on an
-  account at whose limit it stopped. Terminal sessions only.
+  account at whose limit it stopped. Terminal sessions only, and only while the session still shows that conversation.
 - Never the paid API: only saved subscription accounts are candidates; `KEYFLIP_FALLBACK=never` stays.
 - `keyflip limit status|next|detect|switch|watch`.

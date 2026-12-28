@@ -763,6 +763,23 @@ async function runSteps(ctx, opts, hold) {
         );
       return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: waitReason, journal: rec };
     }
+    // It may have waited for hours: is it still wanted?
+    const need = typeof opts.stillWanted === 'function' ? await opts.stillWanted(rec) : null;
+    if (need && need.wait) {
+      rec = _journal.advance(ctx, rec.id, 'turn_edge', {
+        status: 'waiting',
+        nextStep: 'turn_edge',
+        nowMs: tNow,
+        turnWaitStartedAt: waitStart,
+        exhaustedGraceStartedAt: graceStartedAt,
+        reason: need.wait,
+      });
+      return { result: 'deferred', step: 'turn_edge', target: rec.target, reason: need.wait, journal: rec };
+    }
+    if (need)
+      return closeFlow('not-needed', need.stop, 'Claude Desktop stays where it is, not switched: ' + need.stop, {
+        ledger: false,
+      });
     // Before the answer is written down: while the lock is busy the next pass looks at the sessions again. A turn that
     // began while this pass waited for the lock is seen by the guard of the quit.
     const out = await lockOut();
@@ -1131,6 +1148,8 @@ async function runSteps(ctx, opts, hold) {
     if (ended) return ended;
     const moved = movedByHand();
     if (moved) return closeFlow('stopped', moved);
+    const instead = accepted === false ? await overtaken() : null;
+    if (instead) return instead;
     if (accepted === false)
       return closeFlow(
         'sign-in-needed',

@@ -71,13 +71,16 @@ macOS keeps the key to the app's token under the Keychain item `Claude Safe Stor
 1. the app's session cookie was made at the very moment of exactly one saved sign-in (only its time is read);
 2. the last line about an account in the app's log (`~/Library/Logs/Claude/main.log`) names that account and its organization, and is not older than the sign-in (it is after the clock was set back);
 3. the newest entry of the app's own list of organizations is that organization. A list that is missing, has no date or cannot be read is a missing sign;
-4. the app's token is not the saved one of another account.
+4. the app's token is not the saved one of another account;
+5. the log names no other account since keyflip last put a login into the app, or a sign-in to this account came after that, or the app's token is the saved one of this account. keyflip notes each such switch in `<configDir>/app/.last-put`, by the last line the log had then (a hash of it), not by the time.
 
 If one of them is missing or says something else, keyflip says that it could not tell which account the app is on, and why. Claude is not closed and nothing is saved. All of it is read again when Claude is closed, right before its login is saved: a sign-in that came to disk only then ends the switch, and Claude is opened again as it was. After the switch the same signs have to name the new account (its log is waited for up to a minute); otherwise the result is `unverified`, never `completed`.
 
 Saving and writing a login need no key: the app's files are copied as they are, still encrypted.
 
 Such a switch never cuts a session. It waits without a time limit until no session works, `desktop.exhaustedGraceMinutes` and `desktop.turnWaitSeconds` included, and says so once. A chat or an agent-mode task that wrote within `desktop.idleQuietSeconds` counts as work. `desktop.forceAfterSeconds`, when you set it, still asks and cuts as described above. A switch that you start yourself asks for the key as before.
+
+A switch that was cut off after the new login was put in place (the computer went down) is finished by the next pass: the app holds exactly the saved login of the target then.
 
 What this rests on is the wording of the app's log. An app version that writes other lines ends in "could not tell", not in a wrong name. Tested with made-up sign-ins and a stand-in app; not yet in a live window.
 
@@ -86,6 +89,16 @@ What this rests on is the wording of the app's log. An app version that writes o
 `keyflip_switch` (MCP) decides *already active* **per surface**: the CLI being on the account no longer hides a desktop app that is on another one. With `surface: "app"` (or `all` when the app is known to be elsewhere) it records the pending switch; it never closes the app from inside the call, because the agent that calls it may be running inside Desktop. When the app is there already, nothing is recorded and `desktopApp` in the answer says so; "already on this account" holds the app there only when a person asks at a terminal or in the menu.
 
 Not routed through the agent: the all-surfaces switch (`keyflip <account>` with the CLI also moving) and `--instance`. They use the same quit as below, but not the journal.
+
+### An automatic switch that waited is measured again
+
+An automatic switch can wait for hours until no session works. When it is asked for longer than five minutes ago, keyflip reads the quota of both accounts again right before Claude is closed, or before the login of a closed app is written. This holds for the requests of the autoswitch service, of keyflip's own agent (`mcp.accountSwitch`) and for the restart that follows the CLI, never for a switch a person asked for.
+
+- The target is at or over `autoswitch.appThreshold`, or fuller than the account the app is on: the switch is dropped (journal result `not-needed`) and you are told why. A switch to the account that resets soonest may go to a fuller one, as before.
+- The app's own quota asked for the switch and its account has room again: dropped too.
+- One of the readings cannot be had: the switch goes on waiting, until `desktop.pendingMaxHours`.
+
+A dropped switch is no failed one: no pause follows, and the next request is made when it is needed.
 
 ## Nine-Step Journaled Flow
 
@@ -97,7 +110,7 @@ Each switch creates a mode `0600` journal under `<configDir>/agent/desktop/<id>.
 4. `quit` — quit the main Claude Desktop executable (never helper/clone instances) with `platform.quitClaude`; see [Quitting the app](#quitting-the-app-macos) for what it presses and what it refuses. If that does not close the app and a UI driver is available, the guarded driver (`src/kfagent/ui.js`) inspects the dialog via rule `K4` (`safe-confirm` only on known quit buttons).
 5. `swap` — confirm Desktop is closed, then apply the target profile credentials (`appauth.applyFromProfile`).
 6. `open` — relaunch Claude Desktop and wait for the main process to appear.
-7. `verify` — re-read the active Desktop org/profile (`appauth.detectActiveOrg`). If it matches an unexpected org or stale previous org, automatically roll back (`quit -> apply previous while closed -> open -> verify`) and close the journal as `rolled-back` (or `stopped` if rollback fails). If a sign-in challenge or secure field appears (`K4`), pause with `needs-person`.
+7. `verify` — re-read the active Desktop org/profile (`appauth.detectActiveOrg`). If it matches an unexpected org or stale previous org, automatically roll back (`quit -> apply previous while closed -> open -> verify`) and close the journal as `rolled-back` (or `stopped` if rollback fails). When the account cannot be told, or is another one, and a second switch is at work or put a login into the app meanwhile, this flow waits for it or ends as `stopped` without a message: the later switch gives the answer. If a sign-in challenge or secure field appears (`K4`), pause with `needs-person`.
 8. `resume` — locate saved sessions in the reopened Desktop UI and prompt them to continue (see below).
 9. `close` — mark the journal `closed` with result `completed`.
 
@@ -182,6 +195,7 @@ A restart for a 100%-used account is allowed to cut through busy sessions after 
 - `keyflip desktop resume-pending [--json] [--ack <id>...]` reports the pending ids; `--ack` removes the ids the task delivered (all acked → the file is removed). It reports `switching: true` while a Desktop switch is still open, `error` (exit `1`) when an ack cannot be written, and a damaged record (unreadable, bad shape, or any read error other than a missing file) as an error with exit `1`.
 - With `desktop.resumeAtLimit` on, the record also takes the open sessions that nobody cut but that stand at a usage limit: a Code-tab session keeps the login it was started with and goes on only when it gets a message. Taken is a session whose last turn ended with the limit message within the last 24 h, that no person has written to since, and only when the app is known to be on the new account. A switch that failed writes none of them. keyflip does not send that message: without the scheduled task they stay where they are, and keyflip says so when the setting is switched on and after such a switch (see [desktop-resume-task.md](desktop-resume-task.md)).
 - keyflip never sends a session message, runs `claude -p`, or wakes a session on this path. A Claude Desktop scheduled task does the sending; see [desktop-resume-task.md](desktop-resume-task.md).
+- An id stays in the record only while its conversation still waits: one that went on since it was recorded, or that a person stopped or wrote to, is not reported any more and is taken out at the next switch.
 - Ids older than 24 h are dropped on read. The task ignores its own scheduled runs through the `scheduledTaskId` record (or the `keyflip-desktop-resume` name fallback), so it cannot count itself as busy.
 
 ## Hard Safety Boundary (`src/kfagent/guard.js`)

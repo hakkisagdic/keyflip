@@ -32,7 +32,7 @@ import * as journal from '../src/kfagent/journal.js';
 import * as rehearse from '../src/kfagent/rehearse.js';
 import { main } from '../src/cli.js';
 import { PassThrough } from 'stream';
-import { makeCtx, writeClaude } from './helpers.js';
+import { roomThere, makeCtx, writeClaude } from './helpers.js';
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
 const nap = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -463,6 +463,7 @@ function agent(t, lands) {
     sessions: async () => s.work,
     ui: null,
     gate: false,
+    usageFor: roomThere,
     turnWaitSeconds: 600,
     waitMs: 20,
     openWaitMs: 20,

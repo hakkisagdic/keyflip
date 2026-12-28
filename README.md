@@ -2081,9 +2081,12 @@ keyflip quota --live         # every provider: a reading with source and age, or
   in the background and lets the session go on once keyflip moved the login,
   with one notice. It touches no session that works, goes on at most twice in
   five hours, and never on an account at whose limit the session stopped
-  before. Not for the desktop app, an editor, `claude -p`, or a session with a
-  config directory of its own; `autoContinueAtUsageLimit: false` in your Claude
-  settings turns it off too. Sessions that were open before the plugin was
+  before. It goes on only while the session still shows the conversation that
+  stopped: after `/clear`, `/resume` or `/rewind` it is left alone, and so it is
+  when only a subagent met the limit. Not for the desktop app, an editor,
+  `claude -p`, or a session with a config directory of its own.
+  `autoContinueAtUsageLimit: false` turns it off too, in any Claude settings that
+  hold for the session, `--settings` included. Sessions that were open before the plugin was
   updated need a restart.
 - Settings: `pace.hardStopPct` (98), `pace.reservePct` (5),
   `pace.jobBurnPctPerHour` (2), `pace.takeMorePct` (20), `pace.urgencyHours`

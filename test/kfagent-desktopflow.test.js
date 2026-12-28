@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { makeCtx, assertPrivateMode } from './helpers.js';
+import { roomThere, makeCtx, assertPrivateMode } from './helpers.js';
 import * as config from '../src/config.js';
 import * as log from '../src/log.js';
 import * as journal from '../src/kfagent/journal.js';
@@ -654,6 +654,7 @@ test('an autoswitch desktop-quota flow waits for autoswitch.desktopTurnWaitSecon
           return { status: 'done' };
         },
         sessions: () => [{ sessionId: 's1', pid: 4242, entrypoint: 'claude-desktop', status: 'busy' }],
+        usageFor: roomThere,
         waitMs: 20,
         pollMs: 5,
       };

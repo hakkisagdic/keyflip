@@ -6,6 +6,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
 import { makeCtx, writeClaude } from './helpers.js';
+import * as agentswitch from '../src/agentswitch.js';
 import * as appauth from '../src/appauth.js';
 import * as appsignin from '../src/appsignin.js';
 import * as config from '../src/config.js';
@@ -258,6 +259,11 @@ test('another account in the log before the last switch or sign-in is no doubt, 
     p.token('acct-a renewed again');
     p.uses('acct-a', NOW);
     assert.strictEqual(named(p), 'acct-a', 'keyflip put it there after that');
+    const log = fs.readFileSync(p.ctx.claudeLogPath, 'utf8');
+    p.log(NOW - back, listLine('acct-b')); // after a switch its first list is enough
+    p.log(NOW - back, listLine('acct-a'));
+    assert.strictEqual(named(p), undefined, 'a list of another account after the switch, ' + back);
+    fs.writeFileSync(p.ctx.claudeLogPath, log);
     byHand(p, NOW - back); // also with a clock that was set back
     assert.strictEqual(named(p), undefined, 'a sign-in after the switch, ' + back);
   }
@@ -336,7 +342,8 @@ test('a working session is never cut: one line, and the switch comes when it is 
   assert.strictEqual(s.quits, 0);
   assert.deepStrictEqual(s.told, ['Claude Desktop goes to acct-b when its 1 working session(s) are done.']);
   s.work('idle');
-  const r = await s.pass({ nowMs: NOW + 25 * 3600e3 });
+  const usageFor = quota({ 'acct-a': 100, 'acct-b': 1 }); // asked again after such a wait
+  const r = await s.pass({ nowMs: NOW + 25 * 3600e3, usageFor });
   assert.strictEqual(r.state, 'restarted', JSON.stringify(r));
   assert.strictEqual(s.quits, 1);
 });
@@ -468,6 +475,13 @@ test('another switch that comes in while the new account is being checked: one a
     assert.strictEqual(journal.listOpen(s.ctx).length, 0);
     assert.match(journal.listAll(s.ctx).pop().reason, /another switch/);
   }
+
+  // The look itself met the closing app: that is no refused sign-in.
+  const s = mac(t, unknown);
+  s.request();
+  const r = await s.pass({ signedIn: async () => !appauth.applyFromProfile(s.ctx, 'acct-a').ok });
+  assert.notStrictEqual(r.state, 'sign-in-needed', JSON.stringify(r));
+  assert.ok(!s.told.some((m) => /Sign in once/.test(m)), s.told.join('\n'));
 });
 
 test('a switch that another keyflip finished while this one looked keeps that answer', async function (t) {
@@ -489,4 +503,132 @@ test('a switch that another keyflip finished while this one looked keeps that an
     assert.strictEqual(journal.listAll(s.ctx).pop().result, result);
     assert.ok(!s.told.some((m) => /verified/.test(m)), s.told.join('\n'));
   }
+});
+
+// How much of each account is used, as the usage endpoint says it now. null: it cannot be read.
+const quota = (used) => async (_ctx, names) =>
+  Object.fromEntries(
+    names.map((n) => [
+      n,
+      used[n] === null ? { status: 'error' } : { status: 'ok', headroom: 100 - used[n], usage: {} },
+    ]),
+  );
+const HOURS = 3 * 3600e3;
+
+test('a switch that waited for hours asks for the quota again before Claude is closed', async function (t) {
+  const cases = [
+    { now: { 'acct-a': 2, 'acct-b': 97 }, goes: false, says: /acct-b is 97% used/ },
+    { now: { 'acct-a': 100, 'acct-b': 97 }, goes: false, says: /acct-b is 97% used/ },
+    { now: { 'acct-a': 2, 'acct-b': 1 }, goes: false, says: /acct-a has room again \(2% used\)/ },
+    { now: { 'acct-a': 100, 'acct-b': 40 }, goes: true },
+  ];
+  const asks = {
+    service: (s) => s.request({ exhausted: true }),
+    // keyflip's own agent asks through its MCP tool; the request waits in the same place.
+    agent: async function (s) {
+      config.set(s.ctx, 'mcp.accountSwitch', 'agent');
+      const r = await agentswitch.call(s.ctx, { name: 'acct-b', surface: 'app' }, { from: 'acct-a', spent: true });
+      assert.strictEqual(r.ok, true, r.line);
+    },
+  };
+  for (const [who, ask] of Object.entries(asks))
+    for (const c of cases) {
+      const s = mac(t);
+      const what = who + ' ' + JSON.stringify(c.now);
+      s.work('busy');
+      await ask(s);
+      const usageFor = quota({ 'acct-a': 100, 'acct-b': 1 });
+      assert.strictEqual((await s.pass({ usageFor })).state, 'deferred', what);
+      s.work('idle');
+      const r = await s.pass({ usageFor: quota(c.now), nowMs: Date.now() + HOURS });
+      assert.strictEqual(s.quits, c.goes ? 1 : 0, what + ': ' + JSON.stringify(r));
+      assert.strictEqual(r.state, c.goes ? 'restarted' : 'none', what);
+      assert.strictEqual(desktoprestart.readPending(s.ctx), null, what);
+      assert.strictEqual(journal.listOpen(s.ctx).length, 0, what);
+      if (c.goes) continue;
+      assert.match(s.told.pop(), c.says, what);
+      // It is no failed switch: the next one, when it is needed, need not wait for hours.
+      s.request({ exhausted: true });
+      const next = await s.pass({ usageFor: quota({ 'acct-a': 100, 'acct-b': 1 }), nowMs: Date.now() + HOURS });
+      assert.strictEqual(next.state, 'restarted', what + ': ' + JSON.stringify(next));
+    }
+});
+
+test('while the quota cannot be read, a switch that waited for hours goes on waiting', async function (t) {
+  for (const now of [
+    { 'acct-a': 100, 'acct-b': null },
+    { 'acct-a': null, 'acct-b': 1 },
+  ]) {
+    const s = mac(t);
+    s.request();
+    const later = Date.now() + HOURS;
+    const r = await s.pass({ usageFor: quota(now), nowMs: later });
+    assert.strictEqual(r.state, 'deferred', JSON.stringify(r));
+    assert.match(r.reason, /quota/);
+    assert.strictEqual(s.quits, 0);
+    const then = await s.pass({ usageFor: quota({ 'acct-a': 100, 'acct-b': 1 }), nowMs: later + 60e3 });
+    assert.strictEqual(then.state, 'restarted', JSON.stringify(then));
+  }
+});
+
+test('the same question for a closed app, for the restart that follows the CLI, and not for a person', async function (t) {
+  const full = { usageFor: quota({ 'acct-a': 2, 'acct-b': 97 }), nowMs: Date.now() + HOURS };
+  for (const running of [true, false])
+    for (const more of [{}, { reason: 'autoswitch', source: undefined }]) {
+      const what = running + ' ' + JSON.stringify(more);
+      const s = mac(t);
+      const was = s.appFiles();
+      s.request(more);
+      s.running = running;
+      const r = await s.pass(full);
+      assert.strictEqual(r.state, 'none', what + ': ' + JSON.stringify(r));
+      assert.strictEqual(s.quits, 0, what);
+      assert.deepStrictEqual(s.appFiles(), was, what);
+      assert.strictEqual(desktoprestart.readPending(s.ctx), null, what);
+    }
+  for (const running of [true, false]) {
+    const s = mac(t);
+    s.running = running;
+    s.request({ reason: 'manual', source: 'desktop-manual' });
+    assert.strictEqual((await s.pass(full)).state, running ? 'restarted' : 'applied');
+  }
+  const s = mac(t);
+  s.work('busy');
+  s.request();
+  await s.pass();
+  s.request({ reason: 'manual', source: 'desktop-manual' }); // now a person wants it too
+  s.work('idle');
+  assert.strictEqual((await s.pass(full)).state, 'restarted');
+});
+
+test('what the new measure decides, by the reason of the request', async function (t) {
+  const ask = async function (more, used, ms) {
+    const s = mac(t);
+    s.request(more);
+    const r = await s.pass({ usageFor: quota(used), nowMs: Date.now() + ms });
+    return [r.state, (r.reason || '').replace(/waiting.*/, 'waits')];
+  };
+  const follow = { reason: 'autoswitch', source: undefined };
+  const early = { reason: 'autoswitch-early', source: undefined };
+  const blind = { reason: 'app quota; usage unreadable, last resort' };
+  const low = { 'acct-a': 10, 'acct-b': 20 };
+  assert.deepStrictEqual(await ask(follow, low, HOURS), ['none', 'acct-b is fuller now (20% used) than acct-a']);
+  assert.deepStrictEqual(await ask(follow, { 'acct-a': 20, 'acct-b': 10 }, HOURS), ['restarted', '']);
+  assert.deepStrictEqual(await ask(early, low, HOURS), ['restarted', '']);
+  assert.deepStrictEqual(await ask(blind, { 'acct-a': 100, 'acct-b': null }, HOURS), ['restarted', '']);
+  assert.deepStrictEqual(await ask({}, low, 60e3), ['restarted', ''], 'a young request is not measured');
+  assert.deepStrictEqual((await ask({}, low, -HOURS))[0], 'none', 'nor is a clock that was set back a young one');
+});
+
+test('when nobody asks for the switch any more and the quota cannot be read, it ends', async function (t) {
+  const s = mac(t);
+  s.work('busy');
+  s.request();
+  const usageFor = quota({ 'acct-a': null, 'acct-b': null });
+  await s.pass({ usageFor });
+  s.work('idle');
+  const r = await s.pass({ usageFor, nowMs: Date.now() + 13 * 3600e3 }); // desktop.pendingMaxHours is 12
+  assert.strictEqual(r.state, 'none', JSON.stringify(r));
+  assert.strictEqual(s.quits, 0);
+  assert.strictEqual(journal.listOpen(s.ctx).length, 0);
 });

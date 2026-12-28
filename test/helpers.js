@@ -143,7 +143,13 @@ function withHalfSwitch(ctx, fn) {
   }
 }
 
+// A quota reading for a switch of the desktop app (desktopneed.js asks for the target first): the target has room, the
+// account that the app is on is spent.
+const roomThere = async (_ctx, names) =>
+  Object.fromEntries(names.map((n, i) => [n, { status: 'ok', headroom: i ? 0 : 99, usage: {} }]));
+
 export {
+  roomThere,
   tmpdir,
   withHalfSwitch,
   makeCtx,

@@ -9,7 +9,7 @@ import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
-import { makeCtx, writeClaude } from './helpers.js';
+import { roomThere, makeCtx, writeClaude } from './helpers.js';
 import * as dr from '../src/desktoprestart.js';
 import * as core from '../src/core.js';
 import * as _mcp from '../src/mcp.js';
@@ -57,6 +57,7 @@ function fakeApp(opts) {
     pollMs: 2,
     tickMs: 1,
     sleep: async () => {},
+    usageFor: roomThere,
   };
   return { log: log, deps: deps };
 }

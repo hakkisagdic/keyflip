@@ -31,6 +31,7 @@ import { redact } from './redact.js';
 import * as _desktopflow from './kfagent/desktopflow.js';
 import * as _forceafter from './forceafter.js';
 import * as _switchgate from './switchgate.js';
+import * as _desktopneed from './desktopneed.js';
 import * as _desktophold from './desktophold.js';
 import * as _guard from './desktopguard.js';
 import * as _usage from './usage.js';
@@ -1501,6 +1502,32 @@ function dropRefusedAuto(ctx, rec, deps, now) {
   return updatePending(ctx, rec, { actions: keep });
 }
 
+// Ask the quota again for an automatic request that waited long (desktopneed.js). r: { target, trigger, since, blind }.
+function neededNow(ctx, r, current, deps, now) {
+  const mock = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : null;
+  const what = { current: current, nowMs: now, live: currentCliAccount(ctx), usageFor: deps.usageFor };
+  return _desktopneed.askAgain(
+    ctx,
+    Object.assign(what, r, { readOpts: Object.assign({ fetch: deps.fetch || ctx.fetch || undefined }, mock) }),
+  );
+}
+const isBlind = (a) => /last resort/.test(String((a && a.reason) || ''));
+
+// The same for a pending request that no flow carries out. -> the answer of the tick, or null: go on.
+async function heldByQuota(ctx, rec, current, deps, now, notify) {
+  const a = accountActionOf(rec);
+  if (!a || !_desktophold.isAutomatic(a)) return null;
+  const r = { target: a.target, trigger: triggerOf(a), since: rec.since, blind: isBlind(a) };
+  const need = await neededNow(ctx, r, current, deps, now);
+  if (!need) return null;
+  if (need.wait) return deferredOut(ctx, { state: 'deferred', reason: need.wait, pending: rec }, now);
+  noteDropped(ctx, a, need.stop);
+  clearPending(ctx, rec);
+  if (rec.notified)
+    await notify('desktop-restart', 'Claude Desktop stays where it is, not switched: ' + need.stop + '.');
+  return { state: 'none', dropped: true, reason: need.stop };
+}
+
 function noteDropped(ctx, a, why) {
   const kind = _desktophold.isAutomatic(a) ? 'an automatic switch' : 'the requested switch';
   _log.log('desktop: dropped ' + kind + ' to ' + a.target + ': ' + why);
@@ -1588,6 +1615,7 @@ function mapAgentOutcome(out, rec) {
       pending: rec || undefined,
     };
   }
+  if (out.result === 'not-needed') return { state: 'none', dropped: true, reason: out.reason };
   // The switch gate timed out on a critical job: nothing was quit or swapped; the reason names the job.
   if (out.result === 'critical-timeout') return { state: 'critical-timeout', reason: out.reason, blocker: out.blocker };
   return { state: 'apply-failed', reason: out.reason || out.result };
@@ -1756,6 +1784,8 @@ async function processPendingAgent(ctx, deps) {
   if (!openFlows.length && rec) {
     let what = describe(rec);
     if (!isRunning()) {
+      const stays = await heldByQuota(ctx, rec, once(), deps, now, notify);
+      if (stays) return stays;
       return await underLock(ctx, rec, now, async function () {
         // Another keyflip may have carried out or replaced this request since it was read.
         if (!sameRequest(readPending(ctx), rec)) return { state: 'none' };
@@ -1938,6 +1968,16 @@ async function processPendingAgent(ctx, deps) {
       return typeof deps.hasDesktopLogin === 'function' || customKinds ? null : _appauth.savedLoginProblem(c, t);
     },
     reportsUnsaved: true,
+    stillWanted:
+      !trigger || byPerson || hand || deps.hand
+        ? undefined
+        : async function (j) {
+            const since = carried ? carried.since : j.createdAt;
+            const r = { target: j.target, trigger: trigger, since: since, blind: isBlind(acctAction) };
+            const need = await neededNow(ctx, r, j.previous || null, deps, now);
+            // Its request is gone (desktop.pendingMaxHours): nobody waits for it any more.
+            return need && need.wait && !carried ? { stop: 'the quota could not be read again in time' } : need;
+          },
     signedIn: watchSignIn,
     apply: async function (c, t, o) {
       const fn = kinds.account;
@@ -2165,6 +2205,8 @@ async function processPendingFollow(ctx, deps, after) {
   const cacheOpts = deps.nowMs !== undefined ? { nowMs: deps.nowMs } : undefined;
   // Closed app: nothing to interrupt — apply now, it starts on the new state.
   if (!isRunning()) {
+    const stays = await heldByQuota(ctx, rec, once(), deps, now, notify);
+    if (stays) return stays;
     const put = await applyClosed();
     if (put.answer !== 'go') return heldBack(ctx, rec, put, now);
     const a = put.value;
@@ -2283,6 +2325,8 @@ async function processPendingFollow(ctx, deps, after) {
       gateState = Object.assign({}, g.gate, { owners: gate.mergeOwners(g.gate.owners, gate.cutOwners(g.check)) });
     };
   }
+  const stays = await heldByQuota(ctx, rec, onDesktop, deps, now, notify);
+  if (stays) return stays;
   await notify('desktop-restart', 'Restarting Claude Desktop to ' + what + '.');
   // This path has no journal: what the quit cuts is written down before it, and again below with the new account.
   const cut = { sessions: interruptedIds, skipped: skippedCount(d), from: onDesktop, to: null };
