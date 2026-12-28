@@ -338,6 +338,51 @@ test('conv feed --whole: every conversation that is not given is counted, by rea
   assert.deepEqual(one.rows, []);
 });
 
+test('conv feed --whole: a damaged line is counted, and its conversation is not called whole', async () => {
+  const h = home();
+  const ts = '2026-12-24T09:00:00.000Z';
+  const said = (id, text) =>
+    JSON.stringify({ type: 'user', sessionId: id, cwd: '/p', timestamp: ts, message: { role: 'user', content: text } });
+  const chat = (id, ls) => write(h, '.claude/projects/-p/' + id + '.jsonl', ls.join('\n') + '\n');
+  chat('tam', [said('tam', 'menüyü düzelt'), '', said('tam', 'aramayı ekle')]);
+  chat('orta', [
+    said('orta', 'menüyü düzelt'),
+    said('orta', 'kaybolan istek').slice(0, -9),
+    said('orta', 'grafik ekle'),
+  ]);
+  chat('yalniz', [said('yalniz', 'yarım kalan istek').slice(0, 60)]);
+  write(
+    h,
+    '.gemini/antigravity-cli/brain/agy1/.system_generated/logs/transcript.jsonl',
+    [
+      JSON.stringify({ type: 'USER_INPUT', content: 'tabloyu düzelt', created_at: ts }),
+      '{"type":"USER_INPUT","content":"yarım',
+    ].join('\n'),
+  );
+  const check = (when) => {
+    const { rows } = runFeed(h, ['--whole']);
+    const { feed } = rows.pop();
+    assert.deepEqual(
+      rows.map((r) => [r.app, r.prompts.length, r.torn, r.whole]).sort(),
+      [
+        ['claude', 2, 0, true],
+        ['claude', 2, 1, false],
+        ['gemini', 1, 1, false],
+      ],
+      when,
+    );
+    assert.deepEqual([feed.rows, feed.empty, feed.torn], [3, 1, 3], when);
+  };
+  check('without an index');
+  await convindex.build(makeCtx({ home: h, configDir: path.join(h, 'cfg') }), { embed: false });
+  check('with an index');
+  // Of a chat that the index says is too short, too.
+  assert.equal(runFeed(h, ['--whole', '--min-turns', '2']).rows.pop().feed.torn, 3);
+  const plain = runFeed(h, []);
+  assert.deepEqual(plain.left, { rows: 3, scripted: 0, short: 1, unreadable: 0, left: 0 });
+  assert.ok(plain.rows.every((r) => !('torn' in r)));
+});
+
 test(
   'warp: a cloud copy is listed for the local chat only when it says all that is here',
   { skip: SQLITE_SKIP },

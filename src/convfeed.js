@@ -6,8 +6,9 @@
 // `prompts` holds what the person wrote, without the turns a host app or another agent put into the user's role;
 // `last` is the last answer. A long prompt is cut, and of a long conversation only the newest prompts are given, unless
 // `whole` is asked for: then every prompt is there from its first to its last character, and the row says so. It says
-// `whole: false` when the reader itself had to cut (a message over its limit, a conversation or a line too long). Text is
-// masked like `conv show`. A conversation removed with `conv forget` stays out.
+// `whole: false` when the reader itself had to cut (a message over its limit, a conversation or a line too long), or when
+// lines of the file are damaged: `torn` says how many. Text is masked like `conv show`. A conversation removed with
+// `conv forget` stays out.
 //
 // With `whole` nothing is left out in silence: the last line is { feed: { … } }, how many conversations were not given
 // and why. A reader that does not see that line did not get everything.
@@ -51,9 +52,9 @@ function startedByProgram(src) {
   }
 }
 
-function rowOf(conv, asked) {
+function rowOf(conv, asked, torn) {
   const whole = !!asked;
-  let cut = !!conv.capped || !!(conv.warnings && conv.warnings.length);
+  let cut = !!torn || !!conv.capped || !!(conv.warnings && conv.warnings.length);
   const prompts = [];
   let last = null;
   conv.messages.forEach((m) => {
@@ -65,7 +66,7 @@ function rowOf(conv, asked) {
     const text = convmine.typedText(m.text);
     if (text) prompts.push({ ts: m.ts || null, text: whole ? text : clip(text) });
   });
-  return {
+  const row = {
     id: conv.id,
     app: conv.app,
     surface: conv.surface,
@@ -79,6 +80,8 @@ function rowOf(conv, asked) {
     prompts: !whole && prompts.length > PROMPTS_MAX ? [prompts[0]].concat(prompts.slice(1 - PROMPTS_MAX)) : prompts,
     last: last,
   };
+  if (whole) row.torn = torn;
+  return row;
 }
 
 // The conversations that only the index still has: the tool that held them removed the file.
@@ -93,12 +96,22 @@ function goneOf(opts, indexed, found) {
   return n;
 }
 
+// A file that cannot be read to its end is counted as unreadable where it is loaded.
+function tornOf(ctx, src) {
+  try {
+    return conversations.tornLines(ctx, src, {});
+  } catch {
+    return 0;
+  }
+}
+
 // Calls `onRow` per conversation and returns { rows, scripted, short, unreadable, left }: how many were given, how
 // many were left out as program runs and as shorter than `minTurns`, how many could not be read, and how many
 // newer than `sinceMs` were never looked at because `limit` was reached. With `whole` also: how many hold nothing that a
 // person typed (`empty`, not in `short`), were removed with `conv forget`, are from before `sinceMs`, are held in
-// another folder than `cwd`, or are of sub-agents; how many are in the index only, since their file is gone; and how
-// many stores or folders could not be read, or only in part.
+// another folder than `cwd`, or are of sub-agents; how many are in the index only, since their file is gone; how
+// many stores or folders could not be read, or only in part; and how many lines of the files were damaged (`torn`), those
+// of a conversation that held nothing else among them.
 function feed(ctx, opts, onRow) {
   const minTurns = opts.minTurns || 1;
   const meta = convindex.readMeta(ctx);
@@ -125,6 +138,7 @@ function feed(ctx, opts, onRow) {
       subagents: found.length - wanted.length,
       gone: goneOf(opts, counted, found),
       stores: found.storeIssues.length + found.storeWarnings.length,
+      torn: 0,
     });
   const few = (turns) => (opts.whole && !turns ? out.empty++ : out.short++);
   for (let i = 0; i < all.length; i++) {
@@ -135,6 +149,7 @@ function feed(ctx, opts, onRow) {
     const src = all[i];
     const known = counted.get(conversations.sourceKey(src));
     if (known && known.mtimeMs === src.mtimeMs && known.counts.user < minTurns) {
+      if (opts.whole) out.torn += tornOf(ctx, src);
       few(known.counts.user);
       continue;
     }
@@ -143,8 +158,10 @@ function feed(ctx, opts, onRow) {
       continue;
     }
     let conv;
+    let torn = 0;
     try {
       conv = conversations.load(ctx, src, {});
+      if (opts.whole) torn = tornOf(ctx, src);
     } catch {
       out.unreadable++;
       continue;
@@ -162,7 +179,8 @@ function feed(ctx, opts, onRow) {
       if (opts.whole) out.elsewhere++;
       continue;
     }
-    const row = rowOf(convmask.maskConversation(conv).conv, opts.whole);
+    if (opts.whole) out.torn += torn;
+    const row = rowOf(convmask.maskConversation(conv).conv, opts.whole, torn);
     if (row.userTurns < minTurns) {
       few(row.userTurns);
       continue;

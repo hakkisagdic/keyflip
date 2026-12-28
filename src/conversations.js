@@ -2377,6 +2377,24 @@ function load(ctx, src, opts) {
   return conv;
 }
 
+// How many lines of a source are damaged or were cut off while they were written. `load` passes over them without a word,
+// so what such a line said is in no message. 0 for a source that does not keep one record per line.
+function tornLines(ctx, src, opts) {
+  if (!/\.jsonl(\.gz|\.zst)?$/i.test(src.path)) return 0;
+  const streamOpts = Object.assign({}, opts, { maxStreamBytes: streamLimit(ctx, opts) });
+  if (typeof src.size === 'number' && src.size > 0) streamOpts.endByte = src.size;
+  let n = 0;
+  eachLineOf(readSourceInput(src.path, streamOpts, []), (line) => {
+    if (!line.trim()) return;
+    try {
+      JSON.parse(line);
+    } catch {
+      n++;
+    }
+  });
+  return n;
+}
+
 // Metadata for every source. Parsing is required for honest titles/counts; callers
 // that only need a directory listing can pass `fast` to skip empty sources.
 function list(ctx, opts) {
@@ -2531,6 +2549,7 @@ export {
   qoderSubagentSources,
   traycerSources,
   slackSources,
+  tornLines,
   droidSources,
   warpSources,
   cloudSources,
