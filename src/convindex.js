@@ -130,6 +130,9 @@ const RRF_WEIGHTS_QWEN = [1, 2];
 // A chunk without a vector can only come from the word list, and heavy vectors would push it off the page for that
 // reason alone: they lead only when at least this share of the searched chunks has a vector.
 const RRF_LEAD_COVERAGE = 0.99;
+// When the server of the chosen vector store gives no query vector, the other store answers only if it has vectors for
+// at least this share of the main layer's chunks.
+const FALLBACK_COVERAGE = 0.5;
 
 // A context may point at another index directory: the raw layer (FAB-2914 D2) is a second index of the same
 // shape under `conv-index/raw/`, so the chunk, token, meta and lexical code serves both.
@@ -7482,6 +7485,26 @@ function resolveSearchSpace(ctx, opts) {
     }
   }
   if (!picked) return null;
+  const out = searchSpaceOf(ctx, picked, build, policy, opts);
+  // The store that semantic() asks when the server of this one gives no query vector.
+  if (policy === 'auto' && leg && bld && leg.space !== bld.space) {
+    const other = searchSpaceOf(ctx, picked === bld ? leg : bld, build, policy, opts);
+    if (mayFallBack(out, other, meta)) out.fallback = other;
+  }
+  return out;
+}
+
+// Counted from what the choice read already. A query that a local server was to get never goes to another computer.
+function mayFallBack(first, other, meta) {
+  let chunks = 0;
+  for (const id of Object.keys(meta.sources)) chunks += meta.sources[id].chunks || 0;
+  if (!other.embeddedChunks || other.embeddedChunks < chunks * FALLBACK_COVERAGE) return false;
+  if (!isLoopback(other.url)) other.remote = true; // the address decides, not an old note in the store
+  return !other.remote || !isLoopback(first.url);
+}
+
+// One of the two stores as a search uses it.
+function searchSpaceOf(ctx, picked, build, policy, opts) {
   const model = picked.model || build.model;
   const url = picked.url || build.url;
   return {
@@ -9433,6 +9456,7 @@ function status(ctx, opts) {
       host: activeRow ? activeRow.host : chosenSearch ? chosenSearch.host : null,
       dims: activeRow ? activeRow.dims : chosenSearch && chosenSearch.dims ? chosenSearch.dims : null,
       kind: activeRow ? activeRow.kind : chosenSearch ? (chosenSearch.isLegacy ? 'legacy' : 'space') : null,
+      ...(chosenSearch && chosenSearch.fallback ? { fallback: chosenSearch.fallback.model } : {}),
     },
     spaces: spacesOut,
     backgroundEmbed: bg.running ? bg : null,
@@ -10582,6 +10606,40 @@ function mergeScored(a, b, want) {
   return merged;
 }
 
+// The vector of the query from the server of `chosen`: { qv } or { reason, detail? }. One search asks a server once,
+// whatever it answers: `reads.asked` keeps that for the raw layer and for a search that starts over.
+async function queryVector(ctx, query, chosen, opts, reads) {
+  if (!reads.asked) reads.asked = new Map();
+  if (reads.asked.has(chosen.hash)) return reads.asked.get(chosen.hash);
+  let got;
+  try {
+    const qEmbedOpts = {
+      url: chosen.url,
+      model: chosen.model,
+      post: opts.post,
+      timeoutMs: opts.timeoutMs,
+    };
+    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
+    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
+    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
+    if (chosen.remote && !qIn.clean) {
+      got = { reason: 'embed-refused' };
+    } else {
+      const vectors = await _embed.embed([qIn.text], qEmbedOpts);
+      const qv = vectors && vectors[0];
+      got = Array.isArray(qv) && qv.length ? { qv: qv } : { reason: 'no-query-vector' };
+    }
+  } catch (e) {
+    got = {
+      reason: 'embed-failed',
+      detail: (e && e.message) || String(e),
+      silent: _embed.failureKind(e) === 'timeout',
+    };
+  }
+  reads.asked.set(chosen.hash, got);
+  return got;
+}
+
 async function semantic(ctx, query, opts) {
   opts = opts || {};
   const clock = typeof opts._now === 'function' ? opts._now : () => Math.round(performance.now());
@@ -10668,27 +10726,28 @@ async function semantic(ctx, query, opts) {
 
   // Do not ask the embedding endpoint for a query vector when no source has one: hybrid search
   // used to spend a network round-trip on every call and then silently rank by BM25 only.
-  let qv;
-  try {
-    const qEmbedOpts = {
-      url: chosen.url,
-      model: chosen.model,
-      post: opts.post,
-      timeoutMs: opts.timeoutMs,
-    };
-    if (chosen.requestedDims > 0) qEmbedOpts.dimensions = chosen.requestedDims;
-    if (chosen.queryInstruction) qEmbedOpts.instruction = chosen.queryInstruction;
-    const qIn = prepareEmbedInput(query, chosen, { ctx: ctx, residualCheck: opts.residualCheck });
-    if (chosen.remote && !qIn.clean) {
-      return { ok: false, reason: 'embed-refused', hits: [] };
-    }
-    const got = await _embed.embed([qIn.text], qEmbedOpts);
-    qv = got && got[0];
-  } catch (e) {
-    return { ok: false, reason: 'embed-failed', detail: (e && e.message) || String(e), hits: [] };
-  }
-  if (!Array.isArray(qv) || !qv.length) return { ok: false, reason: 'no-query-vector', hits: [] };
+  const asked = await queryVector(ctx, query, chosen, opts, reads);
   const queryMs = tick();
+  if (!asked.qv) {
+    const failed = { ok: false, reason: asked.reason, ...(asked.detail ? { detail: asked.detail } : {}), hits: [] };
+    if (!chosen.fallback || reads.fallbackFailed || asked.reason === 'embed-refused') return failed;
+    // One server can serve both models. If it said nothing until the time limit, a second try only doubles the wait.
+    if (asked.silent && chosen.fallback.url === chosen.url) return failed;
+    reads.chosen = chosen.fallback; // for the rest of this search, the raw layer too
+    const r = await semantic(ctx, query, Object.assign({}, opts, { _read: reads }));
+    if (!r.ok) {
+      reads.chosen = chosen;
+      reads.fallbackFailed = true;
+      return failed;
+    }
+    const spent = { meta: metaMs, space: spaceMs, bits: bitsMs, query: queryMs };
+    for (const k of Object.keys(spent)) {
+      r.ms[k] += spent[k];
+      r.ms.total += spent[k];
+    }
+    return Object.assign(r, { semanticFallback: { from: chosen.model, to: r.model, reason: asked.reason } });
+  }
+  const qv = asked.qv;
   // Score first, hydrate later. Building a snippet (and reading the chunk file) for every one of
   // ~120k chunks — almost all of which score > 0 on cosine — made one query take minutes. The
   // ranking only needs id/index/score; text is read for the top candidates that can reach the page.
@@ -11044,7 +11103,10 @@ async function searchLayers(ctx, query, opts, mode) {
       ...(raw.weights ? { weights: raw.weights } : {}),
     },
   });
-  if (!out.space && raw.space) out.space = raw.space;
+  if (!out.space && raw.space) {
+    out.space = raw.space;
+    if (raw.semanticFallback) out.semanticFallback = raw.semanticFallback;
+  }
   if (raw.partial) out.partial = true;
   if (!main.ok) out.mainReason = main.reason;
   return out;
@@ -11120,6 +11182,7 @@ async function searchMode(ctx, query, opts, mode) {
       ms: sem.ms || null,
     };
     if (sem.space) out.semanticSpace = sem.space;
+    if (sem.semanticFallback) out.semanticFallback = sem.semanticFallback;
     out.weights = weights.slice();
     if (lex.fuzzy) out.fuzzy = lex.fuzzy;
     if (lex.mineUnread) out.mineUnread = lex.mineUnread;
