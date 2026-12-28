@@ -572,7 +572,7 @@ SCHEMA['conv.searchSpace'] = {
   type: 'enum',
   values: ['auto', 'build', 'legacy'],
   default: 'auto',
-  help: 'Which vector space answers semantic/hybrid search: auto (most embedded main-layer chunks, ties to legacy), build, or legacy.',
+  help: 'Which vector space answers semantic/hybrid search: auto (most embedded main-layer chunks, ties to legacy; when the server of that one gives no answer, the other one may), build, or legacy.',
 };
 SCHEMA['conv.bitsCandidates'] = {
   type: 'int',

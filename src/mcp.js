@@ -377,6 +377,14 @@ const CONV_PARTIAL = {
   partial: true,
   note: 'not every match was read, so more can be there: narrow it with app, cwd or since, or use a rarer word',
 };
+// The other vector store answered: model names and the reason only. A name that is an address stays here for a remote
+// client.
+const convFallback = function (r, remote) {
+  const f = r.semanticFallback;
+  if (!f) return {};
+  const name = (s) => (remote && /:\/\//.test(String(s)) ? '(hidden)' : s);
+  return { semanticFallback: { from: name(f.from), to: name(f.to), reason: f.reason } };
+};
 // A conversation for a remote client, for an answer of at most `cap` characters. Each message is masked as it was written: a
 // format escapes the quotes that show where a value ends. Messages that stand behind the cut anyway are left out.
 function convForRemote(conv, cap, toolContent) {
@@ -2371,6 +2379,7 @@ const TOOLS = [
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
         space: r.space || null,
+        ...convFallback(r, remote),
         count: r.hits.length,
         collapsed: r.collapsed || 0,
         masked: r.masked || 0,
@@ -2486,6 +2495,7 @@ const TOOLS = [
         query: q,
         mode: r.mode || (r.semanticCoverage ? 'hybrid' : 'lexical'),
         space: r.space || null,
+        ...convFallback(r, !!(deps && deps.remote)),
         ...(r.partial ? CONV_PARTIAL : {}),
         sources: (r.hits || []).map(function (h) {
           const s = { id: h.id, app: h.app || null, title: h.title, updatedAt: h.updatedAt || null };

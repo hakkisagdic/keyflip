@@ -11780,6 +11780,11 @@ function convPrintHits(query, r, limit) {
   // `no-vectors` was already announced, or means that the filters keep no embedded conversation; don't repeat it.
   if (r.semanticError && r.semanticError !== 'no-vectors')
     print(style.warn('·') + ' vectors unavailable (' + r.semanticError + ') — lexical ranking only.');
+  const fb = r.semanticFallback;
+  if (fb)
+    print(
+      style.warn('·') + ' vectors of ' + fb.from + ' unavailable (' + fb.reason + ') — searched with ' + fb.to + '.',
+    );
   if (limit && r.hits.length >= limit)
     print(style.dim('· more may match: raise --limit, or narrow with --app/--since/--cwd.'));
   print(
@@ -13412,6 +13417,7 @@ async function cmdConv(ctx, rest) {
         '  spaces (search policy: ' +
           ((st.searchSpace && st.searchSpace.policy) || 'auto') +
           (st.searchSpace && st.searchSpace.model ? ', active: ' + st.searchSpace.model : '') +
+          (st.searchSpace && st.searchSpace.fallback ? ', falls back to ' + st.searchSpace.fallback : '') +
           '):',
       );
       st.spaces.forEach(function (sp) {
@@ -14202,6 +14208,7 @@ async function cmdConv(ctx, rest) {
           query: query,
           mode: r.mode || mode,
           space: r.space || null,
+          ...(r.semanticFallback ? { semanticFallback: r.semanticFallback } : {}),
           hits: r.hits || [],
           context: pack,
           masked: packStats.masked,
@@ -14230,6 +14237,7 @@ async function cmdConv(ctx, rest) {
         coverage: r.semanticCoverage || r.coverage || null,
         ...(r.weights ? { weights: r.weights } : {}),
         semanticError: r.semanticError || null,
+        ...(r.semanticFallback ? { semanticFallback: r.semanticFallback } : {}),
         scan: r.scan || null,
         vectors: r.vectors || 0,
         ms: r.ms || null,
