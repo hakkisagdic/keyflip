@@ -41,6 +41,13 @@ const login = (n) =>
     },
   });
 
+// The history is on for this test (the test runner switches it off).
+function withHistory(t) {
+  const was = process.env.KEYFLIP_VCS;
+  delete process.env.KEYFLIP_VCS;
+  t.after(() => (was === undefined ? delete process.env.KEYFLIP_VCS : (process.env.KEYFLIP_VCS = was)));
+}
+
 // Claude Code is on acct-a. o.allow: mcp.accountSwitch. o.app: the account the desktop app is on, null = it holds a
 // login that nobody can name.
 function machine(t, o) {
@@ -196,6 +203,7 @@ test('the setting cannot be changed over MCP', async function (t) {
 });
 
 test('nothing that brings old files back changes the setting', async function (t) {
+  withHistory(t);
   const ways = {
     keyflip_undo: () => ({}),
     keyflip_restore: (ctx, was) => ({ ref: was.ref }),
@@ -228,6 +236,7 @@ test('nothing that brings old files back changes the setting', async function (t
 });
 
 test('the setting is read from its own file only, which no history and no backup holds', function (t) {
+  withHistory(t);
   const ctx = machine(t, { allow: 'agent' });
   const at = (n) => path.join(ctx.configDir, n);
   config.set(ctx, 'autoswitch.threshold', 90);
