@@ -10630,7 +10630,11 @@ async function queryVector(ctx, query, chosen, opts, reads) {
       got = Array.isArray(qv) && qv.length ? { qv: qv } : { reason: 'no-query-vector' };
     }
   } catch (e) {
-    got = { reason: 'embed-failed', detail: (e && e.message) || String(e) };
+    got = {
+      reason: 'embed-failed',
+      detail: (e && e.message) || String(e),
+      silent: _embed.failureKind(e) === 'timeout',
+    };
   }
   reads.asked.set(chosen.hash, got);
   return got;
@@ -10727,6 +10731,8 @@ async function semantic(ctx, query, opts) {
   if (!asked.qv) {
     const failed = { ok: false, reason: asked.reason, ...(asked.detail ? { detail: asked.detail } : {}), hits: [] };
     if (!chosen.fallback || reads.fallbackFailed || asked.reason === 'embed-refused') return failed;
+    // One server can serve both models. If it said nothing until the time limit, a second try only doubles the wait.
+    if (asked.silent && chosen.fallback.url === chosen.url) return failed;
     reads.chosen = chosen.fallback; // for the rest of this search, the raw layer too
     const r = await semantic(ctx, query, Object.assign({}, opts, { _read: reads }));
     if (!r.ok) {

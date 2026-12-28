@@ -127,6 +127,30 @@ test('an answer without a vector counts as a failure too', async function (t) {
   assert.deepStrictEqual(r.semanticFallback, Object.assign({}, FELL_BACK, { reason: 'no-query-vector' }));
 });
 
+test('one server for both models: silence until the time limit is not waited for twice, a refusal is tried again', async function (t) {
+  const ctx = await indexed(t, { old: Object.assign({}, OLD, { url: NEW.url }) });
+  const ask = async function (message) {
+    const models = [];
+    const post = async function (_url, body) {
+      models.push(body.model);
+      if (body.model === NEW.model) throw new Error(message);
+      return answer(body);
+    };
+    return {
+      models: models,
+      r: await convindex.search(ctx, 'banana bread', { mode: 'hybrid', raw: true, post: post }),
+    };
+  };
+  const silent = await ask('embed endpoint timed out');
+  assert.deepStrictEqual(silent.models, [NEW.model]);
+  assert.strictEqual(silent.r.semanticFallback, undefined);
+  assert.strictEqual(silent.r.semanticError, 'embed-failed');
+  // The server is there, it only lacks the model.
+  const refused = await ask('embed http 404: model not found');
+  assert.deepStrictEqual(refused.models, [NEW.model, OLD.model]);
+  assert.deepStrictEqual(refused.r.semanticFallback, FELL_BACK);
+});
+
 test('both servers refuse: words only, with the reason of the first', async function (t) {
   const ctx = await indexed(t);
   const s = servers([NEW, OLD]);
