@@ -44,6 +44,27 @@ this instruction:
 >
 > Never list, read, or send anything from the interrupted conversations themselves.
 
+## Setting it up, once for every account
+
+keyflip cannot make this task. The app documents one file, `~/.claude/scheduled-tasks/<name>/SKILL.md`, and
+that file holds the instructions only: "Schedule, folder, and enabled state are not in this file: change them
+through the Edit form or ask Claude" ([Desktop scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks)).
+The rest is in the app's own store, without a documented form and with the permissions of the task in it, so
+keyflip never writes there.
+
+Claude can do it: in a local session of the desktop app, ask it to create a scheduled task named
+`keyflip-desktop-resume` that runs every 10 minutes with the instruction above. Then press **Run now** once and
+allow what it asks for, or its first real run waits for that permission.
+
+The app keeps the list of tasks in a folder per account
+(`<appData>/claude-code-sessions/<account>/<org>/scheduled-tasks.json`; seen, not documented). A task that was
+set up while the app was on one account may therefore be missing after a switch to another: do it on each.
+
+keyflip looks at both files, without changing them, and says so when the task is missing, paused or not listed
+for an account, or when it cannot tell: when `desktop.resumeAtLimit` is switched on (all saved accounts with a
+desktop login), and in one notification after a switch that left such sessions waiting (the new account).
+"Switched on" does not mean that the runs may send: that is not in the file.
+
 ## Checking by hand
 
 ```sh

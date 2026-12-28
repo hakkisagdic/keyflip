@@ -186,6 +186,14 @@ const DOUBTS = {
     delete IDS.other;
   },
   'another organization in the app\u2019s list': (s) => s.uses('acct-b', NOW - 1000),
+  'no list of organizations': (s) => fs.writeFileSync(s.config, JSON.stringify({ 'oauth:tokenCacheV2': token('x') })),
+  'a list whose dates cannot be read': (s) =>
+    fs.writeFileSync(
+      s.config,
+      JSON.stringify({ 'oauth:tokenCacheV2': token('x'), ['dxt:allowlistLastUpdated:' + IDS['acct-a'].org]: 'soon' }),
+    ),
+  'a list that is damaged': (s) => fs.writeFileSync(s.config, fs.readFileSync(s.config, 'utf8').slice(0, -20)),
+  'two organizations with the same date': (s) => s.uses('acct-b', NOW - 3600e3),
   'a saved account without an id': (s) =>
     profiles.write(s.ctx.configDir, { name: 'acct-a', email: 'a@example.test', userID: 'u-a', oauthAccount: {} }),
 };

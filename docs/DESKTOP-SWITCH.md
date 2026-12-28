@@ -70,7 +70,7 @@ macOS keeps the key to the app's token under the Keychain item `Claude Safe Stor
 
 1. the app's session cookie was made at the very moment of exactly one saved sign-in (only its time is read);
 2. the last line about an account in the app's log (`~/Library/Logs/Claude/main.log`) names that account and its organization;
-3. the newest entry of the app's own list of organizations is that organization.
+3. the newest entry of the app's own list of organizations is that organization. A list that is missing, has no date or cannot be read is a missing sign.
 
 If one of them is missing or says something else, keyflip says that it could not tell which account the app is on, and why. Claude is not closed and nothing is saved. All of it is read again when Claude is closed, right before its login is saved: a sign-in that came to disk only then ends the switch, and Claude is opened again as it was. After the switch the same signs have to name the new account (its log is waited for up to a minute); otherwise the result is `unverified`, never `completed`.
 
@@ -179,7 +179,7 @@ A restart for a 100%-used account is allowed to cut through busy sessions after 
 
 - The record is a live union: a second restart within 24 h keeps the first restart's ids that were not acked yet instead of replacing them.
 - `keyflip desktop resume-pending [--json] [--ack <id>...]` reports the pending ids; `--ack` removes the ids the task delivered (all acked → the file is removed). It reports `switching: true` while a Desktop switch is still open, `error` (exit `1`) when an ack cannot be written, and a damaged record (unreadable, bad shape, or any read error other than a missing file) as an error with exit `1`.
-- With `desktop.resumeAtLimit` on, the record also takes the open sessions that nobody cut but that stand at a usage limit: a Code-tab session keeps the login it was started with and goes on only when it gets a message. Taken is a session whose last turn ended with the limit message within the last 24 h, that no person has written to since, and only when the app is known to be on the new account. A switch that failed writes none of them.
+- With `desktop.resumeAtLimit` on, the record also takes the open sessions that nobody cut but that stand at a usage limit: a Code-tab session keeps the login it was started with and goes on only when it gets a message. Taken is a session whose last turn ended with the limit message within the last 24 h, that no person has written to since, and only when the app is known to be on the new account. A switch that failed writes none of them. keyflip does not send that message: without the scheduled task they stay where they are, and keyflip says so when the setting is switched on and after such a switch (see [desktop-resume-task.md](desktop-resume-task.md)).
 - keyflip never sends a session message, runs `claude -p`, or wakes a session on this path. A Claude Desktop scheduled task does the sending; see [desktop-resume-task.md](desktop-resume-task.md).
 - Ids older than 24 h are dropped on read. The task ignores its own scheduled runs through the `scheduledTaskId` record (or the `keyflip-desktop-resume` name fallback), so it cannot count itself as busy.
 

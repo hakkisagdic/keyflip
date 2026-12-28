@@ -237,9 +237,14 @@ function certainAccount(ctx, opts) {
   if (last.id !== own.accountUuid.toLowerCase()) return { why: "the app's log names another account than its sign-in" };
   if (last.org === undefined) return { why: "the app's log does not say which organization it uses yet" };
   if (last.org !== own.organizationUuid.toLowerCase()) return { why: 'the app uses another organization' };
+  // The app keeps this list itself. Without it, or without a date in it, one sign is missing, and that is not certain.
   const dates = orgDates(ctx);
-  const newest = Object.keys(dates).sort((a, b) => (Date.parse(dates[b]) || 0) - (Date.parse(dates[a]) || 0))[0];
-  if (newest && newest.toLowerCase() !== last.org) return { why: 'the app last used another organization' };
+  const at = (org) => Date.parse(dates[org]) || 0;
+  const orgs = Object.keys(dates).filter(at);
+  if (!orgs.length) return { why: "the app's list of organizations is missing or cannot be read" };
+  const newest = Math.max(...orgs.map(at));
+  if (orgs.some((org) => at(org) === newest && org.toLowerCase() !== last.org))
+    return { why: 'the app last used another organization' };
   return { account: name };
 }
 

@@ -60,6 +60,7 @@ import * as _asplan from './autoswitchplan.js';
 import * as _identity from './identity.js';
 import * as _failover from './failover.js';
 import * as _desktoprestart from './desktoprestart.js';
+import * as _resumetask from './resumetask.js';
 import * as _desktophold from './desktophold.js';
 import * as _guard from './desktopguard.js';
 import * as _agents from './agents.js';
@@ -5805,7 +5806,8 @@ const TOOLS = [
       const config = _config;
       const value = config.set(ctx, String(args.key), args.value);
       logmod.log('mcp config set ' + String(args.key));
-      return { set: { key: String(args.key), value: value } };
+      const note = _resumetask.noteOnSet(ctx, String(args.key), value);
+      return { set: Object.assign({ key: String(args.key), value: value }, note ? { note: note } : null) };
     },
   },
   {

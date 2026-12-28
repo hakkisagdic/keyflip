@@ -49,6 +49,7 @@ import {
   takeBackResume,
 } from './resumerecord.js';
 import { stoppedAtLimit } from './limitstopped.js';
+import { TASK as RESUME_TASK, noteAfterSwitch } from './resumetask.js';
 import { pidAlive } from './pid.js';
 
 const PENDING_FILE = '.desktop-restart.json';
@@ -219,7 +220,7 @@ function cfg(ctx, key, dflt) {
 
 // ---- detectors -------------------------------------------------------------------------------
 
-const DEFAULT_IGNORE_TASK_NAMES = ['keyflip-desktop-resume'];
+const DEFAULT_IGNORE_TASK_NAMES = [RESUME_TASK];
 function ignoreTaskNamesOf(ctx, opts) {
   if (opts && Array.isArray(opts.ignoreTaskNames)) return opts.ignoreTaskNames;
   const v = cfg(ctx, 'desktop.ignoreBusyTaskNames', DEFAULT_IGNORE_TASK_NAMES);
@@ -663,7 +664,7 @@ function outgoingLogin(ctx, opts) {
     return owner === null ? { known: false, why: SEVERAL } : { known: true, profile: owner || null };
   }
   if (!_appauth.mayHoldLogin(ctx)) return { known: true, profile: null };
-  if (det && det.reason === 'keychain-locked' && keyless(ctx, opts)) {
+  if (det && (det.reason === 'keychain-locked' || det.reason === 'no-desktop-config') && keyless(ctx, opts)) {
     const told = toldWithoutKey(ctx);
     return told.account ? { known: true, profile: told.account } : { known: false, why: CANNOT_TELL, detail: told.why };
   }
@@ -2027,6 +2028,15 @@ async function processPendingAgent(ctx, deps) {
   ) {
     writeDesktopAccountUnknown(ctx, cacheOpts);
   }
+  if (out && out.result === 'completed' && !mapped.alreadyOn) {
+    const j = out.journal || {};
+    const left = (j.limitSessions || []).concat(
+      j.busySessions || [],
+      (j.force && j.force.cut && j.force.cut.sessions) || [],
+    );
+    const waiting = noteAfterSwitch(ctx, out.target, left);
+    if (waiting) await notify('desktop-restart', waiting);
+  }
   // The app was there already: a choice only when a person asked (deps.person), not each time a script does.
   if (out && out.result === 'completed' && (!mapped.alreadyOn || deps.person)) recordChoice(ctx, acctAction, now, deps);
   return mapped.state === 'deferred' ? deferredOut(ctx, mapped, now) : mapped;
@@ -2385,11 +2395,13 @@ async function processPendingFollow(ctx, deps, after) {
   }
   clearPending(ctx, rec);
   if (acct0 && acct0.target) writeDesktopAccountUnknown(ctx, cacheOpts);
-  const landed = function () {
+  const landed = async function () {
     _log.log('desktop: restarted to ' + what + ' (idle: ' + d.reason + ')');
     recordChoice(ctx, acct0, now, deps);
     if (atLimit.length && acct0)
       writeResumeRecord(ctx, { sessions: atLimit, from: onDesktop, to: acct0.target }, { nowMs: now });
+    const waiting = acct0 && noteAfterSwitch(ctx, acct0.target, atLimit.concat(interruptedIds));
+    if (waiting) await notify('desktop-restart', waiting);
     return { state: 'restarted' };
   };
   // An app that did not come up says nothing about the sign-in: its cookies lie there untouched.
