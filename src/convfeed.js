@@ -2,9 +2,10 @@
 // sleepytoken looking for topics that were raised and never finished (FAB-5841).
 //
 // One line per conversation, newest first:
-//   { id, app, surface, title, cwd, path, updatedAt, userTurns, prompts:[{ ts, text }], last:{ ts, text }|null }
+//   { id, app, surface, title, cwd, path, updatedAt, userTurns, whole, prompts:[{ ts, text }], last:{ ts, text }|null }
 // `prompts` holds what the person wrote, without the turns a host app or another agent put into the user's role;
-// `last` is the last answer. Text is masked like `conv show`. A conversation removed with `conv forget` stays out.
+// `last` is the last answer. A long prompt is cut, and of a long conversation only the newest prompts are given, unless
+// `whole` is asked for: then every prompt is there from its first to its last character, and the row says so. Text is masked like `conv show`. A conversation removed with `conv forget` stays out.
 //
 // Reads the live sources, so it needs no index. When there is one, its message counts save opening the runs that
 // `minTurns` would drop anyway, which in an automated setup are most of them.
@@ -42,7 +43,7 @@ function startedByProgram(src) {
   }
 }
 
-function rowOf(conv) {
+function rowOf(conv, whole) {
   const prompts = [];
   let last = null;
   conv.messages.forEach((m) => {
@@ -51,7 +52,7 @@ function rowOf(conv) {
       return;
     }
     const text = convmine.typedText(m.text);
-    if (text) prompts.push({ ts: m.ts || null, text: clip(text) });
+    if (text) prompts.push({ ts: m.ts || null, text: whole ? text : clip(text) });
   });
   return {
     id: conv.id,
@@ -62,8 +63,9 @@ function rowOf(conv) {
     path: conv.source.path,
     updatedAt: conv.updatedAt,
     userTurns: prompts.length,
+    whole: !!whole,
     // The first prompt names the topic and the newest ones say where it stands.
-    prompts: prompts.length > PROMPTS_MAX ? [prompts[0]].concat(prompts.slice(1 - PROMPTS_MAX)) : prompts,
+    prompts: !whole && prompts.length > PROMPTS_MAX ? [prompts[0]].concat(prompts.slice(1 - PROMPTS_MAX)) : prompts,
     last: last,
   };
 }
@@ -113,7 +115,7 @@ function feed(ctx, opts, onRow) {
         .indexOf(String(opts.cwd).toLowerCase()) === -1
     )
       continue;
-    const row = rowOf(convmask.maskConversation(conv).conv);
+    const row = rowOf(convmask.maskConversation(conv).conv, opts.whole);
     if (row.userTurns < minTurns) {
       out.short++;
       continue;

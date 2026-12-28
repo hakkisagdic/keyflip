@@ -1035,7 +1035,7 @@ keyflip conv search -- git push --force           # after a bare -- everything i
 keyflip conv search "database migration" --mine   # …and only what you typed (no answers, tool output, reminders)
 keyflip conv context "database migration"         # a ready-to-paste RAG block with cited sources
 keyflip conv show a7dc93d0                        # read one chat, noise stripped
-keyflip conv feed --since 21d --min-turns 2       # recent chats as JSON lines for another program: what you typed and the last answer, masked
+keyflip conv feed --since 21d --min-turns 2       # recent chats as JSON lines for another program: what you typed and the last answer, masked (--whole: nothing cut)
 keyflip conv pull --since 21d                      # copy chats that ran in Warp's or Factory's cloud here, with your WARP_API_KEY / FACTORY_API_KEY; the other conv commands then read them
 keyflip conv pull --app warp                       # on a Mac: also copy Warp's own local chats (no key needed; click Allow if macOS asks)
 keyflip conv export --all --obsidian --out ~/Documents/Vault

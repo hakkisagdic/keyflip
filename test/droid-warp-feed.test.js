@@ -252,6 +252,36 @@ test('conv feed: typed prompts and the last answer, masked, without program runs
   assert.equal(runFeed(h, ['--subagents', '--scripted', '--since', '365d']).rows.length, 5);
 });
 
+test('conv feed --whole: no prompt is cut and none is missing, and what is secret stays masked', () => {
+  const h = home();
+  const token = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8';
+  const long = 'Bir günlük: ' + 'satır '.repeat(900) + token + ' ve en sonda menüyü düzelt';
+  const texts = [long].concat(Array.from({ length: 250 }, (_, i) => 'istek ' + i));
+  write(
+    h,
+    '.claude/projects/-p/uzun.jsonl',
+    lines(
+      texts.map((text) => ({
+        type: 'user',
+        sessionId: 'uzun',
+        entrypoint: 'cli',
+        cwd: '/p',
+        timestamp: '2026-12-24T09:00:00.000Z',
+        message: { role: 'user', content: text },
+      })),
+    ),
+  );
+  const since = ['--since', '365d'];
+  const cut = runFeed(h, since).rows[0];
+  assert.deepEqual([cut.whole, cut.prompts.length, cut.userTurns], [false, 200, 251]);
+  assert.ok(cut.prompts[0].text.length < 2100);
+  const all = runFeed(h, since.concat('--whole')).rows[0];
+  assert.deepEqual([all.whole, all.prompts.length, all.userTurns], [true, 251, 251]);
+  assert.ok(all.prompts[0].text.endsWith('ve en sonda menüyü düzelt'));
+  assert.equal(all.prompts[51].text, 'istek 50');
+  assert.ok(!JSON.stringify(all).includes(token));
+});
+
 test(
   'warp: a cloud copy is listed for the local chat only when it says all that is here',
   { skip: SQLITE_SKIP },

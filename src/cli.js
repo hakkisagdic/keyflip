@@ -11540,7 +11540,7 @@ const CONV_USAGE = [
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
   '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
-  '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; counts of what was left out go to stderr',
+  '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted] [--whole]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; --whole gives every prompt uncut; counts of what was left out go to stderr',
   "       keyflip conv pull [--app warp|droid] [--since 21d] [--limit 500] [--warp-key-file <path>] [--droid-key-file <path>] [--warp-team <uid>]   copy chats that ran in Warp's or Factory's cloud to this machine, so the other conv commands read them; needs your API key (WARP_API_KEY, FACTORY_API_KEY or a 0600 key file)",
   "                                     on a Mac, --app warp also copies the chats in Warp's own local file and nothing else of it (no key needed; macOS may ask, click Allow): the other conv commands read only that copy, and `conv status` says when it is behind",
   '       keyflip conv forget <id> [--confirm] [--undo]   remove one conversation from the main and raw index layers, from `conv writes` and from the copies `conv pull` made; no pull copies it again, and --undo puts the copies back (without --confirm it only shows what it would remove; --undo stops skipping it)',
@@ -13152,6 +13152,7 @@ async function cmdConv(ctx, rest) {
         limit: max.value,
         subagents: args.indexOf('--subagents') !== -1,
         scripted: args.indexOf('--scripted') !== -1,
+        whole: args.indexOf('--whole') !== -1,
       },
       (row) => process.stdout.write(JSON.stringify(row) + '\n'),
     );
