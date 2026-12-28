@@ -297,6 +297,12 @@ function otherSincePut(ctx, own, opts) {
   return last !== -1 && !lines.slice(last).some((l) => l.id === own && moves(l));
 }
 
+// Does the app hold the saved login of this account already, just as a switch puts it there? Its cookies are the ones that
+// were saved, and so are its tokens, or a switch was cut off between the two files.
+function isPut(ctx, name) {
+  return sameAs(ctx) === name && (hasTokenOf(ctx, name) || appauth.switchUnfinished(ctx));
+}
+
 // Is the token in the app byte for byte the saved one of another account? Its cookies are then not of the same sign-in.
 function hasTokenOfAnother(ctx, name) {
   const live = tokensIn(appauth.configPath(ctx));
@@ -490,6 +496,7 @@ export {
   sameAs,
   certainAccount,
   notePut,
+  isPut,
   lastPut,
   usedSinceSaved,
   loggedAccount,

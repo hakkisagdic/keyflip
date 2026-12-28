@@ -385,3 +385,48 @@ test('a switch that a person makes still asks for the key', function (t) {
   s.log(NOW - 1000, listLine('acct-b'));
   assert.strictEqual(desktoprestart.canCheckDesktop(s.ctx), false);
 });
+
+// The computer went down while Claude was closed for the switch: the new login is there, the journal does not know it.
+test('a switch cut off right after the new login was put in place is finished, and said to be done', async function (t) {
+  for (const how of ['both files', 'the cookies only', 'opened by the person since']) {
+    const s = mac(t);
+    s.request();
+    const id = journal.open(s.ctx, { target: 'acct-b', trigger: 'app quota' }).id;
+    for (const [step, next] of [
+      ['prepare', 'notice'],
+      ['notice', 'turn_edge'],
+      ['turn_edge', 'quit'],
+      ['quit', 'swap'],
+    ])
+      journal.advance(s.ctx, id, step, { nextStep: next, previous: 'acct-a' });
+    const before = s.saved();
+    assert.strictEqual(appauth.applyFromProfile(s.ctx, 'acct-b').ok, true);
+    s.running = how === 'opened by the person since'; // and it has not logged anything yet
+    if (how === 'the cookies only') {
+      s.token('acct-a renewed');
+      fs.writeFileSync(path.join(s.ctx.configDir, 'app', '.unfinished-switch'), String(Date.now()));
+    }
+    const r = await s.pass();
+    assert.strictEqual(r.state, 'restarted', how + ': ' + JSON.stringify(r));
+    assert.doesNotMatch(s.told.join('\n'), /not switched/, how);
+    assert.deepStrictEqual(s.saved(), before, how);
+    const cfg = JSON.parse(s.appFiles()[0]);
+    assert.strictEqual(cfg['oauth:tokenCacheV2'], token('acct-b'), how);
+    assert.strictEqual(s.appFiles()[1], jar(madeAt('acct-b')), how);
+    assert.strictEqual(desktoprestart.readDesktopAccountCache(s.ctx).account, 'acct-b', how);
+  }
+});
+
+test('the same for the restart that follows the CLI', async function (t) {
+  for (const running of [false, true]) {
+    const s = mac(t);
+    desktoprestart.request(s.ctx, { kind: 'account', target: 'acct-b', reason: 'autoswitch' });
+    assert.strictEqual(appauth.applyFromProfile(s.ctx, 'acct-b').ok, true);
+    s.running = running;
+    const r = await s.pass();
+    assert.match(r.state, /^(applied|restarted)$/, JSON.stringify(r));
+    assert.doesNotMatch(s.told.join('\n'), /not switched|could not/);
+    assert.strictEqual(s.appFiles()[1], jar(madeAt('acct-b')));
+    assert.strictEqual(desktoprestart.readPending(s.ctx), null);
+  }
+});

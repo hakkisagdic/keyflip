@@ -848,6 +848,8 @@ const KINDS = {
     if (!_appauth.hasProfile(ctx, target)) return { ok: false, reason: 'no saved desktop login for this profile' };
     const out = outgoingLogin(ctx, opts);
     const why = opts.rollback ? null : stopFor(ctx, out, opts);
+    // The switch that did this was cut off before it could write that down. It had saved the login before already.
+    if (why && _appsignin.isPut(ctx, target)) return loginPut(ctx, _appauth.applyFromProfile(ctx, target));
     if (why && !opts.leaveUnknown)
       return { ok: false, outgoingUnsaved: true, reason: unsavedReason(ctx, target, why, opts) };
     // The login of the target itself too: the person may have signed in to it by hand after a switch that failed (the
@@ -878,6 +880,7 @@ function outgoingBlock(ctx, rec, kinds, applyOpts, now) {
   const problem = _appauth.savedLoginProblem(ctx, a.target);
   if (problem) return problem;
   const why = stopFor(ctx, outgoingLogin(ctx, applyOpts), applyOpts);
+  if (why && _appsignin.isPut(ctx, a.target)) return null;
   if (why) return unsavedReason(ctx, a.target, why, applyOpts);
   // Only a closed Claude shows whether its login can be saved. When it could not, an automatic switch does not close it
   // again and again for the same answer.
