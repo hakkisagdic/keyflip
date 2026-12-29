@@ -11583,7 +11583,7 @@ const CONV_USAGE = [
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
   '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps, or the store that could not be read, when not; a session being written now is only listed',
-  '       keyflip conv backup [--to <dir>] [--no-vectors] | --list | --check [<name>] [--quick]   copy the index, pictures and files, pulled chats and archived sessions to a folder (conv.backupDir; best on another disk); unchanged files are shared between backups. --check tries one out: every file by its sha256, every conversation opened from it',
+  '       keyflip conv backup [--to <dir>] [--no-vectors] [--fresh] | --list | --check [<name>] [--quick]   copy the index, pictures and files, pulled chats and archived sessions to a folder (conv.backupDir; best on another disk); unchanged files are shared between backups, --fresh copies all of them again. --check tries one out: every file by its sha256, every conversation opened from it',
   '       keyflip conv restore [<name>] [--from <dir>] [--confirm]   put a backup back (the newest one without a name); the index it replaces stays beside it. Without --confirm it only shows what it would do',
   CONV_WRITES_USAGE,
   CONV_WHY_USAGE,
@@ -12920,10 +12920,10 @@ function cmdConvBackup(ctx, sub, args) {
       const wrong = r.bad.concat(r.unreadable);
       wrong.slice(0, VERIFY_GAP_LIST).forEach((l) => print('   ' + l));
       if (wrong.length > VERIFY_GAP_LIST) print(style.dim('   … ' + (wrong.length - VERIFY_GAP_LIST) + ' more'));
-      return;
+      return print(style.dim('   the next backup would share these files: `keyflip conv backup --fresh` copies all again'));
     }
-    const r = _convbackup.create(ctx, { to: to, vectors: !has('--no-vectors') });
-    if (!to && !r.busy) _convbackup.note(ctx, r);
+    const r = _convbackup.create(ctx, { to: to, vectors: !has('--no-vectors'), fresh: has('--fresh') });
+    if (!to) _convbackup.note(ctx, r);
     if (!r.ok) process.exitCode = 1;
     if (JSON_MODE) return jsonOut({ backup: r });
     return print(convBackupText(r));

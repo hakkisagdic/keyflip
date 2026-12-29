@@ -469,6 +469,14 @@ test('a chat that its app empties or cuts short keeps what the index had, until 
       assert.strictEqual((await hits(ctx, 'quokka')).length, 1, String(left));
     }
   }
+  // Only a tool call is left: no word of it goes into the index, and the old ones stay.
+  const tool = start(t);
+  write(tool, plain());
+  await index(tool);
+  const call = { type: 'tool_use', id: 't', name: 'Bash', input: { command: 'ls' } };
+  write(tool, [{ ...plain()[1], message: { role: 'assistant', content: [call] } }]);
+  assert.strictEqual((await index(tool)).held, 1);
+  assert.strictEqual((await hits(tool, 'zebras')).length, 1);
   const off = start(t);
   write(off, plain());
   await index(off);

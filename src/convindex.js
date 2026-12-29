@@ -5684,6 +5684,7 @@ async function buildRun(ctx, opts, box) {
         const chunks = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
         if (!chunks.length) {
           report.empty++;
+          if (holdRow(src, srcKey, prev, rawJoint)) continue;
           emptyKeys.add(srcKey);
           continue;
         }

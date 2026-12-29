@@ -94,7 +94,7 @@ function pick(ctx, opts) {
   return hit || refuse('no backup named ' + opts.name + '; there are: ' + all.map((b) => b.name).join(', '));
 }
 
-// Every file of one folder, relative to `base`. Links are not followed.
+// Every file of one folder, relative to `base`. A link in it stops the backup.
 function* walk(base, dir) {
   let ents;
   try {
@@ -106,6 +106,7 @@ function* walk(base, dir) {
   for (const e of ents) {
     if (LEFT_OUT.test(e.name) || e.name === STATE) continue;
     const p = path.join(dir, e.name);
+    if (e.isSymbolicLink()) refuse('a link, and what it points to would be missing from the backup: ' + p);
     if (e.isDirectory()) yield* walk(base, p);
     else if (e.isFile()) yield path.relative(base, p).split(path.sep).join('/');
   }
@@ -120,7 +121,23 @@ function* manifest(dir) {
   }
   const lines = text.split('\n');
   lines.pop(); // empty, or the line an interrupted run was writing
-  for (const line of lines) yield JSON.parse(line);
+  for (const line of lines) {
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      refuse('the list of its files is damaged: ' + path.join(dir, FILES));
+    }
+    yield row;
+  }
+}
+
+// The files of a finished backup. backup.json says how many there are: a list that was cut names fewer.
+function filesOf(b) {
+  const files = Array.from(manifest(b.path));
+  if (files.length !== b.files)
+    refuse('the list of its files is cut: ' + files.length + ' of ' + b.files + ' in ' + path.join(b.path, FILES));
+  return files;
 }
 
 // Copy (or, without `dest`, only read) a file. -> { size, sha }
@@ -193,8 +210,10 @@ const freeBytes = (dir) => {
 
 /**
  * Make one backup.
+ * `fresh` copies every file anew: a copy that went bad on the backup disk is shared by all backups, the next one too.
  * @param {any} ctx
- * @param {{ to?: string, vectors?: boolean, keep?: number, link?: (from: string, to: string) => void }} [opts]
+ * @param {{ to?: string, vectors?: boolean, fresh?: boolean, keep?: number,
+ *   link?: (from: string, to: string) => void }} [opts]
  */
 function create(ctx, opts) {
   opts = opts || {};
@@ -219,8 +238,13 @@ function write(ctx, root, opts) {
     .readdirSync(root)
     .filter((n) => n.endsWith(PARTIAL) && NAME_RE.test(n.slice(0, -PARTIAL.length)))
     .map((n) => path.join(root, n));
-  for (const dir of (last ? [last.path] : []).concat(halves))
-    for (const r of manifest(dir)) known.set(r.f, Object.assign(r, { dir: dir, half: dir !== (last && last.path) }));
+  for (const dir of opts.fresh ? [] : (last ? [last.path] : []).concat(halves)) {
+    try {
+      for (const r of manifest(dir)) known.set(r.f, Object.assign(r, { dir: dir, half: dir !== (last && last.path) }));
+    } catch (e) {
+      if (!(e instanceof BackupError)) throw e; // a damaged list: what it does not name is copied again
+    }
+  }
   const todo = [];
   let copyBytes = 0;
   for (const part of PARTS) {
@@ -336,10 +360,15 @@ function check(ctx, opts) {
     unreadable: [],
     messages: 0,
   };
-  for (const r of manifest(b.path)) {
-    out.files++;
-    const why = fault(path.join(b.path, r.f), r, opts.quick);
-    if (why) out.bad.push(r.f + ': ' + why);
+  try {
+    for (const r of filesOf(b)) {
+      out.files++;
+      const why = fault(path.join(b.path, r.f), r, opts.quick);
+      if (why) out.bad.push(r.f + ': ' + why);
+    }
+  } catch (e) {
+    if (!(e instanceof BackupError)) throw e;
+    out.bad.push(e.message);
   }
   // The backup is laid out like keyflip's own folder, so the index opens in place.
   const there = Object.create(ctx);
@@ -390,7 +419,7 @@ function restore(ctx, opts) {
   opts = opts || {};
   const b = pick(ctx, opts);
   const index = PARTS[0];
-  const files = Array.from(manifest(b.path));
+  const files = filesOf(b);
   const wanted = files.filter((r) => r.f.startsWith(index + '/') || !fs.existsSync(path.join(ctx.configDir, r.f)));
   const bytes = wanted.reduce((n, r) => n + r.s, 0);
   const plan = { name: b.name, at: b.at, conversations: b.conversations, files: wanted.length, bytes: bytes };
@@ -479,13 +508,17 @@ function afterIndex(ctx, opts) {
   } catch (e) {
     r = { ok: false, reason: (e && e.message) || String(e) };
   }
-  if (!r.busy) note(ctx, r);
+  note(ctx, r);
   return r;
 }
 
+// An index that is being written is no fault, but `since` runs: an embedding of days must not hide that no backup is
+// made.
 function note(ctx, r) {
   const state = readState(ctx);
-  const next = r.ok ? { lastOk: r.at, name: r.name, bytes: r.bytes } : Object.assign({}, state, { error: r.reason });
+  const next = r.ok
+    ? { lastOk: r.at, name: r.name, bytes: r.bytes }
+    : Object.assign({}, state, r.busy ? {} : { error: r.reason });
   next.since = r.ok ? undefined : state.since || nowOf(ctx);
   try {
     fs.writeFileSync(statePath(ctx), JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
@@ -500,12 +533,13 @@ function status(ctx) {
   if (!dir) return null;
   const state = readState(ctx);
   const every = Number(cfg(ctx, 'conv.backupEveryHours')) || 24;
-  const age = state.lastOk ? (Date.parse(nowOf(ctx)) - Date.parse(state.lastOk)) / 3600000 : null;
+  const from = state.lastOk || state.since;
+  const age = from ? (Date.parse(nowOf(ctx)) - Date.parse(from)) / 3600000 : 0;
   return {
     dir: dir,
     lastOk: state.lastOk || null,
     error: state.error || null,
-    late: age === null ? !!state.error : age > Math.max(3 * every, 72),
+    late: (!state.lastOk && !!state.error) || age > Math.max(3 * every, 72),
   };
 }
 

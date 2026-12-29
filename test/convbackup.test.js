@@ -245,3 +245,67 @@ test('the commands: index, backup --list and --check, restore', async (t) => {
   assert.strictEqual(wrong.status, 1);
   assert.match(wrong.out, /no backup named 20200101T000000/);
 });
+
+const flip = (file) => {
+  const st = fs.statSync(file);
+  const bytes = fs.readFileSync(file);
+  bytes[bytes.length >> 1] ^= 1;
+  fs.writeFileSync(file, bytes);
+  fs.utimesSync(file, st.atime, st.mtime);
+};
+
+test('a copy that went bad on the backup disk is shared by the next backup, and --fresh ends that', async (t) => {
+  const ctx = await start(t);
+  const first = convbackup.create(ctx);
+  flip(path.join(first.path, path.relative(ctx.configDir, convindex.chunkPath(ctx, idOf(0)))));
+  assert.strictEqual(convbackup.check(ctx).bad.length, 1);
+  ctx.later(25);
+  convbackup.create(ctx);
+  assert.strictEqual(convbackup.check(ctx).ok, false);
+  ctx.later(25);
+  const fresh = convbackup.create(ctx, { fresh: true });
+  assert.deepStrictEqual([fresh.linked, fresh.copied], [0, fresh.files]);
+  assert.strictEqual(convbackup.check(ctx).ok, true);
+});
+
+test('a damaged or cut list of files: the check says it, nothing is put back, and the next backup is whole', async (t) => {
+  const spoils = [
+    (s) => s.slice(0, 40) + '#}"' + s.slice(43),
+    () => '',
+    (s) => s.split('\n').slice(2).join('\n'),
+  ];
+  for (const spoil of spoils) {
+    const ctx = await start(t);
+    const list = path.join(convbackup.create(ctx).path, 'files.jsonl');
+    fs.writeFileSync(list, spoil(fs.readFileSync(list, 'utf8')));
+    const tried = convbackup.check(ctx);
+    assert.deepStrictEqual([tried.ok, tried.bad.length], [false, 1]);
+    assert.throws(() => convbackup.restore(ctx, { confirm: true }), convbackup.BackupError);
+    assert.strictEqual(Object.keys(convindex.readMeta(ctx).sources).length, 3);
+    ctx.later(25);
+    assert.strictEqual(convbackup.create(ctx).ok, true);
+    assert.strictEqual(convbackup.check(ctx).ok, true);
+  }
+});
+
+test('a part of the store that is a link stops the backup instead of missing from it', async (t) => {
+  const ctx = await start(t);
+  const raw = path.join(storeOf(ctx), 'raw');
+  fs.renameSync(raw, path.join(ctx.home, 'moved'));
+  fs.symlinkSync(path.join(ctx.home, 'moved'), raw, 'junction');
+  assert.throws(() => convbackup.create(ctx), /a link/);
+});
+
+test('while something writes the index for days no backup is made, and that is said', async (t) => {
+  const ctx = await start(t);
+  const lock = { pid: process.ppid, startedAt: new Date().toISOString(), token: 'other' };
+  fs.writeFileSync(convindex.buildLockPath(ctx), JSON.stringify(lock) + '\n');
+  assert.strictEqual(convbackup.afterIndex(ctx).busy, true);
+  assert.deepStrictEqual([convbackup.status(ctx).late, convbackup.status(ctx).error], [false, null]);
+  ctx.later(73);
+  assert.strictEqual(convbackup.afterIndex(ctx).busy, true);
+  assert.strictEqual(convbackup.status(ctx).late, true);
+  fs.rmSync(convindex.buildLockPath(ctx));
+  assert.strictEqual(convbackup.afterIndex(ctx).ok, true);
+  assert.strictEqual(convbackup.status(ctx).late, false);
+});
