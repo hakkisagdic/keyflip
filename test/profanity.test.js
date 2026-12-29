@@ -109,6 +109,24 @@ const INNOCENT_WORDS = [
   'yarat',
   'yarasa',
   'yarım',
+  // sıklık and sıkılaşmak with their endings, also written without the Turkish letters
+  'sıklığı',
+  'sıklığını',
+  'SIKLIĞI',
+  'SIKLIGI',
+  'sıklaştırma',
+  'siklik',
+  'sikligini',
+  'siklasti',
+  'sikilastirma',
+  'sikilaştırma',
+  'Sikilastirildi',
+  'sikilik',
+  'sikistirma',
+  'sikistirilmis',
+  'sikisma',
+  'sikca',
+  'sikayetler',
   'Scunthorpe',
   'assistant',
   'classic',
@@ -127,6 +145,13 @@ test('K1: leaves at least 30 innocent look-alike words and place names untouched
     assert.strictEqual(res.count, 0, 'false positive on ' + word + ': ' + res.text);
     assert.strictEqual(res.text, sentence, 'mutated innocent word ' + word);
   }
+});
+
+test('words that only begin like the clean family of sıklık and sıkılaşmak stay masked', function () {
+  for (const word of 'sikik sikiş sikis sikişme sikildi sikilmiş sikler sikleri siklemem sikimde sıktır siklerim'.split(
+    ' ',
+  ))
+    assert.strictEqual(maskProfanity(word, { useUserList: false }).text, '[…]', word);
 });
 
 test('masks English profanity forms and obfuscations without breaking innocent words', function () {
