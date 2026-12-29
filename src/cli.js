@@ -24120,6 +24120,36 @@ function ownArgs(rest) {
   return dd === -1 ? rest : rest.slice(0, dd);
 }
 
+// These act at once and have no dry run. Asked for one, they do nothing: a person who writes --dry-run wants to see what
+// would happen, and `keyflip autoswitch --once --dry-run` moved the account.
+const NO_DRY_RUN = [
+  'autoswitch',
+  'backup',
+  'budget',
+  'config',
+  'disable',
+  'enable',
+  'group',
+  'login',
+  'logout',
+  'onboard',
+  'refresh',
+  'restore',
+  'setup',
+  'undo',
+];
+function refusesDryRun(cmd, rest) {
+  if (NO_DRY_RUN.indexOf(cmd) === -1 || ownArgs(rest).indexOf('--dry-run') === -1) return false;
+  if (cmd === 'autoswitch' && rest[0] === 'plan') return false; // only shows, always
+  failUsage(
+    '`keyflip ' +
+      cmd +
+      '` has no --dry-run, so nothing was done' +
+      (cmd === 'autoswitch' ? '; to see what it would decide: keyflip autoswitch plan' : ''),
+  );
+  return true;
+}
+
 // True when the catalog answers: keyflip prints help and does nothing else.
 function helpRequested(cmd, rest) {
   if (typeof cmd !== 'string' || OWN_HELP_COMMANDS.indexOf(cmd) !== -1) return false;
@@ -24175,6 +24205,7 @@ async function main(argv, injectedCtx) {
     printCommandHelp(cmd);
     return;
   }
+  if (refusesDryRun(cmd, rest)) return;
   const ctx = injectedCtx || createContext();
   if (!injectedCtx) ctx._cliEntry = true;
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {

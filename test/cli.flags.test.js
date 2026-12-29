@@ -144,3 +144,35 @@ test('piped (non-TTY) output contains no ANSI colors', function () {
   const r = run(home, ['list']);
   assert.doesNotMatch(r.stdout, /\x1b\[/);
 });
+
+// A --dry-run promises to write nothing. A command that has none must not read it as "do it".
+test('a command without a dry run refuses --dry-run and does nothing', function () {
+  const home = setupHome();
+  run(home, ['add', 'alice']);
+  loginAs(home, 'bob@example.com', 'u2', 'TOKEN-2');
+  run(home, ['add', 'bob']);
+  const cfg = path.join(home, '.config', 'keyflip');
+  const seen = () => ['alice.json', 'bob.json', 'config.json'].map((f) => read(path.join(cfg, f)));
+  const live = () => read(path.join(home, '.claude', '.credentials.json'));
+  const before = [seen(), live()];
+  for (const args of [
+    ['disable', 'bob'],
+    ['undo'],
+    ['restore', 'HEAD~1'],
+    ['backup', 'now'],
+    ['autoswitch', '--once'],
+    ['refresh', 'bob'],
+    ['config', 'set', 'autoswitch.threshold', '60'],
+    ['logout', '-y'],
+  ]) {
+    const r = run(home, args.concat('--dry-run'));
+    assert.strictEqual(r.status, 2, args.join(' ') + ': ' + r.stdout + r.stderr);
+    assert.match(r.stderr, /has no --dry-run, so nothing was done/);
+    assert.deepStrictEqual([seen(), live()], before, args.join(' '));
+  }
+  assert.ok(!fs.existsSync(path.join(cfg, 'backups')));
+  assert.match(run(home, ['autoswitch', '--once', '--dry-run']).stderr, /keyflip autoswitch plan/);
+});
+function read(f) {
+  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
+}
