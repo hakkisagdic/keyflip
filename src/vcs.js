@@ -8,6 +8,7 @@
 // sessions, and token-shaped files; secrets stay in the OS credential store. Git tracks
 // only the no-secret set (the same metadata `keyflip backup` already snapshots).
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { run } from './exec.js';
@@ -160,10 +161,98 @@ function git(ctx, args, input, env) {
   }
 }
 
+// git's own lock files of this repository, the ones an entry needs: while one lies there, no entry can be made.
+// -> [{ file, since: ms }]
+function lockFiles(ctx) {
+  const dir = path.join(ctx.configDir, '.git');
+  const heads = path.join(dir, 'refs', 'heads');
+  let refs = [];
+  try {
+    refs = fs.readdirSync(heads).filter((n) => n.endsWith('.lock'));
+  } catch {
+    /* no repository, or none of ours */
+  }
+  return [path.join(dir, 'index.lock'), path.join(dir, 'HEAD.lock')]
+    .concat(refs.map((n) => path.join(heads, n)))
+    .flatMap(function (file) {
+      try {
+        return [{ file: file, since: fs.lstatSync(file).mtimeMs }];
+      } catch {
+        return [];
+      }
+    });
+}
+
+// Is the git that made this lock surely gone? The file names no owner. But a process does not outlive a restart of the
+// computer, and a day is far more than any git takes, should the folder be shared with another computer. Anything
+// younger is left for a person to judge.
+const DAY_MS = 24 * 3600 * 1000;
+function isDead(ctx, lock) {
+  const booted = ctx.bootedAt || Date.now() - os.uptime() * 1000;
+  return lock.since < booted - 10 * 60 * 1000 && lock.since < Date.now() - DAY_MS;
+}
+
+// Out of git's way, not deleted: under another name in .git, where the next one replaces it.
+function moveDeadLocks(ctx) {
+  for (const lock of lockFiles(ctx).filter((l) => isDead(ctx, l))) {
+    const to = path.join(ctx.configDir, '.git', 'keyflip-dead-' + path.basename(lock.file));
+    try {
+      fs.renameSync(lock.file, to);
+      // Another keyflip may have been faster, and what was moved is the lock of a git that runs: back with it.
+      if (fs.lstatSync(to).mtimeMs !== lock.since) {
+        fs.linkSync(to, lock.file);
+        continue;
+      }
+      // Nothing was recorded since then, also by a keyflip that did not say so: the next entry has to know it.
+      if (!missed(ctx)) writeMissed(ctx, lock.since, 'a git that was killed on ' + day(lock.since) + ' left its lock');
+      _log.log('warning: a git that was killed on ' + day(lock.since) + ' had left its lock file; it is now ' + to);
+    } catch {
+      /* it stays, and is told as what stops the history (missed) */
+    }
+  }
+}
+const day = (at) => new Date(at).toISOString().slice(0, 16).replace('T', ' ');
+
+// The history stands still: a change could not be recorded. Kept in .git until an entry is made again, so that it is
+// said and not only skipped. -> { since, last, why } or null
+const missedFile = (ctx) => path.join(ctx.configDir, '.git', 'keyflip-missed');
+function missed(ctx) {
+  try {
+    const m = JSON.parse(fs.readFileSync(missedFile(ctx), 'utf8'));
+    return m && isEnabled(ctx) ? { since: String(m.since), last: String(m.last || ''), why: String(m.why) } : null;
+  } catch {
+    return null;
+  }
+}
+function writeMissed(ctx, since, why) {
+  const last = (log(ctx, 1)[0] || { date: '' }).date;
+  try {
+    fs.writeFileSync(missedFile(ctx), JSON.stringify({ since: new Date(since).toISOString(), last: last, why: why }));
+  } catch {
+    /* keyflip.log has it */
+  }
+}
+function noteMissed(ctx, r) {
+  const lock = lockFiles(ctx)[0];
+  const said = String((r && r.stderr) || '').split('\n')[0];
+  const why = lock
+    ? "git's lock file " +
+      lock.file +
+      ' is there since ' +
+      day(lock.since) +
+      '. Another git may be at work. If none runs, one that was killed left that file: delete it'
+    : said || (r && r.error ? 'git was stopped before it was done' : 'git did not do it');
+  const before = missed(ctx);
+  if (before && before.why === why) return;
+  writeMissed(ctx, before ? Date.parse(before.since) : lock ? lock.since : Date.now(), why);
+  _log.log('warning: the change history (keyflip history) stands still: ' + why);
+}
+
 // Init the repo + write the managed .gitignore, idempotently. Does NOT create the config
 // dir (so it never resurrects a dir that `reset` just deleted). Returns true if a repo exists.
 function ensureRepo(ctx) {
   if (!isEnabled(ctx) || !dirExists(ctx)) return false;
+  moveDeadLocks(ctx);
   const gi = path.join(ctx.configDir, '.gitignore');
   // REFRESH the managed .gitignore every run (not just when absent) so an already-init'd
   // repo picks up newly-added secret patterns — otherwise a stale .gitignore keeps leaking.
@@ -200,6 +289,10 @@ function ensureRepo(ctx) {
 
 // A line in the entry of recordNewlyCovered, by which undo knows it.
 const COVERED = 'Keyflip-Entry: newly-covered';
+// And one in the first entry after a long time without any: it holds what every command since then changed, and undo
+// would take all of that back at once.
+const AFTER_GAP = 'Keyflip-Entry: after-gap';
+const LONG_GAP_MS = 3600 * 1000;
 
 // Files that lay here all along and that the keyflip before this one left out of the history, by the list of private
 // files it had (olderList): into an entry of their own. In the entry of the command that comes first, undo would take
@@ -263,11 +356,14 @@ function purgeIgnoredFromIndex(ctx) {
 // `git add` that goes on past what git cannot take: a file that cannot be read, a folder that is a repository without a
 // commit. One of them kept every entry from being made, and nothing said so. What is left out is said once in
 // keyflip.log. -> were the others staged? (No while another git holds the index.)
-function stage(ctx, what, env) {
+function stage(ctx, what, env, why) {
   const r = git(ctx, ['--literal-pathspecs', 'add', '--ignore-errors'].concat(what), undefined, env);
   // It ends with 1 for that, and says what it left; without a word it was stopped, and nothing is staged.
   const some = r && r.code === 1 && !r.error && !!String(r.stderr || '').trim();
-  if (!r || (r.code !== 0 && !some)) return false;
+  if (!r || (r.code !== 0 && !some)) {
+    if (why) why.r = r;
+    return false;
+  }
   if (what[0] !== '-A') return true; // the entry that follows asks for everything again
   const said = path.join(ctx.configDir, '.git', 'keyflip-left-out');
   const now = r.code
@@ -292,13 +388,33 @@ function stage(ctx, what, env) {
 // opts.always: also when nothing changed, for work that leaves no trace in the versioned files (see undo).
 function commit(ctx, message, opts) {
   const always = !!(opts && opts.always);
-  if (!isEnabled(ctx) || !isRepo(ctx) || fs.existsSync(olderList(ctx))) return false;
-  if (!stage(ctx, ['-A'])) return false;
-  const st = git(ctx, ['status', '--porcelain']);
-  if (!st || (!always && !String(st.stdout || '').trim())) return false; // nothing to commit
+  if (!isEnabled(ctx) || !isRepo(ctx)) return false;
+  const stopped = function (r) {
+    noteMissed(ctx, r);
+    return false;
+  };
+  if (fs.existsSync(olderList(ctx))) return stopped();
+  const why = {};
+  if (!stage(ctx, ['-A'], undefined, why)) return stopped(why.r);
+  const same = git(ctx, ['diff', '--cached', '--quiet']); // 1: something is staged
+  if (!same || same.code > 1 || same.error) return stopped(same);
+  const gap = missed(ctx);
+  if (!always && same.code === 0) {
+    if (gap) fs.rmSync(missedFile(ctx), { force: true });
+    return false; // nothing to commit
+  }
+  const long = gap && Date.now() - Date.parse(gap.since) > LONG_GAP_MS;
   const how = ['commit', '-q'].concat(always ? ['--allow-empty'] : []);
-  const r = git(ctx, IDENT.concat(how, ['-m', 'keyflip: ' + String(message || 'update')]));
-  return !!(r && r.code === 0);
+  const says = ['-m', 'keyflip: ' + String(message || 'update')].concat(long ? ['-m', AFTER_GAP] : []);
+  const r = git(ctx, IDENT.concat(how, says));
+  if (!r || r.code !== 0) return stopped(r);
+  if (gap) {
+    fs.rmSync(missedFile(ctx), { force: true });
+    _log.log(
+      'the change history goes on; its new entry also holds what was not recorded since ' + (gap.last || gap.since),
+    );
+  }
+  return true;
 }
 
 // Does the state repo name a REMOTE? keyflip never pushes — that is always the user's own decision,
@@ -427,6 +543,11 @@ function failed(r, why) {
 function undo(ctx) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
+  moveDeadLocks(ctx);
+  // The last change is then not the last entry.
+  if (missed(ctx)) commit(ctx, 'changes that were not recorded');
+  const gap = missed(ctx);
+  if (gap) return { ok: false, reason: 'the last change is not in the history: ' + gap.why };
   // Read once: another command may commit meanwhile, and its change is not the one to take back.
   const head = commitId(ctx, 'HEAD');
   const before = head + '~1';
@@ -436,9 +557,19 @@ function undo(ctx) {
   // An entry for work that changed none of the files here (commit's `always`), but for keyflip's own records: going past
   // it would take back an older change, which is not the last one.
   // Nor one for files that lay here before it (recordNewlyCovered): taking it back would delete them.
-  const covered = git(ctx, ['log', '-1', '--format=%b', head]);
+  const body = listed(git(ctx, ['log', '-1', '--format=%b', head]))
+    .join('')
+    .split('\n');
+  if (body.indexOf(AFTER_GAP) !== -1) {
+    return {
+      ok: false,
+      reason:
+        'the last entry holds more than one change: keyflip could not write the history for a while before it. ' +
+        'To go back: keyflip history, then keyflip restore <ref>',
+    };
+  }
   const same = git(ctx, ['diff', '--quiet', before, head, '--'].concat(GOES_BACK));
-  if ((same && same.code === 0) || listed(covered).join('').split('\n').indexOf(COVERED) !== -1) {
+  if ((same && same.code === 0) || body.indexOf(COVERED) !== -1) {
     return {
       ok: false,
       reason:
@@ -578,6 +709,9 @@ function enable(ctx) {
 
 export {
   GITIGNORE,
+  lockFiles,
+  isDead,
+  missed,
   gitAvailable,
   isEnabled,
   isRepo,

@@ -7345,7 +7345,9 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { limit: { type: 'integer' } }, additionalProperties: false },
     annotations: RO,
     run: async function (ctx, args) {
-      return { versioning: vcs.isEnabled(ctx), history: vcs.readLog(ctx, (args && args.limit) || 20) };
+      const history = vcs.readLog(ctx, (args && args.limit) || 20);
+      const gap = vcs.missed(ctx);
+      return Object.assign({ versioning: vcs.isEnabled(ctx), history: history }, gap ? { standsStill: gap } : {});
     },
   },
   {

@@ -245,12 +245,30 @@ function secretsInGit(ctx, add) {
 function versioningState(ctx, add) {
   const vcs = _vcs;
   const on = vcs.isEnabled(ctx) && vcs.isRepo(ctx);
-  add(
-    'config versioning',
-    on ? true : 'warn',
-    on ? 'on (undo / history available)' : 'off',
-    on ? undefined : 'keyflip versioning enable  (needs git)',
-  );
+  if (!on) {
+    add('config versioning', 'warn', 'off', 'keyflip versioning enable  (needs git)');
+    return;
+  }
+  const newest = Date.parse((vcs.log(ctx, 1)[0] || { date: '' }).date);
+  const age = isNaN(newest) ? 'no entry yet' : 'last entry ' + humanAge(Date.now() - newest) + ' ago';
+  // A lock of a moment ago is a git at work, not one that was left behind.
+  const lock = vcs.lockFiles(ctx).find((l) => Date.now() - l.since > 60 * 1000);
+  const gap = vcs.missed(ctx);
+  if (lock) {
+    add(
+      'config versioning',
+      'warn',
+      'stands still, ' +
+        age +
+        ": git's lock file is there since " +
+        humanAge(Date.now() - lock.since) +
+        ' and nothing new is recorded',
+      vcs.isDead(ctx, lock)
+        ? 'any keyflip command that changes something moves it aside: it is older than the last start of this computer'
+        : 'if no git runs in ' + ctx.configDir + ', one that was killed left it: rm "' + lock.file + '"',
+    );
+  } else if (gap) add('config versioning', 'warn', 'stands still, ' + age + ': ' + gap.why, 'keyflip log');
+  else add('config versioning', true, 'on (undo / history available), ' + age);
 }
 
 // The desktop app's REAL login is a claude.ai session cookie in its own jar, not the
