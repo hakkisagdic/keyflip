@@ -80,6 +80,35 @@ test('test mode "cli": a CLI is up, the desktop app is not; existing values keep
   });
 });
 
+// A shell in a sandbox may not run ps. "No list" is not "no process": the app's files would be written while it is open.
+test(
+  'a ps that is refused or lists nothing never reads as "Claude is closed"',
+  { skip: process.platform === 'win32' && 'needs sh' },
+  function () {
+    const dir = tmpdir();
+    const ps = (body) => fs.writeFileSync(path.join(dir, 'ps'), '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
+    const prev = [process.env.PATH, process.env.KEYFLIP_TEST_CLAUDE];
+    const ask = () => [appctl.isClaudeRunning('darwin'), appctl.isDesktopAppRunning('darwin')];
+    process.env.PATH = dir + path.delimiter + prev[0];
+    delete process.env.KEYFLIP_TEST_CLAUDE;
+    try {
+      ps('echo "ps: Operation not permitted" >&2; exit 1');
+      assert.deepStrictEqual(ask(), [true, true]);
+      ps('exit 0');
+      assert.deepStrictEqual(ask(), [true, true]);
+      ps('echo /sbin/launchd');
+      assert.deepStrictEqual(ask(), [false, false]);
+      ps('echo /usr/local/bin/claude --resume');
+      assert.deepStrictEqual(ask(), [true, false]);
+      ps('echo /Applications/Claude.app/Contents/MacOS/Claude');
+      assert.deepStrictEqual(ask(), [true, true]);
+    } finally {
+      process.env.PATH = prev[0];
+      if (prev[1] !== undefined) process.env.KEYFLIP_TEST_CLAUDE = prev[1];
+    }
+  },
+);
+
 test('CLI running, desktop app not: switchDesktopLogin swaps the app login and consolidateAndReport merges', async function () {
   await withMode('cli', async function () {
     const s = setup();

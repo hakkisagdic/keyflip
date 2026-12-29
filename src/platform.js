@@ -55,6 +55,18 @@ function testMode() {
 // switchfacts: appRunning                            CLI too     left as it was (planning fact; see the report)
 // already desktop-only before this change: switchAppViaAgent, switch quit-failed check, chat flush check,
 // consolidate-around-sign-in check, desktopTugRisk
+
+// macOS: how many processes match, or nothing at all when `ps` could not list them. A shell in a sandbox may not run ps;
+// piped straight into grep, that read as "0 processes" and the login was swapped under the open app.
+function countProcesses(pattern) {
+  return (
+    'l=$(ps -Axo command 2>/dev/null) && [ -n "$l" ] || exit 3; ' +
+    "printf '%s\\n' \"$l\" | grep -v grep | grep -Ec '" +
+    pattern +
+    "'"
+  );
+}
+
 function isClaudeRunning(p) {
   const t = testMode();
   if (t) return (t === 'running' || t === 'cli') && !_testStopped;
@@ -64,9 +76,9 @@ function isClaudeRunning(p) {
     // binary by a moment while flushing the cookie DB — never write during that.
     const r = run('sh', [
       '-c',
-      "ps -Axo command | grep -v grep | grep -Ec 'Claude\\.app/Contents/MacOS/Claude|Claude Helper|/claude-code/[^ ]*/claude|(^|/)claude( |$)'",
+      countProcesses('Claude\\.app/Contents/MacOS/Claude|Claude Helper|/claude-code/[^ ]*/claude|(^|/)claude( |$)'),
     ]);
-    return (parseInt((r.stdout || '0').trim(), 10) || 0) > 0;
+    return String((r && r.stdout) || '').trim() !== '0'; // no count: it may well be running
   }
   if (p === 'win32') {
     const r = run('tasklist', []);
@@ -81,7 +93,7 @@ function isClaudeRunning(p) {
 // CLI process — can rewrite the shared login after a switch, so callers use this to
 // warn about a desktop↔CLI tug-of-war. macOS only (the only managed desktop app).
 // The ps command behind the desktop-app question; its output is a count of matching processes.
-const DESKTOP_APP_PS = "ps -Axo command | grep -v grep | grep -Ec 'Claude\\.app/Contents/MacOS/Claude|Claude Helper'";
+const DESKTOP_APP_PS = countProcesses('Claude\\.app/Contents/MacOS/Claude|Claude Helper');
 
 // Three answers, never a guess: 'running', 'stopped' or 'unknown'. A timed-out call and stdout without
 // a whole number are 'unknown' — the app is NOT gone then. `timeoutMs`, when given, caps the call.
