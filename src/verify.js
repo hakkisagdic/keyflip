@@ -157,6 +157,7 @@ function checkCliToken(ctx, name, opts) {
   // would hand the CLI instead (longtoken.pick). Report THAT, plus its one limitation.
   const ll = longtoken.info(store, name, nowMs(opts));
   if (!ll || !ll.usable) return c;
+  if (longtoken.pick(store, name, nowMs(opts)).source !== 'long-lived') return c; // refused, but a switch still hands it over
   return check(
     'cli token (stored)',
     ll.daysLeft !== null && ll.daysLeft < 14 ? 'warn' : 'ok',

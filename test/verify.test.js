@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
 import { tmpdir, makeCtx } from './helpers.js';
+import * as longtoken from '../src/longtoken.js';
 import {
   tokenCheck,
   checkCliToken,
@@ -178,6 +179,10 @@ test('a login that the server refused to renew is NOT usable, a newer one under 
   assert.equal(c.state, 'fail');
   assert.equal(c.refreshable, false);
   assert.match(c.detail, /refused to renew it — needs a real login: keyflip login bob/);
+  // A one-year token does not help here: a switch hands over the normal login while it has a refresh token.
+  ctx.store.setProfile(longtoken.storeName('bob'), JSON.stringify({ claudeAiOauth: { accessToken: 'at-year' } }));
+  assert.equal(longtoken.pick(ctx.store, 'bob').source, 'profile');
+  assert.equal(checkCliToken(ctx, 'bob', {}).state, 'fail');
   ctx.store.setLive(dead);
   assert.equal(checkLiveCliToken(ctx, { liveAccount: 'bob' }).state, 'fail');
   ctx.store.setProfile('bob', blob({ expiresAt: old + 1000 }));

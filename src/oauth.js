@@ -106,7 +106,10 @@ function classifyHttpFailure(status, errCode) {
   if (status === 429 || (typeof status === 'number' && status >= 500)) {
     return 'transient';
   }
-  if (/invalid_grant|invalid_request|unauthorized_client|invalid_client|revoked|refresh_token_expired/i.test(code)) {
+  // No word of the token endpoint (http_400: a proxy or a sign-in page of the network answered), or one about keyflip
+  // itself: nothing was said about this login, and Claude Code may still renew it.
+  if (/^http_|^(unauthorized_client|invalid_client)$/.test(code)) return 'transient';
+  if (/invalid_grant|invalid_request|revoked|refresh_token_expired/i.test(code)) {
     return 'dead';
   }
   if (status === 400 || status === 401) {

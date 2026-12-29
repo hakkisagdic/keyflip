@@ -11,6 +11,7 @@ import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as tokenkeeper from '../src/tokenkeeper.js';
+import { refreshRefused } from '../src/oauth.js';
 import * as profiles from '../src/profiles.js';
 import * as core from '../src/core.js';
 import * as config from '../src/config.js';
@@ -1056,5 +1057,35 @@ test('a renewal somebody asks for is tried again at once after a temporary failu
     assert.strictEqual(calls, first, 'an unattended run waits');
     await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 + 60000, asked: true }));
     assert.strictEqual(calls > first, tried, 'http ' + status);
+  }
+});
+
+// `next`, `verify` and --rollback-on-fail go by "dead", and it is not tried again: only the token endpoint may say it.
+test('an answer that says nothing about the login does not make it dead', async function () {
+  for (const [status, body, dead] of [
+    [401, null, false],
+    [400, null, false],
+    [401, { error: 'invalid_client' }, false],
+    [400, { error: 'invalid_grant' }, true],
+    [401, { error: { type: 'authentication_error' } }, true],
+  ]) {
+    const ctx = makeCtx();
+    addSavedAccount(ctx, 'yahoo', 'yahoo@example.com', 'u-yahoo', makeBlob('yahoo-old', T0 - 60000));
+    addSavedAccount(ctx, 'gmail', 'gmail@example.com', 'u-gmail', makeBlob('gmail-live', T0 + 365 * 86400000));
+    const r = await tokenkeeper.refreshAccount(ctx, 'yahoo', {
+      nowMs: T0,
+      sleep: async function () {},
+      notifyFetch: async () => ({ ok: true }),
+      fetch: async () => ({
+        ok: false,
+        status: status,
+        json: async function () {
+          if (!body) throw new Error('<html>');
+          return body;
+        },
+      }),
+    });
+    assert.strictEqual(r.status, dead ? 'dead' : 'transient', status + ' ' + JSON.stringify(body));
+    assert.strictEqual(refreshRefused(ctx, 'yahoo', ctx.store.getProfile('yahoo')), dead);
   }
 });
