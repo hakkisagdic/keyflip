@@ -99,6 +99,37 @@ test('next rotates to the other account (wrap-around)', function () {
   assert.match(run(home, ['status']).stdout, /bob@example\.com/); // alice -> bob (wrap)
 });
 
+test('next skips an account whose login the server refused to renew, and says why', function () {
+  const home = setupHome();
+  const old = Date.now() - 3600000;
+  const oauth = (t, at) => ({ claudeAiOauth: { accessToken: t, refreshToken: 'rt-' + t, expiresAt: at } });
+  const cred = path.join(home, '.claude', '.credentials.json');
+  for (const [n, at] of [
+    ['alice', Date.now() + 8 * 3600000],
+    ['bob', old],
+    ['carol', Date.now() + 8 * 3600000],
+  ]) {
+    loginAs(home, n + '@example.com', 'u-' + n, 'x');
+    fs.writeFileSync(cred, JSON.stringify(oauth(n, at)));
+    run(home, ['add', n]);
+  }
+  run(home, ['alice']);
+  const st = path.join(home, '.config', 'keyflip', 'refresh-state.json');
+  fs.writeFileSync(
+    st,
+    JSON.stringify({ bob: { lastResult: 'dead', lastAttemptAt: new Date(old).toISOString(), deadForExpiresAt: old } }),
+  );
+  const env = { KEYFLIP_TEST_OFFLINE: '1' };
+  const r = run(home, ['next'], env);
+  assert.match(r.stdout, /skipped bob: saved login expired, refresh rejected \(run: keyflip login bob\)/);
+  assert.match(r.stdout, /Rotating to: carol@example\.com/, r.stdout + r.stderr);
+  assert.match(fs.readFileSync(cred, 'utf8'), /"carol"/);
+  run(home, ['alice']);
+  // The refused CLI login is not handed over here, and bob's app login may be good.
+  const app = run(home, ['next', '--only=app'], env);
+  assert.match(app.stdout, /Rotating to: bob@example\.com/, app.stdout + app.stderr);
+});
+
 test('next with fewer than 2 accounts fails cleanly', function () {
   const home = setupHome();
   run(home, ['add']);
@@ -143,4 +174,99 @@ test('piped (non-TTY) output contains no ANSI colors', function () {
   run(home, ['add']);
   const r = run(home, ['list']);
   assert.doesNotMatch(r.stdout, /\x1b\[/);
+});
+
+// A --dry-run promises to write nothing. A command that has none must not read it as "do it".
+test('a command without a dry run refuses --dry-run and does nothing', function () {
+  const home = setupHome();
+  run(home, ['add', 'alice']);
+  loginAs(home, 'bob@example.com', 'u2', 'TOKEN-2');
+  run(home, ['add', 'bob']);
+  const cfg = path.join(home, '.config', 'keyflip');
+  const seen = () => ['alice.json', 'bob.json', 'config.json'].map((f) => read(path.join(cfg, f)));
+  const live = () => read(path.join(home, '.claude', '.credentials.json'));
+  const before = [seen(), live()];
+  for (const args of [
+    ['disable', 'bob'],
+    ['undo'],
+    ['restore', 'HEAD~1'],
+    ['backup', 'now'],
+    ['autoswitch', '--once'],
+    ['refresh', 'bob'],
+    ['config', 'set', 'autoswitch.threshold', '60'],
+    ['logout', '-y'],
+    ['remove', 'bob', '-y'],
+    ['reset', '-y'],
+    ['use', 'nobody'],
+    ['versioning', 'off'],
+    ['sessions', 'prune', '--apply'],
+    ['context', 'init'],
+    ['conv', 'index'],
+    ['codex', 'remove', 'bob'], // an alias, and a command that has one for other words
+    ['export', path.join(home, 'out.json')],
+  ]) {
+    const r = run(home, args.concat('--dry-run'));
+    assert.strictEqual(r.status, 2, args.join(' ') + ': ' + r.stdout + r.stderr);
+    assert.match(r.stderr, /has no --dry-run, so nothing was done/);
+    assert.deepStrictEqual([seen(), live()], before, args.join(' '));
+  }
+  assert.ok(!fs.existsSync(path.join(cfg, 'backups')));
+  assert.ok(!fs.existsSync(path.join(home, 'out.json')));
+  assert.match(run(home, ['migrate', 'export', 'x', '--dry-run']).stderr, /it has one for: import/);
+  assert.match(run(home, ['autoswitch', '--once', '--dry-run']).stderr, /keyflip autoswitch plan/);
+});
+function read(f) {
+  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
+}
+
+test('without a desktop app nothing speaks of its sign-in', function () {
+  const home = setupHome();
+  for (const args of [['add', 'alice'], ['list']]) {
+    const r = run(home, args);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr, /The desktop app is signed in|signed out on disk/, args[0]);
+  }
+});
+
+test('list --usage shows the last reading and its age while the endpoint cannot be asked', function () {
+  const home = setupHome();
+  run(home, ['add', 'alice']);
+  const at = Date.now() - 20 * 60000;
+  const soon = new Date(Date.now() + 3600000).toISOString();
+  const w = (pct) => ({ pct: pct, resetsAt: soon });
+  const last = { fiveHour: w(41), sevenDay: w(63) };
+  fs.writeFileSync(
+    path.join(home, '.config', 'keyflip', '.usage-cache.json'),
+    JSON.stringify({
+      alice: {
+        at: Date.now() - 1000,
+        status: 'throttled',
+        usage: null,
+        lastGood: last,
+        lastGoodAt: at,
+        throttle: { until: Date.now() + 600000, strikes: 1 },
+      },
+    }),
+  );
+  assert.match(run(home, ['list', '--usage']).stdout, /\[throttled, 20m ago: 5h 41% · 7d 63%\]/);
+});
+
+test('what has a dry run still gets it', function () {
+  const home = setupHome();
+  run(home, ['add', 'alice']);
+  loginAs(home, 'bob@example.com', 'u2', 'TOKEN-2');
+  run(home, ['add', 'bob']);
+  for (const args of [
+    ['alice'],
+    ['switch', 'alice'],
+    ['next'],
+    ['add', 'carol'],
+    ['launcher', 'alfred', '--run', 'alice'],
+    ['conv', 'search', 'login'],
+    ['autoswitch', 'plan'],
+  ]) {
+    const r = run(home, args.concat('--dry-run'), { KEYFLIP_TEST_OFFLINE: '1' });
+    assert.doesNotMatch(r.stderr, /has no --dry-run/, args.join(' '));
+  }
+  assert.match(read(path.join(home, '.claude', '.credentials.json')), /TOKEN-2/);
 });

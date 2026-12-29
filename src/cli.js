@@ -108,6 +108,7 @@ import * as _codex from './codex.js';
 import * as _cfg from './config.js';
 import * as _svc from './autoswitchservice.js';
 import * as _asplan from './autoswitchplan.js';
+import * as _accountdir from './accountdir.js';
 import * as _selfbin from './selfbin.js';
 import * as _resetread from './resetread.js';
 import * as _identity from './identity.js';
@@ -2052,6 +2053,7 @@ async function cmdSwitch(ctx, rest, held) {
     const r = await oauth.refreshAccount(ctx, name, {
       lockHeld: true,
       forSwitch: true,
+      asked: true,
     });
     if (r.status === 'refreshed') print('  ↳ refreshed the saved OAuth token (was expiring).');
     else if (r.status === 'long-lived' && !r.notRefreshable)
@@ -2538,6 +2540,20 @@ async function cmdNext(ctx, rest) {
     Array.prototype.push.apply(candidates, scoped);
   }
   if (!candidates.length) return fail('no other account to rotate to');
+  // Never to a login that the server refused to renew: Claude Code would only ask for a sign-in there.
+  // `--only app` or `--only browser` does not hand that login over.
+  const cliStays = parseSurfaces(rest).cli === false;
+  const usable = candidates.filter(function (e) {
+    return cliStays || _accountdir.deadLogin(ctx, e.name) === null;
+  });
+  if (!usable.length)
+    return fail(
+      'no other account to rotate to: ' + candidates.map((e) => _accountdir.deadLogin(ctx, e.name)).join('; '),
+    );
+  candidates.forEach(function (e) {
+    if (usable.indexOf(e) === -1) print(style.warn('·') + ' skipped ' + _accountdir.deadLogin(ctx, e.name));
+  });
+  candidates.splice(0, candidates.length, ...usable);
 
   const si = rest.indexOf('--strategy');
   const strategy = si !== -1 ? rest[si + 1] : null;
@@ -14545,11 +14561,22 @@ async function cmdConv(ctx, rest) {
         print(res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).');
       }
       if (res.copies.length) print("Would put keyflip's own copy aside: " + res.copies.join(', '));
-      print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
+      if (res.onlyCopy)
+        print(
+          style.warn('⚠') +
+            ' Its own file is gone, so this is the only copy: --undo cannot bring it back, only the Trash holds it then.',
+        );
+      print(
+        'Nothing was removed.' +
+          (res.onlyCopy ? '' : ' The source file is never touched.') +
+          ' Run again with --confirm to remove it.',
+      );
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
     if (res.copies.length) print('   its copy is put aside, --undo brings it back: ' + res.copies.join(', '));
+    if (res.onlyCopy) print('   its own file was gone already: only the Trash holds it now');
+    else print(style.dim('   to take it back: keyflip conv forget ' + res.id + ' --undo, then keyflip conv index'));
     sayLeft();
     return;
   }
@@ -18004,7 +18031,7 @@ async function cmdFreshness(ctx, rest) {
     const live = !!(activeEmail && profiles.email(ctx.configDir, a.name) === activeEmail);
     let c;
     try {
-      c = live ? verifymod.checkLiveCliToken(ctx, {}) : verifymod.checkCliToken(ctx, a.name, {});
+      c = live ? verifymod.checkLiveCliToken(ctx, { liveAccount: a.name }) : verifymod.checkCliToken(ctx, a.name, {});
     } catch (e) {
       c = { state: 'none', detail: 'credential store unreadable' };
     }
@@ -18762,7 +18789,7 @@ async function cmdStatus(ctx, rest) {
           : ''),
     );
     if (cliEmail || tokInfo.tokenKind !== 'none') {
-      print('  ' + oauth.formatTokenStatusLine(tokInfo));
+      print('  ' + oauth.formatTokenStatusLine(tokInfo, { isLive: true }));
     }
     if (id && id.source === 'label' && id.hasLive)
       print(
@@ -19377,6 +19404,7 @@ async function cmdAdd(ctx, rest) {
   if (cliRefused) fail('CLI login NOT saved: ' + cliErr);
   if (cliRefused && !appRes.ok) return;
 
+  if (appRes.reason === 'no-desktop-config') appRes.needName = false; // no app here, so none that is signed in
   if (!cliRes && !appRes.ok) {
     if (appRes.slotMismatch) return fail('Desktop app login not saved: ' + appRes.reason);
     if (appRes.needName) {
@@ -22297,7 +22325,11 @@ async function cmdRefresh(ctx, rest) {
     );
   const running = appctl.isClaudeRunning(ctx.platform);
   const instances = appctl.claudeInstances(ctx.home);
-  const out = await oauth.refreshDue(ctx, { accounts: names, recordRun: true });
+  const out = await oauth.refreshDue(ctx, {
+    accounts: names,
+    recordRun: true,
+    asked: rest.indexOf('--due') === -1, // the schedule runs with --due
+  });
   const nonHeldCompact = out.refreshed.map(function (r) {
     return { account: r.account, status: r.status };
   });
@@ -22414,18 +22446,33 @@ async function cmdRefresh(ctx, rest) {
     print('   ' + (glyph[r.status] || ' ') + ' ' + style.bold(r.account) + ' — ' + describeResult(r));
   });
   print('');
-  print(
-    bad.length
-      ? style.err(bad.length + ' account(s) cannot be revived by refresh alone') +
-          ' — ' +
-          bad
-            .map(function (b) {
-              return b.account;
-            })
-            .join(', ') +
-          '. Verify with: keyflip verify'
-      : style.ok('Every stored token is alive or was refreshed.') + '  Details: keyflip verify',
-  );
+  const later = out.results.filter(function (r) {
+    return ['transient', 'busy'].indexOf(r.status) !== -1;
+  });
+  if (later.length)
+    print(
+      style.warn(later.length + ' account(s) could not be renewed just now') +
+        ' — ' +
+        later
+          .map(function (r) {
+            return r.account;
+          })
+          .join(', ') +
+        '. Run the same command again in a few minutes.',
+    );
+  if (bad.length || !later.length)
+    print(
+      bad.length
+        ? style.err(bad.length + ' account(s) cannot be revived by refresh alone') +
+            ' — ' +
+            bad
+              .map(function (b) {
+                return b.account;
+              })
+              .join(', ') +
+            '. Verify with: keyflip verify'
+        : style.ok('Every stored token is alive or was refreshed.') + '  Details: keyflip verify',
+    );
   return exitCode;
 }
 
@@ -23830,7 +23877,13 @@ async function cmdList(ctx, rest) {
       let usageCol = '';
       if (infos) {
         const info = infos[e.name] || {};
-        usageCol = '   [' + (info.status === 'ok' ? usagemod.fmt(info.usage) : info.status || '?') + ']';
+        // Not read just now: the last reading says more than the word alone, with its age beside it.
+        const last = info.status !== 'ok' && info.lastGood && info.lastGoodAt;
+        usageCol =
+          '   [' +
+          (info.status === 'ok' ? usagemod.fmt(info.usage) : info.status || '?') +
+          (last ? ', ' + oauth.formatDurationCompact(Date.now() - last) + ' ago: ' + usagemod.fmt(info.lastGood) : '') +
+          ']';
       }
       print(
         ' ' +
@@ -23847,7 +23900,7 @@ async function cmdList(ctx, rest) {
           ']' +
           usageCol +
           '   ' +
-          oauth.formatTokenStatusLine(tok) +
+          oauth.formatTokenStatusLine(tok, { isLive: !!e.active }) +
           (e.enabled === false ? '   [disabled]' : '') +
           (e.duplicateOf ? '   [duplicate of ' + e.duplicateOf + ']' : '') +
           (now.length ? '   ← active: ' + now.join(' + ') : ''),
@@ -23879,7 +23932,7 @@ async function cmdList(ctx, rest) {
                 'keyflip add ' +
                   (staleSt.profile || _sessionage.profileForOrg(ctx.configDir, staleSt.org) || appActive),
               )
-            : liveApp && !liveApp.signedIn
+            : liveApp && !liveApp.signedIn && fs.existsSync(ctx.appDataDir || '')
               ? style.dim('  (signed out on disk — it will open on its sign-in screen; see `keyflip doctor`)')
               : '')
         : ''),
@@ -24120,6 +24173,59 @@ function ownArgs(rest) {
   return dd === -1 ? rest : rest.slice(0, dd);
 }
 
+// What answers --dry-run with a plan: the whole command (true) or only these first words of it. Every other command would
+// ignore the flag and act, `keyflip reset -y --dry-run` included, so it does nothing and says so (refusesDryRun).
+const DRY_RUN = {
+  add: true,
+  agent: ['rehearse'],
+  amp: ['switch', 'use', 'restore'],
+  antigravity: ['switch', 'use'],
+  autoswitch: ['plan'], // only shows, always
+  chatgpt: ['switch', 'use', 'backups', 'backup'],
+  commandcode: ['switch', 'use', 'restore'],
+  consolidate: true,
+  // Its query may hold any word; what writes is index, forget, pull, transfer, export and the like.
+  conv: ['search', 'context', 'show', 'get', 'status', 'list', 'verify', 'capabilities'],
+  droid: ['switch', 'use', 'restore'],
+  failover: ['setup', 'run', 'resume'],
+  grok: ['switch', 'use', 'restore'],
+  hermes: ['switch', 'use', 'restore'],
+  'import-env': true,
+  kilocode: ['switch', 'use', 'restore'],
+  kimi: ['switch', 'use', 'restore'],
+  kiro: ['switch', 'use'],
+  'launch-cmd': true, // hands its arguments on, as `run` and `swarm` do
+  launcher: ['alfred'],
+  migrate: ['import'],
+  next: true,
+  qwen: ['switch', 'use', 'restore'],
+  run: true,
+  sessions: ['share'],
+  skill: ['add', 'sync'],
+  swarm: true,
+  switch: true,
+};
+function refusesDryRun(cmd, rest) {
+  const own = ownArgs(rest);
+  const entry = _commands.get(cmd); // null: an account name, that is a switch, or no command at all
+  if (!entry || own.indexOf('--dry-run') === -1) return false;
+  const has = Object.hasOwn(DRY_RUN, entry.name) ? DRY_RUN[entry.name] : [];
+  if (has === true || has.indexOf(rest[0]) !== -1) return false;
+  if (entry.name === 'conv' && own.some((a) => a === '--rescrub' || a === '--import-vectors')) return false;
+  failUsage(
+    '`keyflip ' +
+      cmd +
+      '` has no --dry-run' +
+      ', so nothing was done' +
+      (cmd === 'autoswitch'
+        ? '; to see what it would decide: keyflip autoswitch plan'
+        : has.length
+          ? '; it has one for: ' + has.join(', ')
+          : ''),
+  );
+  return true;
+}
+
 // True when the catalog answers: keyflip prints help and does nothing else.
 function helpRequested(cmd, rest) {
   if (typeof cmd !== 'string' || OWN_HELP_COMMANDS.indexOf(cmd) !== -1) return false;
@@ -24175,6 +24281,7 @@ async function main(argv, injectedCtx) {
     printCommandHelp(cmd);
     return;
   }
+  if (refusesDryRun(cmd, rest)) return;
   const ctx = injectedCtx || createContext();
   if (!injectedCtx) ctx._cliEntry = true;
   if (cmd === 'hook' && rest[0] === 'desktop-notice') {
@@ -24893,9 +25000,8 @@ async function dispatch(ctx, cmd, rest) {
           return withLock(ctx, function () {
             return cmdSwitch(ctx, [cmd].concat(rest));
           });
-        process.stderr.write("keyflip: unknown command or account '" + cmd + "'\n\n");
-        usage();
-        process.exitCode = 1;
+        // Not the whole reference: it is some 500 lines long and pushed this line off the screen.
+        fail("unknown command or account '" + cmd + "' — accounts: keyflip list, commands: keyflip help");
         return;
       }
     }

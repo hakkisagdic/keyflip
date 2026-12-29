@@ -185,9 +185,7 @@ function historyLeaks(ctx, opts) {
     const labels = secretscan.scanLabeled(content);
     // A file keyflip itself calls secret counts as a leak even when its content matches no shape:
     // a capture whose format the scanner does not know is still a capture in history.
-    const base = (o.file || '').split('/').pop();
-    const secretPath =
-      secretpaths.isSecretFile(base) || secretpaths.SECRET_DIRS.indexOf((o.file || '').split('/')[0]) !== -1;
+    const secretPath = secretpaths.isSecretFile(o.file || '');
     if (!labels.length && !secretPath) continue;
     leaks.push({
       file: o.file,

@@ -277,6 +277,9 @@ test('an unknown command exits non-zero', function () {
   const home = setupHome();
   const r = run(home, ['definitely-not-a-command']);
   assert.strictEqual(r.status, 1);
+  // The message is not buried under the whole reference.
+  assert.match(r.stderr, /unknown command or account 'definitely-not-a-command' — accounts: keyflip list/);
+  assert.ok((r.stdout + r.stderr).split('\n').length < 5);
 });
 
 test('keyflip <name> switches directly (no "switch" keyword)', function () {

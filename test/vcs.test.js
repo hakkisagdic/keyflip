@@ -826,6 +826,30 @@ test('backups/ is in the shared secret set: gitignore lines, secret files, and a
   assert.ok(files.includes('keep.json') && !files.some((f) => f.startsWith('backups/')), files.join());
 });
 
+test('a copy of a private folder under another name is not versioned, and one that was is let go of', function (t) {
+  const copies = ['conv-index.kopya-20261223/c.jsonl', 'app-old/me.json', 'archive.bak/chat.gz', 'images 2/a.png'];
+  const kept = ['agent-skills/a/x.md', 'apps/a.json', 'skills/a/app.old/x.md'];
+  copies.slice(0, 2).forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), true, n));
+  kept.forEach((n) => assert.strictEqual(secretpaths.isSecretFile(n), false, n));
+  ['/home/me/app-projects/keyflip/config.json', '../cache.d/config.json'].forEach((n) =>
+    assert.strictEqual(secretpaths.isSecretFile(n), false, n + ": only at the top of keyflip's own folder"),
+  );
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  copies.concat(kept).forEach(function (rel) {
+    fs.mkdirSync(path.dirname(path.join(ctx.configDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, rel), 'FAKE');
+  });
+  // an older keyflip has them in its history already
+  gitIn(ctx.configDir, ['init', '-q']);
+  gitIn(ctx.configDir, ['add', '-A']);
+  gitIn(ctx.configDir, ['-c', 'user.email=t@keyflip.test', '-c', 'user.name=t', 'commit', '-q', '-m', 'older']);
+  assert.strictEqual(vcs.ensureRepo(ctx), true);
+  const files = tracked(ctx.configDir).filter((f) => f !== '.gitignore');
+  assert.deepStrictEqual(files.sort(), kept.slice().sort());
+  copies.forEach((rel) => assert.ok(fs.existsSync(path.join(ctx.configDir, rel)), rel + ' itself stays where it is'));
+});
+
 test('isSecretFile compares a normalized path without case, and any folder of an absolute one', function () {
   [
     './backups/settings.json',

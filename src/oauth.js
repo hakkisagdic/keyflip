@@ -101,12 +101,17 @@ function isDue(blob, nowMs, leadMinutes) {
   return (nowMs !== undefined ? nowMs : Date.now()) + leadMs >= ea;
 }
 
+// No word of the token endpoint (http_400: a proxy or a sign-in page of the network answered), or one about keyflip
+// itself: nothing was said about this login, and Claude Code may still renew it.
+const NOT_ABOUT_LOGIN = /^http_|^(unauthorized_client|invalid_client)$/;
+
 function classifyHttpFailure(status, errCode) {
   const code = String(errCode || '').toLowerCase();
   if (status === 429 || (typeof status === 'number' && status >= 500)) {
     return 'transient';
   }
-  if (/invalid_grant|invalid_request|unauthorized_client|invalid_client|revoked|refresh_token_expired/i.test(code)) {
+  if (NOT_ABOUT_LOGIN.test(code)) return 'transient';
+  if (/invalid_grant|invalid_request|revoked|refresh_token_expired/i.test(code)) {
     return 'dead';
   }
   if (status === 400 || status === 401) {
@@ -253,6 +258,11 @@ function sanitizeAccountStateEntry(entry) {
   };
   if (typeof entry.deadForExpiresAt === 'number' || entry.deadForExpiresAt === null) {
     out.deadForExpiresAt = entry.deadForExpiresAt;
+  }
+  // Written by an older keyflip, which called these dead: the login was never judged, so it is tried again.
+  if (out.lastResult === 'dead' && NOT_ABOUT_LOGIN.test(String(out.lastError || '').toLowerCase())) {
+    out.lastResult = 'transient';
+    delete out.deadForExpiresAt;
   }
   if (typeof entry.alertedFor === 'string' && entry.alertedFor) {
     out.alertedFor = sanitizeError(entry.alertedFor);
@@ -498,7 +508,9 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
   }
 
   // Transient backoff check: respect nextAttemptAt unless already expired and lastAttempt > 5m ago.
-  if (!opts.force && prev && prev.lastResult === 'transient' && prev.nextAttemptAt) {
+  // A person who asks for it now does not wait for it, unless the server itself said that it was asked too often.
+  const askedNow = opts.asked === true && prev && prev.httpStatus !== 429;
+  if (!opts.force && !askedNow && prev && prev.lastResult === 'transient' && prev.nextAttemptAt) {
     const nextMs = Date.parse(prev.nextAttemptAt);
     const lastAttemptMs = prev.lastAttemptAt ? Date.parse(prev.lastAttemptAt) : 0;
     const alreadyExpired = ea1 !== null && nowMs >= ea1;
@@ -862,6 +874,15 @@ async function refreshDue(ctx, opts) {
   };
 }
 
+// Did the server refuse to renew exactly this login the last time it was asked? Then only a sign-in revives it. A newer
+// login under the same name (after `keyflip login`) has another expiry and was not refused.
+function refreshRefused(ctx, name, blob) {
+  const o = (parse(blob) || {}).claudeAiOauth;
+  const e = readRefreshState(ctx)[name];
+  if (!o || !e || e.lastResult !== 'dead') return false;
+  return typeof e.deadForExpiresAt !== 'number' || e.deadForExpiresAt === o.expiresAt;
+}
+
 async function refreshAccount(ctx, name, opts) {
   const out = await refreshDue(
     ctx,
@@ -1056,7 +1077,9 @@ function formatTokenStatusLine(info, opts) {
         : '';
     tail = ' · refresh failed' + atStr + ' (' + detail + ')' + loginHint;
   } else if (isExpired && info.account) {
-    tail = ' — run: keyflip login ' + info.account;
+    // Nobody refused it yet, so it needs no sign-in: Claude Code renews its own login, this command a saved one.
+    if (!info.refreshable) tail = ' — run: keyflip login ' + info.account;
+    else tail = opts.isLive ? ' — Claude Code renews it when it is used' : ' — run: keyflip refresh ' + info.account;
   }
 
   return head + tail;
@@ -1071,6 +1094,7 @@ export {
   maybeRefreshProfile,
   refreshDue,
   refreshAccount,
+  refreshRefused,
   readRefreshState,
   writeRefreshState,
   refreshStatePath,

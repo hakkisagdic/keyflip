@@ -11,6 +11,7 @@ import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx, writeClaude } from './helpers.js';
 import * as tokenkeeper from '../src/tokenkeeper.js';
+import { refreshRefused } from '../src/oauth.js';
 import * as profiles from '../src/profiles.js';
 import * as core from '../src/core.js';
 import * as config from '../src/config.js';
@@ -863,6 +864,17 @@ test('12. formatTokenStatusLine renders valid OAuth, expired failed OAuth, and l
     'token: EXPIRED 3h ago · refresh failed 11:44 (refresh token rejected) — run: keyflip login yahoo',
   );
 
+  // An expired token that can still be renewed needs no sign-in.
+  const gone = { account: 'yahoo', tokenKind: 'oauth', tokenExpiresAtMs: Date.parse('2026-11-13T08:44:00.000Z') };
+  const say = (more, opts) =>
+    tokenkeeper.formatTokenStatusLine(Object.assign({}, gone, more), Object.assign({ nowMs: nowMs, utc: true }, opts));
+  assert.strictEqual(say({ refreshable: true }), 'token: EXPIRED 3h ago — run: keyflip refresh yahoo');
+  assert.strictEqual(
+    say({ refreshable: true }, { isLive: true }),
+    'token: EXPIRED 3h ago — Claude Code renews it when it is used',
+  );
+  assert.strictEqual(say({ refreshable: false }), 'token: EXPIRED 3h ago — run: keyflip login yahoo');
+
   // 3) Long-lived token
   const llLine = tokenkeeper.formatTokenStatusLine(
     {
@@ -1015,4 +1027,99 @@ test('15. keyflip.log records oauth refresh attempts and results with no AT-/RT-
   assert.strictEqual(logText.indexOf('[object Object]'), -1, 'never logs [object Object]');
   assert.strictEqual(/AT-[A-Za-z0-9_-]+/.test(logText), false, 'no AT-* fixture token in keyflip.log');
   assert.strictEqual(/RT-[A-Za-z0-9_-]+/.test(logText), false, 'no RT-* fixture token in keyflip.log');
+});
+
+// A person who asks for a renewal now is not told to wait for the backoff of an unattended run.
+test('a renewal somebody asks for is tried again at once after a temporary failure, not after a 429', async function () {
+  for (const [status, tried] of [
+    [503, true],
+    [429, false],
+  ]) {
+    const ctx = makeCtx();
+    addSavedAccount(ctx, 'yahoo', 'yahoo@example.com', 'u-yahoo', makeBlob('yahoo-old', T0 + 50 * 60 * 1000));
+    addSavedAccount(ctx, 'gmail', 'gmail@example.com', 'u-gmail', makeBlob('gmail-live', T0 + 365 * 86400000));
+    let calls = 0;
+    const opts = (more) =>
+      Object.assign(
+        { sleep: async function () {}, notifyFetch: async () => ({ ok: true }) },
+        {
+          fetch: async function () {
+            calls++;
+            return { ok: false, status: status, json: async () => ({}), text: async () => '' };
+          },
+        },
+        more,
+      );
+    await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 }));
+    const first = calls;
+    assert.ok(first >= 1);
+    await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 + 60000 }));
+    assert.strictEqual(calls, first, 'an unattended run waits');
+    await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 + 60000, asked: true }));
+    assert.strictEqual(calls > first, tried, 'http ' + status);
+  }
+});
+
+// `next`, `verify` and --rollback-on-fail go by "dead", and it is not tried again: only the token endpoint may say it.
+test('an answer that says nothing about the login does not make it dead', async function () {
+  for (const [status, body, dead] of [
+    [401, null, false],
+    [400, null, false],
+    [401, { error: 'invalid_client' }, false],
+    [400, { error: 'invalid_grant' }, true],
+    [401, { error: { type: 'authentication_error' } }, true],
+  ]) {
+    const ctx = makeCtx();
+    addSavedAccount(ctx, 'yahoo', 'yahoo@example.com', 'u-yahoo', makeBlob('yahoo-old', T0 - 60000));
+    addSavedAccount(ctx, 'gmail', 'gmail@example.com', 'u-gmail', makeBlob('gmail-live', T0 + 365 * 86400000));
+    const r = await tokenkeeper.refreshAccount(ctx, 'yahoo', {
+      nowMs: T0,
+      sleep: async function () {},
+      notifyFetch: async () => ({ ok: true }),
+      fetch: async () => ({
+        ok: false,
+        status: status,
+        json: async function () {
+          if (!body) throw new Error('<html>');
+          return body;
+        },
+      }),
+    });
+    assert.strictEqual(r.status, dead ? 'dead' : 'transient', status + ' ' + JSON.stringify(body));
+    assert.strictEqual(refreshRefused(ctx, 'yahoo', ctx.store.getProfile('yahoo')), dead);
+  }
+});
+
+// An older keyflip wrote "dead" for those answers too. Left as it is, `next` would skip a good login for ever.
+test('a "dead" that an older keyflip wrote for such an answer is tried again, a real one is not', async function () {
+  for (const [lastError, httpStatus, asks] of [
+    ['http_401', 401, 1],
+    ['http_400', 400, 1],
+    ['invalid_client', 401, 1],
+    ['invalid_grant', 400, 0],
+  ]) {
+    const ctx = makeCtx();
+    addSavedAccount(ctx, 'yahoo', 'yahoo@example.com', 'u-yahoo', makeBlob('yahoo-old', T0 - 60000));
+    addSavedAccount(ctx, 'gmail', 'gmail@example.com', 'u-gmail', makeBlob('gmail-live', T0 + 365 * 86400000));
+    fs.writeFileSync(
+      path.join(ctx.configDir, 'refresh-state.json'),
+      JSON.stringify({ yahoo: { lastResult: 'dead', lastError, httpStatus, deadForExpiresAt: T0 - 60000 } }),
+    );
+    assert.strictEqual(refreshRefused(ctx, 'yahoo', ctx.store.getProfile('yahoo')), !asks, lastError);
+    let calls = 0;
+    const r = await tokenkeeper.refreshAccount(ctx, 'yahoo', {
+      nowMs: T0,
+      sleep: async function () {},
+      notifyFetch: async () => ({ ok: true }),
+      fetch: async function () {
+        calls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ access_token: 'n', refresh_token: 'n2', expires_in: 28800 }),
+        };
+      },
+    });
+    assert.deepStrictEqual([r.status, calls], asks ? ['refreshed', 1] : ['dead', 0], lastError);
+  }
 });
