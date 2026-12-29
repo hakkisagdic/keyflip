@@ -101,14 +101,16 @@ function isDue(blob, nowMs, leadMinutes) {
   return (nowMs !== undefined ? nowMs : Date.now()) + leadMs >= ea;
 }
 
+// No word of the token endpoint (http_400: a proxy or a sign-in page of the network answered), or one about keyflip
+// itself: nothing was said about this login, and Claude Code may still renew it.
+const NOT_ABOUT_LOGIN = /^http_|^(unauthorized_client|invalid_client)$/;
+
 function classifyHttpFailure(status, errCode) {
   const code = String(errCode || '').toLowerCase();
   if (status === 429 || (typeof status === 'number' && status >= 500)) {
     return 'transient';
   }
-  // No word of the token endpoint (http_400: a proxy or a sign-in page of the network answered), or one about keyflip
-  // itself: nothing was said about this login, and Claude Code may still renew it.
-  if (/^http_|^(unauthorized_client|invalid_client)$/.test(code)) return 'transient';
+  if (NOT_ABOUT_LOGIN.test(code)) return 'transient';
   if (/invalid_grant|invalid_request|revoked|refresh_token_expired/i.test(code)) {
     return 'dead';
   }
@@ -256,6 +258,11 @@ function sanitizeAccountStateEntry(entry) {
   };
   if (typeof entry.deadForExpiresAt === 'number' || entry.deadForExpiresAt === null) {
     out.deadForExpiresAt = entry.deadForExpiresAt;
+  }
+  // Written by an older keyflip, which called these dead: the login was never judged, so it is tried again.
+  if (out.lastResult === 'dead' && NOT_ABOUT_LOGIN.test(String(out.lastError || '').toLowerCase())) {
+    out.lastResult = 'transient';
+    delete out.deadForExpiresAt;
   }
   if (typeof entry.alertedFor === 'string' && entry.alertedFor) {
     out.alertedFor = sanitizeError(entry.alertedFor);

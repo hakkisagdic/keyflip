@@ -1089,3 +1089,37 @@ test('an answer that says nothing about the login does not make it dead', async 
     assert.strictEqual(refreshRefused(ctx, 'yahoo', ctx.store.getProfile('yahoo')), dead);
   }
 });
+
+// An older keyflip wrote "dead" for those answers too. Left as it is, `next` would skip a good login for ever.
+test('a "dead" that an older keyflip wrote for such an answer is tried again, a real one is not', async function () {
+  for (const [lastError, httpStatus, asks] of [
+    ['http_401', 401, 1],
+    ['http_400', 400, 1],
+    ['invalid_client', 401, 1],
+    ['invalid_grant', 400, 0],
+  ]) {
+    const ctx = makeCtx();
+    addSavedAccount(ctx, 'yahoo', 'yahoo@example.com', 'u-yahoo', makeBlob('yahoo-old', T0 - 60000));
+    addSavedAccount(ctx, 'gmail', 'gmail@example.com', 'u-gmail', makeBlob('gmail-live', T0 + 365 * 86400000));
+    fs.writeFileSync(
+      path.join(ctx.configDir, 'refresh-state.json'),
+      JSON.stringify({ yahoo: { lastResult: 'dead', lastError, httpStatus, deadForExpiresAt: T0 - 60000 } }),
+    );
+    assert.strictEqual(refreshRefused(ctx, 'yahoo', ctx.store.getProfile('yahoo')), !asks, lastError);
+    let calls = 0;
+    const r = await tokenkeeper.refreshAccount(ctx, 'yahoo', {
+      nowMs: T0,
+      sleep: async function () {},
+      notifyFetch: async () => ({ ok: true }),
+      fetch: async function () {
+        calls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ access_token: 'n', refresh_token: 'n2', expires_in: 28800 }),
+        };
+      },
+    });
+    assert.deepStrictEqual([r.status, calls], asks ? ['refreshed', 1] : ['dead', 0], lastError);
+  }
+});

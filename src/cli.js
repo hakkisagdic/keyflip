@@ -2541,8 +2541,10 @@ async function cmdNext(ctx, rest) {
   }
   if (!candidates.length) return fail('no other account to rotate to');
   // Never to a login that the server refused to renew: Claude Code would only ask for a sign-in there.
+  // `--only app` or `--only browser` does not hand that login over.
+  const cliStays = parseSurfaces(rest).cli === false;
   const usable = candidates.filter(function (e) {
-    return _accountdir.deadLogin(ctx, e.name) === null;
+    return cliStays || _accountdir.deadLogin(ctx, e.name) === null;
   });
   if (!usable.length)
     return fail(

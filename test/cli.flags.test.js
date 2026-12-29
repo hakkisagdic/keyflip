@@ -124,6 +124,10 @@ test('next skips an account whose login the server refused to renew, and says wh
   assert.match(r.stdout, /skipped bob: saved login expired, refresh rejected \(run: keyflip login bob\)/);
   assert.match(r.stdout, /Rotating to: carol@example\.com/, r.stdout + r.stderr);
   assert.match(fs.readFileSync(cred, 'utf8'), /"carol"/);
+  run(home, ['alice']);
+  // The refused CLI login is not handed over here, and bob's app login may be good.
+  const app = run(home, ['next', '--only=app'], env);
+  assert.match(app.stdout, /Rotating to: bob@example\.com/, app.stdout + app.stderr);
 });
 
 test('next with fewer than 2 accounts fails cleanly', function () {
