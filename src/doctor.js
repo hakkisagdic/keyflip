@@ -227,10 +227,7 @@ function secretsInGit(ctx, add) {
   if (!vcs.isEnabled(ctx) || !vcs.isRepo(ctx)) return; // nothing versioned → no risk to report
   const secretpaths = _secretpaths;
   const tracked = vcs.tracked(ctx);
-  const leaked = tracked.filter(function (f) {
-    const parts = f.split('/');
-    return secretpaths.isSecretFile(parts[parts.length - 1]) || secretpaths.SECRET_DIRS.indexOf(parts[0]) !== -1;
-  });
+  const leaked = tracked.filter((f) => secretpaths.isSecretFile(f));
   if (leaked.length)
     add(
       'secrets in git',

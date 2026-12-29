@@ -50,6 +50,20 @@ test('a backup carries metadata but NEVER a secret dir or an auth.json', functio
   );
 });
 
+test('a copy of a private folder under another name is in no backup, a folder that only sounds like one is', function () {
+  const ctx = makeCtx();
+  const put = function (rel) {
+    fs.mkdirSync(path.dirname(path.join(ctx.configDir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(ctx.configDir, rel), 'x');
+  };
+  const copies = ['conv-index.kopya-20261223/chunks-0001.jsonl', 'app-old/me.json', 'Conv-Index copy/s.jsonl'];
+  copies.push('images 2/a.png', 'archive_old/2026/chat.gz', 'conv-index2/x');
+  const kept = ['agent-skills/a/x.md', 'agent-summaries/a.json', 'apps/a.json', 'skills/a/app.old/x.md', 'config.json'];
+  copies.concat(kept).forEach(put);
+  assert.deepStrictEqual(walk(backup.create(ctx).path).sort(), kept.map((p) => path.normalize(p)).sort());
+  copies.forEach((rel) => assert.ok(fs.existsSync(path.join(ctx.configDir, rel)), rel + ' itself stays where it is'));
+});
+
 test("a backup holds a skill's own folder named like one of keyflip's, and only its owner may read it", function () {
   const ctx = makeCtx();
   const put = function (rel) {

@@ -48,6 +48,14 @@ const SECRET_DIRS = [
   // The certificate Keyflip.app is signed with (scripts/build-keyflip-app.sh): its keychain file and that file's password.
   'signing',
 ];
+// A person's own copy of such a folder beside it (`conv-index.kopya-20261223`, `app-old`, `images 2`) holds the same
+// things: the name of the folder, then anything that does not go on with a letter. Only at the top of configDir. No
+// folder of keyflip's own may be called so.
+const copyOf = (d) => new RegExp('^' + d + '(?:[^a-z].*)?$', 'i');
+const SECRET_DIR_OR_COPY = SECRET_DIRS.map(copyOf);
+const isSecretDir = (name) => SECRET_DIR_OR_COPY.some((re) => re.test(name));
+const copyLine = (d) => '/' + d + '[!A-Za-z]*/'; // the copies, as a line of the managed .gitignore
+
 // Secret-shaped files, by extension (no leading dot).
 // `pre-scrub` is the reversible-copy suffix `memory audit --apply` leaves behind: a redacted keepsake
 // keeps its ORIGINAL (secret intact) next to it, so that file is exactly as secret as the one it came
@@ -78,13 +86,14 @@ const DESKTOP_BACKUP = /^(?:cookies|config)-\d{4}-\d{2}-\d{2}t[\d-]+z(?:\.\d+)?(
 
 // A basename is secret if it carries a secret extension, matches a secret name, is a legacy/stray
 // `<something>credentials.json` or a desktop backup. A path relative to configDir is also secret when
-// it lies in a secret directory; in a path that starts elsewhere (absolute, or with `..`) any part counts.
+// it lies in a secret directory or a copy of one; in a path that starts elsewhere (absolute, or with `..`) any part
+// counts that is called like the directory.
 // `.`, `..`, the kind of slash and upper case make no difference.
 function isSecretFile(name) {
   const full = path.posix.normalize(String(name).replace(/\\/g, '/')).toLowerCase();
   const parts = full.split('/');
   const isDir = (part) => SECRET_DIRS.indexOf(part) !== -1;
-  if (/^(?:\/|\.\.\/|[a-z]:)/.test(full) ? parts.some(isDir) : parts.length > 1 && isDir(parts[0])) return true;
+  if (/^(?:\/|\.\.\/|[a-z]:)/.test(full) ? parts.some(isDir) : parts.length > 1 && isSecretDir(parts[0])) return true;
   const lower = parts[parts.length - 1];
   if (DESKTOP_BACKUP.test(lower)) return true;
   const ext = lower.indexOf('.') === -1 ? '' : lower.slice(lower.lastIndexOf('.') + 1);
@@ -99,6 +108,7 @@ function gitignoreLines() {
   return SECRET_DIRS.map(function (d) {
     return d + '/';
   })
+    .concat(SECRET_DIRS.map(copyLine))
     .concat(
       SECRET_FILE_EXTS.map(function (e) {
         return '*.' + e;
@@ -108,4 +118,14 @@ function gitignoreLines() {
     .concat(LOGIN_DIRS.flatMap((d) => LOGIN_NOTES.map((n) => '/' + d + '/**/' + n)));
 }
 
-export { SECRET_DIRS, SECRET_FILE_EXTS, SECRET_FILE_NAMES, isSecretFile, isLoginNote, gitignoreLines };
+export {
+  SECRET_DIRS,
+  SECRET_FILE_EXTS,
+  SECRET_FILE_NAMES,
+  isSecretDir,
+  copyOf,
+  copyLine,
+  isSecretFile,
+  isLoginNote,
+  gitignoreLines,
+};

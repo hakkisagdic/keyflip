@@ -26,6 +26,7 @@ const SKIP_AT_TOP = [
   'archive',
   'calls',
 ];
+const ARCHIVE_COPY = secretpaths.copyOf('archive'); // a person's own copy of it, as with the secret folders
 // Never copy a secret-shaped FILE (shared source of truth — *.cred/*.cookies/*.key/*.token/
 // *.pem/*.sql, .credentials.json, mcp-registry.json, stray *credentials.json) or a volatile
 // cache/lock, wherever it sits.
@@ -82,7 +83,8 @@ function copyInto(srcDir, destDir, skip, top) {
     if (skip && skip.indexOf(ent.name) !== -1) return;
     if (ent.isDirectory()) {
       if (secretpaths.SECRET_DIRS.indexOf(ent.name) !== -1) return;
-      if (!top && SKIP_AT_TOP.indexOf(ent.name) !== -1) return;
+      if (!top && (SKIP_AT_TOP.indexOf(ent.name) !== -1 || ARCHIVE_COPY.test(ent.name))) return;
+      if (!top && secretpaths.isSecretDir(ent.name)) return;
       n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name), [], top || ent.name);
     } else if (ent.isFile()) {
       if (skipFile(ent.name) || secretpaths.isLoginNote(top, ent.name)) return;
