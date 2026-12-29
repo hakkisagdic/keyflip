@@ -9,6 +9,7 @@ import os from 'os';
 import path from 'path';
 import * as sq from './sqliteread.js';
 import * as config from './config.js';
+import * as _images from './convimages.js';
 
 const MAX_SCAN_ROWS = 1000000;
 const MAX_SCAN_BYTES = 2 * 1024 * 1024 * 1024;
@@ -189,7 +190,7 @@ function cmpId(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// Read all top-level user/assistant text conversations from one `opencode.db` into memory (cached by
+// Read all user/assistant text conversations from one `opencode.db` into memory (cached by
 // realpath + mtime + size + optional `-wal` mtime + size). Never writes, never locks, closes fd in finally.
 function readStore(file, opts) {
   opts = opts || {};
@@ -280,7 +281,7 @@ function readStore(file, opts) {
       return true;
     };
 
-    // 1. Scan `session`: keep top-level sessions only (parent_id null or empty).
+    // 1. Scan `session`. One with a parent_id is a sub-agent's.
     const sessions = new Map();
     const sIdxId = sCol('id');
     const sIdxParent = sCol('parent_id');
@@ -296,9 +297,9 @@ function readStore(file, opts) {
       const id = String(rawId);
       if (!id) return;
       const parentId = sIdxParent >= 0 ? rec[sIdxParent] : null;
-      if (parentId != null && String(parentId).trim() !== '') return; // child/subagent session
       sessions.set(id, {
         id: id,
+        parentId: parentId != null && String(parentId).trim() ? String(parentId).trim() : null,
         directory: sIdxDir >= 0 ? strOrNull(rec[sIdxDir]) : null,
         title: sIdxTitle >= 0 ? strOrNull(rec[sIdxTitle]) : null,
         timeCreatedMs: sIdxCreated >= 0 ? toMs(rec[sIdxCreated]) : null,
@@ -317,7 +318,7 @@ function readStore(file, opts) {
       return result;
     }
 
-    // 2. Scan `message`: keep user/assistant messages belonging to top-level sessions.
+    // 2. Scan `message`: keep the user/assistant messages.
     const mIdxId = mCol('id');
     const mIdxSid = mCol('session_id');
     const mIdxCreated = mCol('time_created');
@@ -345,7 +346,7 @@ function readStore(file, opts) {
       const role = d && (d.role === 'user' || d.role === 'assistant') ? d.role : null;
       if (!role) return;
       const tCreated = mIdxCreated >= 0 ? toMs(rec[mIdxCreated]) || 0 : 0;
-      const msgObj = { id: mid, sessionId: sid, role: role, timeCreated: tCreated, parts: [] };
+      const msgObj = { id: mid, sessionId: sid, role: role, timeCreated: tCreated, parts: [], files: [] };
       keptMessages.set(mid, msgObj);
       let list = msgsBySession.get(sid);
       if (!list) msgsBySession.set(sid, (list = []));
@@ -359,7 +360,8 @@ function readStore(file, opts) {
       return result;
     }
 
-    // 3. Scan `part`: keep non-synthetic, non-ignored `type === 'text'` parts on kept messages.
+    // 3. Scan `part`: keep non-synthetic, non-ignored `type === 'text'` parts on kept messages, and where the `file` parts
+    // are. A pasted picture is megabytes, so loadChat() reads those, for the one session it is asked for.
     const pIdxId = pCol('id');
     const pIdxMid = pCol('message_id');
     const pIdxSid = pCol('session_id');
@@ -380,6 +382,11 @@ function readStore(file, opts) {
         const partial = peekRecordPartial(head, pIdxData + 1);
         if (partial && typeof partial[pIdxData] === 'string') {
           const pType = peekJsonType(partial[pIdxData]);
+          if (pType === 'file' && partial[pIdxMid] != null && partial[pIdxId] != null) {
+            const owner = keptMessages.get(String(partial[pIdxMid]));
+            if (owner) owner.files.push({ id: String(partial[pIdxId]), payloadSize, payloadStart });
+            return;
+          }
           if (pType !== null && pType !== 'text') return;
         }
       }
@@ -390,6 +397,8 @@ function readStore(file, opts) {
       const msg = keptMessages.get(String(rawMid));
       if (!msg) return;
       const d = decodeJson(rec[pIdxData]);
+      if (d && d.type === 'file' && !d.ignored && rec[pIdxId] != null)
+        msg.files.push({ id: String(rec[pIdxId]), payloadSize, payloadStart });
       if (!d || d.type !== 'text' || d.synthetic || d.ignored || typeof d.text !== 'string') return;
       const txt = d.text.trim();
       if (!txt) return;
@@ -407,7 +416,7 @@ function readStore(file, opts) {
       return result;
     }
 
-    // 4. Assemble ordered conversations per top-level session.
+    // 4. Assemble ordered conversations per session.
     sessions.forEach(function (sess) {
       const msgList = msgsBySession.get(sess.id);
       if (!msgList || !msgList.length) return;
@@ -417,7 +426,7 @@ function readStore(file, opts) {
       const messages = [];
       let maxMsgMs = 0;
       for (const m of msgList) {
-        if (!m.parts.length) continue;
+        if (!m.parts.length && !m.files.length) continue;
         m.parts.sort(function (a, b) {
           return a.timeCreated - b.timeCreated || cmpId(a.id, b.id);
         });
@@ -427,19 +436,21 @@ function readStore(file, opts) {
           })
           .join('\n')
           .trim();
-        if (!text) continue;
+        if (!text && !m.files.length) continue;
         if (m.timeCreated > maxMsgMs) maxMsgMs = m.timeCreated;
         messages.push({
           role: m.role,
           text: text,
           ts: m.timeCreated ? new Date(m.timeCreated).toISOString() : null,
           tools: [],
+          ...(m.files.length ? { files: m.files.sort((a, b) => cmpId(a.id, b.id)) } : {}),
         });
       }
       if (!messages.length) return;
       const updatedMs = sess.timeUpdatedMs || maxMsgMs || st.mtimeMs;
       result.sessions.set(sess.id, {
         sessionId: sess.id,
+        parentId: sess.parentId,
         title: sess.title,
         cwd: sess.directory,
         createdAt: toIso(sess.timeCreatedMs) || messages[0].ts,
@@ -477,7 +488,7 @@ function cachePut(key, val) {
   storeCache.set(key, val);
 }
 
-// Discover every top-level opencode session across SQLite stores, newest first.
+// Discover every opencode session across SQLite stores, newest first.
 function discover(ctx) {
   const stores = storePaths(ctx);
   const rows = [];
@@ -506,9 +517,10 @@ function discover(ctx) {
         size: sess.size,
         sessionId: sess.sessionId,
         subId: sess.sessionId,
+        parentId: sess.parentId,
         kind: 'opencode-db',
         app: 'opencode',
-        surface: 'cli',
+        surface: sess.parentId ? 'subagent' : 'cli',
         title: sess.title,
         cwd: sess.cwd,
         createdAt: sess.createdAt,
@@ -524,6 +536,43 @@ function discover(ctx) {
   return rows;
 }
 
+// The session's messages with what was attached to them. Its `file` parts are read here, at the places readStore() found
+// them. opencode may have written meanwhile: a part that is not there any more fails the read, and the next run does it.
+function withFiles(file, sess) {
+  if (!sess.messages.some((m) => m.files)) return sess;
+  const wal = file + '-wal';
+  const handle = sq.openFile(file, { walFile: fs.existsSync(wal) && fs.statSync(wal).size > 0 ? wal : null });
+  try {
+    const { view, cx } = handle;
+    const meta = sq.tableMeta(view, cx, 'part');
+    const col = indexCols((meta && meta.columns) || []);
+    const messages = sess.messages.map((m) => {
+      if (!m.files) return m;
+      const refs = m.files.map((f) => {
+        const rec = sq.parseRecord(sq.readCellPayload(view, cx, f.payloadSize, f.payloadStart));
+        const d = decodeJson(rec[col('data')]);
+        if (String(rec[col('id')]) !== f.id || !d) throw new Error('the opencode database changed while it was read');
+        return d;
+      });
+      // A folder or a file of the project that was only mentioned has no bytes here; its name is in the text.
+      const images = _images.attached(
+        refs.filter((d) => d.mime !== 'application/x-directory'),
+        { said: m.text },
+      );
+      return {
+        role: m.role,
+        text: _images.withLabels(m.text, images),
+        ts: m.ts,
+        tools: m.tools,
+        ...(images.length ? { images: images } : {}),
+      };
+    });
+    return Object.assign({}, sess, { messages: messages });
+  } finally {
+    handle.close();
+  }
+}
+
 function loadChat(ctx, src) {
   const sid = src && (src.sessionId || src.subId);
   if (!src || !src.path || !sid) throw new Error('missing opencode session reference');
@@ -531,7 +580,7 @@ function loadChat(ctx, src) {
   if (store.skipped) throw new Error(store.reason || 'unreadable opencode database');
   const sess = store.sessions.get(String(sid));
   if (!sess) throw new Error('opencode session ' + sid + ' has no readable text messages in ' + src.path);
-  return sess;
+  return withFiles(src.path, sess);
 }
 
 export { storePaths, readStore, discover, loadChat, storeCache, peekJsonType, MAX_SCAN_ROWS, MAX_SCAN_BYTES };

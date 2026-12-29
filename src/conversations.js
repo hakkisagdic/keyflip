@@ -2,7 +2,7 @@
 //
 // Sources are read-only and discovered on this machine:
 //   claude  ~/.claude/projects/<cwd-key>/<session>.jsonl        (Claude Code CLI/Qoder-style)
-//   codex   ~/.codex/sessions/**.jsonl[.zst]                     (ChatGPT desktop + Codex CLI)
+//   codex   ~/.codex/{sessions,archived_sessions}/**.jsonl[.zst]  (ChatGPT desktop + Codex CLI)
 //   kiro    ~/.kiro/sessions/cli/<id>.jsonl                      (Kiro CLI)
 //           ~/.kiro/sessions/<hash>/sess_*/messages.jsonl        (Kiro IDE)
 //   cursor  <Cursor>/User/**/state.vscdb  cursorDiskKV rows       (editor + cursor-agent, via cursor.js)
@@ -1008,14 +1008,25 @@ function parseKiroIde(text, src, opts) {
     const p = j && j.payload;
     if (!p) return;
     if (p.type === 'user') {
-      const body = cleanMessage(p.content);
-      if (body && !isInjected(body)) {
+      const said = cleanMessage(p.content);
+      if (said && isInjected(said)) return;
+      const files = [].concat(p.images || [], p.attachments || []);
+      const images = _images.fromContent(files);
+      const all = images.length ? images : _images.attached(files, { said: said });
+      const body = _images.withLabels(said, all);
+      if (body) {
         if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
           capped = true;
           return;
         }
         textBytes += Buffer.byteLength(body, 'utf8');
-        messages.push({ role: 'user', text: body, ts: j.timestamp || null, tools: [] });
+        messages.push({
+          role: 'user',
+          text: body,
+          ts: j.timestamp || null,
+          tools: [],
+          ...(all.length ? { images: all } : {}),
+        });
       }
       return;
     }
@@ -1172,6 +1183,7 @@ function parseCursorChat(ctx, src, opts) {
       // Set only when the text is a tool's payload (Cursor keeps it in the message). An absent key
       // leaves every other adapter's conversation hash byte-identical.
       machine: m.machine === true ? true : undefined,
+      ...(m.images ? { images: m.images } : {}),
       ...toolMark(m),
     }))
     .filter((m) => m.text || m.tools.length);
@@ -1222,7 +1234,8 @@ function parseOpencodeChat(ctx, src, opts) {
   const conv = makeConv({
     id: 'opencode:' + sid,
     app: 'opencode',
-    surface: 'cli',
+    surface: src.surface || 'cli',
+    parentId: src.parentId || null,
     title: chat.title || src.title || null,
     cwd: chat.cwd || src.cwd || (opts && opts.cwd) || null,
     createdAt: chat.createdAt || (messages.length ? messages[0].ts : null),
@@ -1250,7 +1263,7 @@ function parseCopilotSession(text, src, opts) {
       /* sibling yaml is optional */
     }
   }
-  const parsed = foreign.parseCopilotEvents(text);
+  const parsed = foreign.parseCopilotEvents(text, dir);
   const messages = normalizeMessages(parsed.messages);
   const sessionId = safeId(parsed.sessionId || (ws && ws.id) || src.idHint || path.basename(dir));
   const conv = makeConv({
@@ -1316,8 +1329,15 @@ function parseGrokSession(text, src, opts) {
   return withFallbackTitle(conv, sessionId);
 }
 
+// Where VS Code puts a pasted picture that is not in the session file, under the `User` folder that holds the sessions.
+const VSCODE_PICTURES = ['workspaceStorage', 'globalStorage'];
+
 function parseVscodeChat(input, src, opts) {
-  const parsed = vscodechat.parseChatSession(input, { sessionId: src.sessionId || src.idHint, cwd: src.cwd });
+  const parsed = vscodechat.parseChatSession(input, {
+    sessionId: src.sessionId || src.idHint,
+    cwd: src.cwd,
+    roots: src.path ? VSCODE_PICTURES.map((d) => path.resolve(src.path, '..', '..', '..', d)) : [],
+  });
   const messages = normalizeMessages(parsed.messages);
   const sid = safeId(parsed.sessionId || src.sessionId || src.idHint);
   const conv = makeConv({
@@ -1487,6 +1507,7 @@ function parseForeignSource(text, src, opts) {
       text: cleanMessage(m.text),
       ts: m.ts || null,
       tools: m.tools || [],
+      ...(m.images && m.images.length ? { images: m.images } : {}),
       ...toolMark(m),
     }))
     .filter((m) => m.text || m.tools.length);
@@ -1805,11 +1826,13 @@ function qoderSubagentSources(ctx) {
   return subagentSourcesFromRoot(qoderRoot(ctx), 'qoder-subagent', 'qoder');
 }
 
+// A session that Codex archived moves from sessions/ to archived_sessions/ and stays a conversation.
 function codexSources(ctx) {
-  const root = path.join(codexRoot(ctx), 'sessions');
   const out = [];
   const seen = Object.create(null);
-  walk(root, 6, (file, name) => {
+  const live = new Set();
+  let archived = false;
+  const visit = (file, name) => {
     if (!/^rollout-.*\.jsonl(\.zst)?$/i.test(name)) return;
     const compressed = /\.zst$/i.test(name);
     const base = file.replace(/\.zst$/i, '');
@@ -1819,9 +1842,15 @@ function codexSources(ctx) {
     seen[base] = true;
     const idHint =
       /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl/i.exec(name)?.[1] || path.basename(base);
+    // The same session in both folders: Codex is just moving it.
+    if (archived && live.has(idHint)) return;
+    if (!archived) live.add(idHint);
     const src = statSource(file, 'codex-rollout', { app: 'codex', surface: 'cli', idHint: idHint });
     if (src) out.push(src);
-  });
+  };
+  walk(path.join(codexRoot(ctx), 'sessions'), 6, visit);
+  archived = true;
+  walk(path.join(codexRoot(ctx), 'archived_sessions'), 6, visit);
   return out;
 }
 
@@ -1912,7 +1941,7 @@ function opencodeSources(ctx) {
   found.forEach((s) => {
     const src = statSource(s.path, 'opencode-db', {
       app: 'opencode',
-      surface: 'cli',
+      surface: s.surface,
       idHint: s.sessionId,
       sessionId: s.sessionId,
       subId: s.subId || s.sessionId,
@@ -1921,6 +1950,7 @@ function opencodeSources(ctx) {
       mtimeMs: s.mtimeMs,
       size: s.size,
     });
+    if (src && s.parentId) src.parentId = 'opencode:' + safeId(s.parentId);
     if (src) out.push(src);
   });
   out.issues = (found.skipped || []).map((s) => ({ path: s.file, app: 'opencode', error: s.reason }));

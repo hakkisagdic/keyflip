@@ -67,7 +67,7 @@ test(
 
       const tokCred = 'sk-oc-' + 'cred-secret-77';
       const tokAcct = 'oauth-oc-' + 'acct-token-88';
-      const tokChild = 'PLANTED_CHILD_SESSION_91';
+      const tokChild = 'CHILD_SESSION_91';
       const tokTool = 'PLANTED_TOOL_OVERFLOW_92_' + 'X'.repeat(9000);
       const tokReason = 'PLANTED_REASONING_OVERFLOW_93_' + 'Y'.repeat(9000);
       const tokPatch = 'PLANTED_PATCH_94';
@@ -259,15 +259,21 @@ test(
       cp.execFileSync('sqlite3', [dbFile], { input: sql });
 
       const disc = conversations.discover(ctx, {});
-      assert.strictEqual(disc.length, 2, 'only two top-level sessions are discovered');
+      const child = disc.find((s) => s.sessionId === 'ses_child');
+      assert.strictEqual(child.surface, 'subagent', 'a session with a parent is a sub-agent');
+      assert.strictEqual(child.parentId, 'opencode:ses_new');
       assert.deepStrictEqual(
-        disc.map((s) => s.sessionId),
+        disc.filter((s) => s !== child).map((s) => s.sessionId),
         ['ses_new', 'ses_old'],
         'sessions ordered newest-first by time_updated',
       );
       assert.strictEqual(disc.storeIssues.length, 0);
 
-      const convNew = conversations.load(ctx, disc[0], {});
+      const convNew = conversations.load(
+        ctx,
+        disc.find((s) => s.sessionId === 'ses_new'),
+        {},
+      );
       assert.strictEqual(convNew.id, 'opencode:ses_new');
       assert.strictEqual(convNew.app, 'opencode');
       assert.strictEqual(convNew.surface, 'cli');
@@ -297,7 +303,7 @@ test(
         fs.closeSync(heldFd);
       }
       assert.strictEqual(buildReport.ok, true);
-      assert.strictEqual(buildReport.stats.sources, 2);
+      assert.strictEqual(buildReport.stats.sources, 3);
       assert.strictEqual(sha256(dbFile), beforeSha, 'K8: opencode.db bytes unchanged');
       assert.strictEqual(fs.statSync(dbFile).mtimeMs, beforeMtime, 'K8: opencode.db mtime unchanged');
       assert.strictEqual(fs.existsSync(dbFile + '-wal'), false, 'K8: no -wal sidecar created');
@@ -306,13 +312,12 @@ test(
       // K9: Check all indexed chunk files on disk for zero leakage of planted secret/non-text values
       const chunksDir = path.join(ctx.configDir, 'conv-index', 'chunks');
       const chunkFiles = fs.readdirSync(chunksDir);
-      assert.strictEqual(chunkFiles.length, 2);
+      assert.strictEqual(chunkFiles.length, 3);
       const allChunkContent = chunkFiles.map((f) => fs.readFileSync(path.join(chunksDir, f), 'utf8')).join('\n');
       for (const secret of [
         tokCred,
         tokAcct,
         'acct@' + 'example.test',
-        tokChild,
         'PLANTED_TOOL_OVERFLOW_92',
         'PLANTED_REASONING_OVERFLOW_93',
         tokPatch,

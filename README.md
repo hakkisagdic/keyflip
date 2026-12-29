@@ -1093,7 +1093,9 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   `<config dir>/images/`, like a screenshot. `keyflip conv image <hash>` finds it, and an export links it. The text of a
   project file named with `@` goes masked into the raw layer instead, and a file that the chat only points to (an id, a
   link) is labelled `not embedded`. Chats indexed before get theirs once with `keyflip conv index --force-images`;
-  `conv verify` names those that still wait. Other apps' files that are no pictures are not read yet.
+  `conv verify` names those that still wait. The same goes for what you paste into Droid, opencode, Cursor, Copilot CLI,
+  VS Code chat, Grok CLI, Command Code and Kiro IDE. When a message only names a place, keyflip reads the file there if
+  it is the app's own copy, and never a file of your projects. Warp's attachments are not read.
 - **The same paragraph is shown once.** Forked and resumed sessions repeat earlier turns verbatim. `conv search`
   keeps one copy, names the other conversations in `alsoIn` and counts the folded copies in `collapsed`
   instead of spending several page slots on one answer.
@@ -1144,6 +1146,8 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   folder with `<channel>/YYYY-MM-DD.json` (Slack's own export) or `.jsonl` (one message per line, from an
   archive script). Every channel and day becomes one conversation of the app `slack`. Name yourself in
   `conv.slackMe`: only those messages count as yours (`--mine`), all others carry their author's name.
+  A file of a message is kept when the export has it (`__uploads/<id>/<name>` or `<channel>/attachments/<id>-<name>`),
+  and named otherwise.
   keyflip reads the folder and never talks to Slack; the setting is empty, and the source off, by default.
 - **The index keeps itself current.** `keyflip conv index --schedule [--interval N]` puts the index on a
   timer (a launchd agent on macOS, a crontab line on Linux) so `conv search` finds the chat you just had

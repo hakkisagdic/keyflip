@@ -20,10 +20,13 @@
 // Files that somebody attached (a PDF, a text file: Claude `{type:'document', source}`, Codex `{type:'input_file',
 // file_data}`) go the same way (FAB-3638): `[file: application/pdf, 1.2 MB, offer.pdf, #…]` in the text, the bytes in
 // the same store. They are no pictures: nothing embeds them, and an export links them instead of showing them.
+// Apps that keep an attachment beside the message (opencode, Cursor, Copilot CLI, VS Code, Slack days) go through
+// attached(): bytes in the record are kept like the rest, a path is only followed inside the app's own folder.
 // Zero-dep; no OCR, no model, no network.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { StringDecoder } from 'string_decoder';
 
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024; // per conversation, config `conv.imageMaxBytes`
@@ -40,6 +43,7 @@ const STORE_DIR = 'images';
 const HASH_RE = /^[0-9a-f]{64}$/;
 // Kiro keeps a screenshot as a JSON array of byte values; anything bigger is not an image we keep.
 const MAX_BYTE_ARRAY = 64 * 1024 * 1024;
+const MAX_LOCAL_BYTES = 64 * 1024 * 1024; // of an attachment that an app keeps as a file of its own
 
 const EXT = Object.assign(Object.create(null), {
   'image/png': 'png',
@@ -99,6 +103,17 @@ function byteArray(src) {
     if (typeof v !== 'number' || v < 0 || v > 255 || v !== Math.floor(v)) return null;
   }
   return Buffer.from(a);
+}
+
+// Bytes that went through JSON: an array of values, `{type:'Buffer', data:[…]}`, a Uint8Array's `{"0":137,"1":80,…}`,
+// or VS Code's `{$base64}`.
+function bytesLike(v) {
+  if (!v || typeof v !== 'object') return null;
+  if (Buffer.isBuffer(v)) return v;
+  if (typeof v.$base64 === 'string') return Buffer.from(v.$base64, 'base64');
+  if (Array.isArray(v)) return byteArray({ data: v });
+  if (Array.isArray(v.data)) return byteArray(v);
+  return typeof v[0] === 'number' ? byteArray({ data: Object.values(v) }) : null;
 }
 
 function formatType(fmt) {
@@ -197,9 +212,25 @@ function blockImage(b) {
       return { mediaType: f.type || f.media_type || f.mediaType, data: f.base64, name: named, alt: alt };
     if (typeof b.data === 'string')
       return { mediaType: b.media_type || b.mediaType || b.mimeType, data: b.data, name: named, alt: alt };
+    // The AI SDK's shape, which Cursor's agent writes: `{type:'image', image, mediaType}`.
+    const given = parseDataUrl(b.image);
+    if (given) return { mediaType: given.mediaType, data: given.data, name: named, alt: alt };
+    const type = b.mediaType || b.mimeType;
+    if (type && typeof b.image === 'string' && !/^[a-z]+:\/\//i.test(b.image))
+      return { mediaType: type, data: b.image, name: named, alt: alt };
+    const raw = bytesLike(b.image);
+    if (raw) return { mediaType: type, buf: raw, name: named, alt: alt };
     if (typeof b.path === 'string')
       return { mediaType: guessType(b.path), name: named || basenameOf(b.path), alt: alt };
     return null;
+  }
+  // `{type:'file', data, mediaType, filename}` of the same SDK. Without bytes it can be many things, so it is no block here.
+  if (b.type === 'file') {
+    const du = parseDataUrl(b.data) || parseDataUrl(b.url);
+    const type = du ? du.mediaType : b.mediaType || b.mimeType;
+    const data = du ? du.data : typeof b.data === 'string' ? b.data : null;
+    if (!type || !data) return null;
+    return { file: !isPicture(type), mediaType: type, data: data, name: named };
   }
   if (b.type === 'input_image' || b.type === 'image_url') {
     const u = typeof b.image_url === 'string' ? b.image_url : b.image_url && b.image_url.url;
@@ -572,6 +603,59 @@ function fromContent(content, opts) {
   return out;
 }
 
+// The bytes of an attachment that the app keeps as a file. Only inside `roots`, the app's own folders: a message can name
+// any path of the disk, and what stands there now need not be what was sent.
+function readLocal(where, roots) {
+  try {
+    const file = fs.realpathSync(/^file:\/\//i.test(where) ? fileURLToPath(where) : where);
+    const inside = (roots || []).some((root) => {
+      try {
+        return file.startsWith(fs.realpathSync(root) + path.sep);
+      } catch {
+        return false;
+      }
+    });
+    const st = inside ? fs.statSync(file) : null;
+    return st && st.isFile() && st.size > 0 && st.size <= MAX_LOCAL_BYTES ? fs.readFileSync(file) : null;
+  } catch {
+    return null;
+  }
+}
+
+const firstString = (...values) => values.find((v) => typeof v === 'string' && v.trim()) || null;
+
+// Attachments that stand beside a message, in the fields the apps use for them: the bytes (`data`, `url`, `value`) or a
+// place (`path`, `url`, `uri`), a name and a type. opts: `roots` (see readLocal), `picture` (all of them are pictures),
+// `said` (the text; a file it names already gets no label of its own when there are no bytes to keep).
+// Returns the metadata list that fromContent returns.
+function attached(refs, opts) {
+  opts = opts || {};
+  const out = [];
+  const seen = new Set();
+  (Array.isArray(refs) ? refs : []).forEach((r) => {
+    if (!r || typeof r !== 'object') return;
+    const uri = r.uri && typeof r.uri === 'object' ? r.uri : {};
+    const du = parseDataUrl(r.url) || parseDataUrl(r.data) || parseDataUrl(r.value);
+    const where = du ? null : firstString(r.path, r.filePath, r.fsPath, r.uri, uri.fsPath, uri.path, r.url);
+    const name = firstString(r.name, r.filename, r.displayName, r.title) || basenameOf(where);
+    const given = firstString(r.mime, r.mimeType, r.mediaType, r.mimetype);
+    const buf = du
+      ? Buffer.from(du.data, 'base64')
+      : bytesLike(r.data) ||
+        bytesLike(r.value) ||
+        (given && typeof r.data === 'string' && r.data ? Buffer.from(r.data, 'base64') : null) ||
+        (where ? readLocal(where, opts.roots) : null);
+    if (!buf && (!name ? !opts.picture : String(opts.said || '').includes(name))) return;
+    const type = (du && du.mediaType) || given || sniff(buf) || (opts.picture ? guessType(name) : fileType(name));
+    const d = describe({ file: !/^image\//i.test(type), mediaType: type, buf: buf, name: name });
+    const key = d.hash || label(d);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(d);
+  });
+  return out;
+}
+
 // Append image labels to a message text. Returns the new text.
 function withLabels(text, images) {
   if (!images || !images.length) return text;
@@ -731,12 +815,16 @@ function notCarriedLine(res) {
 // Words typed behind a slash command: older versions left them out of the index.
 const ARGS_HINT_RE = /<command-args>\s*[^<\s]/;
 
+// The apps' own fields for attachments (see attached), also as they stand inside a database page.
+const ATTACHED_HINT_RE =
+  /"(?:images|selectedImages|attachments|files)"\s*:\s*\[\s*\{|"type"\s*:\s*"file"|"kind"\s*:\s*"(?:image|file)"/;
+
 // Does a source file hold any image block, attached file or left-out words? Used once by `conv index --force-images`.
 function fileMayHaveImages(file) {
   let found = false;
   try {
     eachLine(file, (line) => {
-      if (LINE_HINT_RE.test(line) || ARGS_HINT_RE.test(line)) {
+      if (LINE_HINT_RE.test(line) || ARGS_HINT_RE.test(line) || ATTACHED_HINT_RE.test(line)) {
         found = true;
         return false;
       }
@@ -798,6 +886,7 @@ export {
   label,
   labels,
   fromContent,
+  attached,
   withLabels,
   wanted,
   collect,

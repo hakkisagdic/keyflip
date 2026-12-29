@@ -14,6 +14,7 @@ import path from 'path';
 import { uriToPath } from './cursor.js';
 import { cutText } from './transcript.js';
 import { isMissing } from './readfault.js';
+import * as _images from './convimages.js';
 
 const MAX_MESSAGE_CHARS = 200000;
 const MAX_MESSAGES = 20000;
@@ -184,6 +185,28 @@ function extractResponse(resp) {
   return { text: clampText(parts.join('\n')), tools: tools };
 }
 
+// What a person attached to a request: `variableData.variables`, pictures with their bytes in `value` (`imageData` for a
+// part of a web page), files with their place, and text that was pasted as a snippet. The file that was only open in the
+// editor (kind `implicit`) was not attached. Fields as in VS Code's chatVariableEntries.ts, read on 2026-12-30.
+function attachedTo(req, said, roots) {
+  const list = req.variableData && Array.isArray(req.variableData.variables) ? req.variableData.variables : [];
+  const of = (kind, flag) => list.filter((v) => v && typeof v === 'object' && (v.kind === kind || v[flag] === true));
+  const refs = of('file', 'isFile').map((v) => ({ name: v.name, uri: (v.value && v.value.uri) || v.value }));
+  const images = of('image', 'isImage').map((v) =>
+    v.value && typeof v.value === 'object' && (v.value.path || v.value.fsPath)
+      ? { name: v.name, mimeType: v.mimeType, uri: v.value }
+      : { name: v.name, mimeType: v.mimeType, data: v.value },
+  );
+  of('element', 'isElement').forEach((v) => {
+    if (v.imageData) images.push({ name: v.name, mimeType: v.imageMimeType || 'image/png', data: v.imageData });
+  });
+  of('paste', 'isPaste').forEach((v) => {
+    if (typeof v.code === 'string' && v.code.trim())
+      refs.push({ name: v.fileName || v.name, mimeType: 'text/plain', data: Buffer.from(v.code, 'utf8') });
+  });
+  return _images.attached(images, { picture: true, roots: roots }).concat(_images.attached(refs, { said: said }));
+}
+
 // Candidate `<Code>/User` directories across macOS, Windows, and Linux.
 function userDirs(ctx) {
   const env = envOf(ctx);
@@ -328,7 +351,7 @@ function parseChatSession(input, opts) {
 
   const messages = [];
   let textBytes = 0;
-  const push = function (role, text, tools, ts) {
+  const push = function (role, text, tools, ts, images) {
     if (messages.length >= MAX_MESSAGES || textBytes >= MAX_TEXT_BYTES) return false;
     if (!text && !(tools && tools.length)) return false;
     const addBytes = Buffer.byteLength(text, 'utf8');
@@ -337,7 +360,9 @@ function parseChatSession(input, opts) {
       return false;
     }
     textBytes += addBytes;
-    messages.push({ role: role, text: text, ts: ts || null, tools: tools || [] });
+    const item = { role: role, text: text, ts: ts || null, tools: tools || [] };
+    if (images && images.length) item.images = images;
+    messages.push(item);
     return true;
   };
 
@@ -346,7 +371,8 @@ function parseChatSession(input, opts) {
     const reqTs = toIso(req.timestamp || req.requestTimestamp) || createdAt || null;
     if (!req.requestHiddenFromTranscript && !req.isSystemInitiated) {
       const uText = extractUserText(req.message);
-      if (uText) push('user', uText, [], reqTs);
+      const images = attachedTo(req, uText, opts.roots);
+      if (uText || images.length) push('user', _images.withLabels(uText, images), [], reqTs, images);
     }
     const asst = extractResponse(req.response);
     const asstTs = toIso(req.responseTimestamp || req.timestamp) || reqTs || null;

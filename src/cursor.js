@@ -54,6 +54,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import * as _sq from './sqliteread.js';
+import * as _images from './convimages.js';
 
 const KV_TABLE = 'cursorDiskKV';
 const HEADERS_TABLE = 'composerHeaders';
@@ -511,6 +512,19 @@ function bubbleTs(bubble, item, docTs) {
   );
 }
 
+// The pictures pasted into a bubble. Older versions keep the bytes in it, newer ones a path to a copy of Cursor's own under
+// workspaceStorage or ~/.cursor/projects; `roots` holds those folders when the bytes are wanted.
+function picturesOf(bubble, roots) {
+  const lists = [bubble.images, bubble.context && bubble.context.selectedImages].filter(Array.isArray);
+  return _images.attached([].concat(...lists), { picture: true, roots: roots });
+}
+
+function pictureRoots(ctx) {
+  return ideUserDirs(ctx)
+    .map((d) => path.join(d, 'workspaceStorage'))
+    .concat(agentRoots(ctx).map((d) => path.join(d, 'projects')));
+}
+
 // One composer → one conversation, in the fields keyflip's shape wants. Null when nothing readable
 // was left after filtering: an empty draft composer is not a chat, and inventing one is worse.
 function chatOf(store, cid, opts) {
@@ -537,11 +551,13 @@ function chatOf(store, cid, opts) {
       tools.push(tool ? toolNameOf(tool) : 'tool');
     }
     // A tool call with no prose is still a turn the agent took, so it survives on its tool name.
-    if (!text && !tools.length) return;
+    const images = picturesOf(bubble, opts.pictureRoots);
+    if (!text && !tools.length && !images.length) return;
     messages.push({
       id: safeId(item.bid),
       role: roleOf(bubble, item.type),
-      text: text,
+      text: _images.withLabels(text, images),
+      ...(images.length ? { images: images } : {}),
       ts: bubbleTs(bubble, item, docUpdated),
       tools: tools,
       ...(text && cap !== CAP_THINKING && (cap === CAP_TOOL || tool) ? { fromTool: true } : {}),
@@ -822,6 +838,7 @@ function agentChats(ctx, opts) {
   const skipped = [];
   const warnings = [];
   found.forEach(function (s) {
+    if (opts.only && s.file !== opts.only) return;
     let handle;
     try {
       handle = openStore(s.file);
@@ -900,11 +917,13 @@ function agentChats(ctx, opts) {
         const doc = b.doc;
         const role = doc.role === 'user' ? 'user' : 'assistant'; // tool results are the machine's turn
         const body = agentTextAndTools(doc);
-        if (!body.text && !body.tools.length) return;
+        const images = _images.fromContent(Array.isArray(doc.content) ? doc.content : null);
+        if (!body.text && !body.tools.length && !images.length) return;
         messages.push({
           id: safeId(doc.messageId || doc.id || b.id || String(b.rowid)),
           role: role,
-          text: body.text,
+          text: _images.withLabels(body.text, images),
+          ...(images.length ? { images: images } : {}),
           ts: toIso(doc.createdAt) || null,
           tools: body.tools,
           machine: body.machine || undefined,
@@ -1141,7 +1160,7 @@ function sourceRow(c) {
 function loadChat(ctx, src) {
   if (src.kind === 'cursor-transcript' || (!src.kind && /\.jsonl$/i.test(src.path))) return transcriptChat(src);
   if (src.kind === 'cursor-agent' || /store\.db$/i.test(src.path)) {
-    const found = agentChats(ctx).chats.filter(function (c) {
+    const found = agentChats(ctx, { only: src.path }).chats.filter(function (c) {
       return c.source.path === src.path;
     })[0];
     if (!found) throw new Error('no readable session in ' + src.path);
@@ -1152,7 +1171,7 @@ function loadChat(ctx, src) {
   const s = storePaths(ctx).filter(function (x) {
     return x.file === src.path;
   })[0];
-  const chat = chatOf(store, src.composerId, { storeCwd: s && s.cwd });
+  const chat = chatOf(store, src.composerId, { storeCwd: s && s.cwd, pictureRoots: pictureRoots(ctx) });
   if (!chat) throw new Error('composer ' + src.composerId + ' has no readable messages in ' + src.path);
   chat.source = { path: store.file, mtimeMs: store.mtimeMs, size: store.size };
   return chat;

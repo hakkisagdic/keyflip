@@ -13,6 +13,7 @@
 import fs from 'fs';
 import path from 'path';
 import _os from 'os';
+import * as _images from './convimages.js';
 
 const MAX_WALK_ENTRIES = 50000;
 const HEAD_BYTES = 64 * 1024;
@@ -143,10 +144,12 @@ function parse(input) {
       msg.systemNotice ||
       msg.hookEventName ||
       (msg.role === 'user' && (msg.sender || blocks.some((b) => b && b.type === 'tool_result')));
-    if (text || tools.length)
+    const images = _images.fromContent(blocks.filter((b) => b && b.type !== 'text' && b.type !== 'tool_use'));
+    if (text || tools.length || images.length)
       out.messages.push({
         role: msg.role,
-        text: text,
+        text: _images.withLabels(text, images),
+        ...(images.length ? { images: images } : {}),
         tools: tools,
         ts: rec.timestamp || null,
         ...(other ? { fromTool: true } : {}),

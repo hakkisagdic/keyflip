@@ -197,7 +197,7 @@ function extractTextBlocks(content, maxChars) {
   }
   return out.trim();
 }
-function pushBoundedTurn(state, role, text, tools, ts) {
+function pushBoundedTurn(state, role, text, tools, ts, images) {
   if (state.messages.length >= MAX_MESSAGES || state.textBytes >= MAX_TEXT_BYTES) return false;
   const cleanTools = dedupe(tools);
   const t = text.length > MAX_MESSAGE_CHARS ? _transcript.cutText(text, MAX_MESSAGE_CHARS) : text;
@@ -208,7 +208,9 @@ function pushBoundedTurn(state, role, text, tools, ts) {
     return false;
   }
   state.textBytes += addBytes;
-  state.messages.push({ role: role, text: t, tools: cleanTools, ts: ts || null });
+  const item = { role: role, text: t, tools: cleanTools, ts: ts || null };
+  if (images && images.length) item.images = images;
+  state.messages.push(item);
   return true;
 }
 
@@ -388,7 +390,7 @@ function parseCommandCode(text) {
       // A pasted image is part of what the user said: its label (never its bytes) joins the text.
       const imgs = _images.fromContent(
         blocks.filter(function (b) {
-          return b && b.type === 'image';
+          return b && b.type !== 'text' && !/^tool/.test(String(b.type));
         }),
       );
       const t = _images.withLabels(textOfBlocks('text'), imgs);
@@ -440,7 +442,11 @@ function parseCommandCode(text) {
 //   user.message      -> data.content (string | [{type:'text',text}]; transformedContent ignored)
 //   assistant.message -> data.content + data.toolRequests[].name (reasoningBlocks/Opaque ignored)
 //   tool.execution_*, system.message, instruction.update, skill.*, session.usage_record are skipped.
-function parseCopilotEvents(text) {
+// A message's `attachments` name a file of yours or carry a pasted picture; one that the CLI saved in the session's own
+// folder (`sessionDir`) is read from there. The CLI can also put the bytes into a `session.binary_asset` record and leave
+// its id (fields as in @github/copilot-sdk 1.0.34); the file is then read again for those, which is what `assets` is.
+function parseCopilotEvents(text, sessionDir, assets) {
+  let wantAssets = false;
   const state = { messages: [], textBytes: 0 };
   let sessionId = null;
   let cwd = null;
@@ -469,7 +475,17 @@ function parseCopilotEvents(text) {
     }
     if (rec.type === 'user.message') {
       const t = extractTextBlocks(d.content, MAX_MESSAGE_CHARS);
-      if (t) pushBoundedTurn(state, 'user', t, [], ts);
+      const files = (Array.isArray(d.attachments) ? d.attachments : []).filter(function (a) {
+        return a && !/^(?:directory|selection)$/.test(String(a.type));
+      });
+      if (!assets && files.some((a) => a.assetId && !a.data)) wantAssets = true;
+      const withBytes = files
+        .map((a) => (assets && assets.get(a.assetId)) || {})
+        .map((b, i) => ({ ...files[i], ...b }));
+      const imgs = _images
+        .fromContent(d.content)
+        .concat(_images.attached(withBytes, { roots: sessionDir ? [sessionDir] : [], said: t }));
+      if (t || imgs.length) pushBoundedTurn(state, 'user', _images.withLabels(t, imgs), [], ts, imgs);
       return;
     }
     if (rec.type === 'assistant.message') {
@@ -484,6 +500,20 @@ function parseCopilotEvents(text) {
       if (t || tools.length) pushBoundedTurn(state, 'assistant', t, tools, ts);
     }
   });
+  if (wantAssets) {
+    const found = new Map();
+    eachLine(text, function (line) {
+      if (!line || line.indexOf('session.binary_asset') === -1) return;
+      try {
+        const rec = JSON.parse(line);
+        if (rec.type === 'session.binary_asset' && rec.data && typeof rec.data.data === 'string')
+          found.set(rec.data.assetId, { data: rec.data.data, mimeType: rec.data.mimeType });
+      } catch {
+        /* a torn line */
+      }
+    });
+    if (found.size) return parseCopilotEvents(text, sessionDir, found);
+  }
   if (!createdAt && state.messages.length) createdAt = state.messages[0].ts;
   if (!updatedAt && state.messages.length) updatedAt = state.messages[state.messages.length - 1].ts;
   return {
@@ -515,7 +545,8 @@ function parseGrokChat(text) {
     const ts = rec.timestamp || rec.created_at || null;
     if (rec.type === 'user') {
       const t = extractTextBlocks(rec.content, MAX_MESSAGE_CHARS);
-      if (t) pushBoundedTurn(state, 'user', t, [], ts);
+      const imgs = _images.fromContent(rec.content);
+      if (t || imgs.length) pushBoundedTurn(state, 'user', _images.withLabels(t, imgs), [], ts, imgs);
       return;
     }
     if (rec.type === 'assistant') {
@@ -665,6 +696,8 @@ function extractMessages(doc) {
       const raw = typeof x.message === 'string' ? x.message : textOf(x);
       const text = raw.length > MAX_MESSAGE_CHARS ? _transcript.cutText(raw, MAX_MESSAGE_CHARS) : raw;
       const m = { role: roleOf(x), text: text, tools: [], ts: (x && (x.timestamp || x.time)) || null };
+      const imgs = Array.isArray(x.content) ? _images.fromContent(x.content) : [];
+      if (imgs.length) Object.assign(m, { text: _images.withLabels(text, imgs), images: imgs });
       return isToolRecord(x) ? Object.assign(m, { fromTool: true }) : m;
     })
     .filter(function (m) {

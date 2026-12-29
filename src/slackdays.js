@@ -13,6 +13,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import * as config from './config.js';
+import * as _images from './convimages.js';
 
 const DAY_RE = /^(\d{4}-\d{2}-\d{2})\.(jsonl|json)$/;
 const USERS_MAX_BYTES = 32 * 1024 * 1024;
@@ -112,6 +113,23 @@ function str(...values) {
   return values.find((v) => typeof v === 'string' && v.trim()) || '';
 }
 
+// The files of a message. Slack gives a name, a type and a link; an export tool can have the file itself beside the days,
+// and then it is kept. `root` holds the channels, `dir` is this one.
+function filesOf(m, root, dir) {
+  return (Array.isArray(m.files) ? m.files : [])
+    .filter((f) => f && typeof f === 'object' && f.mode !== 'tombstone' && str(f.name, f.title))
+    .map((f) => {
+      const name = path.basename(str(f.name, f.title));
+      const id = path.basename(str(f.id));
+      const places = [
+        str(f.path) && path.resolve(root || '', str(f.path)),
+        id && path.join(root || '', '__uploads', id, name),
+        id && path.join(dir || '', 'attachments', id + '-' + name),
+      ].filter(Boolean);
+      return { name: name, mimetype: str(f.mimetype), path: root && places.find((p) => fs.existsSync(p)) };
+    });
+}
+
 // Slack's markup as plain text. An archive that did this already comes out unchanged.
 function plain(text, users) {
   return text
@@ -148,7 +166,7 @@ function rowsOf(input, file) {
 // Is this row something a person or a bot said, with a text and a time?
 function isMessage(m) {
   if (!m || typeof m !== 'object' || (m.subtype && !TALK.has(m.subtype))) return false;
-  return !!str(m.text, m.metin) && Number.isFinite(Number(m.ts));
+  return (!!str(m.text, m.metin) || filesOf(m).length > 0) && Number.isFinite(Number(m.ts));
 }
 
 function noMessage(file) {
@@ -167,22 +185,27 @@ function quoted(author, text) {
 // not be read.
 function parse(ctx, input, file, warnings) {
   const me = namesOf(config.get(ctx, 'conv.slackMe'));
-  const users = readUsers(path.join(path.dirname(path.dirname(file)), 'users.json'));
+  const dir = path.dirname(file);
+  const root = path.dirname(dir);
+  const users = readUsers(path.join(root, 'users.json'));
   const messages = [];
   const { rows, broken } = rowsOf(input, file);
   rows.forEach((m) => {
     if (!isMessage(m)) return;
-    const text = plain(str(m.text, m.metin), users).trim();
+    const said = plain(str(m.text, m.metin), users).trim();
+    const images = _images.attached(filesOf(m, root, dir), { roots: [root] });
+    const text = _images.withLabels(said, images);
     const profile = m.user_profile || {};
     const id = str(m.user, m.bot_id);
     const author = str(m.author, m.yazar, users.get(id), profile.display_name, profile.real_name, m.username, id);
     const thread = str(m.thread_ts, m.kok);
     const mine = me.has(author.toLowerCase()) || (id && me.has(id.toLowerCase()));
-    const said = thread && thread !== m.ts ? ' (reply)' : '';
+    const reply = thread && thread !== m.ts ? ' (reply)' : '';
     messages.push({
       role: mine ? 'user' : 'assistant',
-      text: mine ? text : quoted((author || 'unknown') + said, text),
+      text: mine ? text : quoted((author || 'unknown') + reply, text),
       ts: Number(m.ts),
+      ...(images.length ? { images: images } : {}),
     });
   });
   // Whatever the reason, not "a day without messages": that would take the conversation out of the index.

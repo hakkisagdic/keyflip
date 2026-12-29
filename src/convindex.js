@@ -74,7 +74,8 @@ const ID_SCHEME = 2;
 // here would re-parse all 142 MB of this machine's transcripts to change nothing.
 const CHUNK_SCHEME = 3;
 // FAB-2914 D1: a row read while the image store was open (its images are in `<configDir>/images`).
-const IMAGE_SCHEME = 3; // 3: attached files, and words of the person that older versions left out (FAB-3638)
+// 3: attached files, and words of the person that older versions left out; 4: the same for the other apps (FAB-3638)
+const IMAGE_SCHEME = 4;
 const INDEX_DIR = 'conv-index';
 const CHUNK_TARGET = 1400; // characters per chunk
 // A tool result (Cursor keeps it inside the message) is searchable by its head; the tail of a
