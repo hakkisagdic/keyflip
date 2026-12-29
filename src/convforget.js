@@ -1363,7 +1363,9 @@ function undo(ctx, ref, opts, core) {
   try {
     const keys = readForgotten(ctx, core.dirOf);
     if (!keys.has(key)) {
-      const e = new Error("no forgotten conversation matching '" + trimmed + "'");
+      const e = new Error(
+        "no forgotten conversation matching '" + trimmed + "' — it takes the full id, as the forget printed it",
+      );
       e.code = 'CONV_NOT_FOUND';
       throw e;
     }
@@ -1395,6 +1397,17 @@ function undo(ctx, ref, opts, core) {
     return res;
   } finally {
     if (buildLock.owned) core.releaseBuildLock(ctx, buildLock.token);
+  }
+}
+
+// True only when nothing is there for certain, not when it could not be looked at.
+function isGone(file) {
+  if (typeof file !== 'string' || !file) return false;
+  try {
+    fs.statSync(file);
+    return false;
+  } catch (e) {
+    return !!e && e.code === 'ENOENT';
   }
 }
 
@@ -1459,6 +1472,8 @@ export function forget(ctx, ref, opts, core) {
     recordedWrites: writes.events,
     recordedWritePaths: writes.paths,
     copies: sameChat(ctx, mainRow || rawRow, id).files.filter((f) => cloudaside.isOwn(ctx, f)),
+    // Its app deleted the transcript already (Claude Code does after 30 days): what goes to the Trash is the only copy.
+    onlyCopy: isGone((mainRow || rawRow || {}).path),
     layers: [mainRow ? 'main' : null, rawRow ? 'raw' : null].filter(Boolean),
     confirmed: !!opts.confirm,
     removed: false,

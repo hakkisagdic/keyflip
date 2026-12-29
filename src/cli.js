@@ -14559,11 +14559,22 @@ async function cmdConv(ctx, rest) {
         print(res.orphanRawRows + ' raw row(s) have neither a main row nor a source file (not removed).');
       }
       if (res.copies.length) print("Would put keyflip's own copy aside: " + res.copies.join(', '));
-      print('Nothing was removed. The source file is never touched. Run again with --confirm to remove it.');
+      if (res.onlyCopy)
+        print(
+          style.warn('⚠') +
+            ' Its own file is gone, so this is the only copy: --undo cannot bring it back, only the Trash holds it then.',
+        );
+      print(
+        'Nothing was removed.' +
+          (res.onlyCopy ? '' : ' The source file is never touched.') +
+          ' Run again with --confirm to remove it.',
+      );
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
     if (res.copies.length) print('   its copy is put aside, --undo brings it back: ' + res.copies.join(', '));
+    if (res.onlyCopy) print('   its own file was gone already: only the Trash holds it now');
+    else print(style.dim('   to take it back: keyflip conv forget ' + res.id + ' --undo, then keyflip conv index'));
     sayLeft();
     return;
   }

@@ -1786,3 +1786,35 @@ test('one id, two transcripts: the list made without an index leaves out only th
   assert.notStrictEqual(rows[0].id, ID_A, 'the forgotten id is not given to it');
   assert.ok(fs.existsSync(a));
 });
+
+test('forget says when the index holds the only copy, and how to take it back when it does not', async function () {
+  const ctx = ctxFor();
+  const files = seedPair(ctx);
+  await built(ctx);
+  assert.strictEqual(convindex.forget(ctx, SID_A).onlyCopy, false);
+  fs.unlinkSync(files.b); // as Claude Code does after 30 days
+  await built(ctx);
+  assert.strictEqual(convindex.forget(ctx, SID_B).onlyCopy, true);
+
+  const forget = (...args) => runCli(ctx, ['conv', 'forget'].concat(args));
+  const plan = await forget(SID_B);
+  assert.match(plan.out, /this is the only copy: --undo cannot bring it back/);
+  assert.doesNotMatch(plan.out, /source file is never touched/);
+  assert.match((await forget(SID_A)).out, /source file is never touched/);
+
+  const done = await forget(SID_A, '--confirm');
+  const how = /take it back: keyflip conv forget (\S+) --undo/.exec(done.out);
+  assert.ok(how, done.out + done.err);
+  assert.match((await forget(SID_A, '--undo')).err, /it takes the full id/);
+  assert.strictEqual((await forget(how[1], '--undo')).code, 0);
+  await built(ctx);
+  assert.ok(JSON.parse(fs.readFileSync(path.join(dirOf(ctx), 'meta.json'), 'utf8')).sources[ID_A]);
+});
+
+test('an index that cannot be written is an error, not "another run is in progress"', async function () {
+  const ctx = ctxFor();
+  seedPair(ctx);
+  fs.mkdirSync(ctx.configDir, { recursive: true });
+  fs.writeFileSync(path.join(ctx.configDir, 'conv-index'), 'a file where the folder belongs');
+  await assert.rejects(convindex.build(ctx, {}), /could not be written, nothing was indexed/);
+});

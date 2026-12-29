@@ -1159,6 +1159,12 @@ function acquireBuildLock(ctx) {
   return { acquired: false, holder: holder };
 }
 
+// A full disk or a folder that may not be written is no other run: a scheduled index would do nothing for days and say
+// that somebody else is at it.
+function notWritable(e) {
+  return new Error('the conversation index could not be written, nothing was indexed: ' + ((e && e.message) || e));
+}
+
 // A lock written before the machine last booted is stale even when its pid is alive again: after a restart the
 // pid may belong to an unrelated process, and the index would never run. Pure: (lock, now ms, uptime s) -> bool.
 function buildLockPredatesBoot(cur, nowMs, uptimeSec) {
@@ -3931,6 +3937,7 @@ async function build(ctx, opts) {
       buildLock = acquireBuildLock(ctx);
     }
   }
+  if (buildLock.error) throw notWritable(buildLock.error);
   if (!buildLock.acquired) {
     const holder = buildLock.holder || {};
     const holderPid = holder.pid || '?';
@@ -8949,6 +8956,7 @@ async function rescrub(ctx, opts) {
     stopped: null,
     errors: [],
   };
+  if (buildLock.error) throw notWritable(buildLock.error);
   if (!buildLock.acquired) {
     const holder = buildLock.holder || {};
     const holderPid = holder.pid || '?';
