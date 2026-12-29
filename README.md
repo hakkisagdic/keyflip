@@ -1040,6 +1040,7 @@ keyflip conv pull --since 21d                      # copy chats that ran in Warp
 keyflip conv pull --app warp                       # on a Mac: also copy Warp's own local chats (no key needed; click Allow if macOS asks)
 keyflip conv export --all --obsidian --out ~/Documents/Vault
 keyflip conv transfer a7dc93d0 --to codex         # a handoff bundle for another AI tool
+keyflip conv backup --to /Volumes/Backup          # copy the index and its pictures and files; --check tries it out, conv restore puts it back
 keyflip conv index --writes                       # also keep the masked inputs of file-writing tool calls (Write, Edit, heredocs)
 keyflip conv writes search "MAVIKEDI-4711"        # which file did an agent write that text into, and when
 keyflip conv writes paths                         # every file an agent wrote, with its write count
@@ -1237,6 +1238,16 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   conversation and is indexed until you forget it too.
   `keyflip config set conv.keepDeleted off` restores
   removal for sources that go missing from then on.
+
+- **The index has a backup of its own.** `keyflip backup` and the change history leave conversation text out, so the index
+  is one copy on one disk, and for a chat whose own file is deleted it is the only one. Name a folder, best on another
+  disk: `keyflip config set conv.backupDir /Volumes/Backup`. Each index run then makes a backup when the last is older
+  than a day (`conv.backupEveryHours`): the index with its raw layer and vectors, pictures and attached files, pulled
+  chats and archived sessions. Files that did not change are shared between backups (hard links), seven are kept
+  (`conv.backupKeep`), and a run that was cut off is continued by the next. It is plain text there too, so do not take a
+  folder that a cloud service copies. `keyflip conv backup --check` tries one out without touching anything: every file
+  by its sha256, every conversation opened from the backup. `keyflip conv restore --confirm` puts it back and leaves the
+  index it replaces beside it; what you forgot since stays forgotten. `keyflip doctor` warns when the backup stopped.
 
 ### Will the app delete its own chats? (`retention`)
 

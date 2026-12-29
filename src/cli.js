@@ -159,6 +159,7 @@ import * as _chatsession from './chatsession.js';
 import * as _skillsync from './skillsync.js';
 import * as _archive from './archive.js';
 import * as _convverify from './convverify.js';
+import * as _convbackup from './convbackup.js';
 import * as _claudequit from './claudequit.js';
 import * as _sessionmap from './sessionmap.js';
 import * as attrib from './attrib.js';
@@ -284,6 +285,8 @@ const VCS_CONV_SUBS = new Set([
   'verify',
   'feed',
   'pull',
+  'backup',
+  'restore',
   'writes',
   'file',
   'why',
@@ -11580,6 +11583,8 @@ const CONV_USAGE = [
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
   '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps, or the store that could not be read, when not; a session being written now is only listed',
+  '       keyflip conv backup [--to <dir>] [--no-vectors] | --list | --check [<name>] [--quick]   copy the index, pictures and files, pulled chats and archived sessions to a folder (conv.backupDir; best on another disk); unchanged files are shared between backups. --check tries one out: every file by its sha256, every conversation opened from it',
+  '       keyflip conv restore [<name>] [--from <dir>] [--confirm]   put a backup back (the newest one without a name); the index it replaces stays beside it. Without --confirm it only shows what it would do',
   CONV_WRITES_USAGE,
   CONV_WHY_USAGE,
 ].join('\n');
@@ -11601,6 +11606,8 @@ const CONV_SUBS = [
   'verify',
   'feed',
   'pull',
+  'backup',
+  'restore',
 ];
 const CONV_VALUE_FLAGS = [
   '--min-turns',
@@ -11639,6 +11646,7 @@ const CONV_VALUE_FLAGS = [
   '--shard',
   '--wait-lock',
   '--hold-file',
+  '--from',
 ];
 
 function convClip(s, n) {
@@ -11903,6 +11911,10 @@ async function convBuild(ctx, rest, embedDefault) {
     },
   });
   report.ms = Date.now() - t0;
+  if (report.ok && !report.busy && !shard && !background) {
+    const saved = _convbackup.afterIndex(ctx);
+    if (saved) report.backup = saved;
+  }
   return report;
 }
 // FAB-4805: the text of `conv index --export-embed-input` and `--import-vectors`.
@@ -12730,6 +12742,7 @@ function convReportText(ctx, r) {
       );
   }
   if (r.raw && !r.raw.skipped) line += '\n' + style.dim('Raw layer: ' + convRawText(r.raw));
+  if (r.backup) line += '\n' + convBackupText(r.backup);
   if (r.deferred) {
     const why = Object.keys(r.deferredReasons || {})
       .map((k) => r.deferredReasons[k] + ' ' + (CONV_DEFER_WHY[k] || k))
@@ -12845,6 +12858,81 @@ const cmdConvWhy = makeCmdConvWhy({
 // a session being written right now, and one too large to read but unchanged since it was indexed, are listed with the
 // reason and are no gap.
 const VERIFY_GAP_LIST = 40;
+function convBackupText(r) {
+  if (!r.ok) return style.warn('⚠ No backup of the conversations: ' + r.reason);
+  const lines = [
+    style.ok('✅') +
+      ' Backup ' +
+      r.name +
+      ': ' +
+      r.conversations +
+      ' conversations, ' +
+      fmtBytes(r.bytes) +
+      ' in ' +
+      r.files +
+      ' files (' +
+      fmtBytes(r.copiedBytes) +
+      ' new)',
+  ];
+  if (!r.links) lines.push(style.dim('   this disk has no hard links: every backup is a full copy, and two are kept'));
+  if (r.sameDisk)
+    lines.push(style.warn('   it is on the same disk as the index: it helps with a damaged index, not a broken disk'));
+  if (r.pruned.length) lines.push(style.dim('   older ones removed: ' + r.pruned.join(', ')));
+  return lines.join('\n');
+}
+
+// `keyflip conv backup` and `keyflip conv restore` (src/convbackup.js).
+function cmdConvBackup(ctx, sub, args) {
+  const has = (flag) => args.indexOf(flag) !== -1;
+  const to = flagVal(args, sub === 'restore' ? '--from' : '--to') || undefined;
+  const name = positionals(args, CONV_VALUE_FLAGS)[0];
+  try {
+    if (sub === 'restore') {
+      const r = _convbackup.restore(ctx, { to: to, name: name, confirm: has('--confirm') });
+      if (!r.ok) process.exitCode = 1;
+      if (JSON_MODE) return jsonOut({ restore: r });
+      if (!r.ok) return fail(r.reason);
+      const what =
+        r.name + ' (' + r.conversations + ' conversations, ' + r.files + ' files, ' + fmtBytes(r.bytes) + ')';
+      if (!r.confirmed) {
+        print('Would put back the backup ' + what + '.');
+        return print('Nothing was changed. Run again with --confirm; the index that is here now stays beside it.');
+      }
+      print(style.ok('✅') + ' The backup ' + what + ' is back.');
+      if (r.aside) print('   the index it replaced: ' + r.aside);
+      return print(style.dim('   chats that came after the backup: `keyflip conv index` reads them again'));
+    }
+    if (has('--list')) {
+      const all = _convbackup.list(ctx, { to: to });
+      if (JSON_MODE) return jsonOut({ backups: all });
+      if (!all.length) return print('No backup yet.');
+      return all.forEach((b) =>
+        print('  ' + b.name + '  ' + b.conversations + ' conversations · ' + fmtBytes(b.bytes) + ' · ' + b.path),
+      );
+    }
+    if (has('--check')) {
+      const r = _convbackup.check(ctx, { to: to, name: name, quick: has('--quick') });
+      if (!r.ok) process.exitCode = 1;
+      if (JSON_MODE) return jsonOut({ check: r });
+      const said = r.files + ' files, ' + r.conversations + ' conversations, ' + r.messages + ' messages read from it';
+      if (r.ok) return print(style.ok('✅') + ' Backup ' + r.name + ' is whole: ' + said);
+      print(style.err('❌') + ' Backup ' + r.name + ' is not whole: ' + said);
+      const wrong = r.bad.concat(r.unreadable);
+      wrong.slice(0, VERIFY_GAP_LIST).forEach((l) => print('   ' + l));
+      if (wrong.length > VERIFY_GAP_LIST) print(style.dim('   … ' + (wrong.length - VERIFY_GAP_LIST) + ' more'));
+      return;
+    }
+    const r = _convbackup.create(ctx, { to: to, vectors: !has('--no-vectors') });
+    if (!to && !r.busy) _convbackup.note(ctx, r);
+    if (!r.ok) process.exitCode = 1;
+    if (JSON_MODE) return jsonOut({ backup: r });
+    return print(convBackupText(r));
+  } catch (e) {
+    if (e instanceof _convbackup.BackupError) return fail(e.message);
+    throw e;
+  }
+}
+
 function cmdConvVerify(ctx, args, f) {
   const deep = args.indexOf('--deep') !== -1;
   const r = _convverify.verify(ctx, { apps: f.apps, excludeSubagents: f.excludeSubagents, deep: deep });
@@ -13169,6 +13257,8 @@ async function cmdConv(ctx, rest) {
 
   if (sub === 'verify') return cmdConvVerify(ctx, args, f);
 
+  if (sub === 'backup' || sub === 'restore') return cmdConvBackup(ctx, sub, args);
+
   if (sub === 'pull') return cmdConvPull(ctx, args, f);
 
   if (sub === 'feed') {
@@ -13196,6 +13286,7 @@ async function cmdConv(ctx, rest) {
   if (sub === 'status') {
     const st = _convindex.status(ctx);
     const orphanRawRows = _convforget.countOrphanRawRows(ctx);
+    st.backup = _convbackup.status(ctx);
     st.orphanRawRows = orphanRawRows;
     if (st.raw) st.raw.orphanRows = orphanRawRows;
     if (JSON_MODE) return jsonOut(st);
@@ -13223,6 +13314,11 @@ async function cmdConv(ctx, rest) {
         ' messages',
     );
     print('  ' + (s.chunks || 0) + ' chunks · ' + fmtBytes(s.bytes || 0));
+    if (st.backup) {
+      const when = st.backup.lastOk ? convWhen(st.backup.lastOk) + ' ago' : 'none yet';
+      const bad = st.backup.late || st.backup.error;
+      print('  backup: ' + (bad ? style.warn(when) : when) + (st.backup.error ? ' · ' + st.backup.error : ''));
+    }
     if (st.scan) {
       const sc = st.scan;
       print(
@@ -14582,6 +14678,8 @@ async function cmdConv(ctx, rest) {
       return;
     }
     print(style.ok('✅') + ' removed from the index: ' + what);
+    if (_convbackup.status(ctx))
+      print(style.dim('   backups made before still hold it, until newer ones have taken their place'));
     if (res.copies.length) print('   its copy is put aside, --undo brings it back: ' + res.copies.join(', '));
     if (res.onlyCopy) print('   its own file was gone already: only the Trash holds it now');
     else print(style.dim('   to take it back: keyflip conv forget ' + res.id + ' --undo, then keyflip conv index'));

@@ -20,6 +20,7 @@ import * as _chains from './chains.js';
 import * as _memory from './memory.js';
 import * as _profiles from './profiles.js';
 import * as _retention from './retention.js';
+import * as _convbackup from './convbackup.js';
 import * as _threads from './threads.js';
 import * as _sessionage from './sessionage.js';
 import * as _instances from './instances.js';
@@ -97,6 +98,7 @@ async function diagnose(ctx, opts) {
   chainsCheck(ctx, add);
   emptyProjectsCheck(ctx, add);
   retentionCheck(ctx, add);
+  conversationBackup(ctx, add);
   quotaPressure(ctx, add);
   choreProvider(ctx, add);
   tokenRenewalCheck(ctx, add, opts);
@@ -803,6 +805,20 @@ function retentionCheck(ctx, add) {
       }),
     },
   );
+}
+
+// Only when a folder is set (`conv.backupDir`): a backup that stopped days ago is found out when it is needed.
+function conversationBackup(ctx, add) {
+  let s;
+  try {
+    s = _convbackup.status(ctx);
+  } catch {
+    return;
+  }
+  if (!s) return;
+  const last = s.lastOk ? 'last one ' + humanAge(Date.parse(ctx.now()) - Date.parse(s.lastOk)) + ' ago' : 'none yet';
+  if (!s.late) return add('conversation backup', true, last);
+  add('conversation backup', 'warn', last + (s.error ? ' (' + s.error + ')' : ''), 'keyflip conv backup');
 }
 
 function quotaPressure(ctx, add) {

@@ -12796,6 +12796,7 @@ const IMAGE_SEARCH_INSTRUCTION = _imagevec.SEARCH_INSTRUCTION;
 
 const forgottenPath = _convforget.forgottenPath;
 const readForgotten = _convforget.readForgotten;
+const writeForgotten = _convforget.writeForgotten;
 
 export {
   exportEmbedInput,
@@ -12847,6 +12848,7 @@ export {
   forget,
   forgottenPath,
   readForgotten,
+  writeForgotten,
   forgottenKeysOf,
   forgottenChats,
   leftOnDiskText,
@@ -12865,6 +12867,9 @@ export {
   acquireEmbedLock,
   writeEmbedLock as _writeEmbedLock,
   acquireBuildLock as _acquireBuildLock,
+  releaseBuildLock as _releaseBuildLock,
+  releaseEmbedLock as _releaseEmbedLock,
+  releaseRawLock as _releaseRawLock,
   acquireRawLock as _acquireRawLock,
   acquireRawShardSliceLock as _acquireRawShardSliceLock,
   withLockFile as _withLockFile,

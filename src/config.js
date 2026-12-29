@@ -563,6 +563,25 @@ SCHEMA['conv.raw'] = {
   default: true,
   help: 'Keep the raw layer (conv-index/raw/): tool inputs and outputs, thinking text and other content the conversation index leaves out, scrubbed of secrets and personal data, each item stored once. Searched only with `conv search --raw` (MCP raw: true). Off = `conv index` leaves it as it is.',
 };
+SCHEMA['conv.backupDir'] = {
+  type: 'string',
+  default: '',
+  help: 'Folder for backups of the conversation index, its pictures and files, pulled chats and archived sessions (empty = off). Absolute path, best on another disk; it is plain text there too, so not a folder that a cloud service copies. `conv index` makes one when the last is older than conv.backupEveryHours; `keyflip conv backup` makes one now.',
+};
+SCHEMA['conv.backupEveryHours'] = {
+  type: 'int',
+  default: 24,
+  min: 1,
+  max: 720,
+  help: 'How old the last backup in conv.backupDir may be before an index run makes the next one (hours).',
+};
+SCHEMA['conv.backupKeep'] = {
+  type: 'int',
+  default: 7,
+  min: 1,
+  max: 365,
+  help: 'How many backups stay in conv.backupDir. Unchanged files are shared between them; on a disk without hard links only two are kept.',
+};
 SCHEMA['conv.keepDeleted'] = {
   type: 'bool',
   default: true,
