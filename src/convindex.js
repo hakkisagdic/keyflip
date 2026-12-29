@@ -311,12 +311,14 @@ function hashText(text) {
 
 function readMeta(ctx) {
   try {
-    return usableMeta(JSON.parse(fs.readFileSync(metaPath(ctx), 'utf8')));
+    const m = JSON.parse(fs.readFileSync(metaPath(ctx), 'utf8'));
+    // One of another keyflip version is no damage: it is made anew, not taken from an older copy.
+    if (m && m.schemaVersion) return usableMeta(m);
   } catch (e) {
-    // No index yet, or a file that is no JSON any more. The rows of conversations whose app deleted them stand nowhere
-    // else, so the copy from before the last write is read then.
-    if (!(e instanceof SyntaxError)) return null;
+    if (!(e instanceof SyntaxError) && e.code !== 'ENOENT') return null;
   }
+  // No index yet, or its file is gone or damaged. The rows of conversations whose app deleted them stand nowhere else, so
+  // the copy from before the last write is read then.
   try {
     return usableMeta(JSON.parse(fs.readFileSync(prevMetaPath(ctx), 'utf8')));
   } catch {
@@ -680,7 +682,7 @@ function writeMetaFile(ctx, meta, keepPrevious) {
   const prev = prevMetaPath(ctx);
   try {
     if (!keepPrevious) fs.rmSync(prev, { force: true });
-    else if (endsWhole(file)) {
+    else if (looksWhole(file)) {
       const tmp = prev + '.' + process.pid + '.tmp';
       fs.rmSync(tmp, { force: true });
       fs.linkSync(file, tmp);
@@ -693,8 +695,8 @@ function writeMetaFile(ctx, meta, keepPrevious) {
   _convsummary.writeMeta(metaPath(ctx), _convsummary.stampOf(metaPath(ctx)), meta, keyOf);
 }
 
-// Does a JSON file look whole? A look at its last bytes: a cut one does not end so, and must not replace a good copy.
-function endsWhole(file) {
+// Does a meta.json look whole? A look at its first and last bytes: a cut or emptied one must not replace a good copy.
+function looksWhole(file) {
   let fd;
   try {
     fd = fs.openSync(file, 'r');
@@ -703,9 +705,12 @@ function endsWhole(file) {
   }
   try {
     const size = fs.fstatSync(fd).size;
-    const buf = Buffer.alloc(Math.min(8, size));
-    fs.readSync(fd, buf, 0, buf.length, size - buf.length);
-    return /\}\s*$/.test(buf.toString('latin1'));
+    const part = (from, n) => {
+      const buf = Buffer.alloc(Math.min(n, size));
+      fs.readSync(fd, buf, 0, buf.length, from);
+      return buf.toString('latin1');
+    };
+    return part(0, 200).includes('"schemaVersion"') && /\}\s*$/.test(part(Math.max(0, size - 8), 8));
   } finally {
     fs.closeSync(fd);
   }
@@ -6447,13 +6452,18 @@ function rawFromFiles(ctx, rctx) {
     const cFile = chunkPath(rctx, id);
     const rFile = rawRefsPath(rctx, id);
     if (!row || (!fs.existsSync(cFile) && !fs.existsSync(rFile))) continue;
-    const seen = rawChunksOf(cFile, stored);
-    const items = fs.existsSync(rFile) ? rawRefCount(rFile) : seen.items;
+    const seen = rawChunksOf(cFile);
+    for (const k16 of seen.held) stored.add(k16);
+    const listed = fs.existsSync(rFile);
+    const items = listed ? rawRefCount(rFile) : seen.items;
+    // The end of the file is lost, also where it was cut between two lines: the list of its items names more then. The row
+    // of another scheme makes the next read of the source start the file over; without a source, what is left stays.
+    const short = seen.torn || !listed || [...rawOwned(rFile)].some((h) => !seen.held.has(k16Of(h)));
     sources[id] = Object.assign(
       {
         id: id,
         key: conversations.sourceKey(row),
-        rawScheme: RAW_SCHEME,
+        rawScheme: short ? 0 : RAW_SCHEME,
         path: row.path,
         mtimeMs: 0,
         size: 0,
@@ -6484,9 +6494,10 @@ function rawFromFiles(ctx, rctx) {
   return meta;
 }
 
-// One raw chunk file: whole lines, their bytes, items and characters. The items go into `stored`.
-function rawChunksOf(file, stored) {
-  const out = { chunks: 0, bytes: 0, items: 0, chars: 0 };
+// One raw chunk file: whole lines, their bytes, items and characters, and which items it holds. The last one of a file that
+// is cut (`torn`) is not among them: a part of it can be missing, so a conversation that has it writes it again.
+function rawChunksOf(file) {
+  const out = { chunks: 0, bytes: 0, items: 0, chars: 0, torn: false, held: new Set() };
   let fd;
   try {
     fd = fs.openSync(file, 'r');
@@ -6499,7 +6510,7 @@ function rawChunksOf(file, stored) {
     if (c.ih !== last) {
       last = c.ih;
       out.items++;
-      stored.add(k16Of(String(c.ih)));
+      out.held.add(k16Of(String(c.ih)));
     }
     out.chars += String(c.text || '').length;
   };
@@ -6518,11 +6529,13 @@ function rawChunksOf(file, stored) {
       }
       carry = Buffer.from(part);
     }
+    out.torn = carry.length > 0;
   } catch {
-    /* a line that cannot be read ends the file here */
+    out.torn = true; // a line that cannot be read ends the file here
   } finally {
     fs.closeSync(fd);
   }
+  if (out.torn && last !== null) out.held.delete(k16Of(String(last)));
   return out;
 }
 
@@ -6656,6 +6669,7 @@ function rawOpen(ctx, rctx, t, env) {
   let keptVec = null;
   let present = new Set();
   let rewritable = new Set();
+  let ownedLost = false;
   const sameRow = !!rr && rr.key === key && rr.rawScheme === RAW_SCHEME;
   // A row of this id written for another source key (the conversation moved: archived, restored) still owns its
   // items: they are written again below, not counted as held elsewhere.
@@ -6678,6 +6692,8 @@ function rawOpen(ctx, rctx, t, env) {
     // No committed row for this source, or its files are shorter than committed (lost): start the files over,
     // writing again every item this conversation owned. Its vectors described the old files: they go too.
     rewritable = owned;
+    // The list of what it owned is gone too: then nothing tells which items another conversation holds, so all are written.
+    ownedLost = !!rr && owned.size < (rr.owned || 0);
     for (const f of [cFile, tFile, vFile, xFile]) fs.rmSync(f, { force: true });
     dropSourceVectorsAllSpaces(rctx, id);
   }
@@ -6740,7 +6756,7 @@ function rawOpen(ctx, rctx, t, env) {
     }
     let o = 0;
     if (present.has(full)) o = 1;
-    else if (env.stored.has(k16) && !rewritable.has(full)) duplicates++;
+    else if (env.stored.has(k16) && !ownedLost && !rewritable.has(full)) duplicates++;
     else {
       const sc = env.scrub(it.text);
       redacted += sc.redacted;
