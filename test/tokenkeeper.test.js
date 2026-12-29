@@ -863,6 +863,17 @@ test('12. formatTokenStatusLine renders valid OAuth, expired failed OAuth, and l
     'token: EXPIRED 3h ago · refresh failed 11:44 (refresh token rejected) — run: keyflip login yahoo',
   );
 
+  // An expired token that can still be renewed needs no sign-in.
+  const gone = { account: 'yahoo', tokenKind: 'oauth', tokenExpiresAtMs: Date.parse('2026-11-13T08:44:00.000Z') };
+  const say = (more, opts) =>
+    tokenkeeper.formatTokenStatusLine(Object.assign({}, gone, more), Object.assign({ nowMs: nowMs, utc: true }, opts));
+  assert.strictEqual(say({ refreshable: true }), 'token: EXPIRED 3h ago — run: keyflip refresh yahoo');
+  assert.strictEqual(
+    say({ refreshable: true }, { isLive: true }),
+    'token: EXPIRED 3h ago — Claude Code renews it when it is used',
+  );
+  assert.strictEqual(say({ refreshable: false }), 'token: EXPIRED 3h ago — run: keyflip login yahoo');
+
   // 3) Long-lived token
   const llLine = tokenkeeper.formatTokenStatusLine(
     {

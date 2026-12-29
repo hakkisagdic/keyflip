@@ -1067,7 +1067,9 @@ function formatTokenStatusLine(info, opts) {
         : '';
     tail = ' · refresh failed' + atStr + ' (' + detail + ')' + loginHint;
   } else if (isExpired && info.account) {
-    tail = ' — run: keyflip login ' + info.account;
+    // Nobody refused it yet, so it needs no sign-in: Claude Code renews its own login, this command a saved one.
+    if (!info.refreshable) tail = ' — run: keyflip login ' + info.account;
+    else tail = opts.isLive ? ' — Claude Code renews it when it is used' : ' — run: keyflip refresh ' + info.account;
   }
 
   return head + tail;

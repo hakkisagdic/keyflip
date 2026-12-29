@@ -972,3 +972,15 @@ test('quota: a Keychain read gets no more time than the budget has left', async 
   assert.deepStrictEqual(limits, [5000, 1000]);
   assert.strictEqual(marked, true);
 });
+
+test('renderText says in which time zone a reset stands, as `keyflip pools` does', function () {
+  const row = {
+    tool: 'claude',
+    account: 'a',
+    pool: 'weekly',
+    used: 34,
+    left: 66,
+    resetsAt: '2027-01-01T09:08:00.000Z',
+  };
+  assert.match(quotatable.renderText([row]), /resets 1 Jan 09:08 UTC/);
+});

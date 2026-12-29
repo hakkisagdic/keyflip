@@ -1772,7 +1772,7 @@ function fmtResetUtc(iso) {
   const mon = MONTHS[d.getUTCMonth()];
   const hh = String(d.getUTCHours()).padStart(2, '0');
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
-  return day + ' ' + mon + ' ' + hh + ':' + mm;
+  return day + ' ' + mon + ' ' + hh + ':' + mm + ' UTC'; // as `keyflip pools` writes it
 }
 
 function fmtAge(ageSeconds) {

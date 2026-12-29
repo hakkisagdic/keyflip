@@ -18776,7 +18776,7 @@ async function cmdStatus(ctx, rest) {
           : ''),
     );
     if (cliEmail || tokInfo.tokenKind !== 'none') {
-      print('  ' + oauth.formatTokenStatusLine(tokInfo));
+      print('  ' + oauth.formatTokenStatusLine(tokInfo, { isLive: true }));
     }
     if (id && id.source === 'label' && id.hasLive)
       print(
@@ -19391,6 +19391,7 @@ async function cmdAdd(ctx, rest) {
   if (cliRefused) fail('CLI login NOT saved: ' + cliErr);
   if (cliRefused && !appRes.ok) return;
 
+  if (appRes.reason === 'no-desktop-config') appRes.needName = false; // no app here, so none that is signed in
   if (!cliRes && !appRes.ok) {
     if (appRes.slotMismatch) return fail('Desktop app login not saved: ' + appRes.reason);
     if (appRes.needName) {
@@ -23863,7 +23864,13 @@ async function cmdList(ctx, rest) {
       let usageCol = '';
       if (infos) {
         const info = infos[e.name] || {};
-        usageCol = '   [' + (info.status === 'ok' ? usagemod.fmt(info.usage) : info.status || '?') + ']';
+        // Not read just now: the last reading says more than the word alone, with its age beside it.
+        const last = info.status !== 'ok' && info.lastGood && info.lastGoodAt;
+        usageCol =
+          '   [' +
+          (info.status === 'ok' ? usagemod.fmt(info.usage) : info.status || '?') +
+          (last ? ', ' + oauth.formatDurationCompact(Date.now() - last) + ' ago: ' + usagemod.fmt(info.lastGood) : '') +
+          ']';
       }
       print(
         ' ' +
@@ -23880,7 +23887,7 @@ async function cmdList(ctx, rest) {
           ']' +
           usageCol +
           '   ' +
-          oauth.formatTokenStatusLine(tok) +
+          oauth.formatTokenStatusLine(tok, { isLive: !!e.active }) +
           (e.enabled === false ? '   [disabled]' : '') +
           (e.duplicateOf ? '   [duplicate of ' + e.duplicateOf + ']' : '') +
           (now.length ? '   ← active: ' + now.join(' + ') : ''),
@@ -23912,7 +23919,7 @@ async function cmdList(ctx, rest) {
                 'keyflip add ' +
                   (staleSt.profile || _sessionage.profileForOrg(ctx.configDir, staleSt.org) || appActive),
               )
-            : liveApp && !liveApp.signedIn
+            : liveApp && !liveApp.signedIn && fs.existsSync(ctx.appDataDir || '')
               ? style.dim('  (signed out on disk — it will open on its sign-in screen; see `keyflip doctor`)')
               : '')
         : ''),
@@ -24957,9 +24964,8 @@ async function dispatch(ctx, cmd, rest) {
           return withLock(ctx, function () {
             return cmdSwitch(ctx, [cmd].concat(rest));
           });
-        process.stderr.write("keyflip: unknown command or account '" + cmd + "'\n\n");
-        usage();
-        process.exitCode = 1;
+        // Not the whole reference: it is some 500 lines long and pushed this line off the screen.
+        fail("unknown command or account '" + cmd + "' — accounts: keyflip list, commands: keyflip help");
         return;
       }
     }

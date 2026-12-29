@@ -203,3 +203,35 @@ test('a command without a dry run refuses --dry-run and does nothing', function 
 function read(f) {
   return fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null;
 }
+
+test('without a desktop app nothing speaks of its sign-in', function () {
+  const home = setupHome();
+  for (const args of [['add', 'alice'], ['list']]) {
+    const r = run(home, args);
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr, /The desktop app is signed in|signed out on disk/, args[0]);
+  }
+});
+
+test('list --usage shows the last reading and its age while the endpoint cannot be asked', function () {
+  const home = setupHome();
+  run(home, ['add', 'alice']);
+  const at = Date.now() - 20 * 60000;
+  const soon = new Date(Date.now() + 3600000).toISOString();
+  const w = (pct) => ({ pct: pct, resetsAt: soon });
+  const last = { fiveHour: w(41), sevenDay: w(63) };
+  fs.writeFileSync(
+    path.join(home, '.config', 'keyflip', '.usage-cache.json'),
+    JSON.stringify({
+      alice: {
+        at: Date.now() - 1000,
+        status: 'throttled',
+        usage: null,
+        lastGood: last,
+        lastGoodAt: at,
+        throttle: { until: Date.now() + 600000, strikes: 1 },
+      },
+    }),
+  );
+  assert.match(run(home, ['list', '--usage']).stdout, /\[throttled, 20m ago: 5h 41% · 7d 63%\]/);
+});
