@@ -77,7 +77,8 @@ for (const named of [true, false]) {
       const bits = path.join(convindex.spaceDir(ctx, convindex.buildSpaceOf(ctx).hash), 'bits.bin');
       const oldBits = fs.readFileSync(bits);
       write(ctx, 'grown', c.texts);
-      await build(ctx, { embed: false });
+      // Off: with it, a chat that only lost text keeps the row it had, and there would be no change to follow here.
+      await build(ctx, { embed: false, keepDeleted: false });
 
       const n = c.texts.length;
       const st = convindex.status(ctx);

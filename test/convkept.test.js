@@ -427,3 +427,82 @@ test('the copy of meta.json does not outlive a forgotten chat', async (t) => {
   assert.strictEqual(convindex.forget(ctx, 'claude:local:' + SID, { confirm: true }).removed, true);
   assert.strictEqual(fs.existsSync(prev), false);
 });
+
+test('a chat that its app empties or cuts short keeps what the index had, until something new is written in it', async (t) => {
+  for (const left of [0, 1, 2]) {
+    const ctx = start(t);
+    const rows = plain().concat(agent('Zebras also rest near a quokka.'));
+    write(ctx, rows);
+    await index(ctx);
+    const file = chatFile(ctx);
+    fs.writeFileSync(
+      file,
+      left
+        ? rows
+            .slice(0, left)
+            .map((r) => JSON.stringify(r) + '\n')
+            .join('')
+        : '{"type":"file-history-snapshot"}\n',
+    );
+    assert.strictEqual((await index(ctx)).held, 1, String(left));
+    for (let run = 0; run < 2; run++) {
+      assert.strictEqual((await hits(ctx, 'quokka')).length, 1, left + ' ' + run);
+      assert.strictEqual((await hits(ctx, 'panda', true)).length, 1, left + ' ' + run);
+      const v = verify(ctx);
+      assert.deepStrictEqual([v.ok, v.gaps], [true, []]);
+      await index(ctx);
+    }
+    // A lost chunk file is still told.
+    const chunks = convindex.chunkPath(ctx, Object.keys(convindex.readMeta(ctx).sources)[0]);
+    const body = fs.readFileSync(chunks);
+    fs.writeFileSync(chunks, '');
+    assert.strictEqual(verify(ctx).ok, false);
+    fs.writeFileSync(chunks, body);
+    if (left === 2) {
+      fs.appendFileSync(file, JSON.stringify(user('And a wombat?')) + '\n');
+      await index(ctx);
+      assert.strictEqual((await hits(ctx, 'wombat')).length, 1);
+      assert.strictEqual(verify(ctx).ok, true);
+    } else {
+      fs.rmSync(file);
+      await index(ctx);
+      assert.strictEqual((await hits(ctx, 'quokka')).length, 1, String(left));
+    }
+  }
+  const off = start(t);
+  write(off, plain());
+  await index(off);
+  fs.writeFileSync(chatFile(off), '');
+  await index(off, { keepDeleted: false });
+  assert.strictEqual((await hits(off, 'zebras')).length, 0);
+});
+
+test('conv verify looks at the files of a chat whose source is gone: its chunks, its images and its raw file', async (t) => {
+  const ctx = start(t);
+  const picture = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } };
+  write(ctx, plain().concat(user([{ type: 'text', text: 'Look.' }, picture])));
+  await index(ctx);
+  fs.rmSync(chatFile(ctx));
+  await index(ctx);
+  assert.deepStrictEqual([verify(ctx).ok, verify(ctx).indexOnly], [true, 1]);
+  const id = Object.keys(convindex.readMeta(ctx).sources)[0];
+  const store = _images.storeDir(ctx.configDir);
+  const image = fs
+    .readdirSync(store, { recursive: true })
+    .map((f) => path.join(store, String(f)))
+    .find((f) => fs.statSync(f).isFile());
+  const files = {
+    chunks: convindex.chunkPath(ctx, id),
+    'image-store': String(image),
+    raw: convindex.chunkPath(convindex.rawCtx(ctx), id),
+  };
+  for (const [kind, file] of Object.entries(files)) {
+    const body = fs.readFileSync(file);
+    fs.rmSync(file);
+    const v = verify(ctx);
+    assert.strictEqual(v.ok, false, kind);
+    assert.ok(v.gaps[0].gone && v.gaps[0].kinds.includes(kind), kind + ': ' + v.gaps[0].kinds);
+    fs.writeFileSync(file, body);
+    assert.strictEqual(verify(ctx).ok, true, kind);
+  }
+});

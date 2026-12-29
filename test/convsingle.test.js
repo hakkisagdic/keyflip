@@ -60,7 +60,7 @@ const embedMain = (ctx, s, extra) => convindex.build(ctx, Object.assign({ embed:
 const embedRaw = (ctx, s) => convindex.embedRaw(ctx, { duty: 100, sleep: async () => {}, post: s.post });
 const oldFiles = (ctx) =>
   [path.join(convindex.dirOf(ctx), 'vectors'), path.join(convindex.dirOf(ctx), 'raw', 'vectors')].flatMap((d) =>
-    fs.existsSync(d) ? fs.readdirSync(d) : [],
+    fs.existsSync(d) ? fs.readdirSync(d).filter((f) => f !== '.DS_Store') : [],
   );
 
 // Both layers embedded with both models, then the vector files of the first one are gone.
@@ -79,7 +79,10 @@ async function single(t, how) {
   assert.ok(oldFiles(ctx).length >= 8, 'the first model has files in both layers');
   for (const d of [path.join(dir, 'vectors'), path.join(dir, 'raw', 'vectors')]) {
     if (how === 'directories') fs.rmSync(d, { recursive: true });
-    else fs.readdirSync(d).forEach((f) => fs.rmSync(path.join(d, f)));
+    else {
+      fs.readdirSync(d).forEach((f) => fs.rmSync(path.join(d, f)));
+      fs.writeFileSync(path.join(d, '.DS_Store'), 'Finder'); // the Finder leaves one where files were deleted
+    }
   }
   return ctx;
 }
@@ -129,7 +132,7 @@ test('one store and its server is down: words answer, and the result says that t
 });
 
 test('no model is set after the deletion: the index job does not fill the index with the default model again', async (t) => {
-  const ctx = await single(t, 'directories');
+  const ctx = await single(t, 'files');
   use(ctx, null);
   writeChat(ctx, 1, ['dates']);
   const s = servers();

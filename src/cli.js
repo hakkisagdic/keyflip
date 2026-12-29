@@ -12994,7 +12994,7 @@ function cmdConvVerify(ctx, args, f) {
     });
     const rest = r.stores.length - VERIFY_GAP_LIST;
     if (rest > 0) print(style.dim('  … and ' + rest + ' more (--json lists them).'));
-    if (!r.totals.gaps) return;
+    if (!r.totals.gaps && !r.gaps.length) return;
   }
   if (r.ok) {
     print(
@@ -13008,7 +13008,7 @@ function cmdConvVerify(ctx, args, f) {
   print(
     style.warn('⚠') +
       ' ' +
-      r.totals.gaps +
+      (r.gaps.length + r.gapsDropped) +
       ' conversation(s) with a gap: ' +
       Object.keys(r.gapKinds)
         .map((k) => k + ' ' + r.gapKinds[k])
@@ -13024,11 +13024,17 @@ function cmdConvVerify(ctx, args, f) {
     if (g.deferred) nums.push('deferred: ' + g.deferred);
     if (g.error) nums.push(g.error);
     if (g.tooLarge) nums.push(convIndexedToText(g.indexedTo));
+    if (g.gone) nums.push('its source is gone');
     print('  ' + g.id + '  ' + g.kinds.join(',') + (nums.length ? style.dim('  (' + nums.join('; ') + ')') : ''));
   });
   const more = r.gaps.length - Math.min(r.gaps.length, VERIFY_GAP_LIST) + r.gapsDropped;
   if (more > 0) print(style.dim('  … and ' + more + ' more (--json lists up to ' + _convverify.MAX_GAPS + ').'));
-  print(style.dim('  Fill the index: keyflip conv index   ·   then check again: keyflip conv verify'));
+  if (r.gaps.some((g) => g.gone))
+    print(
+      style.dim('  What an index lost of a conversation whose source is gone comes back only from a backup of it.'),
+    );
+  if (r.gaps.some((g) => !g.gone))
+    print(style.dim('  Fill the index: keyflip conv index   ·   then check again: keyflip conv verify'));
 }
 
 // The line of `conv status` for a Warp file on this Mac whose copy is missing or behind.

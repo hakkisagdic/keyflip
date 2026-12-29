@@ -2031,7 +2031,7 @@ test('withMetaLock never steals a meta.lock held by a live process even when its
   }
 });
 
-test('a source that shrinks to zero messages removes its row and deletes its orphaned chunk, vector, and token files', async function () {
+test('with keepDeleted off, a source that shrinks to zero messages removes its row and deletes its orphaned chunk, vector, and token files', async function () {
   // Round 5 LOW 2:
   // When a previously indexed conversation is truncated/emptied so it parses to 0 messages,
   // the empty-source branch in build() must also queue its id in pendingDeletes so its chunk,
@@ -2056,7 +2056,7 @@ test('a source that shrinks to zero messages removes its row and deletes its orp
   const future = new Date(Date.now() + 60000);
   fs.utimesSync(file, future, future);
 
-  const r = await convindex.build(ctx, {});
+  const r = await convindex.build(ctx, { keepDeleted: false });
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.empty, 1);
   assert.strictEqual(r.removed, 1);

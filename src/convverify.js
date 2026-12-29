@@ -214,6 +214,55 @@ function leftOutReason(ctx, src, res, opts) {
   return writtenLately(ctx, src, res.indexedMs, opts) ? 'writing' : null;
 }
 
+// What the index's own records of a row lack, without a look at its source: the chunk file, the images, the raw items.
+function recordGaps(ctx, idx, row, rr, kinds, detail) {
+  const chunksOk = !!row && row.chunks > 0 && convindex.chunkBytesOk(ctx, row);
+  if (!chunksOk) kinds.push('chunks');
+  const want = row.images || 0;
+  if (want) {
+    const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
+    if (named.size !== want) {
+      kinds.push('images');
+      detail.images = { source: want, index: named.size };
+    }
+    let notStored = 0;
+    for (const [h, mt] of named) if (!_images.storeFind(idx.storeDir, h, mt)) notStored++;
+    if (notStored) {
+      kinds.push('image-store');
+      detail.imagesNotStored = notStored;
+    }
+  }
+  if (idx.rawOn && rr && rr.items) {
+    const refs = rawRefHashes(idx.rctx, rr.id) || [];
+    const stored = idx.stored();
+    const missing = refs.length < rr.items ? rr.items - refs.length : 0;
+    let notStored = 0;
+    for (const h of new Set(refs)) if (!stored.has(k16Of(h))) notStored++;
+    if (missing || notStored) {
+      kinds.push('raw');
+      detail.raw = { items: rr.items, missing: missing + notStored };
+    }
+  }
+}
+
+// A chat whose source is gone: the index is the only place that has it, so its files are looked at. A raw file that is
+// shorter than its row says, or was cut before its row was made anew (rawFromFiles), lost items for good.
+function checkGone(ctx, idx, row) {
+  const kinds = [];
+  const detail = {};
+  const rr = idx.rawMeta ? idx.rawMeta.sources[row.id] || null : null;
+  recordGaps(ctx, idx, row, rr, kinds, detail);
+  if (idx.rawOn && rr && rr.chunks && (rr.rawScheme !== convindex.RAW_SCHEME || !rawFileWhole(idx, rr))) {
+    if (!kinds.includes('raw')) kinds.push('raw');
+  }
+  if (!kinds.length) return null;
+  return Object.assign(
+    { id: row.id, app: row.app || null, file: path.basename(String(row.path || '')), kinds: kinds, gone: true },
+    row.surface === 'subagent' ? { surface: 'subagent' } : {},
+    detail,
+  );
+}
+
 // Check one source. Returns { id, gap: null | {...}, counted: {...} }.
 function checkSource(ctx, idx, src, opts) {
   const key = conversations.sourceKey(src);
@@ -288,32 +337,7 @@ function checkSource(ctx, idx, src, opts) {
     (!idx.rawOn || rawRowFresh(idx, rr, src, key));
   // The checks from the index's own records (they were made from these bytes).
   const checkRecords = () => {
-    if (!chunksOk) kinds.push('chunks');
-    const want = row.images || 0;
-    if (want) {
-      const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
-      if (named.size !== want) {
-        kinds.push('images');
-        detail.images = { source: want, index: named.size };
-      }
-      let notStored = 0;
-      for (const [h, mt] of named) if (!_images.storeFind(idx.storeDir, h, mt)) notStored++;
-      if (notStored) {
-        kinds.push('image-store');
-        detail.imagesNotStored = notStored;
-      }
-    }
-    if (idx.rawOn && rr && rr.items) {
-      const refs = rawRefHashes(idx.rctx, rr.id) || [];
-      const stored = idx.stored();
-      const missing = refs.length < rr.items ? rr.items - refs.length : 0;
-      let notStored = 0;
-      for (const h of new Set(refs)) if (!stored.has(k16Of(h))) notStored++;
-      if (missing || notStored) {
-        kinds.push('raw');
-        detail.raw = { items: rr.items, missing: missing + notStored };
-      }
-    }
+    recordGaps(ctx, idx, row, rr, kinds, detail);
     intact = !kinds.length;
   };
   if (!opts.deep && !livePrefix && unchanged) {
@@ -350,6 +374,11 @@ function checkSource(ctx, idx, src, opts) {
     detail.error = String((e && e.message) || e)
       .split('\n')[0]
       .slice(0, 160);
+    return done();
+  }
+  // The chat was emptied or cut short in the app, and the index kept what it had: its own records are the measure.
+  if (row && row.held && row.held.mtimeMs === src.mtimeMs && row.held.size === src.size) {
+    checkRecords();
     return done();
   }
   id = row ? row.id : conv.id;
@@ -436,6 +465,12 @@ function verify(ctx, opts) {
       .concat((sources.storeWarnings || []).map((s) => ({ app: s.app, path: s.path, error: s.error, part: true }))),
   };
   if (report.stores.length) report.ok = false;
+  const addGap = (gap) => {
+    report.ok = false;
+    gap.kinds.forEach((k) => (report.gapKinds[k] = (report.gapKinds[k] || 0) + 1));
+    if (report.gaps.length < maxGaps) report.gaps.push(gap);
+    else report.gapsDropped++;
+  };
   // Without an index there is nothing that could be a few minutes behind.
   const strict = Array.isArray(opts.sources) || !idx.meta;
   const seenRows = new Set();
@@ -463,17 +498,18 @@ function verify(ctx, opts) {
     }
     if (why) {
       if (report.leftOut.length < maxGaps) report.leftOut.push(Object.assign({ reason: why }, res.gap));
-    } else if (res.gap) {
-      report.ok = false;
-      res.gap.kinds.forEach((k) => (report.gapKinds[k] = (report.gapKinds[k] || 0) + 1));
-      if (report.gaps.length < maxGaps) report.gaps.push(res.gap);
-      else report.gapsDropped++;
-    }
+    } else if (res.gap) addGap(res.gap);
   }
-  // Conversations only the index holds now (their source is gone): kept, and not a gap.
+  // Conversations only the index holds now (their source is gone): kept, and not a gap while their own files are whole.
   if (!Array.isArray(opts.sources) && !(opts.apps && opts.apps.length) && !opts.excludeSubagents && idx.meta) {
     let indexOnly = 0;
-    for (const id of Object.keys(idx.meta.sources)) if (!seenRows.has(id)) indexOnly++;
+    for (const id of Object.keys(idx.meta.sources)) {
+      if (seenRows.has(id)) continue;
+      indexOnly++;
+      const row = idx.meta.sources[id];
+      const gap = row && row.id === id ? checkGone(ctx, idx, row) : null;
+      if (gap) addGap(gap);
+    }
     report.indexOnly = indexOnly;
   }
   return report;

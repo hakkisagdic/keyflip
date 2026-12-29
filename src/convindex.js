@@ -1885,11 +1885,13 @@ function spaceOf(opts, ctx) {
   return buildSpaceOf(ctx, opts);
 }
 
+// Is there a vector file in this folder? Another file, like the one the Finder leaves in it, is none.
 function hasFiles(dir) {
   try {
     const d = fs.opendirSync(dir);
     try {
-      return d.readSync() !== null;
+      for (let e = d.readSync(); e; e = d.readSync()) if (/\.f(32|16)$/.test(e.name)) return true;
+      return false;
     } finally {
       d.closeSync();
     }
@@ -5063,6 +5065,8 @@ async function buildRun(ctx, opts, box) {
   const deferredKeys = new Set();
   const unreadableKeys = new Set();
   const emptyKeys = new Set();
+  // Chats whose source only lost text since the last run: the index keeps what it has (holdRow).
+  const heldKeys = new Set();
   const report = {
     ok: true,
     candidateSources: sources.length,
@@ -5161,6 +5165,21 @@ async function buildRun(ctx, opts, box) {
     }
     claimed.set(id, srcKey);
     return id;
+  }
+  // The app emptied a chat, or cut it short, and wrote nothing new in it: like the row of a file that is gone, this one
+  // may be the last copy. `held` is the state of the source it was kept for (conv verify asks). Only a source that changed
+  // on disk counts: words that this version of keyflip reads in another way are no loss.
+  function holdRow(src, srcKey, prev, rawSessions) {
+    if (!keepDeleted || !prev || !prev.id || !(prev.chunks > 0) || next[prev.id]) return false;
+    if (prev.scheme !== ID_SCHEME || prev.chunkScheme !== CHUNK_SCHEME || !chunkBytesOk(ctx, prev)) return false;
+    if (prev.mtimeMs === src.mtimeMs && prev.size === src.size) return false;
+    if (claimId(prev.id, srcKey) !== prev.id) return false;
+    if (rawSessions) rawSessions.drop(srcKey);
+    heldKeys.add(srcKey);
+    next[prev.id] = Object.assign({}, prev, { held: { mtimeMs: src.mtimeMs, size: src.size } });
+    report.held = (report.held || 0) + 1;
+    pendingEnsureTokens.push(prev.id);
+    return true;
   }
   // An unchanged conversation in the index keeps its id although the scan now reaches it last: those sources claim
   // their ids up front, so a newcomer with the same id gets the derived one (and is reported), not them. A changed
@@ -5532,6 +5551,7 @@ async function buildRun(ctx, opts, box) {
         const bytes = conv.messages.reduce((n, m) => n + Buffer.byteLength(m.text || ''), 0);
         if (!conv.messages.length) {
           report.empty++;
+          if (holdRow(src, srcKey, prev, rawJoint)) continue;
           emptyKeys.add(srcKey);
           if (prev && prev.id && !next[prev.id]) {
             removedIds.add(prev.id);
@@ -5719,6 +5739,7 @@ async function buildRun(ctx, opts, box) {
           pendingEnsureTokens.push(id);
           continue;
         }
+        if (sameOwner && onlyLost(ctx, id, chunks) && holdRow(src, srcKey, had, rawJoint)) continue;
         const entry = {
           id: id,
           scheme: ID_SCHEME,
@@ -6105,7 +6126,7 @@ async function buildRun(ctx, opts, box) {
       report.raw = await buildRaw(ctx, {
         sources: sources,
         rows: next,
-        skipKeys: deferredKeys,
+        skipKeys: new Set([...deferredKeys, ...heldKeys]),
         forgotten: forgotten,
         guard: guard,
         opts: opts,
@@ -6889,6 +6910,17 @@ function rawOpen(ctx, rctx, t, env) {
     };
   };
   return { sink: sink, finish: finish, abort: abort };
+}
+
+// Does the index hold every word of these chunks, and more? The last one can end earlier than the one it was then.
+function onlyLost(ctx, id, chunks) {
+  const old = readChunks(chunkPath(ctx, id));
+  if (chunks.length > old.length) return false;
+  const last = chunks.length - 1;
+  for (let i = 0; i < last; i++) if (chunks[i].h !== old[i].h) return false;
+  const now = chunks[last].text;
+  const was = old[last].text;
+  return was.startsWith(now) && (chunks.length < old.length || was.length > now.length);
 }
 
 // The committed row of a finished session, its files moved under the main row's id when they were written under
