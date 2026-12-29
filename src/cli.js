@@ -24171,32 +24171,55 @@ function ownArgs(rest) {
   return dd === -1 ? rest : rest.slice(0, dd);
 }
 
-// These act at once and have no dry run. Asked for one, they do nothing: a person who writes --dry-run wants to see what
-// would happen, and `keyflip autoswitch --once --dry-run` moved the account.
-const NO_DRY_RUN = [
-  'autoswitch',
-  'backup',
-  'budget',
-  'config',
-  'disable',
-  'enable',
-  'group',
-  'login',
-  'logout',
-  'onboard',
-  'refresh',
-  'restore',
-  'setup',
-  'undo',
-];
+// What answers --dry-run with a plan: the whole command (true) or only these first words of it. Every other command would
+// ignore the flag and act, `keyflip reset -y --dry-run` included, so it does nothing and says so (refusesDryRun).
+const DRY_RUN = {
+  add: true,
+  agent: ['rehearse'],
+  amp: ['switch', 'use', 'restore'],
+  antigravity: ['switch', 'use'],
+  autoswitch: ['plan'], // only shows, always
+  chatgpt: ['switch', 'use', 'backups', 'backup'],
+  commandcode: ['switch', 'use', 'restore'],
+  consolidate: true,
+  // Its query may hold any word; what writes is index, forget, pull, transfer, export and the like.
+  conv: ['search', 'context', 'show', 'get', 'status', 'list', 'verify', 'capabilities'],
+  droid: ['switch', 'use', 'restore'],
+  failover: ['setup', 'run', 'resume'],
+  grok: ['switch', 'use', 'restore'],
+  hermes: ['switch', 'use', 'restore'],
+  'import-env': true,
+  kilocode: ['switch', 'use', 'restore'],
+  kimi: ['switch', 'use', 'restore'],
+  kiro: ['switch', 'use'],
+  'launch-cmd': true, // hands its arguments on, as `run` and `swarm` do
+  launcher: ['alfred'],
+  migrate: ['import'],
+  next: true,
+  qwen: ['switch', 'use', 'restore'],
+  run: true,
+  sessions: ['share'],
+  skill: ['add', 'sync'],
+  swarm: true,
+  switch: true,
+};
 function refusesDryRun(cmd, rest) {
-  if (NO_DRY_RUN.indexOf(cmd) === -1 || ownArgs(rest).indexOf('--dry-run') === -1) return false;
-  if (cmd === 'autoswitch' && rest[0] === 'plan') return false; // only shows, always
+  const own = ownArgs(rest);
+  const entry = _commands.get(cmd); // null: an account name, that is a switch, or no command at all
+  if (!entry || own.indexOf('--dry-run') === -1) return false;
+  const has = Object.hasOwn(DRY_RUN, entry.name) ? DRY_RUN[entry.name] : [];
+  if (has === true || has.indexOf(rest[0]) !== -1) return false;
+  if (entry.name === 'conv' && own.some((a) => a === '--rescrub' || a === '--import-vectors')) return false;
   failUsage(
     '`keyflip ' +
       cmd +
-      '` has no --dry-run, so nothing was done' +
-      (cmd === 'autoswitch' ? '; to see what it would decide: keyflip autoswitch plan' : ''),
+      '` has no --dry-run' +
+      ', so nothing was done' +
+      (cmd === 'autoswitch'
+        ? '; to see what it would decide: keyflip autoswitch plan'
+        : has.length
+          ? '; it has one for: ' + has.join(', ')
+          : ''),
   );
   return true;
 }

@@ -191,6 +191,15 @@ test('a command without a dry run refuses --dry-run and does nothing', function 
     ['refresh', 'bob'],
     ['config', 'set', 'autoswitch.threshold', '60'],
     ['logout', '-y'],
+    ['remove', 'bob', '-y'],
+    ['reset', '-y'],
+    ['use', 'nobody'],
+    ['versioning', 'off'],
+    ['sessions', 'prune', '--apply'],
+    ['context', 'init'],
+    ['conv', 'index'],
+    ['codex', 'remove', 'bob'], // an alias, and a command that has one for other words
+    ['export', path.join(home, 'out.json')],
   ]) {
     const r = run(home, args.concat('--dry-run'));
     assert.strictEqual(r.status, 2, args.join(' ') + ': ' + r.stdout + r.stderr);
@@ -198,6 +207,8 @@ test('a command without a dry run refuses --dry-run and does nothing', function 
     assert.deepStrictEqual([seen(), live()], before, args.join(' '));
   }
   assert.ok(!fs.existsSync(path.join(cfg, 'backups')));
+  assert.ok(!fs.existsSync(path.join(home, 'out.json')));
+  assert.match(run(home, ['migrate', 'export', 'x', '--dry-run']).stderr, /it has one for: import/);
   assert.match(run(home, ['autoswitch', '--once', '--dry-run']).stderr, /keyflip autoswitch plan/);
 });
 function read(f) {
@@ -234,4 +245,24 @@ test('list --usage shows the last reading and its age while the endpoint cannot 
     }),
   );
   assert.match(run(home, ['list', '--usage']).stdout, /\[throttled, 20m ago: 5h 41% · 7d 63%\]/);
+});
+
+test('what has a dry run still gets it', function () {
+  const home = setupHome();
+  run(home, ['add', 'alice']);
+  loginAs(home, 'bob@example.com', 'u2', 'TOKEN-2');
+  run(home, ['add', 'bob']);
+  for (const args of [
+    ['alice'],
+    ['switch', 'alice'],
+    ['next'],
+    ['add', 'carol'],
+    ['launcher', 'alfred', '--run', 'alice'],
+    ['conv', 'search', 'login'],
+    ['autoswitch', 'plan'],
+  ]) {
+    const r = run(home, args.concat('--dry-run'), { KEYFLIP_TEST_OFFLINE: '1' });
+    assert.doesNotMatch(r.stderr, /has no --dry-run/, args.join(' '));
+  }
+  assert.match(read(path.join(home, '.claude', '.credentials.json')), /TOKEN-2/);
 });
