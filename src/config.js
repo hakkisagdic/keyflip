@@ -613,7 +613,7 @@ SCHEMA['conv.imageEmbedModel'] = {
 SCHEMA['conv.rerankUrl'] = {
   type: 'string',
   default: '',
-  help: 'Reranker endpoint for `conv context` and `conv search --rerank`, such as http://127.0.0.1:11435/api/rerank of contrib/qwen3-vl/server.py (empty = off). Must be loopback; chunk text is never sent off this machine.',
+  help: 'Reranker endpoint for `conv context` and `conv search --rerank`, such as http://127.0.0.1:11435/api/rerank of contrib/qwen3-vl/server.py (empty = off). Any server that scores each document for the query fits, a classifier too; the result is the fusion of its order and the search order. Must be loopback; chunk text is never sent off this machine.',
 };
 SCHEMA['conv.rerankModel'] = {
   type: 'string',
@@ -622,10 +622,10 @@ SCHEMA['conv.rerankModel'] = {
 };
 SCHEMA['conv.rerankCandidates'] = {
   type: 'int',
-  default: 50,
+  default: 15,
   min: 5,
   max: 200,
-  help: 'How many search hits the reranker reads before the best of them are shown (5..200).',
+  help: 'How many of the best search hits the reranker reads (5..200). 15 took about 4 seconds with Qwen3-VL-Reranker-8B on a Mac.',
 };
 SCHEMA['conv.rerankTimeoutMs'] = {
   type: 'int',
