@@ -6458,7 +6458,12 @@ function rawFromFiles(ctx, rctx) {
     const items = listed ? rawRefCount(rFile) : seen.items;
     // The end of the file is lost, also where it was cut between two lines: the list of its items names more then. The row
     // of another scheme makes the next read of the source start the file over; without a source, what is left stays.
-    const short = seen.torn || !listed || [...rawOwned(rFile)].some((h) => !seen.held.has(k16Of(h)));
+    // A long item has many lines: cut inside it, its hash is still held, but the token file then counts other lines.
+    const short =
+      seen.torn ||
+      !listed ||
+      [...rawOwned(rFile)].some((h) => !seen.held.has(k16Of(h))) ||
+      tokenRecords(tokenPath(rctx, id)) !== seen.chunks;
     sources[id] = Object.assign(
       {
         id: id,
@@ -6537,6 +6542,23 @@ function rawChunksOf(file) {
   }
   if (out.torn && last !== null) out.held.delete(k16Of(String(last)));
   return out;
+}
+
+// How many chunks a token file describes, or -1 when its last record is cut.
+function tokenRecords(file) {
+  let buf;
+  try {
+    buf = fs.readFileSync(file);
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  let at = 0;
+  while (at + 6 <= buf.length) {
+    at += 6 + buf.readUInt16LE(at + 4) * 6;
+    n++;
+  }
+  return at === buf.length ? n : -1;
 }
 
 const k16Of = (hex) => Buffer.from(hex.slice(0, 32), 'hex').toString('latin1');
