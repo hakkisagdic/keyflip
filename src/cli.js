@@ -635,6 +635,21 @@ async function unlocked(fn) {
   }, free)();
 }
 
+// An entry in the change history for what this command did. It never breaks the command; but a history that stands still
+// is said, once per run: undo and restore would not find this change.
+let _missedSaid = false;
+function keepHistory(ctx, label, opts) {
+  try {
+    _vcs.autoCommit(ctx, label, opts);
+    const gap = _missedSaid ? null : _vcs.missed(ctx);
+    if (!gap) return;
+    _missedSaid = true;
+    process.stderr.write('warning: this change is not in the change history (keyflip history): ' + gap.why + '\n');
+  } catch {
+    /* never break a mutation on versioning */
+  }
+}
+
 async function lockedOnce(ctx, fn, resource, yes) {
   const l = await lock.acquire(ctx.configDir, { resource: resource, onWait: sayLockWait });
   const outer = heldScope();
@@ -661,13 +676,7 @@ async function lockedOnce(ctx, fn, resource, yes) {
     // H3: version every successful mutation (best-effort, secrets git-ignored). Single
     // funnel point — the command label is stashed on ctx by main(). Before the lock goes: an `undo` that waits for it
     // would find no entry of this change yet and take back the one before.
-    if (ok && !refused && !scope.dryRun) {
-      try {
-        _vcs.autoCommit(ctx, ctx._vcsLabel || resource || 'update');
-      } catch (e) {
-        /* never break a mutation on versioning */
-      }
-    }
+    if (ok && !refused && !scope.dryRun) keepHistory(ctx, ctx._vcsLabel || resource || 'update');
     l.release();
   }
 }
@@ -8086,11 +8095,7 @@ async function cmdTransfer(ctx, rest) {
     logmod.log('transfer serve --receive on ' + handle.port);
     const r = await handle.wait;
     if (r.reason === 'received') {
-      try {
-        _vcs.autoCommit(ctx, 'transfer receive');
-      } catch (e) {
-        /* best-effort */
-      }
+      keepHistory(ctx, 'transfer receive');
     }
     print(
       r.reason === 'received' ? style.ok('✅') + ' done — listener closed.' : 'Listener closed (' + r.reason + ').',
@@ -15191,7 +15196,7 @@ const cmdFleet = makeCmdFleet({
   // For a command that asks another question after it changed something: the person may leave there, and then lockedOnce
   // never gets to write the history.
   // Always an entry: a note that was shown changes no file here, and undo must not take back what came before it.
-  saveHistory: (ctx) => _vcs.autoCommit(ctx, ctx._vcsLabel || 'update', { always: true }),
+  saveHistory: (ctx) => keepHistory(ctx, ctx._vcsLabel || 'update', { always: true }),
   unlocked,
   withLock,
 });
@@ -18375,13 +18380,7 @@ async function cmdRun(ctx, rest) {
     dir = session.prepareSession(ctx, name, { share: !noShare, shareHistory: shareHistory, onNote: saySessionNote });
     prepOk = true;
   } finally {
-    if (prepOk) {
-      try {
-        _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
-      } catch {
-        /* never break a mutation on versioning */
-      }
-    }
+    if (prepOk) keepHistory(ctx, ctx._vcsLabel || 'update');
     prepLock.release();
   }
   const se = session.sessionEnv(ctx, dir);
@@ -18415,13 +18414,7 @@ async function cmdRun(ctx, rest) {
       saySessionNote(ended.note);
       syncOk = true;
     } finally {
-      if (syncOk) {
-        try {
-          _vcs.autoCommit(ctx, ctx._vcsLabel || 'update');
-        } catch {
-          /* never break a mutation on versioning */
-        }
-      }
+      if (syncOk) keepHistory(ctx, ctx._vcsLabel || 'update');
       syncLock.release();
     }
   }
@@ -24001,8 +23994,10 @@ async function cmdVersion(ctx, rest) {
   }
   const enabled = vcs.isEnabled(ctx),
     repo = vcs.isRepo(ctx);
+  const gap = vcs.missed(ctx);
+  const still = gap ? { standsStill: gap } : {};
   if (JSON_MODE) {
-    jsonOut({ versioning: { enabled: enabled, repo: repo, git: vcs.gitAvailable() } });
+    jsonOut({ versioning: Object.assign({ enabled: enabled, repo: repo, git: vcs.gitAvailable() }, still) });
     return;
   }
   print(
@@ -24010,6 +24005,7 @@ async function cmdVersion(ctx, rest) {
       (enabled ? style.ok('on') : style.warn('off')) +
       (repo ? '   (' + ctx.configDir + '/.git)' : vcs.gitAvailable() ? '' : '   (git not installed)'),
   );
+  if (gap) print(style.warn('⚠') + ' the history stands still: ' + gap.why);
   const hist = vcs.log(ctx, 8);
   if (hist.length) {
     print('Recent changes:');
@@ -24029,14 +24025,16 @@ function cmdHistory(ctx, rest) {
   const vcs = _vcs;
   const n = parseInt(rest[0], 10) || 20;
   const hist = vcs.readLog(ctx, n);
+  const gap = vcs.missed(ctx);
   if (JSON_MODE) {
-    jsonOut({ history: hist });
+    jsonOut(Object.assign({ history: hist }, gap ? { standsStill: gap } : {}));
     return;
   }
   if (!hist.length) {
     print(vcs.isRepo(ctx) ? 'No changes recorded yet.' : 'Versioning is not set up yet (keyflip versioning on).');
     return;
   }
+  if (gap) print(style.warn('⚠') + ' newer changes are not in this list: ' + gap.why);
   hist.forEach(function (h) {
     print('  ' + h.ref + '  ' + h.date.slice(0, 16).replace('T', ' ') + '  ' + h.subject.replace(/^keyflip: /, ''));
   });

@@ -12,6 +12,8 @@ import * as vcs from '../src/vcs.js';
 import * as secretpaths from '../src/secretpaths.js';
 import * as threads from '../src/threads.js';
 import * as config from '../src/config.js';
+import * as log from '../src/log.js';
+import * as doctor from '../src/doctor.js';
 import { makeCtx } from './helpers.js';
 
 const HAS_GIT = vcs.gitAvailable();
@@ -519,6 +521,186 @@ test("undo and restore name git's lock file when it is what stops them", functio
   fs.writeFileSync(f, 'TWO');
   fs.rmSync(held);
   assert.strictEqual(vcs.undo(ctx).ok, true);
+});
+
+// A killed git left index.lock: every entry after it was skipped for weeks, and nothing said so.
+const lockOf = (ctx, name) => path.join(ctx.configDir, '.git', name || 'index.lock');
+const DAY = 24 * 3600 * 1000;
+function lockFrom(ctx, ms, name) {
+  fs.writeFileSync(lockOf(ctx, name), '');
+  fs.utimesSync(lockOf(ctx, name), new Date(ms), new Date(ms));
+}
+function withLog(ctx, fn) {
+  log.init(ctx.configDir);
+  try {
+    fn();
+  } finally {
+    log.init(null);
+  }
+  const file = path.join(ctx.configDir, 'logs', 'keyflip.log');
+  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+}
+
+test('a history that cannot be written is said, and undo does not take an older change for the last one', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  for (const name of ['index.lock', 'HEAD.lock']) {
+    const ctx = makeCtx();
+    const f = path.join(ctx.configDir, 'v.json');
+    fs.writeFileSync(f, 'ONE');
+    vcs.ensureRepo(ctx);
+    fs.writeFileSync(f, 'TWO');
+    assert.strictEqual(vcs.autoCommit(ctx, 'two'), true);
+    assert.strictEqual(vcs.missed(ctx), null);
+    lockFrom(ctx, Date.now() - DAY / 12, name);
+    const said = withLog(ctx, function () {
+      for (const text of ['THREE', 'FOUR']) {
+        fs.writeFileSync(f, text);
+        assert.strictEqual(vcs.autoCommit(ctx, text), false);
+      }
+    });
+    assert.match(vcs.missed(ctx).why, new RegExp(name + ' is there since .* delete it'));
+    assert.strictEqual(said.split('stands still').length, 2, 'said once, not for every change');
+    assert.match(vcs.undo(ctx).reason, /the last change is not in the history/);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'FOUR');
+    // The lock is gone: the history goes on, and its next entry is known to hold more than one change.
+    fs.rmSync(lockOf(ctx, name));
+    fs.writeFileSync(f, 'FIVE');
+    assert.strictEqual(vcs.autoCommit(ctx, 'five'), true);
+    assert.strictEqual(vcs.missed(ctx), null);
+    assert.match(vcs.undo(ctx).reason, /holds more than one change/);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'FIVE');
+    // The one after that is an entry like any other.
+    fs.writeFileSync(f, 'SIX');
+    assert.strictEqual(vcs.autoCommit(ctx, 'six'), true);
+    assert.strictEqual(vcs.undo(ctx).ok, true);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'FIVE');
+  }
+});
+
+test('undo right after the lock is gone records what was missed instead of going back past it', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  fs.writeFileSync(at('a.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(at('a.json'), 'TWO');
+  vcs.autoCommit(ctx, 'two');
+  lockFrom(ctx, Date.now() - DAY / 12);
+  fs.writeFileSync(at('b.json'), 'the last change');
+  vcs.autoCommit(ctx, 'b');
+  fs.rmSync(lockOf(ctx));
+  assert.match(vcs.undo(ctx).reason, /holds more than one change/);
+  assert.strictEqual(fs.readFileSync(at('a.json'), 'utf8'), 'TWO');
+  assert.ok(tracked(ctx.configDir).includes('b.json'));
+});
+
+test('undo that comes first after an update does not record what the older list of private files leaves out', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  fs.writeFileSync(at('a.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(at('.gitignore'), 'conv-index/\n');
+  gitIn(ctx.configDir, ['add', '-A']);
+  gitIn(ctx.configDir, ['-c', 'user.name=k', '-c', 'user.email=k@localhost', 'commit', '-q', '-m', 'keyflip: older']);
+  for (const dir of ['app', 'conv-index.copy-1']) {
+    fs.mkdirSync(at(dir));
+    fs.writeFileSync(at(path.join(dir, 'x')), 'private');
+  }
+  fs.writeFileSync(at('b.json'), 'not recorded');
+  ctx.bootedAt = Date.now() - 5 * DAY;
+  lockFrom(ctx, Date.now() - 14 * DAY);
+  assert.match(vcs.undo(ctx).reason, /holds more than one change/);
+  assert.deepStrictEqual([...tracked(ctx.configDir)].sort(), ['.gitignore', 'a.json', 'b.json']);
+});
+
+test("a lock file is moved aside only when its git is surely gone; a young one is never keyflip's to take", function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const now = Date.now();
+  const cases = [
+    ['older than the last start', now - 15 * DAY, now - 13 * DAY, true],
+    ['two weeks old, on a computer that never stopped', now - 15 * DAY, now - 20 * DAY, false],
+    ['from before a start of this morning, not a day old', now - DAY / 4, now - DAY / 8, false],
+    ['of this moment', now, now - DAY, false],
+  ];
+  for (const [what, since, bootedAt, moved] of cases) {
+    const ctx = makeCtx();
+    ctx.bootedAt = bootedAt;
+    const f = path.join(ctx.configDir, 'v.json');
+    fs.writeFileSync(f, 'ONE');
+    vcs.ensureRepo(ctx);
+    lockFrom(ctx, since);
+    fs.writeFileSync(f, 'TWO');
+    assert.strictEqual(vcs.autoCommit(ctx, 'two'), moved, what);
+    assert.strictEqual(fs.existsSync(lockOf(ctx)), !moved, what);
+    assert.strictEqual(fs.existsSync(lockOf(ctx, 'keyflip-dead-index.lock')), moved, what);
+    assert.strictEqual(vcs.missed(ctx) === null, moved, what);
+    // Its first entry holds two weeks of changes: undo must not take them all back.
+    if (moved) assert.match(vcs.undo(ctx).reason, /holds more than one change/);
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), 'TWO');
+  }
+});
+
+test('a file that git cannot take does not make the history look as if it stood still', function (t) {
+  if (!HAS_GIT || process.platform === 'win32') return t.skip('needs git');
+  const ctx = makeCtx();
+  fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.mkdirSync(path.join(ctx.configDir, 'skill'));
+  gitIn(path.join(ctx.configDir, 'skill'), ['init', '-q']); // a repository without a commit
+  assert.strictEqual(vcs.autoCommit(ctx, 'nothing'), false);
+  assert.strictEqual(vcs.missed(ctx), null);
+});
+
+test('doctor names the lock file that was left behind and the age of the last entry', async function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  fs.writeFileSync(path.join(ctx.configDir, 'v.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  const old = new Date(Date.now() - 15 * DAY).toISOString();
+  const env = Object.assign({}, process.env, { GIT_COMMITTER_DATE: old });
+  const as = ['-c', 'user.name=k', '-c', 'user.email=k@localhost'];
+  cp.execFileSync('git', ['-C', ctx.configDir].concat(as, 'commit', '-q', '--amend', '-m', 'old'), { env });
+  const row = async () => (await doctor.diagnose(ctx)).checks.find((c) => c.name === 'config versioning');
+  assert.match((await row()).detail, /on .*last entry 15 d ago/);
+  ctx.bootedAt = Date.now() - 20 * DAY;
+  lockFrom(ctx, Date.now() - 14 * DAY);
+  const left = await row();
+  assert.strictEqual(left.ok, 'warn');
+  assert.match(left.detail, /stands still, last entry 15 d ago: git's lock file is there since 14 d/);
+  assert.match(left.fix, /if no git runs .* rm ".*index\.lock"/);
+  ctx.bootedAt = Date.now() - DAY;
+  assert.match((await row()).fix, /any keyflip command that changes something moves it aside/);
+  assert.ok(fs.existsSync(lockOf(ctx)), 'doctor itself moves nothing');
+});
+
+test('a command says on stderr that its change is not in the history, and still does its work', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const home = path.join(ctx.configDir, '..', 'home-said');
+  const env = Object.assign({}, process.env, {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    APPDATA: path.join(home, 'AppData', 'Roaming'),
+    KEYFLIP_CONFIG_DIR: ctx.configDir,
+    KEYFLIP_TEST_CLAUDE: 'stopped',
+  });
+  fs.mkdirSync(home, { recursive: true });
+  const bin = new URL('../bin/keyflip.js', import.meta.url).pathname.replace(/^\/([A-Z]:)/i, '$1');
+  const cli = (args) => cp.spawnSync(process.execPath, [bin].concat(args), { encoding: 'utf8', env });
+  const set = (v) => cli(['config', 'set', 'notify.desktop', v, '--json']);
+  const free = set('true');
+  assert.strictEqual(free.status, 0, free.stderr);
+  assert.doesNotMatch(free.stderr, /change history/);
+  lockFrom(ctx, Date.now() - 1000);
+  const held = set('false');
+  assert.strictEqual(held.status, 0, held.stderr);
+  assert.strictEqual(held.stderr.split('warning: this change is not in the change history').length, 2, held.stderr);
+  JSON.parse(held.stdout);
+  assert.match(cli(['history']).stdout, /newer changes are not in this list: git's lock file/);
+  assert.match(cli(['versioning']).stdout, /the history stands still/);
+  assert.match(JSON.parse(cli(['history', '--json']).stdout).standsStill.why, /index\.lock is there/);
 });
 
 test("git is asked in English, whatever this machine's language is", function (t) {
