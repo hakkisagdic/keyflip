@@ -1836,6 +1836,48 @@ function spaceOf(opts, ctx) {
   return buildSpaceOf(ctx, opts);
 }
 
+function hasFiles(dir) {
+  try {
+    const d = fs.opendirSync(dir);
+    try {
+      return d.readSync() !== null;
+    } finally {
+      d.closeSync();
+    }
+  } catch {
+    return false;
+  }
+}
+
+// Nobody named a model, the default one has no vector file in this layer, and another model has: its files were deleted
+// on purpose (FAB-3638), so filling the index with it again must be asked for. -> { model, message }, or null.
+function deletedDefaultModel(ctx, lctx, opts) {
+  const env = (ctx && ctx.env) || process.env || {};
+  const named =
+    (opts && (opts.model || opts.url)) ||
+    env.KEYFLIP_EMBED_MODEL ||
+    env.KEYFLIP_EMBED_URL ||
+    cfgGet(ctx, 'conv.embedModel', '') ||
+    cfgGet(ctx, 'conv.embedUrl', '');
+  if (named || hasFiles(vectorsDir(lctx))) return null;
+  const space = buildSpaceOf(ctx, opts);
+  const filled = listSpaceDirs(lctx).filter((h) => hasFiles(spaceVectorsDir(lctx, h)));
+  if (!filled.length || filled.includes(space.hash)) return null;
+  const doc = readSpaceVec(lctx, filled[0]);
+  const other = (doc && doc.model) || 'another model';
+  return {
+    model: space.model,
+    message:
+      'nothing was embedded: no model is set, the default ' +
+      space.model +
+      ' has no vectors here and ' +
+      other +
+      ' has. Set conv.embedUrl and conv.embedModel to the model you use; to fill the index with the default again, ' +
+      'set conv.embedModel to ' +
+      space.model,
+  };
+}
+
 function legacySpaceHashOf(lctx, meta, fallbackMeta) {
   if (meta && meta.embedding && meta.embedding.space) return meta.embedding.space;
   if (meta && meta.sources) {
@@ -3985,6 +4027,18 @@ async function build(ctx, opts) {
           'embedding skipped: sharded embedding is running (' + shardLabels.join(', ') + '); this run only indexes',
         );
       }
+    }
+  }
+  if (opts.embed || opts.semantic || opts.embedOnly) {
+    const gone = deletedDefaultModel(ctx, ctx, opts);
+    if (gone && opts.embedOnly) {
+      if (buildLock.owned) releaseBuildLock(ctx, buildLock.token);
+      throw new Error(gone.message);
+    }
+    if (gone) {
+      embedSkipped = { reason: 'default-model-deleted', message: gone.message };
+      opts = Object.assign({}, opts, { embed: false, semantic: false, background: false });
+      if (typeof opts.log === 'function') opts.log(gone.message);
     }
   }
   const box = {};
@@ -7900,6 +7954,11 @@ async function embedRawRun(ctx, opts) {
   if (!rawMetaInit) {
     report.reason = 'no-raw-layer';
     return end('no raw layer yet: `keyflip conv index` fills it first');
+  }
+  const gone = deletedDefaultModel(ctx, rctx, opts) || deletedDefaultModel(ctx, ctx, opts);
+  if (gone) {
+    report.stopped = { reason: 'default-model-deleted', message: gone.message };
+    return end(gone.message);
   }
   const isLegacy = isLegacyBuildTarget(rctx, rawMetaInit, space, readMeta(ctx));
   report.isLegacy = isLegacy;
