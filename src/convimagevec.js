@@ -696,12 +696,14 @@ function imagesInChunk(ctx, c) {
   const dir = _images.storeDir(ctx.configDir);
   const full = [];
   if (Array.isArray(c.images)) {
-    for (const im of c.images) if (im && HASH_RE.test(String(im.hash || ''))) full.push(String(im.hash));
+    for (const im of c.images)
+      if (im && HASH_RE.test(String(im.hash || '')) && _images.isPicture(im.mediaType)) full.push(String(im.hash));
   }
   if (!full.length) {
     for (const h16 of _images.labelHashes(c.text || '')) {
       const f = _images.storeFind(dir, h16);
-      if (f) full.push(path.basename(f).split('.')[0]);
+      if (f && _images.isPicture(_images.typeOfExt(path.extname(f).slice(1))))
+        full.push(path.basename(f).split('.')[0]);
     }
   }
   return full;
@@ -870,7 +872,7 @@ function lastRun(ctx) {
 
 function status(ctx) {
   const imageDir = _images.storeDir(ctx.configDir);
-  const stored = _images.storeList(imageDir);
+  const stored = _images.storeList(imageDir, true);
   const storedSet = new Set(stored.map((s) => s.hash));
   const spaces = listSpaces(ctx);
   const primary = spaces[0] || null;
@@ -994,7 +996,7 @@ async function runLocked(ctx, opts) {
   buildRefs(ctx);
 
   const imageDir = _images.storeDir(ctx.configDir);
-  const stored = _images.storeList(imageDir).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
+  const stored = _images.storeList(imageDir, true).sort((a, b) => b.mtimeMs - a.mtimeMs || (a.hash < b.hash ? 1 : -1));
   const storedSet = new Set(stored.map((s) => s.hash));
   const onlyHashes = opts.onlyHashes instanceof Set ? opts.onlyHashes : null;
   const selected = onlyHashes ? stored.filter((img) => onlyHashes.has(img.hash)) : stored;

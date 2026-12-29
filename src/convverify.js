@@ -85,7 +85,7 @@ function chunkImages(ctx, id) {
   return out;
 }
 
-function rawRefHashes(rctx, id) {
+function rawRefHashes(rctx, id, owned) {
   const out = [];
   let text;
   try {
@@ -97,7 +97,7 @@ function rawRefHashes(rctx, id) {
     if (!line) continue;
     try {
       const r = JSON.parse(line);
-      if (r && typeof r.h === 'string') out.push(r.h);
+      if (r && typeof r.h === 'string' && (!owned || r.o === 1)) out.push(r.h);
     } catch {
       /* torn line: the hash is not counted as held */
     }
@@ -145,14 +145,15 @@ function rawRowFresh(idx, rr, src, key) {
   if (!rr || rr.rawScheme !== convindex.RAW_SCHEME || rr.key !== key) return false;
   if (rr.mtimeMs !== src.mtimeMs || rr.size !== src.size) return false;
   if (!rr.chunks) return true;
-  const size = (f) => {
-    try {
-      return fs.statSync(f).size;
-    } catch {
-      return -1;
-    }
-  };
-  return size(convindex.chunkPath(idx.rctx, rr.id)) >= (rr.chunkBytes || 0);
+  return rawFileWhole(idx, rr);
+}
+
+function rawFileWhole(idx, rr) {
+  try {
+    return fs.statSync(convindex.chunkPath(idx.rctx, rr.id)).size >= (rr.chunkBytes || 0);
+  } catch {
+    return false;
+  }
 }
 
 // The raw items the raw layer is missing for this conversation: [] when it holds them all.
@@ -161,8 +162,10 @@ function rawMissing(idx, rr, itemHashes) {
   const refs = rr ? rawRefHashes(idx.rctx, rr.id) : null;
   const have = new Set(refs || []);
   const stored = idx.stored();
+  // The lists can say "stored" while the file with this conversation's own items is gone or cut.
+  const lost = new Set(rr && rr.chunks && !rawFileWhole(idx, rr) ? rawRefHashes(idx.rctx, rr.id, true) || [] : []);
   const missing = [];
-  for (const h of new Set(itemHashes)) if (!have.has(h) || !stored.has(k16Of(h))) missing.push(h);
+  for (const h of new Set(itemHashes)) if (!have.has(h) || !stored.has(k16Of(h)) || lost.has(h)) missing.push(h);
   return missing;
 }
 

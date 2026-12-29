@@ -1,12 +1,12 @@
 // FAB-2914 D2: the raw layer's items. What a parser leaves out of a conversation (tool inputs and
 // outputs, thinking text, the cut tail of an over-long message, messages past the message cap, a
-// session's `tool-results/` files, Kiro tool results, other apps' tool steps) is handed to a sink
+// session's `tool-results/` files, the text of attached files, Kiro tool results, other apps' tool steps) is handed to a sink
 // as one item `{kind, text, ts, tool}`; src/convindex.js scrubs, de-duplicates and chunks the items
 // into `conv-index/raw/`. This module only turns vendor blocks into plain text: no I/O, no imports,
 // so every parser can use it. Image bytes are never text here (their labels and the image store
 // carry them), and request copies or snapshots are not items.
 
-const KINDS = ['tool-input', 'tool-output', 'thinking', 'overflow', 'beyond-cap', 'tool-result-file'];
+const KINDS = ['tool-input', 'tool-output', 'thinking', 'overflow', 'beyond-cap', 'tool-result-file', 'attachment'];
 
 // A tool input as searchable text: string leaves verbatim (real newlines, not JSON's `\n`, so a
 // command or a file body tokenizes as written), each under its key path; numbers and booleans as

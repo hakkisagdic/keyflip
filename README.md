@@ -1087,6 +1087,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   message is marked `machine`, so one `cat` of a large file cannot own dozens of chunks. Measured
   here: of 801 sampled chunks, 6 (0.7%) carry any tool marker — command output is effectively not in
   the vector store, which is the point: it is long, machine-formatted and repeats the prompt.
+- **Attached files are kept beside the pictures.** A PDF or another file that you attached to a message of Claude Code,
+  Cowork or Codex leaves a label in the text (`[file: application/pdf, 1.2 MB, offer.pdf, #…]`) and its bytes in
+  `<config dir>/images/`, like a screenshot. `keyflip conv image <hash>` finds it, and an export links it. The text of a
+  project file named with `@` goes masked into the raw layer instead, and a file that the chat only points to (an id, a
+  link) is labelled `not embedded`. Chats indexed before get theirs once with `keyflip conv index --force-images`;
+  `conv verify` names those that still wait. Other apps' files that are no pictures are not read yet.
 - **The same paragraph is shown once.** Forked and resumed sessions repeat earlier turns verbatim. `conv search`
   keeps one copy, names the other conversations in `alsoIn` and counts the folded copies in `collapsed`
   instead of spending several page slots on one answer.
