@@ -356,6 +356,13 @@ test('saveAll(): logins that belong together are written all, or none', function
     String(first.detail),
     /saved as alpha stays, .*could not be put back\. What was there is in .*kept-logins/,
   );
+  // The same when its new file cannot even be prepared: the disk is full before anything is moved.
+  const before = all();
+  const full = failing('writeFileSync', /alpha.*token\.json.+/, 'ENOSPC', () =>
+    savedlogin.saveAll(w.ctx, items('3', person)),
+  );
+  assert.match(String(full.detail), /saved as alpha stays, .*ENOSPC/);
+  assert.deepStrictEqual(all(), before);
 });
 
 test('keep(): a login that is about to be written over in a program is copied, or the answer is no', function () {

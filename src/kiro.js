@@ -1605,9 +1605,14 @@ function loadWhole(ctx, slug) {
         "' has a saved login that " +
         (there.includes(lost[0]) ? 'cannot be read: ' : 'is gone: ') +
         path.join(bundle.dir, lost[0] + '-token.json') +
-        '. Nothing was changed. Re-run `keyflip kiro capture ' +
+        '. Nothing was changed. Sign in to that account in ' +
+        // Only this login is to be saved: the other program can be signed in to somebody else, and is not asked.
+        (lost[0] === 'ide' ? 'the Kiro IDE' : 'kiro-cli') +
+        ' and run `keyflip kiro capture ' +
         slug +
-        '` while logged in, or finish removing it with `keyflip kiro remove ' +
+        ' --' +
+        lost[0] +
+        '-only`, or finish removing it with `keyflip kiro remove ' +
         slug +
         ' --force`.',
       'KIRO_INCOMPLETE',

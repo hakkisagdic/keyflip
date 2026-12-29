@@ -2184,6 +2184,36 @@ test('FAB-3513: after a removal that was cut, a switch moves both logins or none
   assert.deepStrictEqual(filesWith(u.ctx, 'a@example.com'), []);
 });
 
+test('FAB-3513: a saved login that is damaged stops the switch, and the message names the program to sign in to', function () {
+  for (const kind of ['ide', 'cli']) {
+    const t = aSavedBLive();
+    const file = fileOf(t.ctx, 'a', kind + '-token.json');
+    fs.writeFileSync(file, 'cut in the mid');
+    assert.throws(
+      () => kiro.switchAccount(t.ctx, 'a', depsFor(t.state)),
+      (e) =>
+        e.code === 'KIRO_INCOMPLETE' &&
+        e.message.includes(file) &&
+        e.message.includes('in to that account in ' + (kind === 'ide' ? 'the Kiro IDE and' : 'kiro-cli and')) &&
+        e.message.includes('`keyflip kiro capture a --' + kind + '-only`'),
+      kind,
+    );
+    assert.deepStrictEqual(t.writes(), [], kind);
+    assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.b.ideToken, kind);
+    // What the message says to do mends it, with b still signed in to the other program.
+    const other = Object.assign({}, t.state.kv);
+    const otherIde = fs.readFileSync(t.idePath, 'utf8');
+    seedLive(t.ctx, t.state, t.a);
+    if (kind === 'ide') Object.assign(t.state.kv, other);
+    else fs.writeFileSync(t.idePath, otherIde);
+    kiro.captureAccount(t.ctx, depsFor(t.state, { name: 'a', surfaces: [kind], require: [kind] }));
+    seedLive(t.ctx, t.state, t.b);
+    kiro.switchAccount(t.ctx, 'a', depsFor(t.state));
+    assert.strictEqual(t.state.kv[kiro.CLI_TOKEN_SVC], t.a.cliToken, kind);
+    assert.strictEqual(fs.readFileSync(t.idePath, 'utf8'), t.a.ideToken, kind);
+  }
+});
+
 test('FAB-3513: a switch that fails after it put the IDE login aside says where that one is', function () {
   const t = aSavedBLive();
   t.state.setFail((svc, value) => svc === kiro.CLI_REG_SVC && value.includes('CID-a@'));

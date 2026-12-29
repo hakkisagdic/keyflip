@@ -360,11 +360,14 @@ const isFolder = (c) => !!c && typeof c === 'object' && !Buffer.isBuffer(c);
 function putParts(parts) {
   const staged = new Map();
   const done = [];
+  let on = null; // the part that is being worked on: a new file that cannot be prepared is not in `done`
   try {
     parts.forEach(function (p) {
+      on = p;
       if (p.next != null && !isFolder(p.next)) staged.set(p, stageWrite(p.place, p.next, 0o600));
     });
     parts.forEach(function (p) {
+      on = p;
       done.push(p);
       if (staged.has(p)) {
         staged.get(p).put();
@@ -386,7 +389,7 @@ function putParts(parts) {
     const lost = done.filter((p) => !putBack(p)).map((p) => p.place);
     throw Object.assign(
       stop('not-written', causeOf(e) + (lost.length ? '; ' + lost.join(' and ') + ' could not be put back' : '')),
-      { part: done[done.length - 1], lost: lost.length > 0 },
+      { part: on, lost: lost.length > 0 },
     );
   } finally {
     staged.forEach((x) => rmQuiet(x.tmp));
