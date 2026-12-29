@@ -498,7 +498,9 @@ async function refreshOneInternal(ctx, name, inUse, liveRtFp, state, opts) {
   }
 
   // Transient backoff check: respect nextAttemptAt unless already expired and lastAttempt > 5m ago.
-  if (!opts.force && prev && prev.lastResult === 'transient' && prev.nextAttemptAt) {
+  // A person who asks for it now does not wait for it, unless the server itself said that it was asked too often.
+  const askedNow = opts.asked === true && prev && prev.httpStatus !== 429;
+  if (!opts.force && !askedNow && prev && prev.lastResult === 'transient' && prev.nextAttemptAt) {
     const nextMs = Date.parse(prev.nextAttemptAt);
     const lastAttemptMs = prev.lastAttemptAt ? Date.parse(prev.lastAttemptAt) : 0;
     const alreadyExpired = ea1 !== null && nowMs >= ea1;
@@ -862,6 +864,15 @@ async function refreshDue(ctx, opts) {
   };
 }
 
+// Did the server refuse to renew exactly this login the last time it was asked? Then only a sign-in revives it. A newer
+// login under the same name (after `keyflip login`) has another expiry and was not refused.
+function refreshRefused(ctx, name, blob) {
+  const o = (parse(blob) || {}).claudeAiOauth;
+  const e = readRefreshState(ctx)[name];
+  if (!o || !e || e.lastResult !== 'dead') return false;
+  return typeof e.deadForExpiresAt !== 'number' || e.deadForExpiresAt === o.expiresAt;
+}
+
 async function refreshAccount(ctx, name, opts) {
   const out = await refreshDue(
     ctx,
@@ -1071,6 +1082,7 @@ export {
   maybeRefreshProfile,
   refreshDue,
   refreshAccount,
+  refreshRefused,
   readRefreshState,
   writeRefreshState,
   refreshStatePath,

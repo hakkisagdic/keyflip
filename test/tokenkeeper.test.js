@@ -1016,3 +1016,34 @@ test('15. keyflip.log records oauth refresh attempts and results with no AT-/RT-
   assert.strictEqual(/AT-[A-Za-z0-9_-]+/.test(logText), false, 'no AT-* fixture token in keyflip.log');
   assert.strictEqual(/RT-[A-Za-z0-9_-]+/.test(logText), false, 'no RT-* fixture token in keyflip.log');
 });
+
+// A person who asks for a renewal now is not told to wait for the backoff of an unattended run.
+test('a renewal somebody asks for is tried again at once after a temporary failure, not after a 429', async function () {
+  for (const [status, tried] of [
+    [503, true],
+    [429, false],
+  ]) {
+    const ctx = makeCtx();
+    addSavedAccount(ctx, 'yahoo', 'yahoo@example.com', 'u-yahoo', makeBlob('yahoo-old', T0 + 50 * 60 * 1000));
+    addSavedAccount(ctx, 'gmail', 'gmail@example.com', 'u-gmail', makeBlob('gmail-live', T0 + 365 * 86400000));
+    let calls = 0;
+    const opts = (more) =>
+      Object.assign(
+        { sleep: async function () {}, notifyFetch: async () => ({ ok: true }) },
+        {
+          fetch: async function () {
+            calls++;
+            return { ok: false, status: status, json: async () => ({}), text: async () => '' };
+          },
+        },
+        more,
+      );
+    await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 }));
+    const first = calls;
+    assert.ok(first >= 1);
+    await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 + 60000 }));
+    assert.strictEqual(calls, first, 'an unattended run waits');
+    await tokenkeeper.refreshAccount(ctx, 'yahoo', opts({ nowMs: T0 + 60000, asked: true }));
+    assert.strictEqual(calls > first, tried, 'http ' + status);
+  }
+});

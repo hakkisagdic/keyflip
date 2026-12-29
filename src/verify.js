@@ -100,6 +100,17 @@ function tokenCheck(label, blob, opts) {
           refreshable: false,
         },
       );
+    // The server refused this refresh token: storing one is no way back any more.
+    if (opts && opts.refused)
+      return check(
+        label,
+        'fail',
+        'expired ' +
+          ago(o.expiresAt - nowMs(opts)) +
+          ' ago and the server refused to renew it — needs a real login' +
+          (opts.account ? ': keyflip login ' + opts.account : ''),
+        { expiresAt: iso, refreshable: false },
+      );
     return check(
       label,
       'warn',
@@ -120,6 +131,17 @@ function tokenCheck(label, blob, opts) {
   });
 }
 
+// What tokenCheck cannot see in the login itself: whether the server has refused to renew it.
+function withRefusal(ctx, name, blob, opts) {
+  let refused = false;
+  try {
+    refused = !!name && oauth.refreshRefused(ctx, name, blob);
+  } catch {
+    /* no refresh state to read: judged by the login alone */
+  }
+  return refused ? Object.assign({}, opts, { refused: true, account: name }) : opts;
+}
+
 // ---- 1. the CLI credential (the portable, refreshable half) ------------------------------------
 function checkCliToken(ctx, name, opts) {
   const store = opts.store || ctx.store;
@@ -129,7 +151,7 @@ function checkCliToken(ctx, name, opts) {
   } catch {
     blob = null;
   }
-  const c = tokenCheck('cli token (stored)', blob, opts);
+  const c = tokenCheck('cli token (stored)', blob, withRefusal(ctx, name, blob, opts));
   if (c.state !== 'fail' && c.state !== 'none') return c;
   // The normal login is dead — but a `keyflip login <name> --long-lived` token is what a switch
   // would hand the CLI instead (longtoken.pick). Report THAT, plus its one limitation.
@@ -157,7 +179,7 @@ function checkLiveCliToken(ctx, opts) {
   } catch {
     blob = null;
   }
-  return tokenCheck('cli token (live)', blob, opts);
+  return tokenCheck('cli token (live)', blob, withRefusal(ctx, opts.liveAccount, blob, opts));
 }
 
 // ---- 2. the desktop-app token cache (config.json keys, encrypted) --------------------------------

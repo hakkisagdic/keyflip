@@ -99,6 +99,33 @@ test('next rotates to the other account (wrap-around)', function () {
   assert.match(run(home, ['status']).stdout, /bob@example\.com/); // alice -> bob (wrap)
 });
 
+test('next skips an account whose login the server refused to renew, and says why', function () {
+  const home = setupHome();
+  const old = Date.now() - 3600000;
+  const oauth = (t, at) => ({ claudeAiOauth: { accessToken: t, refreshToken: 'rt-' + t, expiresAt: at } });
+  const cred = path.join(home, '.claude', '.credentials.json');
+  for (const [n, at] of [
+    ['alice', Date.now() + 8 * 3600000],
+    ['bob', old],
+    ['carol', Date.now() + 8 * 3600000],
+  ]) {
+    loginAs(home, n + '@example.com', 'u-' + n, 'x');
+    fs.writeFileSync(cred, JSON.stringify(oauth(n, at)));
+    run(home, ['add', n]);
+  }
+  run(home, ['alice']);
+  const st = path.join(home, '.config', 'keyflip', 'refresh-state.json');
+  fs.writeFileSync(
+    st,
+    JSON.stringify({ bob: { lastResult: 'dead', lastAttemptAt: new Date(old).toISOString(), deadForExpiresAt: old } }),
+  );
+  const env = { KEYFLIP_TEST_OFFLINE: '1' };
+  const r = run(home, ['next'], env);
+  assert.match(r.stdout, /skipped bob: saved login expired, refresh rejected \(run: keyflip login bob\)/);
+  assert.match(r.stdout, /Rotating to: carol@example\.com/, r.stdout + r.stderr);
+  assert.match(fs.readFileSync(cred, 'utf8'), /"carol"/);
+});
+
 test('next with fewer than 2 accounts fails cleanly', function () {
   const home = setupHome();
   run(home, ['add']);

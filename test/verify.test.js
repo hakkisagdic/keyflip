@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
-import { tmpdir } from './helpers.js';
+import { tmpdir, makeCtx } from './helpers.js';
 import {
   tokenCheck,
+  checkCliToken,
+  checkLiveCliToken,
   rollup,
   verifyAccount,
   chromiumTimeUsToMs,
@@ -160,4 +162,24 @@ test('verifyAccount runs the whole sweep offline and inserts the live token only
   );
   assert.equal(other.state, 'none');
   assert.doesNotMatch(JSON.stringify(other), /sk-ant/);
+});
+
+// The refresh token is still stored, but the server refused it: `keyflip refresh` cannot revive this login.
+test('a login that the server refused to renew is NOT usable, a newer one under the same name is', async function () {
+  const ctx = makeCtx();
+  const old = Date.now() - 60 * MIN;
+  const dead = blob({ expiresAt: old });
+  ctx.store.setProfile('bob', dead);
+  fs.writeFileSync(
+    path.join(ctx.configDir, 'refresh-state.json'),
+    JSON.stringify({ bob: { lastResult: 'dead', lastAttemptAt: new Date(old).toISOString(), deadForExpiresAt: old } }),
+  );
+  const c = checkCliToken(ctx, 'bob', {});
+  assert.equal(c.state, 'fail');
+  assert.equal(c.refreshable, false);
+  assert.match(c.detail, /refused to renew it — needs a real login: keyflip login bob/);
+  ctx.store.setLive(dead);
+  assert.equal(checkLiveCliToken(ctx, { liveAccount: 'bob' }).state, 'fail');
+  ctx.store.setProfile('bob', blob({ expiresAt: old + 1000 }));
+  assert.equal(checkCliToken(ctx, 'bob', {}).state, 'warn');
 });

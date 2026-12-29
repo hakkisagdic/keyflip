@@ -108,6 +108,7 @@ import * as _codex from './codex.js';
 import * as _cfg from './config.js';
 import * as _svc from './autoswitchservice.js';
 import * as _asplan from './autoswitchplan.js';
+import * as _accountdir from './accountdir.js';
 import * as _selfbin from './selfbin.js';
 import * as _resetread from './resetread.js';
 import * as _identity from './identity.js';
@@ -2052,6 +2053,7 @@ async function cmdSwitch(ctx, rest, held) {
     const r = await oauth.refreshAccount(ctx, name, {
       lockHeld: true,
       forSwitch: true,
+      asked: true,
     });
     if (r.status === 'refreshed') print('  ↳ refreshed the saved OAuth token (was expiring).');
     else if (r.status === 'long-lived' && !r.notRefreshable)
@@ -2538,6 +2540,18 @@ async function cmdNext(ctx, rest) {
     Array.prototype.push.apply(candidates, scoped);
   }
   if (!candidates.length) return fail('no other account to rotate to');
+  // Never to a login that the server refused to renew: Claude Code would only ask for a sign-in there.
+  const usable = candidates.filter(function (e) {
+    return _accountdir.deadLogin(ctx, e.name) === null;
+  });
+  if (!usable.length)
+    return fail(
+      'no other account to rotate to: ' + candidates.map((e) => _accountdir.deadLogin(ctx, e.name)).join('; '),
+    );
+  candidates.forEach(function (e) {
+    if (usable.indexOf(e) === -1) print(style.warn('·') + ' skipped ' + _accountdir.deadLogin(ctx, e.name));
+  });
+  candidates.splice(0, candidates.length, ...usable);
 
   const si = rest.indexOf('--strategy');
   const strategy = si !== -1 ? rest[si + 1] : null;
@@ -18004,7 +18018,7 @@ async function cmdFreshness(ctx, rest) {
     const live = !!(activeEmail && profiles.email(ctx.configDir, a.name) === activeEmail);
     let c;
     try {
-      c = live ? verifymod.checkLiveCliToken(ctx, {}) : verifymod.checkCliToken(ctx, a.name, {});
+      c = live ? verifymod.checkLiveCliToken(ctx, { liveAccount: a.name }) : verifymod.checkCliToken(ctx, a.name, {});
     } catch (e) {
       c = { state: 'none', detail: 'credential store unreadable' };
     }
@@ -22297,7 +22311,11 @@ async function cmdRefresh(ctx, rest) {
     );
   const running = appctl.isClaudeRunning(ctx.platform);
   const instances = appctl.claudeInstances(ctx.home);
-  const out = await oauth.refreshDue(ctx, { accounts: names, recordRun: true });
+  const out = await oauth.refreshDue(ctx, {
+    accounts: names,
+    recordRun: true,
+    asked: rest.indexOf('--due') === -1, // the schedule runs with --due
+  });
   const nonHeldCompact = out.refreshed.map(function (r) {
     return { account: r.account, status: r.status };
   });
@@ -22414,18 +22432,33 @@ async function cmdRefresh(ctx, rest) {
     print('   ' + (glyph[r.status] || ' ') + ' ' + style.bold(r.account) + ' — ' + describeResult(r));
   });
   print('');
-  print(
-    bad.length
-      ? style.err(bad.length + ' account(s) cannot be revived by refresh alone') +
-          ' — ' +
-          bad
-            .map(function (b) {
-              return b.account;
-            })
-            .join(', ') +
-          '. Verify with: keyflip verify'
-      : style.ok('Every stored token is alive or was refreshed.') + '  Details: keyflip verify',
-  );
+  const later = out.results.filter(function (r) {
+    return ['transient', 'busy'].indexOf(r.status) !== -1;
+  });
+  if (later.length)
+    print(
+      style.warn(later.length + ' account(s) could not be renewed just now') +
+        ' — ' +
+        later
+          .map(function (r) {
+            return r.account;
+          })
+          .join(', ') +
+        '. Run the same command again in a few minutes.',
+    );
+  if (bad.length || !later.length)
+    print(
+      bad.length
+        ? style.err(bad.length + ' account(s) cannot be revived by refresh alone') +
+            ' — ' +
+            bad
+              .map(function (b) {
+                return b.account;
+              })
+              .join(', ') +
+            '. Verify with: keyflip verify'
+        : style.ok('Every stored token is alive or was refreshed.') + '  Details: keyflip verify',
+    );
   return exitCode;
 }
 
