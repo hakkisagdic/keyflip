@@ -544,8 +544,9 @@ function undo(ctx) {
   if (!isEnabled(ctx)) return { ok: false, reason: 'versioning-disabled' };
   if (!isRepo(ctx)) return { ok: false, reason: 'not-a-repo' };
   moveDeadLocks(ctx);
-  // The last change is then not the last entry.
-  if (missed(ctx)) commit(ctx, 'changes that were not recorded');
+  // The last change is then not the last entry. The list of private files first, as this keyflip has it: this entry would
+  // version what an older one does not name.
+  if (missed(ctx) && ensureRepo(ctx)) commit(ctx, 'changes that were not recorded');
   const gap = missed(ctx);
   if (gap) return { ok: false, reason: 'the last change is not in the history: ' + gap.why };
   // Read once: another command may commit meanwhile, and its change is not the one to take back.

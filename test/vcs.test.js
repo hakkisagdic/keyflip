@@ -594,6 +594,26 @@ test('undo right after the lock is gone records what was missed instead of going
   assert.ok(tracked(ctx.configDir).includes('b.json'));
 });
 
+test('undo that comes first after an update does not record what the older list of private files leaves out', function (t) {
+  if (!HAS_GIT) return t.skip('git not installed');
+  const ctx = makeCtx();
+  const at = (n) => path.join(ctx.configDir, n);
+  fs.writeFileSync(at('a.json'), 'ONE');
+  vcs.ensureRepo(ctx);
+  fs.writeFileSync(at('.gitignore'), 'conv-index/\n');
+  gitIn(ctx.configDir, ['add', '-A']);
+  gitIn(ctx.configDir, ['-c', 'user.name=k', '-c', 'user.email=k@localhost', 'commit', '-q', '-m', 'keyflip: older']);
+  for (const dir of ['app', 'conv-index.copy-1']) {
+    fs.mkdirSync(at(dir));
+    fs.writeFileSync(at(path.join(dir, 'x')), 'private');
+  }
+  fs.writeFileSync(at('b.json'), 'not recorded');
+  ctx.bootedAt = Date.now() - 5 * DAY;
+  lockFrom(ctx, Date.now() - 14 * DAY);
+  assert.match(vcs.undo(ctx).reason, /holds more than one change/);
+  assert.deepStrictEqual([...tracked(ctx.configDir)].sort(), ['.gitignore', 'a.json', 'b.json']);
+});
+
 test("a lock file is moved aside only when its git is surely gone; a young one is never keyflip's to take", function (t) {
   if (!HAS_GIT) return t.skip('git not installed');
   const now = Date.now();
