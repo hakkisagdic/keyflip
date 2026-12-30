@@ -11583,7 +11583,7 @@ const CONV_USAGE = [
   '       keyflip conv profanity-model status | list | install <id> [--yes] | remove [<id>]   manage optional local stage-2 profanity model',
   '       keyflip conv capabilities | status',
   '       keyflip conv verify [--app X] [--no-subagents] [--deep] [--json]   is every source fully in the index (messages, images, raw layer)? exit 1 and the gaps, or the store that could not be read, when not; a session being written now is only listed',
-  '       keyflip conv backup [--to <dir>] [--no-vectors] [--fresh] | --list | --check [<name>] [--quick]   copy the index, pictures and files, pulled chats and archived sessions to a folder (conv.backupDir; best on another disk); unchanged files are shared between backups, --fresh copies all of them again. --check tries one out: every file by its sha256, every conversation opened from it',
+  '       keyflip conv backup [--to <dir>] [--no-vectors] [--fresh] [--accept-loss] | --list | --check [<name>] [--quick]   copy the index, pictures and files, pulled chats and archived sessions to a folder (conv.backupDir; best on another disk); unchanged files are shared between backups, --fresh copies all of them again. What an older backup holds and this one does not is said, and that one stays until --accept-loss. --check tries one out: every file by its sha256, every conversation opened from it',
   '       keyflip conv restore [<name>] [--from <dir>] [--confirm]   put a backup back (the newest one without a name); the index it replaces stays beside it. Without --confirm it only shows what it would do',
   CONV_WRITES_USAGE,
   CONV_WHY_USAGE,
@@ -12878,7 +12878,28 @@ function convBackupText(r) {
   if (r.sameDisk)
     lines.push(style.warn('   it is on the same disk as the index: it helps with a damaged index, not a broken disk'));
   if (r.pruned.length) lines.push(style.dim('   older ones removed: ' + r.pruned.join(', ')));
+  if (r.repaired.length)
+    lines.push(style.dim('   ' + r.repaired.length + ' file(s) had gone bad on the backup disk and were copied again'));
+  if (r.damagedHere.length) {
+    lines.push(style.warn('   ' + r.damagedHere.length + ' file(s) are damaged here; the backup keeps the good copies:'));
+    r.damagedHere.slice(0, 5).forEach((f) => lines.push('     ' + f));
+    lines.push('   `keyflip conv restore` puts them back');
+  }
+  if (r.lost) lines.push(...convLossLines(r.lost));
   return lines.join('\n');
+}
+
+// What an older backup holds and the newest one does not (src/convloss.js).
+function convLossText(lost) {
+  const what = [lost.chats && lost.chats + ' conversation(s)', lost.files && lost.files + ' file(s)'].filter(Boolean);
+  return what.join(' and ') + ' of ' + lost.from.join(', ') + ' are not in it, or not whole';
+}
+function convLossLines(lost) {
+  return [
+    style.warn('⚠ ' + convLossText(lost) + '. That backup stays:'),
+    ...lost.some.map((s) => '     ' + s),
+    '   `keyflip conv restore` takes it back; `keyflip conv backup --accept-loss` lets it go',
+  ];
 }
 
 // `keyflip conv backup` and `keyflip conv restore` (src/convbackup.js).
@@ -12894,12 +12915,21 @@ function cmdConvBackup(ctx, sub, args) {
       if (!r.ok) return fail(r.reason);
       const what =
         r.name + ' (' + r.conversations + ' conversations, ' + r.files + ' files, ' + fmtBytes(r.bytes) + ')';
+      const newer = r.newer.length
+        ? 'It is not the newest: ' + r.newer.join(', ') + ' lost something that it holds. To take one of those, name it.'
+        : '';
       if (!r.confirmed) {
         print('Would put back the backup ' + what + '.');
+        if (newer) print(newer);
+        if (r.lost) print(convLossText(r.lost) + '.');
+        if (r.damaged) print(r.damaged + ' file(s) here are damaged; they would come from the backup.');
         return print('Nothing was changed. Run again with --confirm; the index that is here now stays beside it.');
       }
       print(style.ok('✅') + ' The backup ' + what + ' is back.');
+      if (newer) print('   ' + newer);
+      if (r.damaged) print('   ' + r.damaged + ' damaged file(s) here were replaced; they are kept beside the index');
       if (r.aside) print('   the index it replaced: ' + r.aside);
+      if (r.onlyHere) print('   ' + r.onlyHere + ' conversation(s) of that one are not in the backup');
       return print(style.dim('   chats that came after the backup: `keyflip conv index` reads them again'));
     }
     if (has('--list')) {
@@ -12915,14 +12945,22 @@ function cmdConvBackup(ctx, sub, args) {
       if (!r.ok) process.exitCode = 1;
       if (JSON_MODE) return jsonOut({ check: r });
       const said = r.files + ' files, ' + r.conversations + ' conversations, ' + r.messages + ' messages read from it';
-      if (r.ok) return print(style.ok('✅') + ' Backup ' + r.name + ' is whole: ' + said);
+      if (r.ok) {
+        print(style.ok('✅') + ' Backup ' + r.name + ' is whole: ' + said);
+        return r.lost ? convLossLines(r.lost).forEach((l) => print(l)) : undefined;
+      }
       print(style.err('❌') + ' Backup ' + r.name + ' is not whole: ' + said);
       const wrong = r.bad.concat(r.unreadable);
       wrong.slice(0, VERIFY_GAP_LIST).forEach((l) => print('   ' + l));
       if (wrong.length > VERIFY_GAP_LIST) print(style.dim('   … ' + (wrong.length - VERIFY_GAP_LIST) + ' more'));
-      return print(style.dim('   the next backup would share these files: `keyflip conv backup --fresh` copies all again'));
+      return print(style.dim('   the next backups find and replace these copies; `keyflip conv backup --fresh` does it now'));
     }
-    const r = _convbackup.create(ctx, { to: to, vectors: !has('--no-vectors'), fresh: has('--fresh') });
+    const r = _convbackup.create(ctx, {
+      to: to,
+      vectors: !has('--no-vectors'),
+      fresh: has('--fresh'),
+      acceptLoss: has('--accept-loss'),
+    });
     if (!to) _convbackup.note(ctx, r);
     if (!r.ok) process.exitCode = 1;
     if (JSON_MODE) return jsonOut({ backup: r });
@@ -13187,6 +13225,8 @@ async function cmdConv(ctx, rest) {
   if (own.indexOf('--help') !== -1 || own.indexOf('-h') !== -1 || rest[0] === 'help') {
     return print(CONV_USAGE);
   }
+  const put = _convbackup.recover(ctx);
+  if (put) process.stderr.write('A restore of the conversations that was cut off is finished now.\n');
   if (rest[0] === 'writes' || rest[0] === 'file') return cmdConvWrites(ctx, rest);
   if (rest[0] === 'why' || rest[0] === 'score') return cmdConvWhy(ctx, rest);
   const first = rest[0];
@@ -13322,8 +13362,9 @@ async function cmdConv(ctx, rest) {
     print('  ' + (s.chunks || 0) + ' chunks · ' + fmtBytes(s.bytes || 0));
     if (st.backup) {
       const when = st.backup.lastOk ? convWhen(st.backup.lastOk) + ' ago' : 'none yet';
-      const bad = st.backup.late || st.backup.error;
+      const bad = st.backup.late || st.backup.error || st.backup.lost || st.backup.damagedHere;
       print('  backup: ' + (bad ? style.warn(when) : when) + (st.backup.error ? ' · ' + st.backup.error : ''));
+      if (st.backup.lost) convLossLines(st.backup.lost).forEach((l) => print('  ' + l));
     }
     if (st.scan) {
       const sc = st.scan;

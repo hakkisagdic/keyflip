@@ -128,6 +128,7 @@ import * as _fsutil from './fsutil.js';
 import * as _secretmask from './secretscan.js';
 import * as _conversations from './conversations.js';
 import * as _convindex from './convindex.js';
+import * as _convbackup from './convbackup.js';
 import * as _convrerank from './convrerank.js';
 import * as _convwrites from './convwrites.js';
 import * as _convwhy from './convwhy.js';
@@ -2806,6 +2807,7 @@ const TOOLS = [
       if ((embedUrl || shard) && !embedOnly) throw new Error('embed_url and shard require embed_only=true');
       if (embedUrlFallback && !embedUrl) throw new Error('embed_url_fallback requires embed_url');
       if (holdFiles.length && !embed) throw new Error('hold_files requires embed=true or embed_only=true');
+      _convbackup.recover(ctx);
       const report = await _convindex.build(ctx, {
         apps: f.apps,
         limitSources: ls,

@@ -13,12 +13,22 @@
 //
 // Every backup is whole. A file that did not change since the one before is a hard link to that copy, so the second
 // backup costs what is new. On a disk without hard links each one is a full copy, and only two are kept.
+//
+// What keeps it from passing a loss on:
+//   * A shared copy is read again from time to time (VERIFY_IN). One that went bad is copied anew, for the older
+//     backups too.
+//   * A file that went bad in the store, while the index says it is the same, does not replace the good copy.
+//   * What an older backup holds and the new one does not (src/convloss.js) is said, and that older one stays until the
+//     chats are back or `--accept-loss` says that they may go. restore() takes it, not the newest.
 // Nothing here changes the store but restore(), and that one keeps the index it replaces.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import * as convindex from './convindex.js';
 import * as config from './config.js';
+import * as convloss from './convloss.js';
+import * as gzlines from './gzlines.js';
+import { pidAlive } from './pid.js';
 
 const ROOT = 'keyflip-conversations';
 const PARTS = ['conv-index', 'images', 'cloud-chats', 'archive'];
@@ -29,6 +39,7 @@ const VERSION = 1;
 const KEEP_WITHOUT_LINKS = 2;
 const NAME_RE = /^\d{8}T\d{6}(?:\.\d+)?$/;
 const BLOCK = 1024 * 1024;
+const VERIFY_IN = 7; // so many backups later every shared copy was read again
 // Made again from the rest, or only true for a run: locks, unfinished writes, the search summary, and the copy of
 // meta.json from before the last write.
 const LEFT_OUT = /(?:\.lock|\.prev|\.part|\.partial)$|\.tmp\b|\.stage-|\.lock\.|^search-summary\.json$|^vocab\.cache$/;
@@ -90,7 +101,8 @@ function list(ctx, opts) {
 function pick(ctx, opts) {
   const all = list(ctx, opts);
   if (!all.length) refuse('no finished backup in ' + rootOf(ctx, opts && opts.to, false));
-  const hit = opts && opts.name ? all.find((b) => b.name === opts.name) : all[0];
+  // Without a name: the newest that lost nothing.
+  const hit = opts && opts.name ? all.find((b) => b.name === opts.name) : all.find((b) => !b.lost) || all[0];
   return hit || refuse('no backup named ' + opts.name + '; there are: ' + all.map((b) => b.name).join(', '));
 }
 
@@ -140,9 +152,10 @@ function filesOf(b) {
   return files;
 }
 
-// Copy (or, without `dest`, only read) a file. -> { size, sha }
-function stream(src, dest) {
+// Copy (or, without `dest`, only read) a file. -> { size, sha, head }, `head` the sha256 of the first `upTo` bytes.
+function stream(src, dest, upTo) {
   const hash = crypto.createHash('sha256');
+  let head = null;
   const buf = Buffer.allocUnsafe(BLOCK);
   const from = fs.openSync(src, 'r');
   let to = null;
@@ -153,18 +166,20 @@ function stream(src, dest) {
       to = fs.openSync(dest, 'wx', 0o600);
     }
     for (;;) {
-      const n = fs.readSync(from, buf, 0, BLOCK, null);
+      const n = fs.readSync(from, buf, 0, upTo > size ? Math.min(BLOCK, upTo - size) : BLOCK, null);
       if (!n) break;
       const part = buf.subarray(0, n);
       hash.update(part);
       if (to !== null) for (let off = 0; off < n;) off += fs.writeSync(to, part, off, n - off);
       size += n;
+      if (size === upTo) head = hash.copy().digest('hex');
     }
+    if (to !== null) fs.fsyncSync(to);
   } finally {
     fs.closeSync(from);
     if (to !== null) fs.closeSync(to);
   }
-  return { size: size, sha: hash.digest('hex') };
+  return { size: size, sha: hash.digest('hex'), head: head };
 }
 
 const LINK_REFUSED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK', 'EACCES', 'EINVAL']);
@@ -210,9 +225,10 @@ const freeBytes = (dir) => {
 
 /**
  * Make one backup.
- * `fresh` copies every file anew: a copy that went bad on the backup disk is shared by all backups, the next one too.
+ * `fresh` copies every file anew, so nothing is shared with the backups from before.
+ * `acceptLoss` ends the watch over what older backups hold and this one does not.
  * @param {any} ctx
- * @param {{ to?: string, vectors?: boolean, fresh?: boolean, keep?: number,
+ * @param {{ to?: string, vectors?: boolean, fresh?: boolean, acceptLoss?: boolean, keep?: number,
  *   link?: (from: string, to: string) => void }} [opts]
  */
 function create(ctx, opts) {
@@ -227,6 +243,71 @@ function create(ctx, opts) {
   }
 }
 
+// A backup is laid out like keyflip's own folder, so the index in it opens in place.
+function ctxOf(ctx, dir) {
+  const there = Object.create(ctx);
+  there.configDir = dir;
+  there.convIndexDir = undefined;
+  return there;
+}
+
+const isVectors = (f) => /^conv-index\/(?:raw\/)?(?:vectors|spaces|image-vectors)\//.test(f);
+
+// The files of the store, each with where it is read from.
+function filesHere(ctx, vectors) {
+  const todo = [];
+  for (const part of PARTS) {
+    for (const f of walk(ctx.configDir, path.join(ctx.configDir, part))) {
+      if (!vectors && isVectors(f)) continue;
+      const from = path.join(ctx.configDir, f);
+      try {
+        const st = fs.statSync(from);
+        todo.push({ f: f, from: from, s: st.size, m: st.mtimeMs });
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT' || part === PARTS[0]) throw e;
+        // removed since it was listed: the index is locked, the other folders are not
+      }
+    }
+  }
+  // meta.json is gone or damaged: the index reads the copy from before its last write then, and so does the backup.
+  for (const lctx of [ctx, convindex.rawCtx(ctx)]) {
+    const file = convindex.metaPath(lctx);
+    if (readJson(file) || !readJson(file + '.prev')) continue;
+    const f = path.relative(ctx.configDir, file).split(path.sep).join('/');
+    const at = todo.findIndex((t) => t.f === f);
+    if (at >= 0) todo.splice(at, 1);
+    const st = fs.statSync(file + '.prev');
+    todo.push({ f: f, from: file + '.prev', s: st.size, m: st.mtimeMs });
+  }
+  return todo;
+}
+
+// Which copies the index calls unchanged: file -> how many bytes of it. A main chunk file is written whole, and its row
+// tells one from another. One of the raw layer only grows while its row stays: what the older row counts is still there.
+function promised(ctx, last) {
+  const out = new Map();
+  if (!last) return out;
+  const old = ctxOf(ctx, last.path);
+  const say = (lctx, id, bytes) =>
+    out.set(path.relative(ctx.configDir, convindex.chunkPath(lctx, id)).split(path.sep).join('/'), bytes);
+  const pairs = [
+    [ctx, old, (a, b) => a.hash === b.hash && a.chunkBytes === b.chunkBytes && a.profanitySig === b.profanitySig],
+    [convindex.rawCtx(ctx), convindex.rawCtx(old), (a, b) => a.hash === b.hash && a.patternVersion === b.patternVersion],
+  ];
+  for (const [lctx, octx, same] of pairs) {
+    const now = convindex.readMeta(lctx);
+    const was = now && convindex.readMeta(octx);
+    if (!was) continue;
+    for (const id of Object.keys(was.sources)) {
+      const row = now.sources[id];
+      if (row && row.chunkBytes && same(row, was.sources[id])) say(lctx, id, row.chunkBytes);
+    }
+  }
+  return out;
+}
+
+const imageHash = (f) => (/^images\/([0-9a-f]{64})\.[a-z0-9]+$/.exec(f) || [])[1] || null;
+
 function write(ctx, root, opts) {
   const vectors = opts.vectors !== false;
   const older = list(ctx, opts);
@@ -238,26 +319,31 @@ function write(ctx, root, opts) {
     .readdirSync(root)
     .filter((n) => n.endsWith(PARTIAL) && NAME_RE.test(n.slice(0, -PARTIAL.length)))
     .map((n) => path.join(root, n));
-  for (const dir of opts.fresh ? [] : (last ? [last.path] : []).concat(halves)) {
+  for (const dir of (last ? [last.path] : []).concat(halves)) {
     try {
       for (const r of manifest(dir)) known.set(r.f, Object.assign(r, { dir: dir, half: dir !== (last && last.path) }));
     } catch (e) {
       if (!(e instanceof BackupError)) throw e; // a damaged list: what it does not name is copied again
     }
   }
-  const todo = [];
-  let copyBytes = 0;
-  for (const part of PARTS) {
-    for (const f of walk(ctx.configDir, path.join(ctx.configDir, part))) {
-      if (!vectors && /\/(?:vectors|spaces|image-vectors)\//.test(f)) continue;
-      const st = fs.statSync(path.join(ctx.configDir, f));
-      const k = known.get(f);
-      const same = !!k && k.s === st.size && k.m === st.mtimeMs;
-      if (!same) copyBytes += st.size;
-      todo.push({ f: f, s: st.size, m: st.mtimeMs, same: same ? k : null });
-    }
-  }
+  const todo = filesHere(ctx, vectors);
   if (!todo.length) refuse('there is no conversation index to back up yet: run `keyflip conv index` first');
+  let copyBytes = 0;
+  let sharedBytes = 0;
+  for (const t of todo) {
+    t.old = known.get(t.f) || null;
+    t.same = !opts.fresh && !!t.old && t.old.s === t.s && t.old.m === t.m;
+    if (t.same) sharedBytes += t.s;
+    else copyBytes += t.s;
+  }
+  // The shared copies that were read longest ago are read now.
+  let toVerify = sharedBytes / VERIFY_IN;
+  const due = todo.filter((t) => t.same).sort((a, b) => (a.old.v || 0) - (b.old.v || 0));
+  for (const t of due) {
+    if (toVerify <= 0) break;
+    t.verify = true;
+    toVerify -= Math.max(1, t.s);
+  }
   const free = freeBytes(root);
   if (copyBytes > free)
     refuse('not enough room in the backup folder: ' + copyBytes + ' bytes are new, ' + free + ' are free');
@@ -271,43 +357,78 @@ function write(ctx, root, opts) {
   const dir = path.join(root, name + PARTIAL);
   fs.mkdirSync(dir, { mode: 0o700 });
   const link = opts.link || fs.linkSync;
-  const out = { copied: 0, copiedBytes: 0, linked: 0, bytes: 0, files: todo.length };
+  const at = Date.parse(nowOf(ctx));
+  const unchanged = promised(ctx, last);
+  const out = { copied: 0, copiedBytes: 0, linked: 0, bytes: 0, files: 0, repaired: [], damagedHere: [] };
   let canLink = true;
+  // Take the copy of `old` into this backup. -> false when there is none, or this disk has no links.
+  const take = (old, dest) => {
+    const from = path.join(old.dir, old.f);
+    try {
+      if (fs.statSync(from).size !== old.s) return false;
+      fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+      if (old.half) fs.renameSync(from, dest);
+      else link(from, dest);
+      return true;
+    } catch (e) {
+      if (LINK_REFUSED.has(e && e.code)) canLink = false;
+      else if (!e || e.code !== 'ENOENT') throw e;
+      return false;
+    }
+  };
+  const isSound = (old) => fault(path.join(old.dir, old.f), old, false) === null;
+  // One file: shared with the backup before, or copied. -> its row in the list of files
+  const put = (t) => {
+    const dest = path.join(dir, t.f);
+    const old = t.old;
+    if (t.same && (canLink || old.half)) {
+      const bad = t.verify && !isSound(old);
+      if (bad) out.repaired.push(t.f);
+      else if (take(old, dest)) {
+        out.linked++;
+        return { f: t.f, s: t.s, m: t.m, h: old.h, v: t.verify ? at : old.v };
+      }
+    }
+    const got = stream(t.from, dest, unchanged.get(t.f));
+    // A file that is not what it was, or not what its name says, went bad here: the good copy stays the one that counts.
+    const named = imageHash(t.f);
+    const wrong = named
+      ? got.sha !== named
+      : unchanged.has(t.f) && !!old && old.s === unchanged.get(t.f) && got.head !== old.h;
+    if (wrong && old && old.h !== got.sha && (!named || old.h === named) && isSound(old)) {
+      out.damagedHere.push(t.f);
+      fs.rmSync(dest, { force: true });
+      if (!canLink || !take(old, dest)) stream(path.join(old.dir, old.f), dest);
+      else out.linked++;
+      return { f: t.f, s: old.s, m: old.m, h: old.h, v: at };
+    }
+    if (wrong) out.damagedHere.push(t.f);
+    out.copied++;
+    out.copiedBytes += got.size;
+    return { f: t.f, s: got.size, m: t.m, h: got.sha, v: at };
+  };
+  const rows = new Map();
   const fd = fs.openSync(path.join(dir, FILES), 'wx', 0o600);
   try {
     for (const t of todo) {
-      const dest = path.join(dir, t.f);
-      let h = null;
-      if (t.same && (canLink || t.same.half)) {
-        const old = path.join(t.same.dir, t.f);
-        try {
-          if (fs.statSync(old).size === t.s) {
-            fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-            if (t.same.half) fs.renameSync(old, dest);
-            else link(old, dest);
-            h = t.same.h;
-            out.linked++;
-          }
-        } catch (e) {
-          if (LINK_REFUSED.has(e && e.code)) canLink = false;
-          else if (!e || e.code !== 'ENOENT') throw e;
-        }
+      let row;
+      try {
+        row = put(t);
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT' || t.f.startsWith(PARTS[0] + '/')) throw e;
+        continue; // removed since it was listed
       }
-      if (h === null) {
-        const got = stream(path.join(ctx.configDir, t.f), dest);
-        h = got.sha;
-        t.s = got.size;
-        out.copied++;
-        out.copiedBytes += got.size;
-      }
-      out.bytes += t.s;
-      fs.writeSync(fd, JSON.stringify({ f: t.f, s: t.s, m: t.m, h: h }) + '\n');
+      rows.set(row.f, row);
+      out.files++;
+      out.bytes += row.s;
+      fs.writeSync(fd, JSON.stringify(row) + '\n');
     }
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
-  const meta = convindex.readMeta(ctx);
+  const lost = opts.acceptLoss ? null : lostSince(ctx, dir, rows, older);
+  const meta = convindex.readMeta(ctxOf(ctx, dir));
   const info = {
     version: VERSION,
     at: nowOf(ctx),
@@ -316,12 +437,21 @@ function write(ctx, root, opts) {
     conversations: meta ? Object.keys(meta.sources).length : 0,
     vectors: vectors,
     links: canLink,
+    lost: lost || undefined,
   };
-  fs.writeFileSync(path.join(dir, INFO), JSON.stringify(info, null, 2) + '\n', { mode: 0o600 });
+  const infoFd = fs.openSync(path.join(dir, INFO), 'wx', 0o600);
+  try {
+    fs.writeFileSync(infoFd, JSON.stringify(info, null, 2) + '\n');
+    fs.fsyncSync(infoFd);
+  } finally {
+    fs.closeSync(infoFd);
+  }
   fs.renameSync(dir, path.join(root, name));
   for (const half of halves) fs.rmSync(half, { recursive: true, force: true });
+  const mend = out.repaired.filter((f) => rows.has(f) && known.get(f).h === rows.get(f).h);
+  if (canLink && mend.length) mendOlder(older, path.join(root, name), mend, rows, link);
   const keep = Math.max(1, opts.keep || Number(cfg(ctx, 'conv.backupKeep')) || 7);
-  const pruned = prune(ctx, opts, canLink ? keep : Math.min(keep, KEEP_WITHOUT_LINKS));
+  const pruned = prune(ctx, opts, canLink ? keep : Math.min(keep, KEEP_WITHOUT_LINKS), lost ? lost.from : []);
   let sameDisk = false;
   try {
     sameDisk = fs.statSync(root).dev === fs.statSync(ctx.configDir).dev;
@@ -331,8 +461,60 @@ function write(ctx, root, opts) {
   return Object.assign({ ok: true, name: name, path: path.join(root, name), pruned, sameDisk }, info, out);
 }
 
-function prune(ctx, opts, keep) {
-  const gone = list(ctx, opts).slice(keep);
+// What the last backup holds, or one that is kept for what it holds, and the new one in `dir` does not. The last one
+// that lost nothing has all that the ones before it had. -> { from: [name], chats, files, some: [id or file] } or null
+function lostSince(ctx, dir, rows, older) {
+  const last = older[0];
+  if (!last) return null;
+  const from = [last.name].concat((last.lost && last.lost.from) || []);
+  const chats = new Set();
+  const files = new Set();
+  const holding = [];
+  for (const b of older.filter((o) => from.includes(o.name))) {
+    let was;
+    try {
+      was = new Map(Array.from(manifest(b.path)).map((r) => [r.f, r]));
+    } catch (e) {
+      if (!(e instanceof BackupError)) throw e;
+      was = new Map(); // its list is damaged: the chats in it are compared, its other files are not known
+    }
+    const gone = convloss.compare(ctx, ctxOf(ctx, b.path), ctxOf(ctx, dir), was, rows);
+    if (!gone.chats.length && !gone.files.length) continue;
+    holding.push(b.name);
+    gone.chats.forEach((id) => chats.add(id));
+    gone.files.forEach((f) => files.add(f));
+  }
+  if (!holding.length) return null;
+  const some = Array.from(chats).concat(Array.from(files)).slice(0, 5);
+  return { from: holding, chats: chats.size, files: files.size, some: some };
+}
+
+// The older backups shared the bad copies: they get the good ones.
+function mendOlder(older, now, names, rows, link) {
+  const wanted = new Set(names);
+  for (const b of older) {
+    let files;
+    try {
+      files = Array.from(manifest(b.path)).filter((r) => wanted.has(r.f) && r.h === rows.get(r.f).h);
+    } catch (e) {
+      if (!(e instanceof BackupError)) throw e;
+      continue;
+    }
+    for (const r of files) {
+      const file = path.join(b.path, r.f);
+      if (fault(file, r, false) === null) continue;
+      const tmp = file + '.part';
+      fs.rmSync(tmp, { force: true });
+      link(path.join(now, r.f), tmp);
+      fs.renameSync(tmp, file);
+    }
+  }
+}
+
+function prune(ctx, opts, keep, held) {
+  const gone = list(ctx, opts)
+    .slice(keep)
+    .filter((b) => !held.includes(b.name));
   // The info file first: a folder that is half removed is no finished backup any more.
   for (const b of gone) {
     fs.rmSync(path.join(b.path, INFO), { force: true });
@@ -359,6 +541,7 @@ function check(ctx, opts) {
     conversations: 0,
     unreadable: [],
     messages: 0,
+    lost: b.lost || null,
   };
   try {
     for (const r of filesOf(b)) {
@@ -370,10 +553,7 @@ function check(ctx, opts) {
     if (!(e instanceof BackupError)) throw e;
     out.bad.push(e.message);
   }
-  // The backup is laid out like keyflip's own folder, so the index opens in place.
-  const there = Object.create(ctx);
-  there.configDir = b.path;
-  there.convIndexDir = undefined;
+  const there = ctxOf(ctx, b.path);
   const meta = convindex.readMeta(there);
   const rctx = convindex.rawCtx(there);
   const raw = convindex.readMeta(rctx);
@@ -381,7 +561,7 @@ function check(ctx, opts) {
     out.conversations++;
     const rr = raw && raw.sources[id];
     try {
-      const conv = convindex.loadFromIndex(there, id);
+      const conv = convindex.loadFromIndex(there, id, { meta: meta });
       if (!conv.messages.length) throw new Error('no messages');
       if (rr && rr.chunks && fs.statSync(convindex.chunkPath(rctx, id)).size < (rr.chunkBytes || 0))
         throw new Error('its raw layer is cut');
@@ -407,9 +587,35 @@ function fault(file, r, quick) {
   return !quick && stream(file).sha !== r.h ? 'damaged' : null;
 }
 
+const tagOf = (ctx) =>
+  String(nowOf(ctx))
+    .replace(/[-:]/g, '')
+    .replace(/\..*$|Z$/, '');
+
+// Can the file that is here still be read? What is newer than the backup stays, what went bad does not.
+function isBroken(file, r) {
+  const st = fs.statSync(file);
+  if (!st.size) return r.s > 0;
+  if (st.size === r.s && st.mtimeMs === r.m) return stream(file).sha !== r.h;
+  if (st.size === r.s && stream(file).sha === r.h) return false;
+  if (imageHash(r.f)) return stream(file).sha !== imageHash(r.f);
+  try {
+    if (/\.gz$/.test(r.f)) gzlines.withGunzippedFile(file, () => {});
+    else if (/\.jsonl$/.test(r.f))
+      fs.readFileSync(file, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .forEach((l) => JSON.parse(l));
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /**
- * Put a backup back. The index is replaced as a whole, and the one that was there stays beside it under another name.
- * Of pictures, pulled chats and archived sessions only what is missing here comes back: what is newer here stays.
+ * Put a backup back: the newest that lost nothing, or the one that is named. The index is replaced as a whole, and the
+ * one that was there stays beside it under another name. Of pictures, pulled chats and archived sessions only what is
+ * missing or damaged here comes back: what is newer here stays.
  * Every file is checked while it is copied, and nothing of the store changes before all of them are right.
  * Without `confirm` it only says what it would do.
  * @param {any} ctx
@@ -417,54 +623,157 @@ function fault(file, r, quick) {
  */
 function restore(ctx, opts) {
   opts = opts || {};
+  if (opts.confirm) recover(ctx);
   const b = pick(ctx, opts);
   const index = PARTS[0];
-  const files = filesOf(b);
-  const wanted = files.filter((r) => r.f.startsWith(index + '/') || !fs.existsSync(path.join(ctx.configDir, r.f)));
+  const damaged = [];
+  const wanted = filesOf(b).filter((r) => {
+    const here = path.join(ctx.configDir, r.f);
+    if (r.f.startsWith(index + '/') || !fs.existsSync(here)) return true;
+    if (!isBroken(here, r)) return false;
+    damaged.push(r.f);
+    return true;
+  });
   const bytes = wanted.reduce((n, r) => n + r.s, 0);
-  const plan = { name: b.name, at: b.at, conversations: b.conversations, files: wanted.length, bytes: bytes };
+  const plan = {
+    name: b.name,
+    at: b.at,
+    conversations: b.conversations,
+    files: wanted.length,
+    bytes: bytes,
+    damaged: damaged.length,
+    lost: b.lost || null,
+    newer: opts.name ? [] : list(ctx, opts).flatMap((o) => (o.name > b.name ? [o.name] : [])),
+  };
   if (!opts.confirm) return Object.assign({ ok: true, confirmed: false }, plan);
   if (bytes > freeBytes(ctx.configDir)) refuse('not enough room on this disk for the backup: ' + bytes + ' bytes');
   const release = lockStore(ctx);
   if (!release) return { ok: false, busy: true, reason: 'the index is being written; try again when that run is done' };
   const live = path.join(ctx.configDir, index);
   // Named like a person's own copy of the index, so history, backups and exports leave it out (src/secretpaths.js).
-  const tag = String(nowOf(ctx))
-    .replace(/[-:]/g, '')
-    .replace(/\..*$|Z$/, '');
-  const stage = path.join(ctx.configDir, index + '.restore-' + tag);
+  const stage = path.join(ctx.configDir, index + STAGE + tagOf(ctx));
   let aside = null;
+  let onlyHere = 0;
   try {
     fs.rmSync(stage, { recursive: true, force: true });
+    fs.mkdirSync(stage, { mode: 0o700 });
+    writeJson(path.join(stage, RUN), { pid: process.pid });
     for (const r of wanted) {
       const got = stream(path.join(b.path, r.f), path.join(stage, r.f));
       if (got.sha !== r.h) refuse('the backup is damaged, nothing was changed: ' + r.f);
       fs.utimesSync(path.join(stage, r.f), new Date(), new Date(r.m));
     }
-    const staged = path.join(stage, index);
-    keepForgotten(ctx, staged);
-    if (fs.existsSync(live)) {
-      aside = live + '.before-restore-' + tag;
-      for (let n = 1; fs.existsSync(aside); n++) aside = live + '.before-restore-' + tag + '.' + n;
-      fs.renameSync(live, aside);
-    }
-    fs.renameSync(staged, live);
-    for (const r of wanted) {
-      if (r.f.startsWith(index + '/')) continue;
-      const dest = path.join(ctx.configDir, r.f);
-      if (fs.existsSync(dest)) continue;
-      fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
-      fs.renameSync(path.join(stage, r.f), dest);
-    }
+    onlyHere = countOnlyHere(ctx, ctxOf(ctx, stage));
+    // From here on a run that is cut off is brought to its end by recover().
+    writeJson(path.join(stage, RUN), { pid: process.pid, ready: true });
+    aside = swap(ctx, stage);
   } catch (e) {
-    if (aside && !fs.existsSync(live)) fs.renameSync(aside, live);
+    if (!fs.existsSync(live)) {
+      const was = asideOf(ctx, stage);
+      if (was) fs.renameSync(was, live);
+    }
     throw e;
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
     release(); // the locks went aside with the old index, or are still in place
     if (aside) dropLocks(aside);
   }
-  return Object.assign({ ok: true, confirmed: true, aside: aside }, plan);
+  return Object.assign({ ok: true, confirmed: true, aside: aside, onlyHere: onlyHere }, plan);
+}
+
+const STAGE = '.restore-';
+const RUN = 'run.json';
+const writeJson = (file, doc) => fs.writeFileSync(file, JSON.stringify(doc) + '\n', { mode: 0o600 });
+
+// Where the index that the files in `stage` replaced was put, or null.
+function asideOf(ctx, stage) {
+  const name = (readJson(path.join(stage, RUN)) || {}).aside;
+  const dir = name && path.join(ctx.configDir, name);
+  return dir && fs.existsSync(dir) ? dir : null;
+}
+
+// Put the checked files of `stage` in their places. -> where the index that was here is now, or null
+function swap(ctx, stage) {
+  const index = PARTS[0];
+  const live = path.join(ctx.configDir, index);
+  const staged = path.join(stage, index);
+  let aside = null;
+  const free = () => {
+    const base = live + '.before-restore-' + tagOf(ctx);
+    let dir = base;
+    for (let n = 1; fs.existsSync(dir); n++) dir = base + '.' + n;
+    return dir;
+  };
+  if (fs.existsSync(staged)) {
+    if (fs.existsSync(live)) {
+      keepForgotten(ctx, staged);
+      aside = free();
+      writeJson(path.join(stage, RUN), { pid: process.pid, ready: true, aside: path.basename(aside) });
+      fs.renameSync(live, aside);
+    }
+    fs.renameSync(staged, live);
+  }
+  const damaged = path.join(ctx.configDir, index + '.before-restore-files-' + tagOf(ctx));
+  for (const part of PARTS.slice(1)) {
+    for (const f of walk(stage, path.join(stage, part))) {
+      const dest = path.join(ctx.configDir, f);
+      if (fs.existsSync(dest)) {
+        fs.mkdirSync(path.dirname(path.join(damaged, f)), { recursive: true, mode: 0o700 });
+        fs.renameSync(dest, path.join(damaged, f));
+      }
+      fs.mkdirSync(path.dirname(dest), { recursive: true, mode: 0o700 });
+      fs.renameSync(path.join(stage, f), dest);
+    }
+  }
+  return aside;
+}
+
+/**
+ * Bring a restore that was cut off between its last steps to its end; without this the store would look empty, and the
+ * next index run would build a new one. One that was cut off while it still copied changed nothing: its files go.
+ * Called before anything reads or writes the index.
+ * @param {any} ctx
+ */
+function recover(ctx) {
+  const index = PARTS[0];
+  let names = [];
+  try {
+    names = fs
+      .readdirSync(ctx.configDir)
+      .filter((n) => n.startsWith(index + STAGE) && NAME_RE.test(n.slice((index + STAGE).length)));
+  } catch {
+    return null;
+  }
+  let done = null;
+  for (const n of names) {
+    const stage = path.join(ctx.configDir, n);
+    const run = readJson(path.join(stage, RUN));
+    if (!run || pidAlive(run.pid)) continue;
+    const live = path.join(ctx.configDir, index);
+    const staged = fs.existsSync(path.join(stage, index));
+    // The index was still the old one when the run died: the person saw it fail and can start it again.
+    if (run.ready && (!staged || !fs.existsSync(live) || asideOf(ctx, stage))) {
+      const release = lockStore(ctx);
+      if (!release) continue;
+      let aside = null;
+      try {
+        aside = swap(ctx, stage);
+      } finally {
+        release();
+      }
+      if (aside) dropLocks(aside);
+      done = n;
+    }
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+  return done;
+}
+
+// Chats of the index here that the one in `there` does not have. They stay in the index that is put aside.
+function countOnlyHere(ctx, there) {
+  const here = convindex.readMeta(ctx);
+  const rows = (convindex.readMeta(there) || { sources: {} }).sources;
+  return Object.keys((here && here.sources) || {}).filter((id) => !rows[id]).length;
 }
 
 function dropLocks(dir) {
@@ -493,17 +802,30 @@ function keepForgotten(ctx, staged) {
 const statePath = (ctx) => path.join(convindex.dirOf(ctx), STATE);
 const readState = (ctx) => readJson(statePath(ctx)) || {};
 
+// When the last backup in the folder that is set now was made: what lies there says it, and the note of this machine
+// only while that disk is not connected.
+function lastOf(ctx) {
+  const state = readState(ctx);
+  try {
+    const last = list(ctx)[0];
+    return last ? { at: last.at, lost: last.lost || null } : { at: null, lost: null };
+  } catch (e) {
+    if (!(e instanceof BackupError)) throw e;
+    return { at: state.lastOk || null, lost: state.lost || null };
+  }
+}
+
 // After an index run: make a backup when a folder is set and the last one is older than conv.backupEveryHours. It never
 // fails the index run; what went wrong is in the result, in the state file, and `keyflip doctor` says it.
 // -> null when none is due.
 function afterIndex(ctx, opts) {
   if (!String(cfg(ctx, 'conv.backupDir') || '').trim()) return null;
-  const state = readState(ctx);
   const now = Date.parse(nowOf(ctx));
   const every = Number(cfg(ctx, 'conv.backupEveryHours')) || 24;
-  if (state.lastOk && now - Date.parse(state.lastOk) < every * 3600 * 1000) return null;
   let r;
   try {
+    const last = lastOf(ctx).at;
+    if (last && now - Date.parse(last) < every * 3600 * 1000) return null;
     r = create(ctx, opts);
   } catch (e) {
     r = { ok: false, reason: (e && e.message) || String(e) };
@@ -512,14 +834,11 @@ function afterIndex(ctx, opts) {
   return r;
 }
 
-// An index that is being written is no fault, but `since` runs: an embedding of days must not hide that no backup is
-// made.
+// An index that is being written is no fault: `busy` only explains why the last backup is old.
 function note(ctx, r) {
-  const state = readState(ctx);
   const next = r.ok
-    ? { lastOk: r.at, name: r.name, bytes: r.bytes }
-    : Object.assign({}, state, r.busy ? {} : { error: r.reason });
-  next.since = r.ok ? undefined : state.since || nowOf(ctx);
+    ? { lastOk: r.at, name: r.name, bytes: r.bytes, lost: r.lost, damagedHere: r.damagedHere.length || undefined }
+    : Object.assign({}, readState(ctx), r.busy ? { busy: true } : { error: r.reason, busy: undefined });
   try {
     fs.writeFileSync(statePath(ctx), JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
   } catch {
@@ -527,20 +846,24 @@ function note(ctx, r) {
   }
 }
 
-// For `conv status` and `doctor`: null when no folder is set.
+// For `conv status` and `doctor`: null when no folder is set. `late` from the start: a folder without a backup in it is
+// no backup.
 function status(ctx) {
   const dir = String(cfg(ctx, 'conv.backupDir') || '').trim();
   if (!dir) return null;
   const state = readState(ctx);
   const every = Number(cfg(ctx, 'conv.backupEveryHours')) || 24;
-  const from = state.lastOk || state.since;
-  const age = from ? (Date.parse(nowOf(ctx)) - Date.parse(from)) / 3600000 : 0;
+  const last = lastOf(ctx);
+  const age = last.at ? (Date.parse(nowOf(ctx)) - Date.parse(last.at)) / 3600000 : Infinity;
   return {
     dir: dir,
-    lastOk: state.lastOk || null,
+    lastOk: last.at,
     error: state.error || null,
-    late: (!state.lastOk && !!state.error) || age > Math.max(3 * every, 72),
+    busy: !!state.busy,
+    late: age > Math.max(3 * every, 72),
+    lost: last.lost,
+    damagedHere: state.damagedHere || 0,
   };
 }
 
-export { create, list, check, restore, afterIndex, note, status, BackupError, PARTS, ROOT, STATE };
+export { create, list, check, restore, recover, afterIndex, note, status, BackupError, PARTS, ROOT, STATE };

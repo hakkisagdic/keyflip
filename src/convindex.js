@@ -3094,7 +3094,7 @@ function loadFromIndex(ctx, id, opts) {
     e.code = 'CONV_NOT_FOUND';
     throw e;
   }
-  const meta = readMeta(ctx);
+  const meta = (opts && opts.meta) || readMeta(ctx);
   const row = meta && meta.sources && meta.sources[id];
   if (!row) {
     const e = new Error('no conversation in the index with id ' + id);

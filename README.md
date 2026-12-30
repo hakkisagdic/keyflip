@@ -1250,8 +1250,11 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   chats and archived sessions. Files that did not change are shared between backups (hard links), seven are kept
   (`conv.backupKeep`), and a run that was cut off is continued by the next. It is plain text there too, so do not take a
   folder that a cloud service copies. `keyflip conv backup --check` tries one out without touching anything: every file
-  by its sha256, every conversation opened from the backup. A copy that went bad on the backup disk is shared by the next backups too:
-  `keyflip conv backup --fresh` copies every file again. `keyflip conv restore --confirm` puts one back and leaves the
+  by its sha256, every conversation opened from the backup. Backups do not pass a loss on: a copy that went bad on the
+  backup disk is found within seven backups and copied again (`--fresh` copies every file now), and a file that went bad
+  in the index does not replace the good copy. When a backup lacks conversations, lines or pictures that an older one
+  holds, it says so, `keyflip doctor` does too, and the older one stays until they are back or
+  `keyflip conv backup --accept-loss` lets it go. `keyflip conv restore --confirm` puts one back and leaves the
   index it replaces beside it; what you forgot since stays forgotten. `keyflip doctor` warns when the backup stopped.
 
 ### Will the app delete its own chats? (`retention`)

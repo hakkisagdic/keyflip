@@ -817,8 +817,15 @@ function conversationBackup(ctx, add) {
   }
   if (!s) return;
   const last = s.lastOk ? 'last one ' + humanAge(Date.parse(ctx.now()) - Date.parse(s.lastOk)) + ' ago' : 'none yet';
-  if (!s.late) return add('conversation backup', true, last);
-  add('conversation backup', 'warn', last + (s.error ? ' (' + s.error + ')' : ''), 'keyflip conv backup');
+  const why = s.error || (s.busy && 'something was writing the index each time');
+  if (s.late) return add('conversation backup', 'warn', last + (why ? ' (' + why + ')' : ''), 'keyflip conv backup');
+  if (s.lost) {
+    const what = s.lost.chats + ' conversation(s) and ' + s.lost.files + ' file(s) of ' + s.lost.from.join(', ');
+    return add('conversation backup', 'warn', what + ' are not in the last one', 'keyflip conv restore');
+  }
+  if (s.damagedHere)
+    return add('conversation backup', 'warn', s.damagedHere + ' file(s) here are damaged', 'keyflip conv restore');
+  add('conversation backup', true, last);
 }
 
 function quotaPressure(ctx, add) {

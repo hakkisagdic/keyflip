@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { makeCtx } from './helpers.js';
@@ -11,6 +12,7 @@ import * as convindex from '../src/convindex.js';
 import * as convbackup from '../src/convbackup.js';
 import * as images from '../src/convimages.js';
 import * as backup from '../src/backup.js';
+import * as convloss from '../src/convloss.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -254,14 +256,25 @@ const flip = (file) => {
   fs.utimesSync(file, st.atime, st.mtime);
 };
 
-test('a copy that went bad on the backup disk is shared by the next backup, and --fresh ends that', async (t) => {
+test('a copy that went bad on the backup disk is found and copied again, for the older backups too', async (t) => {
   const ctx = await start(t);
   const first = convbackup.create(ctx);
-  flip(path.join(first.path, path.relative(ctx.configDir, convindex.chunkPath(ctx, idOf(0)))));
+  const chunk = path.relative(ctx.configDir, convindex.chunkPath(ctx, idOf(0)));
+  flip(path.join(first.path, chunk));
   assert.strictEqual(convbackup.check(ctx).bad.length, 1);
-  ctx.later(25);
-  convbackup.create(ctx);
-  assert.strictEqual(convbackup.check(ctx).ok, false);
+  const repaired = [];
+  for (let i = 0; i < 7; i++) {
+    ctx.later(25);
+    repaired.push(...convbackup.create(ctx, { keep: 9 }).repaired);
+  }
+  assert.deepStrictEqual(repaired, [chunk], 'every shared copy was read once in seven backups');
+  assert.strictEqual(convbackup.check(ctx).ok, true);
+  assert.strictEqual(convbackup.check(ctx, { name: first.name }).ok, true, 'the first one shares the good copy now');
+});
+
+test('--fresh shares nothing with the backups before', async (t) => {
+  const ctx = await start(t);
+  flip(path.join(convbackup.create(ctx).path, path.relative(ctx.configDir, convindex.chunkPath(ctx, idOf(0)))));
   ctx.later(25);
   const fresh = convbackup.create(ctx, { fresh: true });
   assert.deepStrictEqual([fresh.linked, fresh.copied], [0, fresh.files]);
@@ -298,14 +311,199 @@ test('a part of the store that is a link stops the backup instead of missing fro
 
 test('while something writes the index for days no backup is made, and that is said', async (t) => {
   const ctx = await start(t);
+  assert.strictEqual(convbackup.afterIndex(ctx).ok, true);
+  ctx.later(25);
   const lock = { pid: process.ppid, startedAt: new Date().toISOString(), token: 'other' };
   fs.writeFileSync(convindex.buildLockPath(ctx), JSON.stringify(lock) + '\n');
   assert.strictEqual(convbackup.afterIndex(ctx).busy, true);
   assert.deepStrictEqual([convbackup.status(ctx).late, convbackup.status(ctx).error], [false, null]);
-  ctx.later(73);
+  ctx.later(48);
   assert.strictEqual(convbackup.afterIndex(ctx).busy, true);
-  assert.strictEqual(convbackup.status(ctx).late, true);
+  assert.deepStrictEqual([convbackup.status(ctx).late, convbackup.status(ctx).busy], [true, true]);
   fs.rmSync(convindex.buildLockPath(ctx));
   assert.strictEqual(convbackup.afterIndex(ctx).ok, true);
   assert.strictEqual(convbackup.status(ctx).late, false);
+});
+
+// ---- a loss does not pass on ------------------------------------------------------------------------------------
+
+const NAMES = (ctx) => convbackup.list(ctx).map((b) => b.name);
+const sources = (ctx) => Object.keys(convindex.readMeta(ctx).sources).length;
+const pictureOf = (ctx) => images.storeList(images.storeDir(ctx.configDir))[0].file;
+const dropRow = (ctx, id) => {
+  const meta = convindex.readMeta(ctx);
+  delete meta.sources[id];
+  fs.writeFileSync(convindex.metaPath(ctx), JSON.stringify(meta));
+};
+// The chats whose files are gone: what the index holds is the last copy.
+async function onlyInIndex(ctx) {
+  ANIMALS.forEach((_, i) => fs.rmSync(chatFile(ctx, i)));
+  await index(ctx);
+}
+
+test('chats and a picture that vanish from the index: said, the backup that holds them stays, and restore takes it', async (t) => {
+  const ctx = await start(t);
+  await onlyInIndex(ctx);
+  const whole = convbackup.create(ctx, { keep: 2 });
+  assert.strictEqual(whole.lost, undefined);
+  dropRow(ctx, idOf(1));
+  const picture = path.relative(ctx.configDir, pictureOf(ctx));
+  fs.rmSync(path.join(ctx.configDir, picture));
+  for (let i = 0; i < 4; i++) {
+    ctx.later(25);
+    const r = convbackup.create(ctx, { keep: 2 });
+    assert.deepStrictEqual(r.lost, { from: [whole.name], chats: 1, files: 1, some: [idOf(1), picture] });
+    assert.ok(NAMES(ctx).includes(whole.name));
+  }
+  assert.strictEqual(NAMES(ctx).length, 3, 'the two newest and the one that is held');
+  assert.strictEqual(convbackup.status(ctx).lost.chats, 1);
+  const back = convbackup.restore(ctx, { confirm: true });
+  assert.deepStrictEqual([back.name, back.newer.length], [whole.name, 2]);
+  assert.deepStrictEqual([sources(ctx), fs.existsSync(path.join(ctx.configDir, picture))], [3, true]);
+  ctx.later(25);
+  const after = convbackup.create(ctx, { keep: 2 });
+  assert.deepStrictEqual([after.lost, NAMES(ctx).includes(whole.name)], [undefined, false], 'all is back: it may go');
+});
+
+test('--accept-loss ends the watch; a chat that was forgotten needs none', async (t) => {
+  const ctx = await start(t);
+  await onlyInIndex(ctx);
+  const first = convbackup.create(ctx, { keep: 1 });
+  convindex.forget(ctx, idOf(0), { confirm: true }); // its picture goes with it
+  assert.strictEqual(images.storeList(images.storeDir(ctx.configDir)).length, 0);
+  ctx.later(25);
+  const second = convbackup.create(ctx, { keep: 1 });
+  assert.deepStrictEqual([second.lost, second.pruned], [undefined, [first.name]]);
+  dropRow(ctx, idOf(1));
+  ctx.later(25);
+  assert.deepStrictEqual(convbackup.create(ctx, { keep: 1 }).lost.from, [second.name]);
+  ctx.later(25);
+  const accepted = convbackup.create(ctx, { keep: 1, acceptLoss: true });
+  assert.deepStrictEqual([accepted.lost, NAMES(ctx)], [undefined, [accepted.name]]);
+  ctx.later(25);
+  assert.strictEqual(convbackup.create(ctx, { keep: 1 }).lost, undefined);
+});
+
+test('files that went bad in the store do not replace the good copies, and a restore mends them', async (t) => {
+  const ctx = await start(t);
+  await onlyInIndex(ctx);
+  const text = ANIMALS.map((_, i) => convindex.loadFromIndex(ctx, idOf(i)).messages);
+  convbackup.create(ctx);
+  const main = convindex.chunkPath(ctx, idOf(0));
+  const raw = convindex.chunkPath(convindex.rawCtx(ctx), idOf(1));
+  const picture = pictureOf(ctx);
+  const bytes = fs.readFileSync(picture);
+  fs.writeFileSync(main, fs.readFileSync(main, 'utf8').slice(0, 60)); // cut
+  fs.writeFileSync(raw, fs.readFileSync(raw, 'utf8').replace(/narwhal/g, 'nnnnnnn')); // other bytes, the same length
+  fs.writeFileSync(picture, ''); // empty
+  ctx.later(25);
+  const r = convbackup.create(ctx);
+  assert.deepStrictEqual(
+    r.damagedHere.sort(),
+    [main, raw, picture].map((f) => path.relative(ctx.configDir, f)).sort(),
+  );
+  assert.strictEqual(r.lost, undefined);
+  assert.strictEqual(convbackup.check(ctx).ok, true);
+  const back = convbackup.restore(ctx, { confirm: true });
+  assert.strictEqual(back.damaged, 1);
+  assert.deepStrictEqual(
+    ANIMALS.map((_, i) => convindex.loadFromIndex(ctx, idOf(i)).messages),
+    text,
+  );
+  assert.deepStrictEqual(fs.readFileSync(picture), bytes);
+  for (const a of ANIMALS) assert.deepStrictEqual([await hits(ctx, a), await hits(ctx, a, true)], [1, 2], a);
+});
+
+test('a damaged meta.json: the backup takes the copy that the index reads then', async (t) => {
+  const ctx = await start(t);
+  await onlyInIndex(ctx);
+  fs.writeFileSync(convindex.metaPath(ctx), '{"schemaVersion":');
+  assert.strictEqual(convbackup.create(ctx).conversations, 3);
+  assert.strictEqual(convbackup.check(ctx).ok, true);
+});
+
+test('a pulled chat or a packed session: what is newer here stays, what cannot be read comes back', async (t) => {
+  const ctx = await start(t);
+  const write = (name, body) => {
+    const file = path.join(ctx.configDir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, body);
+    return file;
+  };
+  const pulled = write('cloud-chats/warp/a.jsonl', '{"a":1}\n');
+  const cut = write('cloud-chats/warp/b.jsonl', '{"b":1}\n{"b":2}\n');
+  const packed = write('archive/p/s.jsonl.gz', zlib.gzipSync('{"c":1}\n'.repeat(500)));
+  const whole = fs.readFileSync(packed);
+  convbackup.create(ctx);
+  ctx.later(1);
+  fs.writeFileSync(pulled, '{"a":1}\n{"a":2}\n');
+  fs.writeFileSync(cut, '{"b":1}\n{"b"');
+  fs.writeFileSync(packed, whole.subarray(0, whole.length - 20));
+  assert.strictEqual(convbackup.restore(ctx, { confirm: true }).damaged, 2);
+  assert.strictEqual(fs.readFileSync(pulled, 'utf8'), '{"a":1}\n{"a":2}\n');
+  assert.strictEqual(fs.readFileSync(cut, 'utf8'), '{"b":1}\n{"b":2}\n');
+  assert.deepStrictEqual(fs.readFileSync(packed), whole);
+});
+
+test('a folder without a backup in it is late from the start', async (t) => {
+  const ctx = await start(t);
+  assert.strictEqual(convbackup.status(ctx).late, true);
+  assert.strictEqual(convbackup.afterIndex(ctx).ok, true);
+  assert.strictEqual(convbackup.status(ctx).late, false);
+  // Another folder is set: what lies in the old one is not there.
+  const other = path.join(ctx.disk, 'other');
+  fs.mkdirSync(other);
+  config.set(ctx, 'conv.backupDir', other);
+  assert.strictEqual(convbackup.status(ctx).late, true);
+  assert.strictEqual(convbackup.afterIndex(ctx).ok, true);
+});
+
+test('a restore that was cut off between its last steps is brought to its end', async (t) => {
+  const ctx = await start(t);
+  await onlyInIndex(ctx);
+  convbackup.create(ctx);
+  const picture = pictureOf(ctx);
+  for (const cutAt of [1, 2, 3]) {
+    fs.rmSync(picture, { force: true });
+    dropRow(ctx, idOf(1));
+    // The run dies at the rename `cutAt`: nothing after it is done, no clean-up either.
+    const cutOff = `
+      import fs from 'fs';
+      const real = fs.renameSync;
+      let n = 0;
+      fs.renameSync = (a, b) => (/restore-/.test(a + b) && ++n > ${cutAt - 1} ? process.kill(process.pid, 'SIGKILL') : real(a, b));
+      const { restore } = await import(${JSON.stringify(new URL('../src/convbackup.js', import.meta.url).href)});
+      restore(${JSON.stringify({ home: ctx.home, configDir: ctx.configDir, env: {} })}, { confirm: true });
+    `;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', cutOff], { encoding: 'utf8' });
+    assert.strictEqual(r.signal, 'SIGKILL', r.stderr);
+    const done = convbackup.recover(ctx);
+    assert.deepStrictEqual([cutAt, !!done, sources(ctx)], [cutAt, cutAt > 1, cutAt > 1 ? 3 : 2]);
+    assert.strictEqual(fs.existsSync(picture), cutAt > 1);
+    assert.strictEqual((await index(ctx)).ok, true, 'no lock is left');
+    assert.deepStrictEqual(
+      fs.readdirSync(ctx.configDir).filter((n) => /\.restore-/.test(n)),
+      [],
+    );
+    ctx.later(1);
+  }
+});
+
+test('--no-vectors leaves out vectors, not a chat folder that is called so', async (t) => {
+  const ctx = await start(t);
+  const file = path.join('archive', 'x', 'spaces', 'c.jsonl.gz');
+  fs.mkdirSync(path.dirname(path.join(ctx.configDir, file)), { recursive: true });
+  fs.writeFileSync(path.join(ctx.configDir, file), 'packed');
+  const r = convbackup.create(ctx, { vectors: false });
+  assert.ok(fs.existsSync(path.join(r.path, file)));
+  assert.deepStrictEqual(
+    fs.readdirSync(path.join(r.path, 'conv-index')).filter((n) => /vectors|spaces/.test(n)),
+    [],
+  );
+});
+
+test('a line that is masked now is not lost, one that is gone is', () => {
+  const was = ['the key is sk-abc123 here', 'a second line'];
+  assert.deepStrictEqual(convloss.missingLines(was, ['the key is [masked] here', 'a second line']), []);
+  assert.deepStrictEqual(convloss.missingLines(was, ['a second line', 'some other words of that length']), [was[0]]);
 });
