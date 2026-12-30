@@ -494,7 +494,8 @@ function cleanMessage(text) {
     .replace(/\r\n/g, '\n')
     .trim();
   if (!s) return '';
-  if (s.length > MAX_MESSAGE_CHARS) s = transcript.cutText(s, MAX_MESSAGE_CHARS) + '\n…[truncated by keyflip]';
+  if (s.length > MAX_MESSAGE_CHARS)
+    s = _images.keepLabels(transcript.cutText(s, MAX_MESSAGE_CHARS) + '\n…[truncated by keyflip]', s);
   return s;
 }
 
@@ -1011,8 +1012,7 @@ function parseKiroIde(text, src, opts) {
       const said = cleanMessage(p.content);
       if (said && isInjected(said)) return;
       const files = [].concat(p.images || [], p.attachments || []);
-      const images = _images.fromContent(files);
-      const all = images.length ? images : _images.attached(files, { said: said });
+      const all = _images.beside(files, { said: said });
       const body = _images.withLabels(said, all);
       if (body) {
         if (messages.length >= maxMessages || textBytes >= maxTextBytes) {
@@ -1329,14 +1329,20 @@ function parseGrokSession(text, src, opts) {
   return withFallbackTitle(conv, sessionId);
 }
 
-// Where VS Code puts a pasted picture that is not in the session file, under the `User` folder that holds the sessions.
+// Where VS Code puts a pasted picture that is not in the session file: in one of these, under the `User` folder that
+// holds the sessions (in workspaceStorage/<id>/chatSessions or globalStorage/emptyWindowChatSessions).
 const VSCODE_PICTURES = ['workspaceStorage', 'globalStorage'];
+function vscodePictures(file) {
+  for (let dir = path.dirname(path.resolve(file)); dir !== path.dirname(dir); dir = path.dirname(dir))
+    if (VSCODE_PICTURES.includes(path.basename(dir))) return VSCODE_PICTURES.map((d) => path.join(dir, '..', d));
+  return [];
+}
 
 function parseVscodeChat(input, src, opts) {
   const parsed = vscodechat.parseChatSession(input, {
     sessionId: src.sessionId || src.idHint,
     cwd: src.cwd,
-    roots: src.path ? VSCODE_PICTURES.map((d) => path.resolve(src.path, '..', '..', '..', d)) : [],
+    roots: src.path ? vscodePictures(src.path) : [],
   });
   const messages = normalizeMessages(parsed.messages);
   const sid = safeId(parsed.sessionId || src.sessionId || src.idHint);

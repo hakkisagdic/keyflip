@@ -10,6 +10,7 @@ import { makeCtx } from './helpers.js';
 import * as config from '../src/config.js';
 import * as conversations from '../src/conversations.js';
 import * as convindex from '../src/convindex.js';
+import * as convverify from '../src/convverify.js';
 import * as images from '../src/convimages.js';
 
 const png = (tail) =>
@@ -315,4 +316,188 @@ test('conv index --force-images reads an old row of these apps once more', async
   assert.strictEqual(stored(ctx, blob), null, 'an unchanged row keeps the fast path without the flag');
   await convindex.build(ctx, { embed: false, forceImages: true });
   assert.deepStrictEqual(fs.readFileSync(stored(ctx, blob)), blob);
+});
+
+// ---- what the reading of 30 December found ------------------------------------------------------------------------
+
+function vscodeChat(ctx, where, variables, more) {
+  const user = path.join(ctx.home, '.config', 'Code', 'User');
+  ctx.env = {};
+  ctx.vscodeUserDir = user;
+  const request = { message: { text: 'explain' }, timestamp: 1761000000000, variableData: { variables: variables } };
+  put(path.join(user, where), JSON.stringify(Object.assign({ sessionId: 'v2', requests: [request] }, more)));
+  return user;
+}
+
+test('VS Code chat: a picture that lies beside the sessions, for a chat of a folder and one without a folder', async function () {
+  for (const where of ['workspaceStorage/w1/chatSessions/v2.jsonl', 'globalStorage/emptyWindowChatSessions/v2.jsonl']) {
+    const ctx = makeCtx();
+    const shot = png('beside ' + where);
+    const file = path.join(
+      ctx.home,
+      '.config',
+      'Code',
+      'User',
+      'workspaceStorage',
+      'vscode-chat-images',
+      'image-1.png',
+    );
+    const outside = path.join(ctx.home, '.config', 'Code', 'secret.png');
+    vscodeChat(ctx, where, [
+      { kind: 'image', name: 'Pasted', mimeType: 'image/png', value: { $mid: 1, scheme: 'file', path: file } },
+      { kind: 'image', name: 'Other', mimeType: 'image/png', value: { $mid: 1, scheme: 'file', path: outside } },
+    ]);
+    put(file, shot);
+    put(outside, png('outside'));
+    const c = conversations.load(ctx, only(ctx, 'vscode-chat')[0], {});
+    assert.match(
+      c.messages[0].text,
+      /\[image: image\/png, 1x1, \d+ B, Pasted, #[0-9a-f]{16}\]\n\[image: .*Other, not embedded\]$/,
+    );
+    await keeps(ctx, [shot]);
+    assert.strictEqual(stored(ctx, png('outside')), null, 'nothing from outside the two folders');
+  }
+});
+
+test('VS Code chat: every other kind of attachment leaves its name or its text', async function () {
+  const ctx = makeCtx();
+  vscodeChat(ctx, 'workspaceStorage/w1/chatSessions/v2.jsonl', [
+    { kind: 'directory', name: 'src', value: { path: '/work/src' } },
+    { kind: 'symbol', name: 'parseLine', value: { uri: { path: '/work/a.ts' }, range: {} } },
+    { kind: 'diagnostic', name: 'Unused variable', filterSeverity: 8 },
+    { kind: 'terminalCommand', name: 'npm test', command: 'npm test', output: '3 failed' },
+    { kind: 'tool', name: 'runTests' },
+    { kind: 'implicit', name: 'open.ts', value: { path: '/work/open.ts' } },
+  ]);
+  const text = conversations.load(ctx, only(ctx, 'vscode-chat')[0], {}).messages[0].text;
+  assert.deepStrictEqual(
+    text.split('\n').map((l) => l.replace(/#[0-9a-f]{16}/, '#')),
+    [
+      'explain',
+      '[file: application/octet-stream, src, not embedded]',
+      '[file: application/octet-stream, parseLine, not embedded]',
+      '[file: application/octet-stream, Unused variable, not embedded]',
+      '[file: text/plain, 8 B, npm test, #]',
+    ],
+  );
+  await keeps(ctx, [Buffer.from('3 failed')]);
+});
+
+test('Kiro IDE: a picture does not take the other attachments of its message with it', async function () {
+  const shot = png('kiro');
+  const doc = pdf('kiro '.repeat(20));
+  const payload = {
+    type: 'user',
+    content: 'both of them',
+    images: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: shot.toString('base64') } }],
+    attachments: [
+      { name: 'offer.pdf', data: doc.toString('base64') },
+      { name: 'plan.docx', path: '/work/plan.docx' },
+    ],
+  };
+  const ctx = makeCtx();
+  const file = path.join(ctx.home, '.kiro', 'sessions', 'w1', 'sess_1', 'messages.jsonl');
+  put(file, jsonl([{ payload: payload, timestamp: '2026-12-01T10:00:00Z' }]));
+  const src = only(ctx, 'kiro')[0];
+  assert.deepStrictEqual(
+    conversations.load(ctx, src, {}).messages[0].images.map((d) => [d.mediaType, d.name, d.hash]),
+    [
+      ['image/png', undefined, images.sha256(shot)],
+      ['application/pdf', 'offer.pdf', images.sha256(doc)],
+      ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'plan.docx', undefined],
+    ],
+  );
+  await keeps(ctx, [shot, doc]);
+  assert.strictEqual(images.fileMayHaveImages(file), true);
+});
+
+test('bytes without a type: base64, plain text and a data address that is not base64', function () {
+  const doc = pdf('x'.repeat(80));
+  const of = (r) => images.attached([r]).map((d) => [d.mediaType, d.hash])[0];
+  assert.deepStrictEqual(of({ data: doc.toString('base64') }), ['application/pdf', images.sha256(doc)]);
+  assert.deepStrictEqual(of({ name: 'n.txt', data: 'a short note, with words' }), [
+    'text/plain',
+    images.sha256(Buffer.from('a short note, with words')),
+  ]);
+  assert.deepStrictEqual(of({ name: 'w.txt', data: 'word' }), ['text/plain', images.sha256(Buffer.from('word'))]);
+  assert.deepStrictEqual(of({ url: 'data:text/csv,a%2Cb%0A\u011f%' }), [
+    'text/csv',
+    images.sha256(Buffer.from('a,b\n\u011f%')),
+  ]);
+});
+
+test('--force-images sees pasted text, flags without a kind, and what stands only in the -wal file', function () {
+  const dir = makeCtx().home;
+  const seen = (name, text) => images.fileMayHaveImages(put(path.join(dir, name), text));
+  assert.strictEqual(seen('a.jsonl', '{"kind":"paste","code":"x"}'), true);
+  assert.strictEqual(seen('b.jsonl', '{"isImage": true,"value":{}}'), true);
+  assert.strictEqual(seen('c.jsonl', '{"text":"no kind of attachment"}'), false);
+  put(path.join(dir, 'd.db-wal'), 'x{"images":[{"path":"/a.png"}]}');
+  const probe = images.makeImageProbe();
+  assert.strictEqual(probe(put(path.join(dir, 'd.db'), 'SQLite format 3')), true);
+  put(path.join(dir, 'e.db'), 'SQLite format 3');
+  assert.strictEqual(probe(path.join(dir, 'e.db')), false);
+  put(path.join(dir, 'e.db-wal'), '{"kind":"image"}');
+  assert.strictEqual(probe(path.join(dir, 'e.db')), true, 'a new -wal is another version of the database');
+});
+
+test('a message over the length limit still names what was attached, and verify agrees', async function () {
+  const ctx = makeCtx();
+  const blob = png('long');
+  const at = { type: 'blob', data: blob.toString('base64'), mimeType: 'image/png', displayName: 'clip.png' };
+  put(
+    path.join(ctx.home, '.copilot', 'session-state', 'cp3', 'events.jsonl'),
+    jsonl([
+      { type: 'session.start', data: { sessionId: 'cp3' } },
+      { type: 'user.message', data: { content: 'words '.repeat(60000), attachments: [at] } },
+    ]),
+  );
+  const text = conversations.load(ctx, only(ctx, 'copilot')[0], {}).messages[0].text;
+  assert.match(text.slice(-90), /\n\[image: image\/png, 1x1, \d+ B, clip\.png, #[0-9a-f]{16}\]$/);
+  await keeps(ctx, [blob]);
+  const v = convverify.verify(ctx, { deep: true });
+  assert.deepStrictEqual([v.ok, v.gaps], [true, []]);
+});
+
+test('Copilot CLI: the lines that were selected in a file are kept', async function () {
+  const ctx = makeCtx();
+  const picked = 'if (a) return;\n';
+  put(
+    path.join(ctx.home, '.copilot', 'session-state', 'cp4', 'events.jsonl'),
+    jsonl([
+      { type: 'session.start', data: { sessionId: 'cp4' } },
+      {
+        type: 'user.message',
+        data: {
+          content: 'why this',
+          attachments: [{ type: 'selection', filePath: '/work/src/a.ts', displayName: 'a.ts', text: picked }],
+        },
+      },
+    ]),
+  );
+  assert.match(
+    conversations.load(ctx, only(ctx, 'copilot')[0], {}).messages[0].text,
+    /^why this\n\[file: text\/plain, 15 B, a\.ts, #[0-9a-f]{16}\]$/,
+  );
+  await keeps(ctx, [Buffer.from(picked)]);
+});
+
+test('opencode: one damaged part does not take the conversation with it', { skip: SQLITE_SKIP }, async function () {
+  const ctx = makeCtx();
+  ctx.env = {};
+  const db = path.join(ctx.home, '.local', 'share', 'opencode', 'opencode.db');
+  const file = JSON.stringify({ type: 'file', mime: 'image/png', url: dataUrl('image/png', png('z'.repeat(9000))) });
+  sqlite(db, [
+    'CREATE TABLE session(id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);',
+    'CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);',
+    'CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);',
+    "INSERT INTO session VALUES('s1','p',NULL,'s','/work','Files',1761000000000,1761000000000);",
+    "INSERT INTO message VALUES('m1','s1',1761000000000,0,'{\"role\":\"user\"}');",
+    `INSERT INTO part VALUES('p1','m1','s1',1761000000000,0,${q(JSON.stringify({ type: 'text', text: 'the words stay' }))});`,
+    `INSERT INTO part VALUES('p2','m1','s1',1761000000000,0,${q(file.slice(0, -5))});`,
+  ]);
+  assert.strictEqual(
+    conversations.load(ctx, only(ctx, 'opencode')[0], {}).messages[0].text,
+    'the words stay\n[file: application/octet-stream, unreadable, not embedded]',
+  );
 });

@@ -200,7 +200,8 @@ function extractTextBlocks(content, maxChars) {
 function pushBoundedTurn(state, role, text, tools, ts, images) {
   if (state.messages.length >= MAX_MESSAGES || state.textBytes >= MAX_TEXT_BYTES) return false;
   const cleanTools = dedupe(tools);
-  const t = text.length > MAX_MESSAGE_CHARS ? _transcript.cutText(text, MAX_MESSAGE_CHARS) : text;
+  const t =
+    text.length > MAX_MESSAGE_CHARS ? _images.keepLabels(_transcript.cutText(text, MAX_MESSAGE_CHARS), text) : text;
   if (!t && !cleanTools.length) return false;
   const addBytes = Buffer.byteLength(t, 'utf8');
   if (state.textBytes + addBytes > MAX_TEXT_BYTES && state.messages.length > 0) {
@@ -475,9 +476,20 @@ function parseCopilotEvents(text, sessionDir, assets) {
     }
     if (rec.type === 'user.message') {
       const t = extractTextBlocks(d.content, MAX_MESSAGE_CHARS);
-      const files = (Array.isArray(d.attachments) ? d.attachments : []).filter(function (a) {
-        return a && !/^(?:directory|selection)$/.test(String(a.type));
-      });
+      // The lines that were selected in a file are what the person sent, not the whole file.
+      const files = (Array.isArray(d.attachments) ? d.attachments : [])
+        .filter((a) => a && a.type !== 'directory')
+        .map((a) =>
+          a.type === 'selection' && typeof a.text === 'string' && a.text
+            ? {
+                name: a.displayName || path.basename(String(a.filePath || 'selection')),
+                mimeType: 'text/plain',
+                data: Buffer.from(a.text, 'utf8'),
+              }
+            : a.type === 'selection'
+              ? { name: a.displayName || a.filePath }
+              : a,
+        );
       if (!assets && files.some((a) => a.assetId && !a.data)) wantAssets = true;
       const withBytes = files
         .map((a) => (assets && assets.get(a.assetId)) || {})

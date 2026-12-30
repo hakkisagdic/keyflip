@@ -282,11 +282,7 @@ test('--fresh shares nothing with the backups before', async (t) => {
 });
 
 test('a damaged or cut list of files: the check says it, nothing is put back, and the next backup is whole', async (t) => {
-  const spoils = [
-    (s) => s.slice(0, 40) + '#}"' + s.slice(43),
-    () => '',
-    (s) => s.split('\n').slice(2).join('\n'),
-  ];
+  const spoils = [(s) => s.slice(0, 40) + '#}"' + s.slice(43), () => '', (s) => s.split('\n').slice(2).join('\n')];
   for (const spoil of spoils) {
     const ctx = await start(t);
     const list = path.join(convbackup.create(ctx).path, 'files.jsonl');
@@ -398,10 +394,7 @@ test('files that went bad in the store do not replace the good copies, and a res
   fs.writeFileSync(picture, ''); // empty
   ctx.later(25);
   const r = convbackup.create(ctx);
-  assert.deepStrictEqual(
-    r.damagedHere.sort(),
-    [main, raw, picture].map((f) => path.relative(ctx.configDir, f)).sort(),
-  );
+  assert.deepStrictEqual(r.damagedHere.sort(), [main, raw, picture].map((f) => path.relative(ctx.configDir, f)).sort());
   assert.strictEqual(r.lost, undefined);
   assert.strictEqual(convbackup.check(ctx).ok, true);
   const back = convbackup.restore(ctx, { confirm: true });

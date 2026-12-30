@@ -139,8 +139,36 @@ function parseDataUrl(url) {
   const comma = url.indexOf(',');
   if (comma < 0) return null;
   const head = url.slice(5, comma);
-  if (!/;base64$/i.test(head)) return null;
-  return { mediaType: head.replace(/;base64$/i, '').split(';')[0], data: url.slice(comma + 1) };
+  const type = head.split(';')[0];
+  if (/;base64$/i.test(head)) return { mediaType: type, data: url.slice(comma + 1) };
+  // `data:text/plain,a%20note` holds the bytes as they are, percent-encoded.
+  return { mediaType: type || 'text/plain', data: percentBytes(url.slice(comma + 1)).toString('base64') };
+}
+
+function percentBytes(text) {
+  const raw = Buffer.from(text, 'utf8');
+  const out = Buffer.alloc(raw.length);
+  let n = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const hex = raw[i] === 0x25 ? raw.toString('latin1', i + 1, i + 3) : '';
+    if (/^[0-9a-f]{2}$/i.test(hex)) {
+      out[n++] = parseInt(hex, 16);
+      i += 2;
+    } else out[n++] = raw[i];
+  }
+  return out.subarray(0, n);
+}
+
+// The bytes of a `data` string: base64, or plain text. An app that names no type gives no other sign of it than the
+// text itself; a short word can look like base64 and then counts as text.
+function stringBytes(s, given) {
+  if (typeof s !== 'string' || !s) return null;
+  const packed = s.replace(/\s+/g, '');
+  if (packed.length % 4 === 0 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(packed)) {
+    const buf = Buffer.from(packed, 'base64');
+    if (given || packed.length >= 64 || sniff(buf)) return buf;
+  }
+  return Buffer.from(s, 'utf8');
 }
 
 function basenameOf(ref) {
@@ -307,6 +335,7 @@ function sniff(buf) {
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
   if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
   if (buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.toString('latin1', 0, 5) === '%PDF-') return 'application/pdf';
   return null;
 }
 
@@ -643,7 +672,7 @@ function attached(refs, opts) {
       ? Buffer.from(du.data, 'base64')
       : bytesLike(r.data) ||
         bytesLike(r.value) ||
-        (given && typeof r.data === 'string' && r.data ? Buffer.from(r.data, 'base64') : null) ||
+        stringBytes(r.data, given) ||
         (where ? readLocal(where, opts.roots) : null);
     if (!buf && (!name ? !opts.picture : String(opts.said || '').includes(name))) return;
     const type = (du && du.mediaType) || given || sniff(buf) || (opts.picture ? guessType(name) : fileType(name));
@@ -654,6 +683,39 @@ function attached(refs, opts) {
     out.push(d);
   });
   return out;
+}
+
+// What stands beside a message, some of it as blocks (see blockImage) and some in the apps' own fields (see attached).
+function beside(refs, opts) {
+  const seen = new Set();
+  return (Array.isArray(refs) ? refs : [])
+    .flatMap((r) => {
+      const known = fromContent([r]);
+      return known.length ? known : attached([r], opts);
+    })
+    .filter((d) => {
+      const key = d.hash || label(d);
+      return !seen.has(key) && !!seen.add(key);
+    });
+}
+
+// The labels that a text ends with.
+function endLabels(text) {
+  const out = [];
+  let end = text.length;
+  for (;;) {
+    const from = text.lastIndexOf('\n', end - 1) + 1;
+    const line = text.slice(from, end);
+    if (!/^\[(?:image|file): [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]$/i.test(line)) return out;
+    out.unshift(line);
+    if (!from) return out;
+    end = from - 1;
+  }
+}
+
+// `cut` is `text` with its end cut off: what was attached is still named.
+function keepLabels(cut, text) {
+  return [cut].concat(endLabels(text).filter((l) => !cut.includes(l))).join('\n');
 }
 
 // Append image labels to a message text. Returns the new text.
@@ -817,23 +879,26 @@ const ARGS_HINT_RE = /<command-args>\s*[^<\s]/;
 
 // The apps' own fields for attachments (see attached), also as they stand inside a database page.
 const ATTACHED_HINT_RE =
-  /"(?:images|selectedImages|attachments|files)"\s*:\s*\[\s*\{|"type"\s*:\s*"file"|"kind"\s*:\s*"(?:image|file)"/;
+  /"(?:images|selectedImages|attachments|files|variables)"\s*:\s*\[\s*\{|"type"\s*:\s*"file"|"kind"\s*:\s*"(?:image|file|paste|element)"|"is(?:Image|File|Paste|Element)"\s*:\s*true/;
 
 // Does a source file hold any image block, attached file or left-out words? Used once by `conv index --force-images`.
 function fileMayHaveImages(file) {
-  let found = false;
-  try {
-    eachLine(file, (line) => {
-      if (LINE_HINT_RE.test(line) || ARGS_HINT_RE.test(line) || ATTACHED_HINT_RE.test(line)) {
-        found = true;
-        return false;
-      }
-      return true;
-    });
-  } catch {
-    return false;
-  }
-  return found;
+  // What an app wrote last to its database can still stand in the file beside it.
+  return [file, file + '-wal'].some((f) => {
+    let found = false;
+    try {
+      eachLine(f, (line) => {
+        if (LINE_HINT_RE.test(line) || ARGS_HINT_RE.test(line) || ATTACHED_HINT_RE.test(line)) {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+    } catch {
+      return false;
+    }
+    return found;
+  });
 }
 
 // fileMayHaveImages once per file version within one run. Several sources can share one file
@@ -849,7 +914,14 @@ function makeImageProbe() {
     } catch {
       return false;
     }
-    const key = String(file) + '\0' + st.size + '\0' + st.mtimeMs;
+    let wal = '';
+    try {
+      const w = fs.statSync(file + '-wal');
+      wal = w.size + '\0' + w.mtimeMs;
+    } catch {
+      /* no database, or nothing beside it */
+    }
+    const key = [file, st.size, st.mtimeMs, wal].join('\0');
     if (memo.has(key)) return memo.get(key);
     probe.reads++;
     const v = fileMayHaveImages(file);
@@ -887,7 +959,9 @@ export {
   labels,
   fromContent,
   attached,
+  beside,
   withLabels,
+  keepLabels,
   wanted,
   collect,
   writeSidecar,

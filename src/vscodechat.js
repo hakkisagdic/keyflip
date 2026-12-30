@@ -188,6 +188,9 @@ function extractResponse(resp) {
 // What a person attached to a request: `variableData.variables`, pictures with their bytes in `value` (`imageData` for a
 // part of a web page), files with their place, and text that was pasted as a snippet. The file that was only open in the
 // editor (kind `implicit`) was not attached. Fields as in VS Code's chatVariableEntries.ts, read on 2026-12-30.
+// `tool` and `toolset` say what the agent may use.
+const KNOWN_KINDS = /^(?:file|image|element|paste|implicit|tool|toolset)$/;
+const KNOWN_FLAGS = ['isFile', 'isImage', 'isElement', 'isPaste', 'isTool'];
 function attachedTo(req, said, roots) {
   const list = req.variableData && Array.isArray(req.variableData.variables) ? req.variableData.variables : [];
   const of = (kind, flag) => list.filter((v) => v && typeof v === 'object' && (v.kind === kind || v[flag] === true));
@@ -203,6 +206,17 @@ function attachedTo(req, said, roots) {
   of('paste', 'isPaste').forEach((v) => {
     if (typeof v.code === 'string' && v.code.trim())
       refs.push({ name: v.fileName || v.name, mimeType: 'text/plain', data: Buffer.from(v.code, 'utf8') });
+  });
+  // Every other kind (a folder, a symbol, an error of the editor, the output of a terminal) leaves its name, or its text
+  // where the session has that.
+  list.forEach((v) => {
+    if (!v || typeof v !== 'object' || KNOWN_KINDS.test(String(v.kind)) || KNOWN_FLAGS.some((k) => v[k])) return;
+    const text = [v.value, v.content, v.output].find((t) => typeof t === 'string' && t.trim());
+    refs.push(
+      text
+        ? { name: v.name || v.kind, mimeType: 'text/plain', data: Buffer.from(text, 'utf8') }
+        : { name: v.name || v.kind },
+    );
   });
   return _images.attached(images, { picture: true, roots: roots }).concat(_images.attached(refs, { said: said }));
 }

@@ -12881,7 +12881,9 @@ function convBackupText(r) {
   if (r.repaired.length)
     lines.push(style.dim('   ' + r.repaired.length + ' file(s) had gone bad on the backup disk and were copied again'));
   if (r.damagedHere.length) {
-    lines.push(style.warn('   ' + r.damagedHere.length + ' file(s) are damaged here; the backup keeps the good copies:'));
+    lines.push(
+      style.warn('   ' + r.damagedHere.length + ' file(s) are damaged here; the backup keeps the good copies:'),
+    );
     r.damagedHere.slice(0, 5).forEach((f) => lines.push('     ' + f));
     lines.push('   `keyflip conv restore` puts them back');
   }
@@ -12916,7 +12918,9 @@ function cmdConvBackup(ctx, sub, args) {
       const what =
         r.name + ' (' + r.conversations + ' conversations, ' + r.files + ' files, ' + fmtBytes(r.bytes) + ')';
       const newer = r.newer.length
-        ? 'It is not the newest: ' + r.newer.join(', ') + ' lost something that it holds. To take one of those, name it.'
+        ? 'It is not the newest: ' +
+          r.newer.join(', ') +
+          ' lost something that it holds. To take one of those, name it.'
         : '';
       if (!r.confirmed) {
         print('Would put back the backup ' + what + '.');
@@ -12953,7 +12957,9 @@ function cmdConvBackup(ctx, sub, args) {
       const wrong = r.bad.concat(r.unreadable);
       wrong.slice(0, VERIFY_GAP_LIST).forEach((l) => print('   ' + l));
       if (wrong.length > VERIFY_GAP_LIST) print(style.dim('   … ' + (wrong.length - VERIFY_GAP_LIST) + ' more'));
-      return print(style.dim('   the next backups find and replace these copies; `keyflip conv backup --fresh` does it now'));
+      return print(
+        style.dim('   the next backups find and replace these copies; `keyflip conv backup --fresh` does it now'),
+      );
     }
     const r = _convbackup.create(ctx, {
       to: to,

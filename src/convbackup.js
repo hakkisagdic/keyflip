@@ -292,7 +292,11 @@ function promised(ctx, last) {
     out.set(path.relative(ctx.configDir, convindex.chunkPath(lctx, id)).split(path.sep).join('/'), bytes);
   const pairs = [
     [ctx, old, (a, b) => a.hash === b.hash && a.chunkBytes === b.chunkBytes && a.profanitySig === b.profanitySig],
-    [convindex.rawCtx(ctx), convindex.rawCtx(old), (a, b) => a.hash === b.hash && a.patternVersion === b.patternVersion],
+    [
+      convindex.rawCtx(ctx),
+      convindex.rawCtx(old),
+      (a, b) => a.hash === b.hash && a.patternVersion === b.patternVersion,
+    ],
   ];
   for (const [lctx, octx, same] of pairs) {
     const now = convindex.readMeta(lctx);

@@ -551,8 +551,8 @@ function withFiles(file, sess) {
       const refs = m.files.map((f) => {
         const rec = sq.parseRecord(sq.readCellPayload(view, cx, f.payloadSize, f.payloadStart));
         const d = decodeJson(rec[col('data')]);
-        if (String(rec[col('id')]) !== f.id || !d) throw new Error('the opencode database changed while it was read');
-        return d;
+        if (String(rec[col('id')]) !== f.id) throw new Error('the opencode database changed while it was read');
+        return d || { name: 'unreadable' }; // one damaged part does not take the conversation with it
       });
       // A folder or a file of the project that was only mentioned has no bytes here; its name is in the text.
       const images = _images.attached(
