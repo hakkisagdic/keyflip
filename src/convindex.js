@@ -35,6 +35,7 @@ import { cutShown, maskTitle, partOf } from './remotemask.js';
 import * as _remoteview from './remoteview.js';
 import * as _leakclass from './leakclass.js';
 import * as _pii from './pii.js';
+import * as _convkeep from './convkeep.js';
 import * as _convmask from './convmask.js';
 import * as _fsutil from './fsutil.js';
 import * as _writeindex from './writeindex.js';
@@ -309,6 +310,9 @@ function vocabCachePath(ctx) {
 function hashText(text) {
   return crypto.createHash('sha1').update(String(text)).digest('hex').slice(0, 16);
 }
+
+// Is the chunk what it was when it was written? A file of the right size can still be damaged.
+const chunkSound = (c) => !c.h || hashText(c.text) === c.h;
 
 function readMeta(ctx) {
   try {
@@ -5065,8 +5069,6 @@ async function buildRun(ctx, opts, box) {
   const deferredKeys = new Set();
   const unreadableKeys = new Set();
   const emptyKeys = new Set();
-  // Chats whose source only lost text since the last run: the index keeps what it has (holdRow).
-  const heldKeys = new Set();
   const report = {
     ok: true,
     candidateSources: sources.length,
@@ -5166,20 +5168,43 @@ async function buildRun(ctx, opts, box) {
     claimed.set(id, srcKey);
     return id;
   }
-  // The app emptied a chat, or cut it short, and wrote nothing new in it: like the row of a file that is gone, this one
-  // may be the last copy. `held` is the state of the source it was kept for (conv verify asks). Only a source that changed
-  // on disk counts: words that this version of keyflip reads in another way are no loss.
-  function holdRow(src, srcKey, prev, rawSessions) {
-    if (!keepDeleted || !prev || !prev.id || !(prev.chunks > 0) || next[prev.id]) return false;
-    if (prev.scheme !== ID_SCHEME || prev.chunkScheme !== CHUNK_SCHEME || !chunkBytesOk(ctx, prev)) return false;
-    if (prev.mtimeMs === src.mtimeMs && prev.size === src.size) return false;
-    if (claimId(prev.id, srcKey) !== prev.id) return false;
-    if (rawSessions) rawSessions.drop(srcKey);
-    heldKeys.add(srcKey);
-    next[prev.id] = Object.assign({}, prev, { held: { mtimeMs: src.mtimeMs, size: src.size } });
+  // The app emptied a chat, cut it short, or went back in it: like the row of a file that is gone, the index may be the
+  // last copy of the words that are missing. Only a source that changed on disk counts: words that this version of
+  // keyflip reads in another way are no loss. A row that was kept once stays so. `held` in a row tells how many messages
+  // its source has now (conv verify asks). What tools wrote is in the raw layer, which only grows.
+  const mayHaveLost = (src, prev) =>
+    keepDeleted &&
+    !!prev &&
+    !!prev.id &&
+    prev.chunks > 0 &&
+    (!!prev.held || prev.mtimeMs !== src.mtimeMs || prev.size !== src.size) &&
+    chunkBytesOk(ctx, prev);
+  // Nothing is left in the source: the row stays with all it has.
+  function holdRow(src, srcKey, prev, conv) {
+    if (!mayHaveLost(src, prev) || next[prev.id] || claimId(prev.id, srcKey) !== prev.id) return false;
+    next[prev.id] = Object.assign({}, prev, {
+      mtimeMs: src.mtimeMs,
+      size: src.size,
+      path: src.path,
+      hash: conv.hash,
+      held: { messages: conv.counts.messages },
+    });
     report.held = (report.held || 0) + 1;
     pendingEnsureTokens.push(prev.id);
     return true;
+  }
+  // The chunks to store: those of the source as it is now, and the ones that hold what it lost.
+  function keepLost(src, srcKey, had, chunks) {
+    const mine = !!had && conversations.sourceKey(had) === srcKey;
+    if (!mine || !mayHaveLost(src, had) || (!had.held && had.chunkScheme !== CHUNK_SCHEME)) return null;
+    // One that went bad is kept under the hash of what is left of it, so that it does not pass for the one it was.
+    let old = readChunks(chunkPath(ctx, had.id)).map((c) => Object.assign(c, { h: hashText(c.text) }));
+    // An older keyflip did not note which words a tool wrote: a remote client gets none of them.
+    if (had.chunkScheme !== CHUNK_SCHEME) old = old.map((c) => Object.assign({}, c, { tr: [[0, c.text.length]] }));
+    const got = _convkeep.withLost(old, chunks, CHUNK_OVERLAP);
+    if (!got.kept) return null;
+    report.held = (report.held || 0) + 1;
+    return got.chunks;
   }
   // An unchanged conversation in the index keeps its id although the scan now reaches it last: those sources claim
   // their ids up front, so a newcomer with the same id gets the derived one (and is reported), not them. A changed
@@ -5551,7 +5576,7 @@ async function buildRun(ctx, opts, box) {
         const bytes = conv.messages.reduce((n, m) => n + Buffer.byteLength(m.text || ''), 0);
         if (!conv.messages.length) {
           report.empty++;
-          if (holdRow(src, srcKey, prev, rawJoint)) continue;
+          if (holdRow(src, srcKey, prev, conv)) continue;
           emptyKeys.add(srcKey);
           if (prev && prev.id && !next[prev.id]) {
             removedIds.add(prev.id);
@@ -5616,7 +5641,7 @@ async function buildRun(ctx, opts, box) {
             src.subId ? { subId: src.subId } : {},
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
-            imageFields(conv),
+            had.held ? {} : imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
           else delete next[id].capped;
@@ -5652,7 +5677,7 @@ async function buildRun(ctx, opts, box) {
             src.cloudId ? { cloudId: src.cloudId } : {},
             accounts.fields(conv),
             had && had.title != null ? {} : { remoteTitle: conv.remoteTitle },
-            imageFields(conv),
+            had.held ? {} : imageFields(conv),
           );
           if (conv.capped) next[id].capped = true;
           else delete next[id].capped;
@@ -5681,15 +5706,24 @@ async function buildRun(ctx, opts, box) {
         const maskedRemoteTitle = conv.remoteTitle
           ? maskMainSecrets(titleMask ? titleMask(conv.remoteTitle).text : conv.remoteTitle).text
           : conv.remoteTitle;
-        const chunks = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
-        if (!chunks.length) {
+        const read = chunkConversation(conv, prepared && prepared.of ? { maskOf: prepared.of } : { mask: convMask });
+        if (!read.length) {
           report.empty++;
-          if (holdRow(src, srcKey, prev, rawJoint)) continue;
+          if (holdRow(src, srcKey, prev, conv)) continue;
           emptyKeys.add(srcKey);
           continue;
         }
-        const maskedChunks = chunks.maskedChunks || 0;
-        const modelMaskedChunks = chunks.modelMaskedChunks || 0;
+        const withKept = keepLost(src, srcKey, had, read);
+        const chunks = withKept || read;
+        const heldFields = withKept ? { held: { messages: conv.counts.messages } } : { held: undefined };
+        if (withKept) {
+          heldFields.images = imageCount(withKept);
+          const messages = Math.max(conv.counts.messages, (had.counts && had.counts.messages) || 0);
+          heldFields.counts = Object.assign({}, conv.counts, { messages: messages });
+          if (had.updatedAt > conv.updatedAt) heldFields.updatedAt = had.updatedAt;
+        }
+        const maskedChunks = read.maskedChunks || 0;
+        const modelMaskedChunks = read.modelMaskedChunks || 0;
         // Old hashes/vectors may only seed prefix reuse when they belong to this same id —
         // a path that changed id (or an entry copied from a colliding id) must start clean.
         const sameOwner = !!had && had.id === id;
@@ -5730,6 +5764,7 @@ async function buildRun(ctx, opts, box) {
             accounts.fields(conv),
             { remoteTitle: maskedRemoteTitle, toolParts: toolParts },
             imageFields(conv),
+            heldFields,
           );
           if (conv.capped) next[id].capped = true;
           else delete next[id].capped;
@@ -5740,7 +5775,6 @@ async function buildRun(ctx, opts, box) {
           pendingEnsureTokens.push(id);
           continue;
         }
-        if (sameOwner && onlyLost(ctx, id, chunks) && holdRow(src, srcKey, had, rawJoint)) continue;
         const entry = {
           id: id,
           scheme: ID_SCHEME,
@@ -5778,7 +5812,7 @@ async function buildRun(ctx, opts, box) {
         if (conv.capped) entry.capped = true;
         // Which account worked on it — stated if the user said so, inferred from the switch
         // timeline otherwise (and labelled as an inference).
-        Object.assign(entry, accounts.fields(conv), imageFields(conv));
+        Object.assign(entry, accounts.fields(conv), imageFields(conv), heldFields);
         stageConversation(id, chunks, entry);
         next[id] = entry;
         report.changed++;
@@ -5786,7 +5820,7 @@ async function buildRun(ctx, opts, box) {
         if (live) report.live++;
         report.profanityMasked += maskedChunks;
         report.profanityModelMasked += modelMaskedChunks;
-        report.secretsMasked += chunks.secretsMasked || 0;
+        report.secretsMasked += read.secretsMasked || 0;
         sinceScanFlush++;
         if (sinceScanFlush >= scanFlushSources || Date.now() - lastScanFlushMs >= SCAN_FLUSH_MS) flushScan();
       } catch (e) {
@@ -5915,7 +5949,8 @@ async function buildRun(ctx, opts, box) {
           return;
         }
         if (goneOnly && !standsIn.has(id) && (keepDeleted || s.sourceGoneAt) && fs.existsSync(chunkPath(ctx, id))) {
-          next[id] = s.sourceGoneAt ? s : Object.assign({}, s, { sourceGoneAt: nowIsoForGone() });
+          const row = rowOfFile(ctx, s);
+          next[id] = row.sourceGoneAt ? row : Object.assign({}, row, { sourceGoneAt: nowIsoForGone() });
           return;
         }
         if (goneOnly && unread.some((dir) => sk.startsWith(dir)) && fs.existsSync(chunkPath(ctx, id))) {
@@ -6127,7 +6162,7 @@ async function buildRun(ctx, opts, box) {
       report.raw = await buildRaw(ctx, {
         sources: sources,
         rows: next,
-        skipKeys: new Set([...deferredKeys, ...heldKeys]),
+        skipKeys: deferredKeys,
         forgotten: forgotten,
         guard: guard,
         opts: opts,
@@ -6587,8 +6622,9 @@ function tokenRecords(file) {
 const k16Of = (hex) => Buffer.from(hex.slice(0, 32), 'hex').toString('latin1');
 const rawRefCount = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
 
-function rawOwned(file) {
-  const out = new Set();
+// The items a conversation holds the chunks of: hash -> its line in the list of references.
+function rawOwnedRefs(file) {
+  const out = new Map();
   let raw;
   try {
     raw = fs.readFileSync(file, 'utf8');
@@ -6599,13 +6635,15 @@ function rawOwned(file) {
     if (!line) continue;
     try {
       const r = JSON.parse(line);
-      if (r && r.o === 1 && typeof r.h === 'string') out.add(r.h);
+      if (r && r.o === 1 && typeof r.h === 'string') out.set(r.h, r);
     } catch {
       /* torn line */
     }
   }
   return out;
 }
+
+const rawOwned = (file) => new Set(rawOwnedRefs(file).keys());
 
 // An item's text as chunks: whole up to 1.5x the target, else overlapping windows.
 function rawParts(text) {
@@ -6718,7 +6756,8 @@ function rawOpen(ctx, rctx, t, env) {
   const sameRow = !!rr && rr.key === key && rr.rawScheme === RAW_SCHEME;
   // A row of this id written for another source key (the conversation moved: archived, restored) still owns its
   // items: they are written again below, not counted as held elsewhere.
-  const owned = rr ? rawOwned(rFile) : new Set();
+  const ownedRefs = rr ? rawOwnedRefs(rFile) : new Map();
+  const owned = new Set(ownedRefs.keys());
   const cSize = fileSize(cFile);
   const tSize = fileSize(tFile);
   if (sameRow && cSize >= (rr.chunkBytes || 0) && tSize >= (rr.tokBytes || 0)) {
@@ -6867,6 +6906,8 @@ function rawOpen(ctx, rctx, t, env) {
       rawToolResultFiles(src, sink, warnings);
       flush();
       closeFds();
+      // What the source lost is still in the chunk file, and the list goes on naming it: another chat may share it.
+      for (const h of present) if (!seen.has(k16Of(h))) refs.push(ownedRefs.get(h));
       if (vocab.size !== vocabBefore) _fsutil.atomicWrite(vFile, Array.from(vocab).join('\n'), 0o600);
       _fsutil.atomicWrite(tmpRefs, refs.length ? refs.map((r) => JSON.stringify(r)).join('\n') + '\n' : '', 0o600);
     } catch (e) {
@@ -6913,15 +6954,40 @@ function rawOpen(ctx, rctx, t, env) {
   return { sink: sink, finish: finish, abort: abort };
 }
 
-// Does the index hold every word of these chunks, and more? The last one can end earlier than the one it was then.
-function onlyLost(ctx, id, chunks) {
-  const old = readChunks(chunkPath(ctx, id));
-  if (chunks.length > old.length) return false;
-  const last = chunks.length - 1;
-  for (let i = 0; i < last; i++) if (chunks[i].h !== old[i].h) return false;
-  const now = chunks[last].text;
-  const was = old[last].text;
-  return was.startsWith(now) && (chunks.length < old.length || was.length > now.length);
+const imageCount = (chunks) => new Set(chunks.flatMap((c) => (c.images || []).map((im) => im.hash))).size || undefined;
+
+// The row of a chat whose source is gone, after meta.json was read from the copy from before the last write: its chunk
+// file can be the newer one. A file that is whole tells its own size.
+function rowOfFile(ctx, row) {
+  if (chunkBytesOk(ctx, row)) return row;
+  const file = chunkPath(ctx, row.id);
+  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  const chunks = readChunks(file);
+  const whole = lines.pop() === '' && lines.length === chunks.length && chunks.length > 0;
+  if (!whole || !chunks.every((c, i) => c.n === i && c.h === hashText(c.text))) return row;
+  return Object.assign({}, row, {
+    chunks: chunks.length,
+    chunkBytes: fileSize(file),
+    chunkHashes: chunks.map((c) => c.h),
+    images: imageCount(chunks),
+    vec: null,
+  });
+}
+
+// Write the files of one main row from its chunks, outside a build: for an index that is not in use (src/convloss.js).
+function writeChunkFiles(ctx, id, chunks) {
+  const body = chunks.map((c) => JSON.stringify(c)).join('\n') + '\n';
+  fs.mkdirSync(chunksDir(ctx), { recursive: true, mode: 0o700 });
+  _fsutil.atomicWrite(chunkPath(ctx, id), body, 0o600);
+  writeTokenFiles(ctx, id, chunks);
+  return Buffer.byteLength(body);
+}
+
+function writeTokenFiles(ctx, id, chunks) {
+  const made = encodeTokenFiles(chunks);
+  fs.mkdirSync(tokensDir(ctx), { recursive: true, mode: 0o700 });
+  _fsutil.atomicWrite(tokenPath(ctx, id), made.tok, 0o600);
+  _fsutil.atomicWrite(vocPath(ctx, id), made.voc, 0o600);
 }
 
 // The committed row of a finished session, its files moved under the main row's id when they were written under
@@ -12842,6 +12908,7 @@ export {
   readMeta,
   chunkBytesOk,
   rawRefsPath,
+  rawStoredPath as _rawStoredPath,
   loadRawStored,
   rawToolResultFiles,
   INDEX_DIR,
@@ -12877,8 +12944,16 @@ export {
   keyOf,
   chunkConversation,
   hasChunkText,
+  hashText,
+  chunkSound,
+  imageCount,
   readChunks,
   loadFromIndex,
+  CHUNK_OVERLAP,
+  countStats as _countStats,
+  writeChunkFiles as _writeChunkFiles,
+  writeTokenFiles as _writeTokenFiles,
+  writeMetaFile as _writeMetaFile,
   forget,
   forgottenPath,
   readForgotten,

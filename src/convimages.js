@@ -440,8 +440,10 @@ function openStore(dir) {
     try {
       ensureDir();
       const name = storeFileName(hash, mediaType);
-      const file = path.join(dir, name);
-      if (fs.existsSync(file) || storeFind(dir, hash)) {
+      const there = storeFind(dir, hash, mediaType);
+      const file = there || path.join(dir, name);
+      // One that was cut short is written again.
+      if (there && fs.statSync(there).size === buf.length) {
         known.add(hash);
         stats.existed++;
         return file;

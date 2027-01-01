@@ -20,7 +20,9 @@
 //   * A file that went bad in the store, while the index says it is the same, does not replace the good copy.
 //   * What an older backup holds and the new one does not (src/convloss.js) is said, and that older one stays until the
 //     chats are back or `--accept-loss` says that they may go. restore() takes it, not the newest.
-// Nothing here changes the store but restore(), and that one keeps the index it replaces.
+// Nothing here changes the store but restore(), and that one keeps the index it replaces. It takes a file that is
+// damaged in its backup from another one or from the store, and adds what only newer ones hold. One that was cut off in
+// the middle is brought to its end by the next command (recover()).
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -310,6 +312,7 @@ function promised(ctx, last) {
   return out;
 }
 
+const wordsSound = (file) => convindex.readChunks(file).every(convindex.chunkSound);
 const imageHash = (f) => (/^images\/([0-9a-f]{64})\.[a-z0-9]+$/.exec(f) || [])[1] || null;
 
 function write(ctx, root, opts) {
@@ -399,14 +402,16 @@ function write(ctx, root, opts) {
     const wrong = named
       ? got.sha !== named
       : unchanged.has(t.f) && !!old && old.s === unchanged.get(t.f) && got.head !== old.h;
-    if (wrong && old && old.h !== got.sha && (!named || old.h === named) && isSound(old)) {
+    // It can also be the other way round: damaged when it was copied then, and mended by a restore since.
+    const mended = wrong && !named && !!old && wordsSound(dest) && !wordsSound(path.join(old.dir, old.f));
+    if (wrong && !mended && old && old.h !== got.sha && (!named || old.h === named) && isSound(old)) {
       out.damagedHere.push(t.f);
       fs.rmSync(dest, { force: true });
       if (!canLink || !take(old, dest)) stream(path.join(old.dir, old.f), dest);
       else out.linked++;
       return { f: t.f, s: old.s, m: old.m, h: old.h, v: at };
     }
-    if (wrong) out.damagedHere.push(t.f);
+    if (wrong && !mended) out.damagedHere.push(t.f);
     out.copied++;
     out.copiedBytes += got.size;
     return { f: t.f, s: got.size, m: t.m, h: got.sha, v: at };
@@ -617,10 +622,11 @@ function isBroken(file, r) {
 }
 
 /**
- * Put a backup back: the newest that lost nothing, or the one that is named. The index is replaced as a whole, and the
- * one that was there stays beside it under another name. Of pictures, pulled chats and archived sessions only what is
+ * Put a backup back: the newest that lost nothing, or the one that is named. The index is replaced, and the one that was
+ * there stays beside it under another name; what it has beyond the backup, as far as it is whole, goes over first. Of pictures, pulled chats and archived sessions only what is
  * missing or damaged here comes back: what is newer here stays.
- * Every file is checked while it is copied, and nothing of the store changes before all of them are right.
+ * Every file is checked while it is copied; one that went bad in this backup is taken from another. Nothing of the store
+ * changes before the new index is complete.
  * Without `confirm` it only says what it would do.
  * @param {any} ctx
  * @param {{ to?: string, name?: string, confirm?: boolean }} [opts]
@@ -628,16 +634,46 @@ function isBroken(file, r) {
 function restore(ctx, opts) {
   opts = opts || {};
   if (opts.confirm) recover(ctx);
-  const b = pick(ctx, opts);
   const index = PARTS[0];
+  const all = list(ctx, opts);
+  let b = pick(ctx, opts);
+  let files = null;
+  // The list of files of the best one can be damaged: then the next best.
+  for (const next of opts.name ? [b] : [b].concat(all.filter((o) => o !== b && o.name !== b.name))) {
+    try {
+      files = filesOf(next);
+      b = next;
+      break;
+    } catch (e) {
+      if (!(e instanceof BackupError) || opts.name || next === all[all.length - 1]) throw e;
+    }
+  }
+  if (!files) refuse('no backup with a whole list of its files');
+  // What newer ones have beyond it, oldest first. One that is named is taken as it is.
+  const newer = opts.name ? [] : all.filter((o) => o.name > b.name).reverse();
+  const beside = new Map(); // pictures, pulled chats, packed sessions: the newest copy of each
+  const listOf = (o) => {
+    try {
+      return Array.from(manifest(o.path));
+    } catch (e) {
+      if (!(e instanceof BackupError)) throw e;
+      return [];
+    }
+  };
+  for (const r of files) if (!r.f.startsWith(index + '/')) beside.set(r.f, r);
+  for (const o of newer) for (const r of listOf(o)) if (!r.f.startsWith(index + '/')) beside.set(r.f, r);
   const damaged = [];
-  const wanted = filesOf(b).filter((r) => {
-    const here = path.join(ctx.configDir, r.f);
-    if (r.f.startsWith(index + '/') || !fs.existsSync(here)) return true;
-    if (!isBroken(here, r)) return false;
-    damaged.push(r.f);
-    return true;
-  });
+  const wanted = files
+    .filter((r) => r.f.startsWith(index + '/'))
+    .concat(
+      Array.from(beside.values()).filter((r) => {
+        const here = path.join(ctx.configDir, r.f);
+        if (!fs.existsSync(here)) return true;
+        if (!isBroken(here, r)) return false;
+        damaged.push(r.f);
+        return true;
+      }),
+    );
   const bytes = wanted.reduce((n, r) => n + r.s, 0);
   const plan = {
     name: b.name,
@@ -647,7 +683,7 @@ function restore(ctx, opts) {
     bytes: bytes,
     damaged: damaged.length,
     lost: b.lost || null,
-    newer: opts.name ? [] : list(ctx, opts).flatMap((o) => (o.name > b.name ? [o.name] : [])),
+    newer: newer.map((o) => o.name),
   };
   if (!opts.confirm) return Object.assign({ ok: true, confirmed: false }, plan);
   if (bytes > freeBytes(ctx.configDir)) refuse('not enough room on this disk for the backup: ' + bytes + ' bytes');
@@ -658,16 +694,24 @@ function restore(ctx, opts) {
   const stage = path.join(ctx.configDir, index + STAGE + tagOf(ctx));
   let aside = null;
   let onlyHere = 0;
+  let brought = 0;
+  const unreadable = [];
   try {
     fs.rmSync(stage, { recursive: true, force: true });
     fs.mkdirSync(stage, { mode: 0o700 });
     writeJson(path.join(stage, RUN), { pid: process.pid });
+    const others = [b].concat(all.filter((o) => o.name !== b.name)).map((o) => o.path);
     for (const r of wanted) {
-      const got = stream(path.join(b.path, r.f), path.join(stage, r.f));
-      if (got.sha !== r.h) refuse('the backup is damaged, nothing was changed: ' + r.f);
-      fs.utimesSync(path.join(stage, r.f), new Date(), new Date(r.m));
+      if (takeSound(r, others.concat(ctx.configDir), path.join(stage, r.f))) continue;
+      if (NEEDED.test(r.f)) refuse('the backup is damaged, nothing was changed: ' + r.f);
+      if (!MADE_AGAIN.test(r.f)) unreadable.push(r.f);
     }
-    onlyHere = countOnlyHere(ctx, ctxOf(ctx, stage));
+    keepForgotten(ctx, path.join(stage, index));
+    const there = ctxOf(ctx, stage);
+    for (const o of newer) convloss.bringOver(ctxOf(ctx, o.path), there);
+    brought = convloss.bringOver(ctx, there);
+    convloss.fillIn(there);
+    onlyHere = countOnlyHere(ctx, there);
     // From here on a run that is cut off is brought to its end by recover().
     writeJson(path.join(stage, RUN), { pid: process.pid, ready: true });
     aside = swap(ctx, stage);
@@ -682,7 +726,30 @@ function restore(ctx, opts) {
     release(); // the locks went aside with the old index, or are still in place
     if (aside) dropLocks(aside);
   }
-  return Object.assign({ ok: true, confirmed: true, aside: aside, onlyHere: onlyHere }, plan);
+  return Object.assign({ ok: true, confirmed: true, aside, brought, onlyHere, unreadable }, plan);
+}
+
+// Without these there is no index to put back.
+const NEEDED = /^conv-index\/(?:meta|forgotten)\.json$/;
+// Made again from the chunks (convloss.fillIn), or by the next embedding.
+const MADE_AGAIN = /^conv-index\/(?:raw\/)?(?:tokens|vectors|spaces|image-vectors)\//;
+
+// Copy the file of row `r` from the first of `dirs` that has it whole. -> false when none has
+function takeSound(r, dirs, dest) {
+  for (const dir of dirs) {
+    const from = path.join(dir, r.f);
+    try {
+      if (fs.statSync(from).size !== r.s) continue;
+    } catch {
+      continue;
+    }
+    if (stream(from, dest).sha === r.h) {
+      fs.utimesSync(dest, new Date(), new Date(r.m));
+      return true;
+    }
+    fs.rmSync(dest, { force: true });
+  }
+  return false;
 }
 
 const STAGE = '.restore-';

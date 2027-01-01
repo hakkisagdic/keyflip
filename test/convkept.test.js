@@ -9,6 +9,7 @@ import * as convindex from '../src/convindex.js';
 import * as convverify from '../src/convverify.js';
 import * as conversations from '../src/conversations.js';
 import * as _images from '../src/convimages.js';
+import { lostChunks, withLost } from '../src/convkeep.js';
 import * as transcript from '../src/transcript.js';
 
 const SID = '11111111-2222-4333-8444-555555555555';
@@ -428,7 +429,7 @@ test('the copy of meta.json does not outlive a forgotten chat', async (t) => {
   assert.strictEqual(fs.existsSync(prev), false);
 });
 
-test('a chat that its app empties or cuts short keeps what the index had, until something new is written in it', async (t) => {
+test('a chat that its app empties or cuts short keeps what the index had, also when something new is written in it', async (t) => {
   for (const left of [0, 1, 2]) {
     const ctx = start(t);
     const rows = plain().concat(agent('Zebras also rest near a quokka.'));
@@ -462,7 +463,9 @@ test('a chat that its app empties or cuts short keeps what the index had, until 
       fs.appendFileSync(file, JSON.stringify(user('And a wombat?')) + '\n');
       await index(ctx);
       assert.strictEqual((await hits(ctx, 'wombat')).length, 1);
-      assert.strictEqual(verify(ctx).ok, true);
+      assert.strictEqual((await hits(ctx, 'quokka')).length, 1);
+      const v = verify(ctx);
+      assert.deepStrictEqual([v.ok, v.gaps], [true, []]);
     } else {
       fs.rmSync(file);
       await index(ctx);
@@ -512,5 +515,179 @@ test('conv verify looks at the files of a chat whose source is gone: its chunks,
     assert.ok(v.gaps[0].gone && v.gaps[0].kinds.includes(kind), kind + ': ' + v.gaps[0].kinds);
     fs.writeFileSync(file, body);
     assert.strictEqual(verify(ctx).ok, true, kind);
+  }
+});
+
+// Every word below occurs once, so a word that is missing is a word that was lost.
+function madeUpChat(seed) {
+  let x = seed * 7919 + 1;
+  const next = (n) => (x = (x * 48271) % 2147483647) % n;
+  let count = 0;
+  const words = (n) => Array.from({ length: n }, () => 'w' + seed + 'x' + count++).join(' ');
+  const lines = (n) => Array.from({ length: 1 + next(3) }, () => words(1 + next(n))).join('\n');
+  const rows = [];
+  for (let i = 0; i < 4 + next(14); i++) {
+    // Short words, a paragraph, and now and then one that is longer than a chunk.
+    const size = [6, 40, 200, 900][next(10) < 5 ? 0 : next(4)];
+    rows.push(next(2) || !i ? user(lines(size)) : agent([{ type: 'text', text: lines(size) }]));
+  }
+  return { rows, next, words };
+}
+const wordsOf = (rows) => JSON.stringify(rows.map((r) => r.message.content)).match(/w\d+x\d+/g) || [];
+
+test('300 made-up chats that are cut, or cut and gone on with: no word is lost, in the index and in verify', async (t) => {
+  const ctx = start(t);
+  const dir = path.dirname(chatFile(ctx));
+  const fileOf = (n) => path.join(dir, String(n).padStart(8, '0') + '-2222-4333-8444-555555555555.jsonl');
+  const put = (n, rows) => fs.writeFileSync(fileOf(n), rows.map((r) => JSON.stringify(r) + '\n').join(''));
+  fs.mkdirSync(dir, { recursive: true });
+  const chats = Array.from({ length: 300 }, (_, n) => madeUpChat(n + 1));
+  chats.forEach((c, n) => put(n, c.rows));
+  await index(ctx);
+  const want = new Map();
+  chats.forEach((c, n) => {
+    const cut = c.next(c.rows.length + 1);
+    const left = c.rows.slice(0, cut);
+    // Half of them go on from there, some inside the message that was cut.
+    if (cut && c.next(3) === 0) {
+      const last = structuredClone(left[cut - 1]);
+      const part = (text) => text.slice(0, 1 + c.next(text.length));
+      if (typeof last.message.content === 'string') last.message.content = part(last.message.content);
+      else last.message.content[0].text = part(last.message.content[0].text);
+      left[cut - 1] = last;
+    }
+    if (c.next(2)) left.push(user(c.words(5)), agent([{ type: 'text', text: c.words(30) }]));
+    put(n, left);
+    want.set(n, new Set(wordsOf(c.rows).concat(wordsOf(left.slice(cut)))));
+  });
+  const missing = () => {
+    const rows = convindex.readMeta(ctx).sources;
+    let lost = 0;
+    for (const [n, words] of want) {
+      const id = 'claude:local:' + path.basename(fileOf(n), '.jsonl');
+      const text = convindex.readChunks(convindex.chunkPath(ctx, id)).map((c) => c.text);
+      const have = new Set(text.join('\n').match(/w\d+x\d+/g));
+      assert.ok(rows[id], id);
+      for (const w of words) if (!have.has(w)) lost++;
+    }
+    return lost;
+  };
+  const first = await index(ctx);
+  assert.ok(first.held > 100, String(first.held));
+  assert.strictEqual(missing(), 0);
+  const v = verify(ctx);
+  assert.deepStrictEqual([v.ok, v.gaps.slice(0, 2)], [true, []]);
+  // A chat that was kept is not read again until its file changes.
+  const second = await index(ctx);
+  assert.deepStrictEqual([second.indexed, second.empty, second.held], [0, 0, undefined]);
+  // Going on with it a second time loses nothing either, and the kept words do not pile up.
+  const before = Object.values(convindex.readMeta(ctx).sources).reduce((n, r) => n + r.chunks, 0);
+  for (let n = 0; n < 300; n++) {
+    const more = user('one more w0x' + n);
+    fs.appendFileSync(fileOf(n), JSON.stringify(more) + '\n');
+    want.get(n).add('w0x' + n);
+  }
+  await index(ctx);
+  assert.strictEqual(missing(), 0);
+  const after = Object.values(convindex.readMeta(ctx).sources).reduce((n, r) => n + r.chunks, 0);
+  assert.ok(after - before <= 330, before + ' -> ' + after);
+});
+
+test('what tools write in a chat after it was cut is found', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain().concat(agent('Zebras also rest near a quokka.')));
+  await index(ctx);
+  const call = agent([{ type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'cat ocelot.txt' } }]);
+  const out = user([{ type: 'tool_result', tool_use_id: 't2', content: 'the lemur file' }]);
+  write(ctx, plain().slice(0, 2).concat(call, out));
+  assert.strictEqual((await index(ctx)).held, 1);
+  assert.deepStrictEqual(
+    [
+      (await hits(ctx, 'quokka')).length,
+      (await hits(ctx, 'lemur', true)).length,
+      (await hits(ctx, 'panda', true)).length,
+    ],
+    [1, 1, 1],
+  );
+  assert.deepStrictEqual(verify(ctx).gaps, []);
+});
+
+test('a chat that was kept stays whole when another filter or another cut of the chunks reads it again', async (t) => {
+  for (const change of [
+    (row) => (row.profanitySig = 'another list'),
+    (row) => (row.chunkScheme = -1),
+    (row) => (row.scheme = -1),
+  ]) {
+    const ctx = start(t);
+    write(ctx, plain().concat(agent('Zebras also rest near a quokka.')));
+    await index(ctx);
+    write(ctx, plain().slice(0, 1));
+    await index(ctx);
+    const meta = convindex.readMeta(ctx);
+    Object.values(meta.sources).forEach(change);
+    fs.writeFileSync(convindex.metaPath(ctx), JSON.stringify(meta));
+    await index(ctx);
+    assert.strictEqual((await hits(ctx, 'quokka')).length, 1, String(change));
+    assert.deepStrictEqual([(await index(ctx)).indexed, verify(ctx).gaps], [0, []]);
+  }
+});
+
+test('a new line that differs from an old one in a word is new, and the old one is lost', () => {
+  const chunk = (text) => ({ h: text, text: text });
+  const old = [chunk('User: run number one of the long test')];
+  const now = [chunk('User: run number two of the long test')];
+  assert.deepStrictEqual(lostChunks(old, now, 180), old);
+  assert.deepStrictEqual(
+    withLost(old, now, 180).chunks.map((c) => c.text),
+    [old[0].text, now[0].text],
+  );
+  assert.strictEqual(withLost(old, [chunk(old[0].text + '\nAssistant: done')], 180).kept, 0, 'it only grew');
+});
+
+test('conv verify --deep finds a file of the right size with other bytes in it, and a lost list of conversations', async (t) => {
+  const picture = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } };
+  for (const gone of [false, true]) {
+    const ctx = start(t);
+    write(ctx, plain().concat(user([{ type: 'text', text: 'Look.' }, picture])));
+    await index(ctx);
+    if (gone) fs.rmSync(chatFile(ctx));
+    await index(ctx);
+    assert.deepStrictEqual(verify(ctx).gaps, []);
+    const id = Object.keys(convindex.readMeta(ctx).sources)[0];
+    const image = _images.storeList(_images.storeDir(ctx.configDir))[0].file;
+    const files = [
+      ['chunks', convindex.chunkPath(ctx, id), (b) => Buffer.from(b.toString().replace('zebras', 'zzbras'))],
+      [
+        'raw',
+        convindex.chunkPath(convindex.rawCtx(ctx), id),
+        (b) => Buffer.from(b.toString().replace('panda', 'pxnda')),
+      ],
+      ['image-store', image, (b) => b.subarray(0, b.length - 9)],
+    ];
+    for (const [kind, file, spoil] of files) {
+      const body = fs.readFileSync(file);
+      fs.writeFileSync(file, spoil(body));
+      const v = verify(ctx);
+      assert.deepStrictEqual([v.ok, v.gaps.length, v.gaps[0].damaged], [false, 1, true], kind + gone);
+      assert.ok(v.gaps[0].kinds.includes(kind), kind + ': ' + v.gaps[0].kinds);
+      fs.writeFileSync(file, body);
+    }
+    for (const lctx of [ctx, convindex.rawCtx(ctx)]) {
+      const file = convindex.metaPath(lctx);
+      const body = fs.readFileSync(file);
+      for (const spoil of [() => fs.rmSync(file), () => fs.writeFileSync(file, body.subarray(0, 50))]) {
+        spoil();
+        assert.deepStrictEqual([verify(ctx).ok, verify(ctx).damagedMeta], [false, [file]]);
+      }
+      fs.writeFileSync(file, body);
+    }
+    assert.strictEqual(verify(ctx).ok, true);
+    // A picture that was cut is written again when its chat is read again.
+    if (!gone) {
+      const body = fs.readFileSync(image);
+      fs.writeFileSync(image, body.subarray(0, 20));
+      await index(ctx, { force: true });
+      assert.deepStrictEqual(fs.readFileSync(image), body);
+    }
   }
 });

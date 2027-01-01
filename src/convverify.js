@@ -105,6 +105,33 @@ function rawRefHashes(rctx, id, owned) {
   return out;
 }
 
+// The list of a layer's conversations when it is gone or damaged and the layer is not empty. The index goes on with the
+// copy from before the last write, or makes the raw one from its files, so nothing else would show it.
+function metaFault(lctx) {
+  const file = convindex.metaPath(lctx);
+  try {
+    JSON.parse(fs.readFileSync(file, 'utf8'));
+    return [];
+  } catch {
+    /* gone, cut or damaged */
+  }
+  try {
+    return fs.readdirSync(path.join(path.dirname(file), 'chunks')).length ? [file] : [];
+  } catch {
+    return [];
+  }
+}
+
+const chunksSound = (file) => convindex.readChunks(file).every(convindex.chunkSound);
+
+function imageSound(file, hash) {
+  try {
+    return _images.sha256(fs.readFileSync(file)) === hash;
+  } catch {
+    return false;
+  }
+}
+
 // Everything verify needs from the index, read once.
 function openIndex(ctx, opts) {
   const meta = convindex.readMeta(ctx);
@@ -121,6 +148,8 @@ function openIndex(ctx, opts) {
   }
   let stored = null;
   return {
+    deep: !!opts.deep,
+    damagedMeta: [ctx].concat(rawOn ? [rctx] : []).flatMap(metaFault),
     meta: meta,
     rctx: rctx,
     rawOn: rawOn,
@@ -218,6 +247,13 @@ function leftOutReason(ctx, src, res, opts) {
 function recordGaps(ctx, idx, row, rr, kinds, detail) {
   const chunksOk = !!row && row.chunks > 0 && convindex.chunkBytesOk(ctx, row);
   if (!chunksOk) kinds.push('chunks');
+  else if (idx.deep) {
+    const file = convindex.chunkPath(ctx, row.id);
+    if (convindex.readChunks(file).length !== row.chunks || !chunksSound(file)) {
+      kinds.push('chunks');
+      detail.damaged = true;
+    }
+  }
   const want = row.images || 0;
   if (want) {
     const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
@@ -226,7 +262,11 @@ function recordGaps(ctx, idx, row, rr, kinds, detail) {
       detail.images = { source: want, index: named.size };
     }
     let notStored = 0;
-    for (const [h, mt] of named) if (!_images.storeFind(idx.storeDir, h, mt)) notStored++;
+    for (const [h, mt] of named) {
+      const file = _images.storeFind(idx.storeDir, h, mt);
+      if (!file || (idx.deep && !imageSound(file, h))) notStored++;
+      if (file && idx.deep && !imageSound(file, h)) detail.damaged = true;
+    }
     if (notStored) {
       kinds.push('image-store');
       detail.imagesNotStored = notStored;
@@ -238,7 +278,11 @@ function recordGaps(ctx, idx, row, rr, kinds, detail) {
     const missing = refs.length < rr.items ? rr.items - refs.length : 0;
     let notStored = 0;
     for (const h of new Set(refs)) if (!stored.has(k16Of(h))) notStored++;
-    if (missing || notStored) {
+    const rawFile = convindex.chunkPath(idx.rctx, rr.id);
+    const damaged =
+      idx.deep && rr.chunks && (convindex.readChunks(rawFile).length < rr.chunks || !chunksSound(rawFile));
+    if (damaged) detail.damaged = true;
+    if (missing || notStored || damaged) {
       kinds.push('raw');
       detail.raw = { items: rr.items, missing: missing + notStored };
     }
@@ -376,11 +420,6 @@ function checkSource(ctx, idx, src, opts) {
       .slice(0, 160);
     return done();
   }
-  // The chat was emptied or cut short in the app, and the index kept what it had: its own records are the measure.
-  if (row && row.held && row.held.mtimeMs === src.mtimeMs && row.held.size === src.size) {
-    checkRecords();
-    return done();
-  }
   id = row ? row.id : conv.id;
   const srcImages = _images
     .wanted(conv.messages)
@@ -388,6 +427,10 @@ function checkSource(ctx, idx, src, opts) {
     .filter(Boolean);
   const msgs = conv.counts.messages;
   const nothing = !msgs && !items.length && !srcImages.length;
+  // The app cut the chat short, and the index kept what it had: a row may hold more than its source, never less.
+  const held = row && row.held;
+  if (held || (row && idx.deep && unchanged)) recordGaps(ctx, idx, row, rr, kinds, detail);
+  if (held && nothing) return done();
   if (nothing || (!row && !Array.isArray(opts.sources) && !convindex.hasChunkText(conv))) {
     c.empty = true;
     return done();
@@ -398,8 +441,8 @@ function checkSource(ctx, idx, src, opts) {
     detail.source = { messages: msgs, images: srcImages.length, rawItems: items.length };
     return done();
   }
-  if (msgs && !chunksOk) kinds.push('chunks');
-  const idxMsgs = (row.counts && row.counts.messages) || 0;
+  if (msgs && !chunksOk && !kinds.includes('chunks')) kinds.push('chunks');
+  const idxMsgs = (held ? held.messages : row.counts && row.counts.messages) || 0;
   if (msgs !== idxMsgs) {
     kinds.push('messages');
     detail.messages = { source: msgs, index: idxMsgs };
@@ -411,17 +454,17 @@ function checkSource(ctx, idx, src, opts) {
   const named = chunksOk ? chunkImages(ctx, row.id) : new Map();
   const srcFp = fingerprint(srcImages);
   const idxFp = fingerprint(Array.from(named.keys()));
-  if (srcFp !== idxFp) {
+  if (!kinds.includes('images') && (held ? srcImages.some((h) => !named.has(h)) : srcFp !== idxFp)) {
     kinds.push('images');
     detail.images = { source: new Set(srcImages).size, index: named.size, sourceFp: srcFp, indexFp: idxFp };
   }
   let notStored = 0;
   for (const h of new Set(srcImages)) if (!_images.storeFind(idx.storeDir, h, named.get(h))) notStored++;
-  if (notStored) {
+  if (notStored && !kinds.includes('image-store')) {
     kinds.push('image-store');
     detail.imagesNotStored = notStored;
   }
-  if (idx.rawOn) {
+  if (idx.rawOn && !kinds.includes('raw')) {
     const missing = rawMissing(idx, rr, items);
     if (missing.length) {
       kinds.push('raw');
@@ -464,7 +507,8 @@ function verify(ctx, opts) {
       .map((s) => ({ app: s.app, path: s.path, error: s.error }))
       .concat((sources.storeWarnings || []).map((s) => ({ app: s.app, path: s.path, error: s.error, part: true }))),
   };
-  if (report.stores.length) report.ok = false;
+  if (idx.damagedMeta.length) report.damagedMeta = idx.damagedMeta;
+  if (report.stores.length || idx.damagedMeta.length) report.ok = false;
   const addGap = (gap) => {
     report.ok = false;
     gap.kinds.forEach((k) => (report.gapKinds[k] = (report.gapKinds[k] || 0) + 1));

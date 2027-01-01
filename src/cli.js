@@ -12918,9 +12918,7 @@ function cmdConvBackup(ctx, sub, args) {
       const what =
         r.name + ' (' + r.conversations + ' conversations, ' + r.files + ' files, ' + fmtBytes(r.bytes) + ')';
       const newer = r.newer.length
-        ? 'It is not the newest: ' +
-          r.newer.join(', ') +
-          ' lost something that it holds. To take one of those, name it.'
+        ? 'It is not the newest: ' + r.newer.join(', ') + ' lost something. What they have beyond it comes along.'
         : '';
       if (!r.confirmed) {
         print('Would put back the backup ' + what + '.');
@@ -12933,8 +12931,14 @@ function cmdConvBackup(ctx, sub, args) {
       if (newer) print('   ' + newer);
       if (r.damaged) print('   ' + r.damaged + ' damaged file(s) here were replaced; they are kept beside the index');
       if (r.aside) print('   the index it replaced: ' + r.aside);
-      if (r.onlyHere) print('   ' + r.onlyHere + ' conversation(s) of that one are not in the backup');
-      return print(style.dim('   chats that came after the backup: `keyflip conv index` reads them again'));
+      if (r.brought) print('   ' + r.brought + ' conversation(s) that were newer here were taken over from it');
+      if (r.unreadable.length)
+        print(
+          style.warn('   ' + r.unreadable.length + ' file(s) are damaged in every backup: ') +
+            r.unreadable.slice(0, 5).join(', '),
+        );
+      if (r.onlyHere) print('   ' + r.onlyHere + ' conversation(s) of that one are damaged and in no backup');
+      return print(style.dim('   the next `keyflip conv index --embed` makes the missing vectors'));
     }
     if (has('--list')) {
       const all = _convbackup.list(ctx, { to: to });
@@ -13040,6 +13044,15 @@ function cmdConvVerify(ctx, args, f) {
     if (rest > 0) print(style.dim('  … and ' + rest + ' more (--json lists them).'));
     if (!r.totals.gaps && !r.gaps.length) return;
   }
+  if (r.damagedMeta) {
+    r.damagedMeta.forEach((file) => print(style.warn('⚠') + ' this list of conversations is gone or damaged: ' + file));
+    print(
+      style.dim(
+        '  `keyflip conv index` writes it again from what is left; `keyflip conv restore` brings back a backup',
+      ),
+    );
+    if (!r.gaps.length) return;
+  }
   if (r.ok) {
     print(
       style.ok('✅') +
@@ -13068,6 +13081,7 @@ function cmdConvVerify(ctx, args, f) {
     if (g.deferred) nums.push('deferred: ' + g.deferred);
     if (g.error) nums.push(g.error);
     if (g.tooLarge) nums.push(convIndexedToText(g.indexedTo));
+    if (g.damaged) nums.push('damaged: `keyflip conv restore` brings back what a backup has');
     if (g.gone) nums.push('its source is gone');
     print('  ' + g.id + '  ' + g.kinds.join(',') + (nums.length ? style.dim('  (' + nums.join('; ') + ')') : ''));
   });

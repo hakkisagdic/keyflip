@@ -228,7 +228,7 @@ test('K5: a changed source is re-read from its vectors, and its old text never r
   await convindex.build(ctx, { embed: true, post: stubPost() });
   const stale = saveBits(ctx);
   writeClaude(ctx, 'alpha-0', 'ALPHA replaced wording appears now');
-  await convindex.build(ctx, { embed: true, post: stubPost() });
+  await convindex.build(ctx, { embed: true, post: stubPost(), keepDeleted: false });
   restoreBits(ctx, stale);
 
   const r = await convindex.semantic(ctx, 'ALPHA', { post: stubPost(), limit: 20 });

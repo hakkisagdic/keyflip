@@ -1255,7 +1255,10 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   in the index does not replace the good copy. When a backup lacks conversations, lines or pictures that an older one
   holds, it says so, `keyflip doctor` does too, and the older one stays until they are back or
   `keyflip conv backup --accept-loss` lets it go. `keyflip conv restore --confirm` puts one back and leaves the
-  index it replaces beside it; what you forgot since stays forgotten. `keyflip doctor` warns when the backup stopped.
+  index it replaces beside it. It takes the newest backup that lost nothing, takes a file that is damaged there from
+  another backup or from the index in place, and adds the chats and lines that only newer backups or that index hold;
+  what it finds whole nowhere it names. What you forgot since stays forgotten. The word lists are made again by the
+  next `conv index`, vectors by the next `--embed`. `keyflip doctor` warns when the backup stopped.
 
 ### Will the app delete its own chats? (`retention`)
 

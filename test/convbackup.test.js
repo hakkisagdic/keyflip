@@ -12,7 +12,7 @@ import * as convindex from '../src/convindex.js';
 import * as convbackup from '../src/convbackup.js';
 import * as images from '../src/convimages.js';
 import * as backup from '../src/backup.js';
-import * as convloss from '../src/convloss.js';
+import { missingLines } from '../src/convkeep.js';
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'keyflip.js');
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -152,26 +152,48 @@ test('an interrupted backup is no backup, and the next one goes on from it', asy
   assert.strictEqual(fs.existsSync(half), false);
 });
 
-test('a damaged backup is found, and nothing is put back from it', async (t) => {
+test('a damaged backup is found, and a restore takes the file from where it is whole, or changes nothing', async (t) => {
   const ctx = await start(t);
   const made = convbackup.create(ctx);
-  const chunks = path.join(made.path, 'conv-index', 'chunks');
-  const file = path.join(chunks, fs.readdirSync(chunks)[0]);
+  const file = path.join(made.path, path.relative(ctx.configDir, convindex.chunkPath(ctx, idOf(0))));
   const text = fs.readFileSync(file, 'utf8');
   fs.writeFileSync(file, text.replace(/animal/, 'aminal'));
   assert.strictEqual(convbackup.check(ctx, { quick: true }).ok, true, 'the size is the same');
   const r = convbackup.check(ctx);
   assert.strictEqual(r.ok, false);
   assert.match(r.bad.join(), /chunks\/.*damaged/);
-  const live = fs.readFileSync(convindex.metaPath(ctx));
-  assert.throws(() => convbackup.restore(ctx, { confirm: true }), /damaged, nothing was changed/);
-  assert.deepStrictEqual(fs.readFileSync(convindex.metaPath(ctx)), live);
-  assert.deepStrictEqual(
-    fs.readdirSync(ctx.configDir).filter((n) => /restore/.test(n)),
-    [],
-  );
+  // The store has the file whole.
+  assert.deepStrictEqual(convbackup.restore(ctx, { confirm: true }).unreadable, []);
+  assert.strictEqual(fs.readFileSync(convindex.chunkPath(ctx, idOf(0)), 'utf8'), text);
+  // Nobody has it whole: the others come back, and it is said.
+  fs.writeFileSync(convindex.chunkPath(ctx, idOf(0)), text.replace(/animal/, 'aminal'));
+  assert.strictEqual(convbackup.restore(ctx, { confirm: true }).unreadable.length, 1);
+  assert.strictEqual(await hits(ctx, 'narwhal'), 1);
   fs.writeFileSync(file, text.slice(0, 10));
   assert.match(convbackup.check(ctx, { quick: true }).bad.join(), /cut or changed/);
+  // Without its list of conversations a backup is none.
+  const meta = path.join(made.path, 'conv-index', 'meta.json');
+  fs.writeFileSync(meta, fs.readFileSync(meta, 'utf8').replace(/walrus/g, 'wwlrus'));
+  fs.writeFileSync(convindex.metaPath(ctx), '{}');
+  assert.throws(() => convbackup.restore(ctx, { confirm: true }), /damaged, nothing was changed/);
+  assert.strictEqual(fs.readFileSync(convindex.metaPath(ctx), 'utf8'), '{}');
+  assert.deepStrictEqual(
+    fs.readdirSync(ctx.configDir).filter((n) => /\.restore-/.test(n)),
+    [],
+  );
+});
+
+test('a file that is whole again here takes the place of the damaged copy', async (t) => {
+  const ctx = await start(t);
+  const file = convindex.chunkPath(ctx, idOf(0));
+  const text = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, text.replace(/animal/, 'aminal'));
+  convbackup.create(ctx); // nothing to compare with: the damage is copied
+  fs.writeFileSync(file, text);
+  fs.utimesSync(file, new Date(), new Date(Date.now() + 5000));
+  const r = convbackup.create(ctx);
+  assert.deepStrictEqual(r.damagedHere, []);
+  assert.strictEqual(fs.readFileSync(path.join(r.path, path.relative(ctx.configDir, file)), 'utf8'), text);
 });
 
 test('a restore keeps the index it replaces, and a chat that was forgotten since stays forgotten', async (t) => {
@@ -496,7 +518,10 @@ test('--no-vectors leaves out vectors, not a chat folder that is called so', asy
 });
 
 test('a line that is masked now is not lost, one that is gone is', () => {
-  const was = ['the key is sk-abc123 here', 'a second line'];
-  assert.deepStrictEqual(convloss.missingLines(was, ['the key is [masked] here', 'a second line']), []);
-  assert.deepStrictEqual(convloss.missingLines(was, ['a second line', 'some other words of that length']), [was[0]]);
+  const was = ['User: the key is sk-abc123 here', 'a second line'];
+  const now = ['User: the key is [REDACTED:secret] here', 'a second line'];
+  assert.deepStrictEqual(missingLines(was, now), []);
+  assert.deepStrictEqual(missingLines(now, was), []);
+  for (const other of ['User: the key is sk-other here', 'User: […]', 'the key is […] there'])
+    assert.deepStrictEqual(missingLines(was, ['a second line', other]), [was[0]], other);
 });
