@@ -57,6 +57,8 @@ function feedRaw(state, role, c, ts, whole) {
   for (const b of c) {
     if (!b || typeof b !== 'object') continue;
     if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text);
+    else if (b.type === 'document' && b.source && (b.source.type === 'text' || b.source.type === 'content'))
+      _raw.emit(sink, 'attachment', b.source.data || _raw.textOfBlocks(b.source.content), ts, b.title);
     else if (b.type === 'thinking' && typeof b.thinking === 'string') _raw.emit(sink, 'thinking', b.thinking, ts);
     else if (b.type === 'tool_use') {
       if (b.id && b.name) {
@@ -84,6 +86,53 @@ function isToolRow(j, role, content) {
 
 const isToolResult = (b) => !!b && b.type === 'tool_result';
 
+// Claude Code keeps two things of the person in rows of their own (`type: 'attachment'`), beside what it adds itself:
+//   queued_command  words that were sent while the agent was at work. They reach the model in that row and in no user row.
+//   file            a file named with @, with its text or bytes as they were then.
+// -> the row as a message, or null for all other attachments (reminders, lists of tools, news of a background task).
+function attachedRow(j, state) {
+  const a = j.attachment;
+  if (!a || typeof a !== 'object') return null;
+  if (a.type === 'queued_command') {
+    if (a.commandMode && a.commandMode !== 'prompt') return null;
+    const text = typeof a.prompt === 'string' ? a.prompt : JSON.stringify(a.prompt || '');
+    if (!a.prompt || state.lastUser === text) return null;
+    // The app queues words of its own in the same way and marks them.
+    const byApp = a.isMeta === true || !!(a.origin && a.origin.kind && a.origin.kind !== 'human');
+    return Object.assign({}, j, {
+      type: 'user',
+      isMeta: j.isMeta === true || byApp,
+      message: { role: 'user', content: a.prompt },
+    });
+  }
+  const c = a.type === 'file' && a.content && typeof a.content === 'object' ? a.content : null;
+  // A long PDF named with @ is only pointed to, with its number of pages.
+  const f = a.type === 'pdf_reference' ? a : c && c.file && typeof c.file === 'object' ? c.file : null;
+  if (!f) return null;
+  const title = String(a.displayPath || a.filename || f.filePath || '')
+    .split(/[\\/]/)
+    .pop();
+  let block = null;
+  if (f === a) block = { type: 'document', title: title, source: { type: 'file', media_type: 'application/pdf' } };
+  else if (c.type === 'image' && typeof f.base64 === 'string') block = { type: 'image', file: f, title: title };
+  else if (typeof f.base64 === 'string')
+    block = {
+      type: 'document',
+      title: title,
+      source: { type: 'base64', media_type: c.type === 'pdf' ? 'application/pdf' : f.type, data: f.base64 },
+    };
+  // A text file of the project is on the disk anyway and may hold secrets: the raw layer keeps its text, masked, and no
+  // copy goes into the store.
+  else {
+    const text = f.cells ? _raw.flattenValue(f.cells) : typeof f.content === 'string' ? f.content : ''; // `cells`: a notebook
+    if (text) block = { type: 'document', title: title, labelOnly: true, source: { type: 'text', data: text } };
+  }
+  if (!block) return null;
+  // As the agent's side of the turn, like a screenshot that a tool made: a row of the user would cut the question from
+  // its answer.
+  return Object.assign({}, j, { type: 'assistant', isMeta: true, message: { role: 'assistant', content: [block] } });
+}
+
 function feedLine(line, state) {
   if (!line || !line.trim()) return;
   const capped = state.count >= state.maxMessages || state.textBytes >= state.maxTextBytes;
@@ -95,6 +144,8 @@ function feedLine(line, state) {
     return;
   }
   if (!state.cwd && typeof j.cwd === 'string') state.cwd = j.cwd;
+  if (j.type === 'attachment') j = attachedRow(j, state);
+  if (!j) return;
   const m = j.message;
   if (!m || (j.type !== 'user' && j.type !== 'assistant')) return;
   const role = m.role || j.type;
@@ -116,8 +167,10 @@ function feedLine(line, state) {
         text += piece.length > room ? cutText(piece, room) : piece;
       } else if (b.type === 'tool_use' && b.name) {
         tools.push(b.name);
-      } else if (!state.rawOnly && (b.type === 'image' || b.type === 'tool_result')) {
-        const found = _images.fromContent(b.type === 'image' ? [b] : b.content, { tool: b.type === 'tool_result' });
+      } else if (!state.rawOnly && (b.type === 'image' || b.type === 'document' || b.type === 'tool_result')) {
+        const found = _images.fromContent(b.type === 'tool_result' ? b.content : [b], {
+          tool: b.type === 'tool_result',
+        });
         if (found.length) images = (images || []).concat(found);
       }
     });
@@ -141,6 +194,7 @@ function feedLine(line, state) {
     else if (state.raw) feedRaw(state, role, c, tsOf(j), true);
     return;
   }
+  if (role === 'user') state.lastUser = typeof c === 'string' ? c : JSON.stringify(c);
   state.textBytes += addBytes;
   const msg = {
     role: role,
@@ -221,7 +275,7 @@ function mdImages(m, links) {
   const out = [];
   m.images.forEach(function (im) {
     const href = im.hash && links.get(im.hash);
-    if (href) out.push('![' + mdAlt(im) + '](' + encodeURI(href) + ')');
+    if (href) out.push((_images.isPicture(im.mediaType) ? '![' : '[') + mdAlt(im) + '](' + encodeURI(href) + ')');
   });
   return out;
 }
@@ -234,6 +288,16 @@ function htmlImages(m, srcs) {
   return m.images
     .map(function (im) {
       const src = im.hash && srcs.get(im.hash);
+      if (src && !_images.isPicture(im.mediaType))
+        return (
+          '<a style="display:block;margin-top:8px" download="' +
+          esc(mdAlt(im)).replace(/"/g, '&quot;') +
+          '" href="' +
+          esc(src) +
+          '">' +
+          esc(mdAlt(im)) +
+          '</a>'
+        );
       return src
         ? '<img style="display:block;max-width:100%;margin-top:8px;border-radius:8px" alt="' +
             esc(mdAlt(im)).replace(/"/g, '&quot;') +

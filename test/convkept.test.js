@@ -1,0 +1,429 @@
+// What stays when the app's own files are deleted (FAB-3638): every word of the person, attached files, and a raw layer
+// that survives a lost meta.json. All chats here are made up.
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'fs';
+import path from 'path';
+import { makeCtx } from './helpers.js';
+import * as convindex from '../src/convindex.js';
+import * as convverify from '../src/convverify.js';
+import * as conversations from '../src/conversations.js';
+import * as _images from '../src/convimages.js';
+import * as transcript from '../src/transcript.js';
+
+const SID = '11111111-2222-4333-8444-555555555555';
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const PDF = Buffer.from('%PDF-1.4 made up offer').toString('base64');
+let clock = 0;
+const ts = () => new Date(Date.UTC(2026, 9, 1, 10, clock++)).toISOString();
+const user = (content, extra) => ({ type: 'user', timestamp: ts(), message: { role: 'user', content }, ...extra });
+const agent = (content) => ({ type: 'assistant', timestamp: ts(), message: { role: 'assistant', content } });
+const attached = (attachment) => ({ type: 'attachment', timestamp: ts(), attachment });
+const pdfBlock = {
+  type: 'document',
+  title: 'offer.pdf',
+  source: { type: 'base64', media_type: 'application/pdf', data: PDF },
+};
+
+function start(t) {
+  const ctx = makeCtx();
+  ctx.env = {};
+  t.after(() => fs.rmSync(ctx.home, { recursive: true, force: true }));
+  return ctx;
+}
+const chatFile = (ctx) => path.join(ctx.home, '.claude', 'projects', '-work-proj', SID + '.jsonl');
+function write(ctx, rows) {
+  fs.mkdirSync(path.dirname(chatFile(ctx)), { recursive: true });
+  fs.writeFileSync(chatFile(ctx), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+}
+const index = (ctx, opts) => convindex.build(ctx, Object.assign({ embed: false }, opts));
+const hits = async (ctx, query, raw) => (await convindex.search(ctx, query, { mode: 'lexical', raw: !!raw })).hits;
+const verify = (ctx) => convverify.verify(ctx, { deep: true });
+
+const plain = () => [
+  user('How do zebras sleep?'),
+  agent([
+    { type: 'text', text: 'Standing up.' },
+    { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'cat leopard.txt' } },
+  ]),
+  user([{ type: 'tool_result', tool_use_id: 't1', content: 'the panda file' }]),
+];
+
+test('words behind a slash command and words sent while the agent works are messages of the person', async (t) => {
+  const ctx = start(t);
+  const slash = (name, args) =>
+    user(
+      '<command-message>' +
+        name +
+        '</command-message>\n<command-name>/' +
+        name +
+        '</command-name>\n' +
+        (args == null ? '' : '<command-args>' + args + '</command-args>'),
+    );
+  write(ctx, [
+    slash('review', 'the walrus module, only $1 and $&'),
+    agent('Done.'),
+    slash('compact', ''),
+    slash('clear'),
+    attached({ type: 'queued_command', prompt: 'and the narwhal one too', commandMode: 'prompt' }),
+    attached({
+      type: 'queued_command',
+      prompt: '<task-notification>ibex</task-notification>',
+      commandMode: 'task-notification',
+    }),
+    attached({ type: 'todo_reminder', content: 'ocelot' }),
+    agent('Both done.'),
+  ]);
+  await index(ctx);
+  fs.rmSync(chatFile(ctx));
+  await index(ctx);
+  const kept = convindex.loadFromIndex(ctx, 'claude:local:' + SID).messages;
+  assert.deepStrictEqual(
+    kept.map((m) => [m.role, m.text]),
+    [
+      ['user', '/review the walrus module, only $1 and $&'],
+      ['assistant', 'Done.'],
+      ['user', 'and the narwhal one too'],
+      ['assistant', 'Both done.'],
+    ],
+  );
+  for (const word of ['ibex', 'ocelot']) assert.strictEqual((await hits(ctx, word)).length, 0, word);
+});
+
+test('attached files: the bytes are stored, the label is searchable, and they outlive the chat file', async (t) => {
+  const ctx = start(t);
+  const secret = 'sk-ant-' + 'api03-' + 'A1b2'.repeat(24);
+  write(ctx, [
+    user([
+      { type: 'text', text: 'Check these.' },
+      pdfBlock,
+      {
+        type: 'document',
+        title: 'notes.txt',
+        source: { type: 'text', media_type: 'text/plain', data: 'a capybara note' },
+      },
+      { type: 'document', title: 'far.pdf', source: { type: 'url', url: 'https://example.com/far.pdf' } },
+    ]),
+    attached({
+      type: 'file',
+      filename: '/work/env.txt',
+      content: { type: 'text', file: { filePath: '/work/env.txt', content: 'axolotl\nKEY=' + secret } },
+    }),
+    attached({ type: 'file', filename: '/work/scan.pdf', content: { type: 'pdf', file: { base64: PDF } } }),
+    agent('Looks good.'),
+  ]);
+  const r = await index(ctx);
+  assert.strictEqual(r.ok, true, JSON.stringify(r));
+  assert.strictEqual(verify(ctx).ok, true);
+  fs.rmSync(chatFile(ctx));
+  await index(ctx);
+
+  const dir = _images.storeDir(ctx.configDir);
+  assert.deepStrictEqual(
+    _images
+      .storeList(dir)
+      .map((f) => f.ext)
+      .sort(),
+    ['pdf', 'txt'],
+  );
+  assert.deepStrictEqual(_images.storeList(dir, true), [], 'no picture among them, so nothing for the image vectors');
+  const [q, a] = convindex.loadFromIndex(ctx, 'claude:local:' + SID).messages;
+  assert.match(
+    q.text,
+    /^Check these\.\n\[file: application\/pdf, 22 B, offer\.pdf, #[0-9a-f]{16}\]\n\[file: text\/plain, /,
+  );
+  assert.match(q.text, /\[file: application\/pdf, far\.pdf, not embedded\]$/);
+  assert.match(a.text, /\[file: [a-z/]+, env\.txt, not embedded\]/);
+  const pdf = _images.storeFind(dir, _images.labelHashes(q.text)[0]);
+  assert.strictEqual(fs.readFileSync(pdf).toString('base64'), PDF);
+  assert.strictEqual((await hits(ctx, 'offer.pdf')).length, 1);
+  assert.strictEqual((await hits(ctx, 'capybara', true)).length, 1);
+  const file = (await hits(ctx, 'axolotl', true))[0];
+  assert.ok(file && !JSON.stringify(file).includes(secret));
+  const onDisk = fs.readdirSync(dir).map((n) => fs.readFileSync(path.join(dir, n), 'latin1'));
+  assert.ok(
+    onDisk.every((b) => !b.includes(secret)),
+    'a file named with @ is only kept masked',
+  );
+});
+
+test('an export links an attached file and shows a picture', () => {
+  const images = _images.fromContent([
+    pdfBlock,
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } },
+  ]);
+  const m = { images };
+  const links = new Map(images.map((im) => [im.hash, 'x/' + im.hash.slice(0, 4)]));
+  const [file, picture] = transcript.mdImages(m, links);
+  assert.match(file, /^\[offer\.pdf\]\(/);
+  assert.match(picture, /^!\[/);
+  const html = transcript.htmlImages(m, links);
+  assert.match(html, /<a [^>]*download="offer\.pdf"/);
+  assert.strictEqual(html.split('<img').length, 2);
+});
+
+test('Codex: an attached file, a picture that a tool returned and the end of a very long message are kept', () => {
+  const ctx = makeCtx();
+  const file = path.join(ctx.home, 'rollout-2026-10-01T10-00-00-' + SID + '.jsonl');
+  const item = (payload) => JSON.stringify({ timestamp: ts(), type: 'response_item', payload });
+  const image = { type: 'input_image', image_url: 'data:image/png;base64,' + PNG };
+  fs.writeFileSync(
+    file,
+    [
+      item({
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'See the file.' },
+          { type: 'input_file', filename: 'offer.pdf', file_data: 'data:application/pdf;base64,' + PDF },
+        ],
+      }),
+      item({ type: 'function_call_output', call_id: 'c', output: [{ type: 'input_text', text: 'shot' }, image] }),
+      item({
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'x'.repeat(200000) + ' THE END' }],
+      }),
+    ].join('\n') + '\n',
+  );
+  const raw = [];
+  const src = {
+    kind: 'codex-rollout',
+    app: 'codex',
+    surface: 'cli',
+    path: file,
+    idHint: SID,
+    mtimeMs: 1,
+    size: fs.statSync(file).size,
+  };
+  const conv = conversations.load(ctx, src, { rawSink: (it) => raw.push(it) });
+  fs.rmSync(ctx.home, { recursive: true, force: true });
+  assert.match(conv.messages[0].text, /\[file: application\/pdf, 22 B, offer\.pdf, #/);
+  assert.match(conv.messages[1].text, /^\[image: image\/png, 1x1, .*tool result, #/);
+  assert.strictEqual(conv.messages[1].role, 'assistant');
+  assert.match(raw.find((it) => it.kind === 'overflow').text, /THE END$/);
+});
+
+test('a chat indexed by an older version is read once more with --force-images, and only then', async (t) => {
+  const ctx = start(t);
+  write(ctx, [...plain(), user([{ type: 'text', text: 'And this?' }, pdfBlock])]);
+  await index(ctx);
+  // As the older version left it: no file label, no stored file, an older scheme in the row.
+  const metaFile = path.join(convindex.dirOf(ctx), 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  meta.sources['claude:local:' + SID].imageScheme = 2;
+  fs.writeFileSync(metaFile, JSON.stringify(meta));
+  fs.rmSync(_images.storeDir(ctx.configDir), { recursive: true });
+  const storedFiles = () => _images.storeList(_images.storeDir(ctx.configDir)).length;
+  await index(ctx);
+  assert.strictEqual(storedFiles(), 0, 'a plain run keeps the fast path');
+  await index(ctx, { forceImages: true });
+  assert.strictEqual(storedFiles(), 1);
+  assert.strictEqual(verify(ctx).ok, true);
+  fs.rmSync(_images.storeDir(ctx.configDir), { recursive: true });
+  await index(ctx, { forceImages: true });
+  assert.strictEqual(storedFiles(), 0, 'read once, not in every run');
+});
+
+for (const gone of [false, true]) {
+  for (const layer of ['raw', '']) {
+    const what = (layer ? 'raw/' : '') + 'meta.json';
+    test(what + ' is cut: nothing is lost, the chat file is ' + (gone ? 'deleted' : 'there'), async (t) => {
+      const ctx = start(t);
+      write(ctx, plain());
+      await index(ctx);
+      if (gone) fs.rmSync(chatFile(ctx));
+      await index(ctx);
+      const file = path.join(convindex.dirOf(ctx), layer, 'meta.json');
+      fs.writeFileSync(file, fs.readFileSync(file).subarray(0, 40));
+      await index(ctx);
+      assert.strictEqual((await hits(ctx, 'zebras')).length, 1);
+      assert.strictEqual((await hits(ctx, 'panda', true)).length, 1);
+      assert.strictEqual(verify(ctx).ok, true);
+      JSON.parse(fs.readFileSync(file, 'utf8'));
+    });
+  }
+}
+
+test('a lost file of the raw layer: verify says so, and the next run writes it again', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  const dir = path.join(convindex.dirOf(ctx), 'raw', 'chunks');
+  fs.readdirSync(dir).forEach((f) => fs.rmSync(path.join(dir, f)));
+  assert.strictEqual(verify(ctx).ok, false);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'panda', true)).length, 1);
+  assert.strictEqual(verify(ctx).ok, true);
+});
+
+for (const [how, damage] of [
+  ['gone', (f) => fs.rmSync(f)],
+  ['empty', (f) => fs.writeFileSync(f, '')],
+  ['an empty object', (f) => fs.writeFileSync(f, '{}')],
+]) {
+  test('meta.json is ' + how + ': a chat whose file is deleted stays, also after the next runs', async (t) => {
+    const ctx = start(t);
+    write(ctx, plain());
+    await index(ctx);
+    fs.rmSync(chatFile(ctx));
+    await index(ctx);
+    damage(path.join(convindex.dirOf(ctx), 'meta.json'));
+    for (let run = 0; run < 2; run++) {
+      await index(ctx);
+      assert.strictEqual((await hits(ctx, 'zebras')).length, 1);
+    }
+  });
+}
+
+test('meta.json of another keyflip version is made anew, not read from the older copy', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  await index(ctx);
+  fs.writeFileSync(path.join(convindex.dirOf(ctx), 'meta.json'), JSON.stringify({ schemaVersion: 99, sources: {} }));
+  assert.strictEqual(convindex.readMeta(ctx), null);
+});
+
+test('raw/meta.json and the end of a raw file are cut: the whole chat is written again, or what is left stays', async (t) => {
+  for (const gone of [false, true]) {
+    const ctx = start(t);
+    const rows = plain();
+    rows[2].message.content[0].content = 'the first panda ' + 'and so on '.repeat(800) + ' the last gibbon';
+    write(ctx, rows);
+    await index(ctx);
+    const dir = path.join(convindex.dirOf(ctx), 'raw');
+    const file = path.join(dir, 'chunks', fs.readdirSync(path.join(dir, 'chunks'))[0]);
+    const whole = fs.readFileSync(file);
+    fs.writeFileSync(file, whole.subarray(0, whole.length - 700));
+    fs.truncateSync(path.join(dir, 'meta.json'), 40);
+    if (gone) fs.rmSync(chatFile(ctx));
+    await index(ctx);
+    if (gone) assert.strictEqual((await hits(ctx, 'leopard', true)).length, 1);
+    else {
+      assert.strictEqual(fs.readFileSync(file, 'utf8').split('\n').length, whole.toString().split('\n').length);
+      for (const word of ['leopard', 'gibbon']) assert.strictEqual((await hits(ctx, word, true)).length, 1, word);
+      assert.strictEqual(verify(ctx).ok, true);
+    }
+  }
+});
+
+test('raw/meta.json is cut and a raw file ends early between two lines: the lost items are written again', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  const dir = path.join(convindex.dirOf(ctx), 'raw');
+  const file = path.join(dir, 'chunks', fs.readdirSync(path.join(dir, 'chunks'))[0]);
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.ok(lines.length > 1);
+  fs.writeFileSync(file, lines.slice(0, -1).join('\n') + '\n');
+  fs.truncateSync(path.join(dir, 'meta.json'), 40);
+  await index(ctx);
+  assert.strictEqual(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length, lines.length);
+  assert.strictEqual(verify(ctx).ok, true);
+});
+
+test('raw/meta.json is cut and a raw file ends inside a long item: its last part is written again', async (t) => {
+  const ctx = start(t);
+  const words = Array.from({ length: 3000 }, (_, i) => 'k' + i).join(' ');
+  const long = [{ type: 'tool_result', tool_use_id: 't2', content: words + ' aardvark' }];
+  write(ctx, plain().concat(user(long)));
+  await index(ctx);
+  const dir = path.join(convindex.dirOf(ctx), 'raw');
+  const file = path.join(dir, 'chunks', fs.readdirSync(path.join(dir, 'chunks'))[0]);
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.strictEqual(JSON.parse(lines.at(-1)).ih, JSON.parse(lines.at(-2)).ih);
+  fs.writeFileSync(file, lines.slice(0, -1).join('\n') + '\n');
+  fs.truncateSync(path.join(dir, 'meta.json'), 40);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'aardvark', true)).length, 1);
+});
+
+test('the raw layer of a chat that is gone from a database that is still there keeps what is left', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  // The chat's row as one of a store of many chats: the file exists, this chat is not in it any more.
+  const other = path.join(ctx.home, 'store.db');
+  fs.renameSync(chatFile(ctx), other);
+  await index(ctx);
+  const metaFile = path.join(convindex.dirOf(ctx), 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  Object.values(meta.sources).forEach((r) => Object.assign(r, { path: other, subId: 's1' }));
+  fs.writeFileSync(metaFile, JSON.stringify(meta));
+  const raw = path.join(convindex.dirOf(ctx), 'raw');
+  const file = path.join(raw, 'chunks', fs.readdirSync(path.join(raw, 'chunks'))[0]);
+  fs.truncateSync(file, fs.statSync(file).size - 5);
+  fs.truncateSync(path.join(raw, 'meta.json'), 40);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'leopard', true)).length, 1);
+});
+
+test('the raw file and the list of what it held are lost: the next run writes the items again', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  for (const sub of ['chunks', 'refs']) {
+    const dir = path.join(convindex.dirOf(ctx), 'raw', sub);
+    fs.readdirSync(dir).forEach((f) => fs.rmSync(path.join(dir, f)));
+  }
+  assert.strictEqual(verify(ctx).ok, false);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'panda', true)).length, 1);
+  assert.strictEqual(verify(ctx).ok, true);
+});
+
+test("queued words of the app are not the person's, and every attached file leaves its text or a label", () => {
+  const raw = [];
+  const queued = (prompt, extra) => attached({ type: 'queued_command', prompt, commandMode: 'prompt', ...extra });
+  const { messages } = transcript.parse(
+    [
+      queued('from the person', { origin: { kind: 'human' } }),
+      queued('from the app', { isMeta: true }),
+      queued('from another agent', { origin: { kind: 'coordinator' } }),
+      attached({ type: 'pdf_reference', filename: '/work/long.pdf', pageCount: 40 }),
+      attached({
+        type: 'file',
+        filename: '/work/a.ipynb',
+        content: {
+          type: 'notebook',
+          file: {
+            cells: [
+              {
+                cellType: 'code',
+                source: 'a dugong cell',
+                outputs: [{ image: { image_data: 'aGk=', media_type: 'image/png' } }],
+              },
+            ],
+          },
+        },
+      }),
+      user([{ type: 'document', source: { type: 'content', content: [{ type: 'text', text: 'a tapir page' }] } }]),
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n'),
+    { raw: (it) => raw.push(it) },
+  );
+  assert.deepStrictEqual(
+    messages.slice(0, 3).map((m) => m.fromTool === true),
+    [false, true, true],
+  );
+  assert.strictEqual(messages[3].text, '[file: application/pdf, long.pdf, not embedded]');
+  assert.match(messages[4].text, /a\.ipynb, not embedded\]$/);
+  const kept = raw.filter((it) => it.kind === 'attachment').map((it) => it.text);
+  assert.match(kept[0], /a dugong cell/);
+  assert.doesNotMatch(kept[0], /aGk=/);
+  assert.strictEqual(kept[1], 'a tapir page');
+});
+
+test('the copy of meta.json does not outlive a forgotten chat', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  await index(ctx);
+  const prev = path.join(convindex.dirOf(ctx), 'meta.json.prev');
+  assert.ok(fs.readFileSync(prev, 'utf8').includes('zebras'));
+
+  assert.strictEqual(convindex.forget(ctx, 'claude:local:' + SID, { confirm: true }).removed, true);
+  assert.strictEqual(fs.existsSync(prev), false);
+});

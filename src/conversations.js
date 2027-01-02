@@ -477,6 +477,12 @@ function stripHarness(text) {
   let s = String(text == null ? '' : text);
   const head = s.trim();
   if (!head || NOISE_TURN.some((re) => re.test(head))) return '';
+  // What the person typed behind a slash command stands in <command-args>: it stays, with the command's name.
+  const args = /<command-args>\s*(\S[\s\S]*?)<\/command-args>/i.exec(s);
+  if (args) {
+    const name = /<command-name>\s*([^<\n]*?)\s*<\/command-name>/i.exec(s);
+    s = s.replace(args[0], () => (name && name[1] ? name[1] + ' ' : '') + args[1].trim());
+  }
   STRIP_BLOCKS.forEach((pair) => {
     s = s.replace(pair[0], pair[1]);
   });
@@ -800,11 +806,25 @@ function parseCodexRollout(text, src, opts) {
       return;
     }
     if (sink && j.type === 'response_item' && j.payload) codexRaw(sink, j.payload, j.timestamp, callNames);
-    if (j.type !== 'response_item' || !j.payload || j.payload.type !== 'message') return;
+    if (j.type !== 'response_item' || !j.payload) return;
+    const output = /_output$/.test(String(j.payload.type)) ? j.payload.output : null;
+    if (output && typeof output === 'object') {
+      // A picture that a tool returned: only its label joins the conversation, as for Kiro.
+      const imgs = _images.fromContent(output.content != null ? output.content : output, { tool: true });
+      if (!imgs.length || messages.length >= maxMessages || textBytes >= maxTextBytes) return;
+      const body = _images.withLabels('', imgs);
+      textBytes += Buffer.byteLength(body, 'utf8');
+      const ts = j.timestamp || null;
+      messages.push({ role: 'assistant', text: body, ts: ts, tools: [], fromTool: true, images: imgs });
+      return;
+    }
+    if (j.payload.type !== 'message') return;
     const role = j.payload.role;
     if (role !== 'user' && role !== 'assistant') return;
     const raw = codexContentText(j.payload.content);
     if (raw && isInjected(raw)) return;
+    if (sink && raw.length > MAX_MESSAGE_CHARS)
+      _raw.emit(sink, 'overflow', raw.slice(MAX_MESSAGE_CHARS), j.timestamp, role);
     const item = { role: role, text: '', ts: j.timestamp || null, tools: [] };
     const body = imageText(raw ? cleanMessage(raw) : '', j.payload.content, item);
     if (!body) return;

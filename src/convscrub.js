@@ -9,6 +9,7 @@ import { OUTBOUND_PATTERN } from './outboundmask.js';
 import * as _convindex from './convindex.js';
 import * as _convexport from './convexport.js';
 import * as _fsutil from './fsutil.js';
+import { typedText } from './convmine.js';
 
 function countsOf(messages) {
   let user = 0;
@@ -28,6 +29,8 @@ function parseScrubArgs(args) {
   let requireCwd = false;
   let cwdList = null;
   let dedupeChunks = null;
+  let typed = false;
+  let minTurns = null;
   let hasScrubFlags = false;
   let error = null;
 
@@ -35,6 +38,18 @@ function parseScrubArgs(args) {
     const a = list[i];
     if (a === '--scrub') {
       scrub = true;
+    } else if (a === '--typed') {
+      typed = true;
+      hasScrubFlags = true;
+    } else if (a === '--min-turns') {
+      hasScrubFlags = true;
+      const val = list[i + 1];
+      if (!/^[1-9]\d{0,3}$/.test(String(val))) {
+        error = '--min-turns needs an integer from 1 to 9999';
+        break;
+      }
+      minTurns = Number(val);
+      i++;
     } else if (a === '--require-cwd') {
       requireCwd = true;
       hasScrubFlags = true;
@@ -74,8 +89,12 @@ function parseScrubArgs(args) {
     }
   }
 
+  if (!error && minTurns != null && !typed) error = '--min-turns counts what you typed: it needs --typed';
+
   return {
     scrub: scrub,
+    typed: typed,
+    minTurns: minTurns,
     requireCwd: requireCwd,
     includeCwd: includeCwd,
     excludeCwd: excludeCwd,
@@ -275,7 +294,10 @@ function scrubConversation(conv, opts) {
 
   const messages = [];
   for (const m of conv.messages || []) {
-    const msgRes = scrubText(m.text || '', opts);
+    // `--typed`: the user's role keeps only what the person wrote, not what a host app or another agent put there.
+    const said = opts.typed && m.role === 'user' ? (m.fromTool ? '' : typedText(m.text)) : m.text || '';
+    if (opts.typed && m.role === 'user' && !said) continue;
+    const msgRes = scrubText(said, opts);
     mergeCounts(counts, msgRes.counts);
     messages.push({
       role: m.role,
@@ -420,6 +442,9 @@ function scrubExport(ctx, rows, loadConv, opts) {
     requireCwd: !!opts.requireCwd,
   };
   const skipped = { residual: 0, filter: 0, noCwd: 0, duplicate: 0, unreadable: 0 };
+  // `--typed` leaves out the runs no person took part in: subagents, runs a program started, and too few typed messages.
+  const minTurns = opts.typed ? opts.minTurns || 1 : 0;
+  if (opts.typed) Object.assign(skipped, { subagent: 0, scripted: 0, short: 0 });
   const kept = [];
 
   for (const row of rows || []) {
@@ -428,6 +453,22 @@ function scrubExport(ctx, rows, loadConv, opts) {
       if (f.reason === 'noCwd') skipped.noCwd++;
       else skipped.filter++;
       continue;
+    }
+    if (opts.typed) {
+      // The index counts every message in the user's role, so fewer than that is too few whoever wrote them.
+      const known = row.counts && Number.isFinite(row.counts.user) ? row.counts.user : null;
+      const why =
+        row.surface === 'subagent'
+          ? 'subagent'
+          : known != null && known < minTurns
+            ? 'short'
+            : opts.isScripted && opts.isScripted(row)
+              ? 'scripted'
+              : null;
+      if (why) {
+        skipped[why]++;
+        continue;
+      }
     }
     kept.push({ row: row, root: f.root });
   }
@@ -445,6 +486,7 @@ function scrubExport(ctx, rows, loadConv, opts) {
     categories: Array.isArray(opts.categories) ? opts.categories : _pii.DEFAULT_CATEGORIES,
     custom: custom,
     now: opts.now || new Date().toISOString(),
+    typed: !!opts.typed,
   };
 
   const lines = [];
@@ -481,6 +523,10 @@ function scrubExport(ctx, rows, loadConv, opts) {
       skipped.residual++;
       continue;
     }
+    if (res.record.conversation.counts.user < minTurns) {
+      skipped.short++;
+      continue;
+    }
 
     lines.push(JSON.stringify(res.record) + '\n');
     exported++;
@@ -497,6 +543,7 @@ function scrubExport(ctx, rows, loadConv, opts) {
   const manifest = {
     schemaVersion: 1,
     scrubbed: true,
+    ...(opts.typed ? { typed: true, minTurns: minTurns } : {}),
     toolVersion: opts.toolVersion || '0.0.0',
     exportedAt: scrubOpts.now,
     exported: exported,

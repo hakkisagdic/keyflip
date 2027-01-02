@@ -74,7 +74,7 @@ const ID_SCHEME = 2;
 // here would re-parse all 142 MB of this machine's transcripts to change nothing.
 const CHUNK_SCHEME = 3;
 // FAB-2914 D1: a row read while the image store was open (its images are in `<configDir>/images`).
-const IMAGE_SCHEME = 2;
+const IMAGE_SCHEME = 3; // 3: attached files, and words of the person that older versions left out (FAB-3638)
 const INDEX_DIR = 'conv-index';
 const CHUNK_TARGET = 1400; // characters per chunk
 // A tool result (Cursor keeps it inside the message) is searchable by its head; the tail of a
@@ -299,6 +299,9 @@ function vocPath(ctx, id) {
 function tokenVersionPath(ctx) {
   return path.join(tokensDir(ctx), 'VERSION');
 }
+function prevMetaPath(ctx) {
+  return metaPath(ctx) + '.prev';
+}
 function vocabCachePath(ctx) {
   return path.join(dirOf(ctx), 'vocab.cache');
 }
@@ -309,12 +312,21 @@ function hashText(text) {
 function readMeta(ctx) {
   try {
     const m = JSON.parse(fs.readFileSync(metaPath(ctx), 'utf8'));
-    if (m && m.schemaVersion === SCHEMA_VERSION && m.sources && typeof m.sources === 'object') return m;
-  } catch {
-    /* no index yet */
+    // One of another keyflip version is no damage: it is made anew, not taken from an older copy.
+    if (m && m.schemaVersion) return usableMeta(m);
+  } catch (e) {
+    if (!(e instanceof SyntaxError) && e.code !== 'ENOENT') return null;
   }
-  return null;
+  // No index yet, or its file is gone or damaged. The rows of conversations whose app deleted them stand nowhere else, so
+  // the copy from before the last write is read then.
+  try {
+    return usableMeta(JSON.parse(fs.readFileSync(prevMetaPath(ctx), 'utf8')));
+  } catch {
+    return null;
+  }
 }
+const usableMeta = (m) =>
+  m && m.schemaVersion === SCHEMA_VERSION && m.sources && typeof m.sources === 'object' ? m : null;
 
 // ---- what a search reads instead of the full files (FAB-4937) --------------------------------
 //
@@ -655,17 +667,53 @@ function writeMeta(ctx, meta, opts) {
       meta.profanityMasked = countProfanityMasked(meta.sources);
       meta.profanityModelMasked = countProfanityModelMasked(meta.sources);
     }
-    const doWrite = () => writeMetaFile(ctx, meta);
+    const doWrite = () => writeMetaFile(ctx, meta, opts.keepPrevious === true && !(removedIds && removedIds.size));
     if (typeof opts.metaWriter === 'function') opts.metaWriter(metaPath(ctx), meta, doWrite);
     else doWrite();
   });
   return lockRes.acquired;
 }
 
-// meta.json and the search summary made from it, both under meta.lock.
-function writeMetaFile(ctx, meta) {
+// meta.json and the search summary made from it, both under meta.lock. An index run keeps the file it replaces as
+// meta.json.prev (a second name, no copy). Every other writer removes that: what was forgotten or masked must not stand
+// in it.
+function writeMetaFile(ctx, meta, keepPrevious) {
+  const file = metaPath(ctx);
+  const prev = prevMetaPath(ctx);
+  try {
+    if (!keepPrevious) fs.rmSync(prev, { force: true });
+    else if (looksWhole(file)) {
+      const tmp = prev + '.' + process.pid + '.tmp';
+      fs.rmSync(tmp, { force: true });
+      fs.linkSync(file, tmp);
+      fs.renameSync(tmp, prev);
+    }
+  } catch {
+    /* a disk without hard links keeps none */
+  }
   _fsutil.atomicWriteChunks(metaPath(ctx), metaPieces(meta), 0o600);
   _convsummary.writeMeta(metaPath(ctx), _convsummary.stampOf(metaPath(ctx)), meta, keyOf);
+}
+
+// Does a meta.json look whole? A look at its first and last bytes: a cut or emptied one must not replace a good copy.
+function looksWhole(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    return false;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    const part = (from, n) => {
+      const buf = Buffer.alloc(Math.min(n, size));
+      fs.readSync(fd, buf, 0, buf.length, from);
+      return buf.toString('latin1');
+    };
+    return part(0, 200).includes('"schemaVersion"') && /\}\s*$/.test(part(Math.max(0, size - 8), 8));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function metaReplacer(k, v) {
@@ -1834,6 +1882,48 @@ function buildSpaceOf(ctx, opts) {
 
 function spaceOf(opts, ctx) {
   return buildSpaceOf(ctx, opts);
+}
+
+function hasFiles(dir) {
+  try {
+    const d = fs.opendirSync(dir);
+    try {
+      return d.readSync() !== null;
+    } finally {
+      d.closeSync();
+    }
+  } catch {
+    return false;
+  }
+}
+
+// Nobody named a model, the default one has no vector file in this layer, and another model has: its files were deleted
+// on purpose (FAB-3638), so filling the index with it again must be asked for. -> { model, message }, or null.
+function deletedDefaultModel(ctx, lctx, opts) {
+  const env = (ctx && ctx.env) || process.env || {};
+  const named =
+    (opts && (opts.model || opts.url)) ||
+    env.KEYFLIP_EMBED_MODEL ||
+    env.KEYFLIP_EMBED_URL ||
+    cfgGet(ctx, 'conv.embedModel', '') ||
+    cfgGet(ctx, 'conv.embedUrl', '');
+  if (named || hasFiles(vectorsDir(lctx))) return null;
+  const space = buildSpaceOf(ctx, opts);
+  const filled = listSpaceDirs(lctx).filter((h) => hasFiles(spaceVectorsDir(lctx, h)));
+  if (!filled.length || filled.includes(space.hash)) return null;
+  const doc = readSpaceVec(lctx, filled[0]);
+  const other = (doc && doc.model) || 'another model';
+  return {
+    model: space.model,
+    message:
+      'nothing was embedded: no model is set, the default ' +
+      space.model +
+      ' has no vectors here and ' +
+      other +
+      ' has. Set conv.embedUrl and conv.embedModel to the model you use; to fill the index with the default again, ' +
+      'set conv.embedModel to ' +
+      space.model,
+  };
 }
 
 function legacySpaceHashOf(lctx, meta, fallbackMeta) {
@@ -3987,6 +4077,18 @@ async function build(ctx, opts) {
       }
     }
   }
+  if (opts.embed || opts.semantic || opts.embedOnly) {
+    const gone = deletedDefaultModel(ctx, ctx, opts);
+    if (gone && opts.embedOnly) {
+      if (buildLock.owned) releaseBuildLock(ctx, buildLock.token);
+      throw new Error(gone.message);
+    }
+    if (gone) {
+      embedSkipped = { reason: 'default-model-deleted', message: gone.message };
+      opts = Object.assign({}, opts, { embed: false, semantic: false, background: false });
+      if (typeof opts.log === 'function') opts.log(gone.message);
+    }
+  }
   const box = {};
   // The CLI asks for this: SIGTERM (the daemon's timeout) or Ctrl-C stops the run like its own limits do, so the
   // conversations scanned so far are committed instead of lost. A second signal exits at once.
@@ -4434,6 +4536,7 @@ async function runEmbedPhase({
                   if (sinceFlush >= ckSources || Date.now() - lastFlushMs >= ckMs) {
                     if (isLegacy) {
                       writeMeta(ctx, snapshotMeta(), {
+                        keepPrevious: true,
                         checkpoint: true,
                         baseline: embedBaseline,
                         removedIds: removedIds,
@@ -4725,6 +4828,7 @@ async function buildRun(ctx, opts, box) {
     const built = snapshotMeta();
     if (didEmbedPass && isLegacy) {
       const finalWrote = writeMeta(ctx, built, {
+        keepPrevious: true,
         checkpoint: true,
         baseline: embedBaseline,
         removedIds: removedIds,
@@ -5238,6 +5342,7 @@ async function buildRun(ctx, opts, box) {
       sources: rows,
     };
     const ok = writeMeta(ctx, snap, {
+      keepPrevious: true,
       force: !!opts.force,
       beforeMerge: applyStagedRenames,
       removedIds: new Set(),
@@ -5317,8 +5422,8 @@ async function buildRun(ctx, opts, box) {
         // no-op build is a stat() per source instead of re-reading every transcript. A row from
         // an older id scheme is re-parsed once, so the id is re-derived under the current one.
         const prevSigOk = ((prev && prev.profanitySig) || null) === curProfanitySig;
-        // `--force-images`: a row written before images were labelled is re-read once when its
-        // source holds an image block; every other row keeps the fast path.
+        // `--force-images`: a row written before images and attached files were labelled is re-read once when its
+        // source holds one (or words that were left out then); every other row keeps the fast path.
         // A row read under the image store (imageScheme) is not read again for it: the flag costs
         // one pass per source, not one per run.
         const imageChecked = !!opts.forceImages && !!prev && prev.imageScheme === IMAGE_SCHEME;
@@ -5397,7 +5502,7 @@ async function buildRun(ctx, opts, box) {
           report.skipped++;
           continue;
         }
-        const rawSess = rawJoint ? rawJoint.open(src, srcKey) : null;
+        const rawSess = rawJoint ? rawJoint.open(src, srcKey, isImageStale()) : null;
         let conv;
         try {
           conv = _images.withStore(imageStore, () =>
@@ -6017,6 +6122,7 @@ async function buildRun(ctx, opts, box) {
   // having modified or deleted a single chunk, token, or vector file on disk.
   const initialMeta = snapshotMeta();
   const initialWrote = writeMeta(ctx, initialMeta, {
+    keepPrevious: true,
     force: !!opts.force,
     beforeMerge: applyPendingLexicalMutations,
     removedIds: removedIds,
@@ -6080,6 +6186,7 @@ async function buildRun(ctx, opts, box) {
   const built = snapshotMeta();
   if (didEmbedPass && isLegacy) {
     const finalWrote = writeMeta(ctx, built, {
+      keepPrevious: true,
       checkpoint: true,
       baseline: embedBaseline,
       removedIds: removedIds,
@@ -6331,6 +6438,132 @@ function loadRawStored(rctx) {
   return set;
 }
 
+// The raw rows and items.idx from the files themselves, for when raw/meta.json cannot be read. Taking the layer for an
+// empty one would lose it: items.idx still says that every item is stored, so no run would write one again.
+// Each source is read once more after this (its time is unknown), and only what is missing is written. Under the raw
+// lock. -> the meta, or null when there is nothing to recover.
+function rawFromFiles(ctx, rctx) {
+  const main = readMeta(ctx);
+  if (!main) return null;
+  const sources = Object.create(null);
+  const stored = new Set();
+  for (const id of Object.keys(main.sources)) {
+    const row = main.sources[id];
+    const cFile = chunkPath(rctx, id);
+    const rFile = rawRefsPath(rctx, id);
+    if (!row || (!fs.existsSync(cFile) && !fs.existsSync(rFile))) continue;
+    const seen = rawChunksOf(cFile);
+    for (const k16 of seen.held) stored.add(k16);
+    const listed = fs.existsSync(rFile);
+    const items = listed ? rawRefCount(rFile) : seen.items;
+    // The end of the file is lost, also where it was cut between two lines: the list of its items names more then. The row
+    // of another scheme makes the next read of the source start the file over; without a source, what is left stays.
+    // A long item has many lines: cut inside it, its hash is still held, but the token file then counts other lines.
+    const short =
+      seen.torn ||
+      !listed ||
+      [...rawOwned(rFile)].some((h) => !seen.held.has(k16Of(h))) ||
+      tokenRecords(tokenPath(rctx, id)) !== seen.chunks;
+    sources[id] = Object.assign(
+      {
+        id: id,
+        key: conversations.sourceKey(row),
+        rawScheme: short ? 0 : RAW_SCHEME,
+        path: row.path,
+        mtimeMs: 0,
+        size: 0,
+        chunks: seen.chunks,
+        chunkBytes: seen.bytes,
+        tokBytes: seen.chunks ? Math.max(0, fileSize(tokenPath(rctx, id))) : 0,
+        bytes: seen.bytes,
+        counts: { messages: items },
+        items: items,
+        owned: seen.items,
+        duplicates: Math.max(0, items - seen.items),
+        chars: seen.chars,
+        redacted: 0,
+        patternVersion: 0,
+        hash: 'raw:' + seen.chunks + ':' + seen.bytes,
+      },
+      rawDisplay(row),
+    );
+  }
+  if (!Object.keys(sources).length) return null;
+  const idx = Buffer.alloc(stored.size * 16);
+  let at = 0;
+  for (const k16 of stored) at += idx.write(k16, at, 16, 'latin1');
+  _fsutil.atomicWrite(rawStoredPath(rctx), idx, 0o600);
+  const meta = Object.assign(emptyMeta(), { layer: 'raw', rawScheme: RAW_SCHEME, sources: sources });
+  meta.stats = countStats(sources);
+  writeMeta(rctx, meta, {});
+  return meta;
+}
+
+// One raw chunk file: whole lines, their bytes, items and characters, and which items it holds. The last one of a file that
+// is cut (`torn`) is not among them: a part of it can be missing, so a conversation that has it writes it again.
+function rawChunksOf(file) {
+  const out = { chunks: 0, bytes: 0, items: 0, chars: 0, torn: false, held: new Set() };
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    return out;
+  }
+  let last = null;
+  const onLine = (line) => {
+    const c = JSON.parse(line);
+    if (c.ih !== last) {
+      last = c.ih;
+      out.items++;
+      out.held.add(k16Of(String(c.ih)));
+    }
+    out.chars += String(c.text || '').length;
+  };
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let carry = Buffer.alloc(0);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (!n) break;
+      let part = Buffer.concat([carry, buf.subarray(0, n)]);
+      for (let nl = part.indexOf(10); nl !== -1; nl = part.indexOf(10)) {
+        if (nl) onLine(part.toString('utf8', 0, nl));
+        out.chunks++;
+        out.bytes += nl + 1;
+        part = part.subarray(nl + 1);
+      }
+      carry = Buffer.from(part);
+    }
+    out.torn = carry.length > 0;
+  } catch {
+    out.torn = true; // a line that cannot be read ends the file here
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (out.torn && last !== null) out.held.delete(k16Of(String(last)));
+  return out;
+}
+
+// How many chunks a token file describes, or -1 when its last record is cut.
+function tokenRecords(file) {
+  let buf;
+  try {
+    buf = fs.readFileSync(file);
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  let at = 0;
+  while (at + 6 <= buf.length) {
+    at += 6 + buf.readUInt16LE(at + 4) * 6;
+    n++;
+  }
+  return at === buf.length ? n : -1;
+}
+
+const k16Of = (hex) => Buffer.from(hex.slice(0, 32), 'hex').toString('latin1');
+const rawRefCount = (file) => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length;
+
 function rawOwned(file) {
   const out = new Set();
   let raw;
@@ -6458,6 +6691,7 @@ function rawOpen(ctx, rctx, t, env) {
   let keptVec = null;
   let present = new Set();
   let rewritable = new Set();
+  let ownedLost = false;
   const sameRow = !!rr && rr.key === key && rr.rawScheme === RAW_SCHEME;
   // A row of this id written for another source key (the conversation moved: archived, restored) still owns its
   // items: they are written again below, not counted as held elsewhere.
@@ -6480,6 +6714,8 @@ function rawOpen(ctx, rctx, t, env) {
     // No committed row for this source, or its files are shorter than committed (lost): start the files over,
     // writing again every item this conversation owned. Its vectors described the old files: they go too.
     rewritable = owned;
+    // The list of what it owned is gone too: then nothing tells which items another conversation holds, so all are written.
+    ownedLost = !!rr && owned.size < (rr.owned || 0);
     for (const f of [cFile, tFile, vFile, xFile]) fs.rmSync(f, { force: true });
     dropSourceVectorsAllSpaces(rctx, id);
   }
@@ -6531,7 +6767,7 @@ function rawOpen(ctx, rctx, t, env) {
     }
     kinds[it.kind] = (kinds[it.kind] || 0) + 1;
     const full = crypto.createHash('sha256').update(it.text).digest('hex');
-    const k16 = Buffer.from(full.slice(0, 32), 'hex').toString('latin1');
+    const k16 = k16Of(full);
     const ref = { h: full, k: it.kind };
     if (it.tool) ref.t = it.tool;
     if (it.ts) ref.ts = it.ts;
@@ -6542,7 +6778,7 @@ function rawOpen(ctx, rctx, t, env) {
     }
     let o = 0;
     if (present.has(full)) o = 1;
-    else if (env.stored.has(k16) && !rewritable.has(full)) duplicates++;
+    else if (env.stored.has(k16) && !ownedLost && !rewritable.has(full)) duplicates++;
     else {
       const sc = env.scrub(it.text);
       redacted += sc.redacted;
@@ -6738,7 +6974,8 @@ function makeRawJoint(ctx, opts, guard, mask) {
     byKey: null,
     results: new Map(),
   };
-  j.open = function (src, key) {
+  // `again`: the row looks current, but the source is read once more for what an older version did not take from it.
+  j.open = function (src, key, again) {
     if (j.busy || !key) return null;
     if (!j.ready) {
       rawPrepare(j.rctx);
@@ -6747,7 +6984,7 @@ function makeRawJoint(ctx, opts, guard, mask) {
         j.busy = true;
         return null;
       }
-      const meta = readMeta(j.rctx) || emptyMeta();
+      const meta = readMeta(j.rctx) || rawFromFiles(ctx, j.rctx) || emptyMeta();
       j.byKey = new Map();
       for (const rid of Object.keys(meta.sources)) {
         const rr = meta.sources[rid];
@@ -6756,7 +6993,7 @@ function makeRawJoint(ctx, opts, guard, mask) {
       j.ready = true;
     }
     const rr = j.byKey.get(key) || null;
-    if (rawFresh(j.rctx, rr, src, key)) return null;
+    if (!again && rawFresh(j.rctx, rr, src, key)) return null;
     if (!j.env.stored) j.env.stored = loadRawStored(j.rctx);
     return rawOpen(
       ctx,
@@ -6823,7 +7060,7 @@ async function buildRaw(ctx, a) {
     out.busy = true;
     return out;
   }
-  const meta = readMeta(rctx) || emptyMeta();
+  const meta = readMeta(rctx) || rawFromFiles(ctx, rctx) || emptyMeta();
   // A forgotten row that is still here belongs to a forget that could not be finished (finishPending). It stays: its
   // chunk file holds the only copy of what other conversations share with it, and only the forget moves that over.
   const forgotten = a.forgotten || new Set();
@@ -7900,6 +8137,11 @@ async function embedRawRun(ctx, opts) {
   if (!rawMetaInit) {
     report.reason = 'no-raw-layer';
     return end('no raw layer yet: `keyflip conv index` fills it first');
+  }
+  const gone = deletedDefaultModel(ctx, rctx, opts) || deletedDefaultModel(ctx, ctx, opts);
+  if (gone) {
+    report.stopped = { reason: 'default-model-deleted', message: gone.message };
+    return end(gone.message);
   }
   const isLegacy = isLegacyBuildTarget(rctx, rawMetaInit, space, readMeta(ctx));
   report.isLegacy = isLegacy;

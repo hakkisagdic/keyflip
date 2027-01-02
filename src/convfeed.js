@@ -124,4 +124,4 @@ function feed(ctx, opts, onRow) {
   return out;
 }
 
-export { feed };
+export { feed, startedByProgram };

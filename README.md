@@ -1090,6 +1090,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   message is marked `machine`, so one `cat` of a large file cannot own dozens of chunks. Measured
   here: of 801 sampled chunks, 6 (0.7%) carry any tool marker — command output is effectively not in
   the vector store, which is the point: it is long, machine-formatted and repeats the prompt.
+- **Attached files are kept beside the pictures.** A PDF or another file that you attached to a message of Claude Code,
+  Cowork or Codex leaves a label in the text (`[file: application/pdf, 1.2 MB, offer.pdf, #…]`) and its bytes in
+  `<config dir>/images/`, like a screenshot. `keyflip conv image <hash>` finds it, and an export links it. The text of a
+  project file named with `@` goes masked into the raw layer instead, and a file that the chat only points to (an id, a
+  link) is labelled `not embedded`. Chats indexed before get theirs once with `keyflip conv index --force-images`;
+  `conv verify` names those that still wait. Other apps' files that are no pictures are not read yet.
 - **The same paragraph is shown once.** Forked and resumed sessions repeat earlier turns verbatim. `conv search`
   keeps one copy, names the other conversations in `alsoIn` and counts the folded copies in `collapsed`
   instead of spending several page slots on one answer.
@@ -1100,6 +1106,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   hit can never push a BM25 hit off the page, with Qwen3-VL-Embedding the vectors lead (`--json` shows the
   `weights` used) — and when no vectors exist, the result is labelled `lexical` with a note, never
   silently "hybrid". `search` builds the index once on first use so the very first query just works.
+- **Deep search is an option (`conv search --rerank`).** A local model reads your question with each of the best 15
+  hits (`conv.rerankCandidates`) and the page is ordered by both opinions, the search's and the model's. It is off until
+  `conv.rerankUrl` names a server of this machine; `conv.rerankModel` is the model name passed to it. Any server fits
+  that takes `{ model, query, documents }` and answers `{ results: [{ index, relevance_score }] }`, a reranker or a
+  classifier that says how likely a piece answers the question. No server, or a late one, gives the normal page with a
+  line that says why.
 - **What the search is actually worth, measured.** A frozen set of 84 developer-style queries (written by
   a local model from a random _message_, never from a chunk, so no chunk boundary is favoured) over this
   machine's 1,869-conversation / 117,503-chunk index: BM25 reaches **hit@1 0.49 · hit@5 0.83 · MRR 0.63**,

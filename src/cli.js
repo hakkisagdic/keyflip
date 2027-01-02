@@ -11597,7 +11597,8 @@ const CONV_USAGE = [
   '                                     limits: person/company names are only masked when listed in conv.piiCustom; free-text secrets with no recognisable shape can still pass',
   '       keyflip conv index --pause | --resume   pause all GPU embedding (main and raw layers; lexical indexing still runs) / lift the pause',
   '       keyflip conv export (--all | <id>) [--obsidian] --out <dir> [--format md|html|json] [--no-redact]',
-  '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N]',
+  '       keyflip conv export --all --scrub --out <dir> [--format json] [--include-cwd <glob>] [--exclude-cwd <glob>] [--cwd-list <file>] [--require-cwd] [--dedupe-chunks N] [--typed [--min-turns N]]',
+  '                                     --typed keeps only what you typed and the answers: no subagents, no runs a program started, no agent messages',
   '       keyflip conv transfer <id> --to <claude|codex|cursor|kiro|opencode|windsurf|gemini|copilot|aider>',
   '       keyflip conv feed [--since 21d] [--app X] [--cwd <dir>] [--min-turns N] [--limit 500] [--subagents] [--scripted]   recent conversations as JSON lines for another program: what you typed and the last answer, masked; counts of what was left out go to stderr',
   "       keyflip conv pull [--app warp|droid] [--since 21d] [--limit 500] [--warp-key-file <path>] [--droid-key-file <path>] [--warp-team <uid>]   copy chats that ran in Warp's or Factory's cloud to this machine, so the other conv commands read them; needs your API key (WARP_API_KEY, FACTORY_API_KEY or a 0600 key file)",
@@ -12735,7 +12736,10 @@ function convReportText(ctx, r) {
   if (r.embedSkipped) {
     const shards = Array.isArray(r.embedSkipped.shards) ? r.embedSkipped.shards.join(', ') : '';
     line +=
-      '\n' + style.dim('Embedding skipped: sharded embedding is running (' + shards + '); this run only indexed.');
+      '\n' +
+      (r.embedSkipped.message
+        ? style.warn('Embedding skipped: ' + r.embedSkipped.message + '.')
+        : style.dim('Embedding skipped: sharded embedding is running (' + shards + '); this run only indexed.'));
   }
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
@@ -14666,7 +14670,7 @@ async function cmdConv(ctx, rest) {
       if (scrubOpts.hasScrubFlags || scrubOpts.error) {
         return scrubFail(
           scrubOpts.error ||
-            '--include-cwd, --exclude-cwd, --cwd-list, --require-cwd and --dedupe-chunks require --scrub',
+            '--include-cwd, --exclude-cwd, --cwd-list, --require-cwd, --dedupe-chunks, --typed and --min-turns require --scrub',
           2,
         );
       }
@@ -14700,8 +14704,11 @@ async function cmdConv(ctx, rest) {
         const rp = path.resolve(s.path);
         if (!byKey[rp]) byKey[rp] = s;
       });
+      const sourceOf = function (row) {
+        return row.path ? byKey[_conversations.sourceKey(row)] || byKey[path.resolve(row.path)] : null;
+      };
       const loadConv = function (row) {
-        const src = row.path ? byKey[_conversations.sourceKey(row)] || byKey[path.resolve(row.path)] : null;
+        const src = sourceOf(row);
         return src ? _conversations.load(ctx, src, {}) : _convindex.loadFromIndex(ctx, row.id);
       };
       let res;
@@ -14712,6 +14719,12 @@ async function cmdConv(ctx, rest) {
           excludeCwd: excludeCwd,
           requireCwd: scrubOpts.requireCwd,
           dedupeChunks: scrubOpts.dedupeChunks,
+          typed: scrubOpts.typed,
+          minTurns: scrubOpts.minTurns,
+          isScripted: function (row) {
+            const src = sourceOf(row);
+            return !!src && _convfeed.startedByProgram(src);
+          },
           toolVersion: VERSION,
           now: ctx.now ? ctx.now() : undefined,
         });
