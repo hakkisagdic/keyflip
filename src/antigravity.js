@@ -15,6 +15,7 @@ import { run as defaultRun } from './exec.js';
 import { writeJsonStable } from './fsutil.js';
 import * as loginhold from './loginhold.js';
 import * as savedlogin from './savedlogin.js';
+import * as _ownergate from './ownergate.js';
 
 const KEYCHAIN_SERVICE = 'gemini';
 const KEYCHAIN_ACCOUNT = 'antigravity';
@@ -665,6 +666,7 @@ function removeCapture(ctx, slug) {
   if (!fs.existsSync(dir)) {
     throw new Error('no capture for antigravity/' + slug);
   }
+  _ownergate.need(ctx, 'remove', 'antigravity/' + slug, 'Antigravity: ' + slug);
   const r = savedlogin.remove(ctx, loginOf(ctx, slug), { person: true, folder: dir });
   if (!r.ok) throw new Error('antigravity/' + slug + ' was not removed: ' + r.detail);
   return { removed: slug, stays: r.stays };

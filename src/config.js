@@ -15,6 +15,7 @@
 import path from 'path';
 import { atomicWrite, readJsonForWrite } from './fsutil.js';
 import { DEFAULT_CATEGORIES as PII_DEFAULT_CATEGORIES } from './pii.js';
+import * as _ownergate from './ownergate.js';
 
 const NAME = 'config'; // <configDir>/config.json — also profiles.RESERVED_FILES
 const MAX_STRING = 1024; // cap a string value (anti-DoS / anti-garbage)
@@ -1130,6 +1131,15 @@ SCHEMA['backups.trashAfterDays'] = {
   max: 365,
   help: 'Days an extra backup beyond backups.keep waits before moving to the Trash (0 = move immediately).',
 };
+SCHEMA['security.touchId'] = {
+  type: 'bool',
+  default: false,
+  ownerOnly: true,
+  help:
+    'Ask for Touch ID, or the password of the Mac, before a saved login is exported, a saved account is deleted or ' +
+    'remote access is opened, and before this setting is turned off. Without an answer the thing is not done; over SSH, ' +
+    'from a background service and over remote MCP nobody can be asked. Switching accounts never asks. macOS only.',
+};
 SCHEMA['mcp.accountSwitch'] = {
   type: 'enum',
   values: ['off', 'agent', 'local'],
@@ -1587,6 +1597,7 @@ function set(ctx, key, rawValue) {
   const schema = schemaFor(key);
   const value = coerce(schema, rawValue);
   const map = load(ctx, isOwnerOnly(key)); // throws (no write) if the file is corrupt
+  if (isOwnerOnly(key)) _ownergate.beforeSetting(ctx, key, value);
   map[key] = cloneValue(schema, value);
   save(ctx, map, isOwnerOnly(key));
   return cloneValue(schema, value);
@@ -1613,6 +1624,7 @@ function unset(ctx, key) {
   const map = load(ctx, isOwnerOnly(key));
   const had = Object.prototype.hasOwnProperty.call(map, key);
   if (had) {
+    if (isOwnerOnly(key)) _ownergate.beforeSetting(ctx, key, undefined);
     delete map[key];
     save(ctx, map, isOwnerOnly(key));
   }

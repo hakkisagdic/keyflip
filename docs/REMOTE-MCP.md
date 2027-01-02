@@ -96,6 +96,9 @@ The directory is in keyflip's secret set: never versioned, backed up or synced.
 
    Until a password exists, `keyflip mcp --http` refuses to start.
 
+   With `security.touchId` on, this step, `mcp token new` and every start of the server ask for Touch ID or the Mac
+   password. A server that launchd starts cannot ask, so it does not start then.
+
 2. Start the server, naming the public URL your tunnel or proxy will serve:
 
    ```bash

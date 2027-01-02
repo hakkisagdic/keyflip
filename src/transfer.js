@@ -4,6 +4,7 @@
 // EXCLUDED: they're encrypted with a machine-specific safeStorage key and cannot
 // work on another machine (re-run `keyflip add` there instead).
 import * as _loginwrite from './loginwrite.js';
+import * as _ownergate from './ownergate.js';
 import * as profiles from './profiles.js';
 import { safeCause } from './redact.js';
 
@@ -13,7 +14,9 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // Build the envelope object. Profiles whose credentials can't be read (locked
 // keychain) are reported in `skipped` rather than failing the whole export.
-function buildExport(ctx) {
+// The owner is asked first when security.touchId is on (ownergate.js). opts.ungated: the caller asks itself, or the
+// envelope stays in keyflip's own folder on this machine.
+function buildExport(ctx, opts) {
   const accounts = [];
   const skipped = [];
   profiles.list(ctx.configDir).forEach(function (name) {
@@ -36,6 +39,7 @@ function buildExport(ctx) {
       cliCredentials: blob,
     });
   });
+  if (accounts.length && !(opts && opts.ungated)) _ownergate.need(ctx, 'export', null, accounts.length + ' account(s)');
   return {
     envelope: { format: FORMAT, version: VERSION, exportedAt: ctx.now(), accounts: accounts },
     skipped: skipped,

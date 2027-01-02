@@ -245,7 +245,7 @@ function apply(ctx, pulled, opts) {
     let file = path.join(dir, 'pre-sync-' + stamp + '.json'),
       i = 1;
     while (fs.existsSync(file)) file = path.join(dir, 'pre-sync-' + stamp + '.' + i++ + '.json');
-    const current = transfer.buildExport(ctx).envelope;
+    const current = transfer.buildExport(ctx, { ungated: true }).envelope; // a copy beside the logins, nothing leaves
     fs.writeFileSync(file, JSON.stringify(current, null, 2), { mode: 0o600 });
   } catch (e) {
     /* best effort — never block the pull on the safety copy */

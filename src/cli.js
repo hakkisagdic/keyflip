@@ -131,6 +131,7 @@ import * as _orchestrator from './orchestrator.js';
 import * as _teampool from './teampool.js';
 import * as _policy from './policy.js';
 import * as _vault from './vault.js';
+import * as _ownergate from './ownergate.js';
 import * as _integrations from './integrations.js';
 import * as _swarm from './swarm.js';
 import * as _fleet from './fleet.js';
@@ -376,6 +377,7 @@ const VCS_SUBCOMMANDS = {
     'send-account',
     'keys',
     'trust',
+    'untrust',
     'collect',
     'panel',
   ]),
@@ -572,10 +574,25 @@ class AskFirst extends Error {
 async function locked(ctx, fn, resource) {
   if (heldScope()) return await lockedOnce(ctx, fn, resource, null); // the outer one asks
   let yes = null;
+  // Touch ID (security.touchId) goes the same way. The run after it gets there with the same lines: they are not said twice.
+  const owner = _ownergate.scope({
+    onGranted: function () {
+      const scope = heldScope();
+      if (!scope || !scope.hidden) return;
+      scope.said = [];
+      scope.hidden = false;
+    },
+  });
   for (;;) {
+    const inputs = yes ? yes.inputs : new Map();
     try {
-      return await lockedOnce(ctx, fn, resource, yes);
+      return await owner.run(() => lockedOnce(ctx, fn, resource, yes, inputs));
     } catch (e) {
+      if (_ownergate.isAsk(e)) {
+        owner.grant(ctx, e); // throws when the answer is not a yes
+        yes = yes || { key: null, agreed: null, inputs: inputs };
+        continue;
+      }
       if (!(e instanceof AskFirst)) throw e;
       if (!(await askYes(e.question))) {
         print('Cancelled — nothing was changed.');
@@ -650,10 +667,9 @@ function keepHistory(ctx, label, opts) {
   }
 }
 
-async function lockedOnce(ctx, fn, resource, yes) {
+async function lockedOnce(ctx, fn, resource, yes, inputs) {
   const l = await lock.acquire(ctx.configDir, { resource: resource, onWait: sayLockWait });
   const outer = heldScope();
-  const inputs = yes ? yes.inputs : new Map();
   const scope = outer || { held: [], said: [], hidden: !!yes, yes: yes, agreed: null, inputs: inputs, over: false };
   scope.held.push(l);
   let ok = false;
@@ -882,7 +898,7 @@ function usage() {
   );
   print("  keyflip agents                 list other agents' memory + config keyflip can carry (Cursor/Gemini/Codex)");
   print(
-    '  keyflip fleet init --dir <shared-folder> | discover | invite | join | announce on|off | push | status | switch <machine> <acct> | send-account <acct> --to <machine> [--from <machine>] | collect | keys | trust <machine> | panel',
+    '  keyflip fleet init --dir <shared-folder> | discover | invite | join | announce on|off | push | status | switch <machine> <acct> | send-account <acct> --to <machine> [--from <machine>] | collect | keys | trust <machine> | untrust <machine> | panel',
   );
   print('                                 discover = find machines on this LAN (announce ON by default)');
   print('                                 invite/join = pair a new machine with a one-time code (no silent trust)');
@@ -2680,7 +2696,7 @@ async function cmdImport(ctx, rest) {
   }
   let raw;
   try {
-    raw = target === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(target, 'utf8');
+    raw = readInput(target);
   } catch (e) {
     return fail('cannot read ' + target + ': ' + e.message);
   }
@@ -5403,6 +5419,7 @@ async function cmdSwarm(ctx, rest) {
     if (!m) return fail("no fleet machine named '" + machineArg + "' (run `keyflip fleet status`)");
     if (sub === 'untrust') {
       const had = swarm.untrustExec(ctx, m.machineId);
+      if (had) keepHistory(ctx, ctx._vcsLabel || 'update', { always: true }); // as below
       print(had ? '🗑  ' + m.name + ' is no longer trusted for exec here' : m.name + ' was not exec-trusted');
       return;
     }
@@ -5414,6 +5431,8 @@ async function cmdSwarm(ctx, rest) {
           style.dim('  — verify this is really YOUR machine before trusting it to run commands here.'),
       );
     swarm.trustExec(ctx, m.machineId);
+    // No history holds the trust itself. An entry all the same: without it, `undo` would take back the change before.
+    keepHistory(ctx, ctx._vcsLabel || 'update', { always: true });
     print(
       style.ok('✅') +
         ' now trusting ' +
@@ -5622,6 +5641,7 @@ function cmdConfig(ctx, rest) {
       try {
         val = config.set(ctx, key, args[1]);
       } catch (e) {
+        if (_ownergate.isAsk(e)) throw e; // asked without the lock (locked)
         return fail(e.message);
       }
       // A key-file PATH: say whether the file passes the checks (opened and stat'ed, never read).
@@ -5646,6 +5666,7 @@ function cmdConfig(ctx, rest) {
       try {
         had = config.unset(ctx, key);
       } catch (e) {
+        if (_ownergate.isAsk(e)) throw e; // asked without the lock (locked)
         return fail(e.message);
       }
       const def = config.get(ctx, key);
@@ -6203,7 +6224,7 @@ async function cmdProviderAdd(ctx, rest) {
       return fail('give either --key-file (store a key) or --key-file-ref (point at a key file), not both');
   } else if (kfi !== -1 && rest[kfi + 1]) {
     try {
-      key = (rest[kfi + 1] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[kfi + 1], 'utf8')).trim();
+      key = readInput(rest[kfi + 1]).trim();
     } catch (e) {
       return fail('could not read --key-file: ' + e.message);
     }
@@ -6892,6 +6913,7 @@ async function cmdApi(ctx, rest) {
     const cfg = A.readConfig(ctx);
     const acct = A.accountById(cfg, id);
     if (!acct) return fail("no api account '" + id + "' saved");
+    _ownergate.need(ctx, 'remove', 'api/' + id, 'API account: ' + id);
     try {
       A.defaultStore(ctx, id).delProfile(A.KEY_PROFILE);
     } catch (e) {
@@ -6918,7 +6940,7 @@ function readSecretArg(rest, flag) {
   const i = rest.indexOf(flag);
   if (i === -1 || !rest[i + 1]) return null;
   try {
-    return (rest[i + 1] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[i + 1], 'utf8')).trim();
+    return readInput(rest[i + 1]).trim(); // a pipe gives it once, and a command can run again after a question (locked)
   } catch (e) {
     return null;
   }
@@ -7659,6 +7681,11 @@ async function cmdMigrate(ctx, rest) {
           '⚠️  This bundle CONTAINS SECRETS' + (agentSecretsCarried ? ' (incl. agent API keys)' : ' (login tokens)'),
         ) + ' — encrypt it (--passphrase-file <f>) or pipe through gpg, and delete it after importing.',
       );
+    else if (built.counts.config)
+      note(
+        style.warn('⚠️  This bundle MAY CONTAIN SECRETS (its config files are raw copies and can hold API keys)') +
+          ' — encrypt it (--passphrase-file <f>) or pipe through gpg, and delete it after importing.',
+      );
     else
       note(
         style.dim(
@@ -8172,6 +8199,7 @@ async function cmdTransfer(ctx, rest) {
     const authUser = flagVal(rest, '--auth-user');
     const auth = authUser ? { user: authUser, pass: readSecretArg(rest, '--auth-pass-file') || '' } : null;
     const allowOpen = rest.indexOf('--allow-open') !== -1;
+    if (!relayserver.isLoopbackHost(host)) _ownergate.need(ctx, 'remote', 'relay', 'a transfer relay on ' + host);
     let h;
     try {
       h = await relayserver.start({ dir: dir, host: host, port: port, auth: auth, allowUnauthenticated: allowOpen });
@@ -20727,7 +20755,7 @@ function cmdKiroApikey(ctx, args) {
       let r;
       if (o.keyFile !== null) {
         if (o.keyFile !== '-') return fail('--key-file only accepts "-" (the key is read from stdin)');
-        r = _kiroapikey.addByValue(ctx, acct, fs.readFileSync(0, 'utf8'), { length: o.length });
+        r = _kiroapikey.addByValue(ctx, acct, readInput('-'), { length: o.length });
       } else {
         r = _kiroapikey.addByService(ctx, acct, o.keychainService, { length: o.length, notify: noticeLine });
       }
@@ -20770,6 +20798,7 @@ function cmdKiroApikey(ctx, args) {
     }
     return fail("unknown kiro apikey command: '" + sub + "' (add|list|test|exec|remove)");
   } catch (e) {
+    if (_ownergate.isAsk(e)) throw e; // asked without the lock (locked)
     return fail(e.message);
   }
 }
@@ -23218,10 +23247,16 @@ async function waitForOpen(ctx) {
   return true;
 }
 
+// Touch ID for that, when security.touchId is on. Before the command changes anything: the setting is deleted with the rest.
+function needWipe(ctx) {
+  _ownergate.need(ctx, 'remove', 'everything', 'all accounts and all data of keyflip');
+}
+
 // Delete ALL of keyflip's saved data: every profile secret from the credential
 // store, then the whole config dir. Shared by `reset` and `uninstall --purge`. What could not be deleted is said, and
 // the command ends with exit code 1. -> { accounts, left: [where] }
 function wipeKeyflipData(ctx) {
+  needWipe(ctx);
   const names = profiles.list(ctx.configDir);
   const kept = {}; // account name -> the store's names of what was not deleted
   names.forEach(function (n) {
@@ -23574,6 +23609,7 @@ async function cmdReset(ctx, rest) {
       return;
     }
   }
+  needWipe(ctx);
   // The sign-out closes Claude, and a no to cutting its agents is part of the data: read it before that is deleted.
   const kept = logout ? await _desktoprestart.keptOpen(ctx, null) : null;
   if (kept) return fail('nothing was reset: ' + kept + '.');

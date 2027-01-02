@@ -6,6 +6,7 @@
 import * as provider from './provider.js';
 import * as profiles from './profiles.js';
 import { safeCause } from './redact.js';
+import * as _ownergate from './ownergate.js';
 
 function b64urlEncode(str) {
   return Buffer.from(str, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -35,7 +36,10 @@ function build(ctx, resource, name, opts) {
       } catch (e) {
         key = null;
       }
-      if (key) config.key = key;
+      if (key) {
+        _ownergate.need(ctx, 'export', null, 'the key of provider ' + name);
+        config.key = key;
+      }
     }
   } else if (resource === 'account') {
     const meta = profiles.read(ctx.configDir, name);

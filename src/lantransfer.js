@@ -19,6 +19,7 @@ import os from 'os';
 import crypto from 'crypto';
 import * as migrate from './migrate.js';
 import * as sync from './sync.js';
+import * as _ownergate from './ownergate.js';
 
 const DEFAULT_PORT = 8787;
 const MCAST_ADDR = '239.255.41.42';
@@ -212,6 +213,7 @@ function serve(ctx, opts) {
 // auto-expiring — same guards as serve().
 function serveReceive(ctx, opts) {
   opts = opts || {};
+  _ownergate.need(ctx, 'remote', 'transfer-receive', 'another machine may send accounts to this one');
   const code = opts.code || genCode();
   const port = opts.port != null ? opts.port : DEFAULT_PORT;
   const host = opts.host || '0.0.0.0';

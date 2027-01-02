@@ -24,6 +24,7 @@ import * as txn from './txn.js';
 import { writeJsonStable } from './fsutil.js';
 import { registerSecret } from './redact.js';
 import * as keyfile from './keyfile.js';
+import * as _ownergate from './ownergate.js';
 
 // env keys keyflip manages for a provider (everything else in env is the user's)
 const MODEL_KEYS = {
@@ -167,6 +168,7 @@ function fork(ctx, src, dest, opts) {
 }
 
 function remove(ctx, name) {
+  _ownergate.need(ctx, 'remove', 'provider/' + name, 'provider: ' + name);
   try {
     fs.rmSync(metaPath(ctx, name), { force: true });
   } catch (e) {

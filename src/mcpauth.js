@@ -16,6 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { atomicWrite } from './fsutil.js';
+import * as _ownergate from './ownergate.js';
 
 const DIR = 'mcp-remote';
 const ACCESS_TTL_MS = 60 * 60 * 1000; // 1 h
@@ -117,6 +118,7 @@ function hasPassword(ctx) {
 function setPassword(ctx, password) {
   const pw = String(password == null ? '' : password);
   if (pw.length < MIN_PASSWORD) throw new Error('the password needs at least ' + MIN_PASSWORD + ' characters');
+  _ownergate.need(ctx, 'remote', 'mcp-password', 'a login password for remote MCP');
   const salt = crypto.randomBytes(16);
   const hash = crypto.scryptSync(pw, salt, SCRYPT.keylen, {
     N: SCRYPT.N,
@@ -158,6 +160,7 @@ function verifyPassword(ctx, password) {
 }
 
 function newStaticToken(ctx, name) {
+  _ownergate.need(ctx, 'remote', 'mcp-token', 'a new access token for remote MCP');
   const token = randomToken('kfs_');
   const a = loadAuth(ctx);
   const id = crypto.randomBytes(4).toString('hex');

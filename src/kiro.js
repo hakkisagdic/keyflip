@@ -22,6 +22,7 @@ import * as kirohold from './kirohold.js';
 import * as loginhold from './loginhold.js';
 import * as ledger from './ledger.js';
 import * as savedlogin from './savedlogin.js';
+import * as _ownergate from './ownergate.js';
 
 const CLI_TOKEN_SVC = 'kirocli:odic:token';
 const CLI_REG_SVC = 'kirocli:odic:device-registration';
@@ -2284,6 +2285,7 @@ function removeAccount(ctx, arg, opts) {
   if (!opts.force) {
     throw err("refusing to delete '" + slug + "' without --force (removes its captured tokens)", 'KIRO_CONFIRM');
   }
+  _ownergate.need(ctx, 'remove', 'kiro/' + slug, 'Kiro: ' + slug);
   adoptEarlier(ctx, slug);
   const both = ['cli', 'ide'].map((kind) => placeOf(ctx, slug, kind));
   const r = savedlogin.remove(ctx, both, { person: true, folder: accountDir(ctx, slug) });

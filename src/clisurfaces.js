@@ -22,6 +22,7 @@ import * as fsutil from './fsutil.js';
 import { safeCause } from './redact.js';
 import { compareBackupNames, writeNewBackup } from './backupnames.js';
 import { isMissing, unreadable } from './readfault.js';
+import * as _ownergate from './ownergate.js';
 
 const MAX_BACKUPS = 10;
 // eslint-disable-next-line no-control-regex
@@ -634,6 +635,7 @@ function removeAccount(ctx, surfaceId, q, opts) {
     );
   }
   const slug = resolveAccount(ctx, surfaceId, q);
+  _ownergate.need(ctx, 'remove', spec.id + '/' + slug, spec.label + ': ' + slug);
   fs.rmSync(accountDir(ctx, surfaceId, slug), { recursive: true, force: true });
   return { removed: slug, surface: spec.id };
 }

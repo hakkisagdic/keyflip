@@ -262,6 +262,7 @@ keyflip fleet switch <makine> <hesap>   # UZAK makinenin hesabını değiştir (
 keyflip fleet send-account <hesap> --to <makine> [--from <makine>]   # hesabı dağıt (örn. C'nin hesabını B'ye, A'dan)
 keyflip fleet collect         # filoda yayınlanmış tüm hesapları bu makineye topla
 keyflip fleet keys            # her makinenin imza-anahtarı parmak izini denetle (ok / CHANGED / unpinned)
+keyflip fleet untrust <makine>  # eşleşmiş ya da güvenilen makineyi çıkar: komutları yok sayılır
 keyflip fleet trust <makine>  # meşru bir yeniden-anahtarlama SONRASI makinenin imza anahtarını yeniden sabitle (aşağıdaki "Filo — origin authentication")
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # her hesabın + kopyanın sohbet dizinini birleştir; her biri TÜM sohbetleri görsün
                                                  #   --dry-run yalnızca planı gösterir (uygulama açıkken de çalışır)
@@ -304,6 +305,8 @@ Sabitlemenin iki yolu:
   edenin bir sonraki `fleet push --accept-join <host-id> --code-file <f>`'i katılanı sabitler. İki taraf
   da yalnızca kodla kanıtlanmış anahtarı sabitler — parola tek başına bir makine ekleyemez.
 - **`keyflip fleet trust <makine>`** — parmak izlerini elle karşılaştırdıktan sonra (`fleet keys`).
+
+`keyflip fleet untrust <makine>`, nasıl sabitlenmiş olursa olsun bir makineyi yeniden çıkarır.
 
 Sonradan **DEĞİŞEN** sabitli anahtar bir çakışmadır (olası anahtar-değiştirme) ve sessizce üzerine
 yazılmaz.
@@ -2261,6 +2264,36 @@ Arka uç otomatik algılanır: bir kimlik **dosyası** zaten varsa o kullanılı
 kopyalar **ve** `~/.claude.json`'daki iki alanı günceller. *Ayrılırken*
 keyflip önce mevcut hesabın (muhtemelen yenilenmiş) token'ını yeniden kaydeder
 — hiç kaydetmediğiniz girişli bir hesabı bile otomatik kaydeder, token'ı kaybolmaz.
+
+### Geri dönüşü zor işlerden önce Touch ID (macOS)
+
+```bash
+keyflip config set security.touchId true    # varsayılan kapalı; yeniden kapatmak da sorulur
+```
+
+Açıkken macOS, keyflip şunları yapmadan önce Touch ID ister; parmak izi yoksa Mac parolasını sorar:
+
+- kayıtlı bir girişi bu makineden çıkarmak: `export`, `migrate export|push`, `sync push`, `transfer serve|push`,
+  `fleet push --with-secrets`, `fleet send-account`, `team publish`, anahtarıyla birlikte `share <sağlayıcı>`. Yalnız
+  ayar dosyalarını taşıyan paket de (`--only-config`) buna girer: dosyalar olduğu gibi kopyalanır ve `settings.json`
+  kullanılan sağlayıcının anahtarını tutar;
+- kayıtlı bir hesabı, sağlayıcıyı ya da anahtarı silmek: bütün `remove` komutları, `reset`, `uninstall --purge`, menüde `[d]`;
+- uzaktan erişimi açmak: `mcp passwd`, `mcp token new`, `mcp --http`, `fleet join|trust` ve `fleet push --accept-join`,
+  `swarm trust`, `transfer serve --receive`, başka makinelerin erişebildiği bir `transfer relay`.
+
+Aynı işleri yapan MCP araçlarında da sorulur. Hesap değiştirmede hiç sorulmaz; `autoswitch` ve öteki arka plan işleri
+eskisi gibi sürer. Pencereyi macOS açar ve yardımcısı `osascript` adıyla gösterir; keyflip parolayı görmez. İptal, kabul
+edilmeyen yanıt ya da 60 saniye yanıtsız kalmak, işin yapılmaması demektir. Kimseye sorulamayan yerde de iş yapılmaz: SSH
+oturumu, arka plan servisi (launchd'nin başlattığı `mcp --http` dahil), uzak MCP istemcisi.
+
+Bu size sorulan bir sorudur, duvar değildir: dosyalarınıza yazabilen bir program keyflip'in ayarlarını da değiştirebilir.
+`./uninstall.sh --purge` da hiç sormaz: betik keyflip olmadan çalışır ve kayıtlı hesapları kendisi siler
+(`keyflip uninstall --purge` sorar).
+
+Ayar açık da olsa kapalı da olsa, izin verdiğiniz makineler (`fleet trust`, `swarm trust`: `fleet-known.json` ve
+`swarm.json`) geçmişte ve yedeklerde tutulmaz. `undo`, `restore` ve `backup restore` onlara dokunmaz; iznini geri
+aldığınız makine bu yolla geri gelmez. `undo` bir eşleşmeyi ya da güveni de geri almaz: `fleet untrust` ve
+`swarm untrust` kullanın. Yeni bir makinede izinleri yeniden verirsiniz.
 
 ### Güvenlik notları
 

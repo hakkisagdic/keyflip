@@ -279,6 +279,7 @@ keyflip fleet switch <machine> <account>   # switch a REMOTE machine's account (
 keyflip fleet send-account <acct> --to <machine> [--from <machine>]   # distribute an account (e.g. C's account to B, from A)
 keyflip fleet collect         # gather every account published across the fleet onto this machine
 keyflip fleet keys            # audit every machine's signing-key fingerprint (ok / CHANGED / unpinned)
+keyflip fleet untrust <machine> # take a paired or trusted machine out again: its commands are ignored
 keyflip fleet trust <machine> # re-pin a machine's signing key AFTER a legitimate re-key (see "Fleet — origin authentication" below)
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # union every account's + clone's chat index so each shows ALL conversations
                                                  #   --dry-run prints the plan only (works while the app is open)
@@ -331,6 +332,8 @@ is pinned. Two ways to pin:
   inviter's next `fleet push --accept-join <host-id> --code-file <f>` pins the joiner. Both ends pin
   only a key proven by the code — a leaked passphrase alone can't add a machine.
 - **`keyflip fleet trust <machine>`** — after comparing the fingerprints by hand (`fleet keys`).
+
+`keyflip fleet untrust <machine>` takes a machine out again, however it was pinned.
 
 A pinned key that later **CHANGES** is a conflict (possible key-substitution) and is never
 overwritten silently.
@@ -2389,6 +2392,36 @@ crypto features are macOS-first (see _Platform scope_ above).
 | Profile metadata (no secrets) | `~/.config/keyflip/<name>.json` (0600)        | same                                         |
 
 The backend is auto-detected: if a credentials **file** already exists it's used (any OS); otherwise macOS uses the Keychain. A switch copies the saved token into the live slot **and** patches the two fields in `~/.claude.json`. When switching _away_, keyflip first re-saves the current account's (possibly refreshed) token so nothing goes stale — including auto-saving a logged-in account you hadn't saved yet, so its token isn't lost.
+
+### Touch ID before what is hard to take back (macOS)
+
+```bash
+keyflip config set security.touchId true    # off by default; turning it off again is asked about too
+```
+
+With it on, macOS asks for Touch ID, or for the password of the Mac where there is none, before keyflip
+
+- lets a saved login leave this machine: `export`, `migrate export|push`, `sync push`, `transfer serve|push`,
+  `fleet push --with-secrets`, `fleet send-account`, `team publish`, `share <provider>` with its key. A bundle with only
+  the config files (`--only-config`) counts too: they are raw copies, and `settings.json` holds the key of the provider
+  in use;
+- deletes a saved account, provider or key: every `remove`, `reset`, `uninstall --purge`, `[d]` in the menu;
+- opens remote access: `mcp passwd`, `mcp token new`, `mcp --http`, `fleet join|trust` and `fleet push --accept-join`,
+  `swarm trust`, `transfer serve --receive`, a `transfer relay` that other machines can reach.
+
+The MCP tools for the same things are asked about as well. Switching accounts never is, so `autoswitch` and the other
+background work go on as before. macOS shows its own window, named after its helper `osascript`; keyflip never sees the
+password. Cancelled, not accepted or unanswered for 60 seconds means the thing is not done. So does a place where nobody
+can be asked: an SSH session, a background service (a `mcp --http` that launchd starts, too), a remote MCP client.
+
+It is a question to you, not a wall: a program that may write your files can also edit keyflip's settings. And
+`./uninstall.sh --purge` never asks: the script works without keyflip and deletes the saved accounts by itself
+(`keyflip uninstall --purge` does ask).
+
+With the setting on or off, the machines you let in (`fleet trust`, `swarm trust`: `fleet-known.json` and `swarm.json`)
+are in no history and no backup. `undo`, `restore` and `backup restore` leave them as they are, so a machine you took out
+does not come back, and `undo` takes back neither a pairing nor a trust: use `fleet untrust` and `swarm untrust`. On a new machine you let
+them in again.
 
 ### Security notes
 

@@ -290,13 +290,14 @@ export function makeCmdFleet(deps) {
     if (sub === 'push') {
       const withSecrets = rest.indexOf('--with-secrets') !== -1;
       const autoYes = rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
+      const ai = rest.indexOf('--accept-join');
+      const code = ai !== -1 && rest[ai + 1] ? readSecretArg(rest, '--code-file') : null;
+      fleet.confirmPush(ctx, b, { withSecrets: withSecrets, codes: code ? { [rest[ai + 1]]: code } : {} });
       const status = fleet.publish(ctx, b, { withSecrets: withSecrets });
       // Accept any pending JOIN that was made with a code THIS machine minted (si = <hostId>:<code> or
       // --code-file). Only a matching code opens the join file, so a stranger cannot get pinned here.
       const joinCodes = {};
-      const ai = rest.indexOf('--accept-join');
       if (ai !== -1 && rest[ai + 1]) {
-        const code = readSecretArg(rest, '--code-file');
         if (!code) return fail('--accept-join needs the invite code: add --code-file <f> (or re-run `fleet invite`).');
         joinCodes[rest[ai + 1]] = code;
       }
@@ -550,7 +551,8 @@ export function makeCmdFleet(deps) {
               "' with credentials (it must `keyflip fleet push --with-secrets`).",
           );
       } else {
-        const ex = transfer.buildExport(ctx).envelope.accounts.filter(function (a) {
+        // ungated: fleet.queue below asks the owner, for this account
+        const ex = transfer.buildExport(ctx, { ungated: true }).envelope.accounts.filter(function (a) {
           return a.name === account;
         })[0];
         if (!ex) return fail("no local account '" + account + "' (or its credentials are unreadable).");
@@ -664,6 +666,37 @@ export function makeCmdFleet(deps) {
           (pinned ? 'NEW ' : '') +
           'signing key. Its commands will verify again.',
       );
+      return;
+    }
+
+    // The way back from a pairing or a trust: neither is in the history, so `undo` does not take it back.
+    if (sub === 'untrust') {
+      const machineArg = positionals(rest.slice(1), ['--passphrase-file'])[0];
+      if (!machineArg) return fail('usage: keyflip fleet untrust <machine> --passphrase-file <f>');
+      // The id does for a machine that is no longer in the folder.
+      const m = fleet.isPinned(ctx, machineArg)
+        ? { machineId: machineArg, name: machineArg }
+        : resolveMachine(fleet.readFleet(ctx, b), machineArg);
+      if (m === 'ambiguous') return fail("'" + machineArg + "' matches more than one machine");
+      if (!m)
+        return fail("no fleet machine named '" + machineArg + "' (`keyflip fleet keys` lists them; its id works too)");
+      let had;
+      try {
+        had = await withLock(ctx, function () {
+          const was = fleet.untrustKey(ctx, m.machineId);
+          if (was) saveHistory(ctx); // an entry of its own, so that `undo` does not take back the change before it
+          return was;
+        });
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) jsonOut({ untrusted: { machine: m.name, machineId: m.machineId, changed: had } });
+      else
+        print(
+          had
+            ? style.ok('✅') + ' ' + m.name + ' is no longer trusted: its commands are ignored here.'
+            : m.name + ' was not trusted here.',
+        );
       return;
     }
 

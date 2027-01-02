@@ -13,6 +13,7 @@ import crypto from 'crypto';
 import * as fleet from './fleet.js';
 import * as fsutil from './fsutil.js';
 import * as _exec from './exec.js';
+import * as _ownergate from './ownergate.js';
 
 const MAX_OUTPUT = 64 * 1024; // cap each captured stream (anti-DoS / anti-transcript-bloat)
 const MAX_ARGS = 256; // cap argv length
@@ -92,6 +93,7 @@ function isExecTrusted(ctx, machineId) {
 }
 function trustExec(ctx, machineId) {
   if (!fleet.safeId(machineId)) return false;
+  _ownergate.need(ctx, 'remote', 'swarm/' + machineId, 'programs started by the fleet machine ' + machineId);
   const st = readState(ctx);
   const list = Array.isArray(st.execTrust) ? st.execTrust.slice() : [];
   if (list.indexOf(machineId) === -1) list.push(machineId);

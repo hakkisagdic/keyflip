@@ -1304,7 +1304,7 @@ test('fleet push: what was carried out is in the history before the next questio
   assert.strictEqual(asked, 2);
 });
 
-test('fleet push: a machine paired with --accept-join is in the history before the first question', async function (t) {
+test('fleet push: a machine paired with --accept-join has its entry before the first question, and undo leaves it', async function (t) {
   if (!withHistory(t)) return;
   await claude(t, 'closed');
   const f = fleetInbox(t);
@@ -1317,20 +1317,36 @@ test('fleet push: a machine paired with --accept-join is in the history before t
   const host = fleet.invite(f.ctx, fleet.bus(f.ctx, pass), { code: 'MADEUPCODE' }).hostId;
   fleet.join(joiner, fleet.bus(joiner, pass), { hostId: host, code: 'MADEUPCODE' });
   const id = fleet.identity(joiner).machineId;
+  await cli(f.ctx, ['list']); // the first command in a folder leaves a file of its own
   f.send('switch', { account: 'acct-a' });
+  profiles.write(f.ctx.configDir, { name: 'acct-d', email: 'acct-d@example.test', oauthAccount: {} });
   vcs.autoCommit(f.ctx, 'the change before');
   let asked = 0;
   const r = await person(f.ctx, f.push.concat('--accept-join', host, '--code-file', code), async function () {
     asked++;
     // The person leaves here with Ctrl+C and takes back what was done.
     assert.strictEqual(fleet.isPinned(f.ctx, id), true);
+    // Who is let in is in no history (FAB-728), but the pairing has its entry: without it, undo would take back the
+    // change before.
+    assert.match(vcs.log(f.ctx, 1)[0].subject, /fleet push/);
+    assert.ok(!vcs.tracked(f.ctx).includes('fleet-known.json'));
     const u = vcs.undo(f.ctx);
-    assert.strictEqual(u.ok, true, u.reason || u.detail);
-    assert.strictEqual(fleet.isPinned(f.ctx, id), false, 'undo takes back the pairing');
-    assert.strictEqual(fleet.isPinned(f.ctx, f.peer), true, 'and not what came before it');
+    assert.strictEqual(u.ok, false);
+    assert.match(u.reason, /left nothing that undo can take back/);
+    assert.strictEqual(profiles.exists(f.ctx.configDir, 'acct-d'), true, 'the change before stays');
+    assert.strictEqual(fleet.isPinned(f.ctx, id), true, 'undo leaves the pairing');
     return 'n';
   });
   assert.strictEqual(asked, 1, r.text);
+  // This takes it back, and no other one.
+  const keys = await cli(f.ctx, ['fleet', 'keys'].concat(f.push.slice(2)));
+  assert.ok(keys.text.includes(id), 'the id to give, also of a machine that published nothing yet: ' + keys.text);
+  const out = await cli(f.ctx, ['fleet', 'untrust', id].concat(f.push.slice(2)));
+  assert.match(out.text, /no longer trusted/);
+  assert.deepStrictEqual(
+    [id, f.peer].map((m) => fleet.isPinned(f.ctx, m)),
+    [false, true],
+  );
 });
 
 test('fleet push: a note alone is an entry of the history, so undo leaves the change before it', async function (t) {
