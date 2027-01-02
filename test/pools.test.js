@@ -762,7 +762,11 @@ test('park, unpark, parked --json round trip and pools --json parked state', asy
     by: 'script:pick',
   });
 
-  const cliParked = runCliPools(ctx, ['parked', '--json']);
+  // The command reads the real clock, so its park is set from the real clock too
+  const live = ctxFor(t);
+  const inAnHour = new Date(Date.now() + 3600_000).toISOString();
+  await pools.parkPool(live, { key: 'copilot', until: inAnHour, by: 'script:pick' }, { nowMs: Date.now() });
+  const cliParked = runCliPools(live, ['parked', '--json']);
   assert.strictEqual(cliParked.status, 0, cliParked.stderr);
   const cliParkedDoc = JSON.parse(cliParked.stdout);
   assert.ok(cliParkedDoc.parked.copilot);
