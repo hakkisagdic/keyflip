@@ -691,3 +691,29 @@ test('conv verify --deep finds a file of the right size with other bytes in it, 
     }
   }
 });
+
+test('a secret that an older keyflip did not mask yet is no lost word: it does not stay in clear beside the masked line', async (t) => {
+  const ctx = start(t);
+  const secret = 'sk-ant-' + 'api03-' + 'C3d4'.repeat(24);
+  const chat = [user('Zebra key:\n' + secret), agent('Noted.'), user('And the okapi?'), agent('Later.')];
+  write(ctx, chat);
+  await index(ctx);
+  // As the older version left it: the secret in clear, and everything else of the row in order.
+  const id = Object.keys(convindex.readMeta(ctx).sources)[0];
+  const file = convindex.chunkPath(ctx, id);
+  const old = convindex.readChunks(file).map((c) => {
+    const text = c.text.replace(/(Zebra key:\n)[^\n]+/, '$1' + secret);
+    return Object.assign(c, { text: text, h: convindex.hashText(text) });
+  });
+  assert.ok(old[0].text.includes(secret));
+  const bytes = convindex._writeChunkFiles(ctx, id, old);
+  const meta = convindex.readMeta(ctx);
+  Object.assign(meta.sources[id], { chunkBytes: bytes, chunkHashes: old.map((c) => c.h) });
+  convindex._writeMetaFile(ctx, meta, false);
+  // The chat loses one message and goes on.
+  write(ctx, [chat[0], chat[1], user('What of the tapir?'), agent('Soon.')]);
+  await index(ctx);
+  const now = fs.readFileSync(file, 'utf8');
+  assert.ok(!now.includes(secret));
+  for (const word of ['Zebra', 'okapi', 'tapir']) assert.ok(now.includes(word), word);
+});

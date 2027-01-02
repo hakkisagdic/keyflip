@@ -5198,7 +5198,13 @@ async function buildRun(ctx, opts, box) {
     const mine = !!had && conversations.sourceKey(had) === srcKey;
     if (!mine || !mayHaveLost(src, had) || (!had.held && had.chunkScheme !== CHUNK_SCHEME)) return null;
     // One that went bad is kept under the hash of what is left of it, so that it does not pass for the one it was.
-    let old = readChunks(chunkPath(ctx, had.id)).map((c) => Object.assign(c, { h: hashText(c.text) }));
+    // What today's rules mask is masked in the kept ones too: a secret alone in its line would pass for a lost one.
+    let old = readChunks(chunkPath(ctx, had.id)).map((c) => {
+      const text = maskMainSecrets(profanityMask ? profanityMask(c.text).text : c.text).text;
+      const moved = text === c.text ? {} : { text, len: _bm25.tokenize(text).length };
+      if (moved.text && c.tr) moved.tr = [[0, text.length]]; // where the words of a tool stood is not known any more
+      return Object.assign(c, moved, { h: hashText(text) });
+    });
     // An older keyflip did not note which words a tool wrote: a remote client gets none of them.
     if (had.chunkScheme !== CHUNK_SCHEME) old = old.map((c) => Object.assign({}, c, { tr: [[0, c.text.length]] }));
     const got = _convkeep.withLost(old, chunks, CHUNK_OVERLAP);
