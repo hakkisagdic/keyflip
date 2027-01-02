@@ -16,6 +16,10 @@
 //      collect() for the bytes of the images they need; it streams the SOURCE transcript once and
 //      decodes only the wanted hashes, under a per-conversation byte cap. Whatever is not carried
 //      is counted and reported, never dropped silently.
+//
+// Files that somebody attached (a PDF, a text file: Claude `{type:'document', source}`, Codex `{type:'input_file',
+// file_data}`) go the same way (FAB-3638): `[file: application/pdf, 1.2 MB, offer.pdf, #…]` in the text, the bytes in
+// the same store. They are no pictures: nothing embeds them, and an export links them instead of showing them.
 // Zero-dep; no OCR, no model, no network.
 import fs from 'fs';
 import path from 'path';
@@ -25,12 +29,13 @@ import { StringDecoder } from 'string_decoder';
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024; // per conversation, config `conv.imageMaxBytes`
 const MAX_DEPTH = 8;
 const MAX_ALT = 80;
-const LABEL_RE = /\[image: [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]/gi;
+const LABEL_RE = /\[(?:image|file): [a-z0-9.+-]+\/[a-z0-9.+-]+[^\]\n]*\]/gi;
 // Cheap pre-filter for a raw JSONL line: only lines that can hold an image block are parsed.
-const LINE_HINT_RE = /"(?:type|kind)"\s*:\s*"(?:input_)?image"|"inlineData"|"image_url"|"Image"\s*:\s*\{/;
+const LINE_HINT_RE =
+  /"(?:type|kind)"\s*:\s*"(?:input_)?image"|"inlineData"|"image_url"|"Image"\s*:\s*\{|"type"\s*:\s*"(?:document|input_file|attachment)"/;
 // The label's hash: the first LABEL_HASH characters of the full sha256 (the store file name).
 const LABEL_HASH = 16;
-const LABEL_HASH_RE = /\[image: [^\]\n]*#([0-9a-f]{16})\]/g;
+const LABEL_HASH_RE = /\[(?:image|file): [^\]\n]*#([0-9a-f]{16})\]/g;
 const STORE_DIR = 'images';
 const HASH_RE = /^[0-9a-f]{64}$/;
 // Kiro keeps a screenshot as a JSON array of byte values; anything bigger is not an image we keep.
@@ -46,7 +51,18 @@ const EXT = Object.assign(Object.create(null), {
   'image/bmp': 'bmp',
   'image/tiff': 'tiff',
   'image/heic': 'heic',
+  'application/pdf': 'pdf',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'text/csv': 'csv',
+  'text/html': 'html',
+  'application/json': 'json',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
 });
+
+const isPicture = (mediaType) => /^image\//i.test(String(mediaType || 'image/unknown'));
 
 function extOf(mediaType) {
   return EXT[String(mediaType || '').toLowerCase()] || 'bin';
@@ -120,6 +136,31 @@ function basenameOf(ref) {
   return b ? oneLine(b, MAX_ALT) : null;
 }
 
+// A file that is no picture: { file: true, mediaType, data? | buf?, name }. A block that only points to a file (an id, a
+// link) has no bytes: its label says "not embedded".
+function blockFile(b, name) {
+  if (b.type === 'input_file') {
+    const du = parseDataUrl(b.file_data);
+    if (du && isPicture(du.mediaType)) return { mediaType: du.mediaType, data: du.data, name: name };
+    if (du) return { file: true, mediaType: du.mediaType, data: du.data, name: name };
+    const plain = typeof b.file_data === 'string' && b.file_data ? { data: b.file_data } : {};
+    return { file: true, mediaType: fileType(name), name: name || oneLine(b.file_id || '', 40), ...plain };
+  }
+  const s = b.source;
+  if (!s || typeof s !== 'object') return null;
+  const type = s.media_type || s.mediaType;
+  if (s.type === 'base64' && typeof s.data === 'string')
+    return { file: true, mediaType: type || fileType(name), data: s.data, name: name };
+  if (s.type === 'text' && typeof s.data === 'string' && !b.labelOnly)
+    return { file: true, mediaType: type || 'text/plain', buf: Buffer.from(s.data, 'utf8'), name: name };
+  if (s.type === 'content') {
+    const parts = typeof s.content === 'string' ? [s.content] : Array.isArray(s.content) ? s.content : [];
+    const text = parts.map((p) => (typeof p === 'string' ? p : (p && p.text) || '')).join('\n');
+    if (text) return { file: true, mediaType: 'text/plain', buf: Buffer.from(text, 'utf8'), name: name };
+  }
+  return { file: true, mediaType: type || fileType(name || s.url), name: name || basenameOf(s.url) };
+}
+
 // Recognise one block. Returns { mediaType, data?, buf?, name?, alt? } (data = base64 string,
 // buf = the bytes when the source holds them as a byte array) or null.
 function blockImage(b) {
@@ -137,6 +178,7 @@ function blockImage(b) {
         : typeof b.title === 'string'
           ? b.title
           : null;
+  if (b.type === 'document' || b.type === 'input_file') return blockFile(b, named);
   if (b.type === 'image') {
     const s = b.source;
     if (s && typeof s === 'object') {
@@ -168,7 +210,8 @@ function blockImage(b) {
   }
   if (b.inlineData && typeof b.inlineData === 'object' && typeof b.inlineData.data === 'string') {
     const mt = b.inlineData.mimeType || b.inlineData.mime_type;
-    if (!/^image\//i.test(String(mt || ''))) return null;
+    if (!mt) return null;
+    if (!isPicture(mt)) return { file: true, mediaType: mt, data: b.inlineData.data, name: named };
     return { mediaType: mt, data: b.inlineData.data, name: named, alt: alt };
   }
   if (b.kind === 'image') {
@@ -194,6 +237,12 @@ function guessType(ref) {
   const e = m[1].toLowerCase();
   const map = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
   return map[e] || 'image/unknown';
+}
+
+function fileType(ref) {
+  const m = /\.([a-z0-9]{2,5})$/i.exec(String(ref || ''));
+  const k = m && Object.keys(EXT).find((t) => EXT[t] === m[1].toLowerCase());
+  return k || 'application/octet-stream';
 }
 
 // Width x height from the first bytes of PNG, GIF or JPEG (only when cheap).
@@ -280,8 +329,9 @@ function storeFind(dir, ref, mediaType) {
   return hit.length === 1 ? path.join(dir, hit[0]) : null;
 }
 
-// Every stored image, as { hash, ext, file, bytes, mtimeMs }. Reads names and sizes, never bytes.
-function storeList(dir) {
+// Every stored image, as { hash, ext, file, bytes, mtimeMs }; with `pictures` without the attached files. Reads names and
+// sizes, never bytes.
+function storeList(dir, pictures) {
   let names;
   try {
     names = fs.readdirSync(dir);
@@ -291,7 +341,7 @@ function storeList(dir) {
   const out = [];
   for (const n of names) {
     const m = /^([0-9a-f]{64})\.([a-z0-9]+)$/.exec(n);
-    if (!m) continue;
+    if (!m || (pictures && !isPicture(typeOfExt(m[2])))) continue;
     const file = path.join(dir, n);
     let st;
     try {
@@ -382,12 +432,13 @@ function describe(img, opts) {
   opts = opts || {};
   const out = { mediaType: safeMediaType(img.mediaType) };
   const buf = bytesOf(img);
+  if (img.file && out.mediaType === 'image/unknown') out.mediaType = 'application/octet-stream';
   if (buf) {
     if (out.mediaType === 'image/unknown') out.mediaType = sniff(buf) || out.mediaType;
     out.hash = sha256(buf);
     if (activeStore) activeStore.put(out.hash, out.mediaType, buf);
     out.bytes = buf.length;
-    const d = dimensions(buf);
+    const d = img.file ? null : dimensions(buf);
     if (d && d.w > 0 && d.h > 0) {
       out.width = d.w;
       out.height = d.h;
@@ -417,7 +468,7 @@ function label(meta) {
   if (meta.tool) bits.push('tool result');
   if (meta.hash) bits.push('#' + meta.hash.slice(0, LABEL_HASH));
   else bits.push('not embedded');
-  return '[image: ' + bits.join(', ') + ']';
+  return (isPicture(meta.mediaType) ? '[image: ' : '[file: ') + bits.join(', ') + ']';
 }
 
 function labels(text) {
@@ -677,12 +728,15 @@ function notCarriedLine(res) {
   return parts.join('; ');
 }
 
-// Does a source file hold any image block? Used once by `conv index --force-images`.
+// Words typed behind a slash command: older versions left them out of the index.
+const ARGS_HINT_RE = /<command-args>\s*[^<\s]/;
+
+// Does a source file hold any image block, attached file or left-out words? Used once by `conv index --force-images`.
 function fileMayHaveImages(file) {
   let found = false;
   try {
     eachLine(file, (line) => {
-      if (LINE_HINT_RE.test(line)) {
+      if (LINE_HINT_RE.test(line) || ARGS_HINT_RE.test(line)) {
         found = true;
         return false;
       }
@@ -729,6 +783,7 @@ export {
   storeFileName,
   storeFind,
   storeList,
+  isPicture,
   typeOfExt,
   openStore,
   withStore,
