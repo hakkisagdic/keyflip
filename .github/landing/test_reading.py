@@ -218,17 +218,19 @@ class Decision(unittest.TestCase):
 
 
 class SameHead(unittest.TestCase):
-    def run_main(self, others, labels=()):
-        """main() for pull request 7 while others are open on the same commit: the states it writes."""
+    def run_main(self, others, labels=(), after_writing=()):
+        """main() for pull request 7 while others are open on the same commit: the states it writes. `after_writing`: labels that
+        somebody sets right after the first answer."""
         def pull(number, names):
             return {"number": number, "state": "open", "draft": False, "node_id": "n", "labels": [{"name": name} for name in names],
                     "user": {"login": "owner"}, "base": {"ref": "main"}, "head": {"sha": "s1"}, "auto_merge": None}
-        states, left = [], []
+        states, left, labels = [], [], list(labels)
 
         def api(path, data=None, *_rest):
             if data is None:
                 return pull(7, labels)
             states.append(data["state"])
+            labels[:] = labels + list(after_writing)
             return None
         with tempfile.TemporaryDirectory() as folder:
             event = os.path.join(folder, "event.json")
@@ -238,9 +240,12 @@ class SameHead(unittest.TestCase):
             with mock.patch.dict(os.environ, environment), mock.patch.object(reading, "git"), \
                     mock.patch.object(reading, "risks", return_value=[]), mock.patch.object(reading, "reading", return_value=("none", "")), \
                     mock.patch.object(reading, "api", side_effect=api), \
-                    mock.patch.object(reading, "pages", return_value=[pull(7, labels)] + [pull(n, names) for n, names in others.items()]):
+                    mock.patch.object(reading, "pages", side_effect=lambda *_: [pull(7, labels)] + [pull(n, names) for n, names in others.items()]):
                 reading.main()
         return states, left
+
+    def test_a_hold_set_while_an_older_run_writes_is_not_lost(self):
+        self.assertEqual(self.run_main({8: []}, after_writing=["inis-beklet"]), (["success", "failure"], []))
 
     def test_a_second_pull_request_cannot_lift_a_hold(self):
         self.assertEqual(self.run_main({8: []}), (["success"], []))

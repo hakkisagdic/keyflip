@@ -239,13 +239,24 @@ def main():
     base = "origin/" + branch
     git("fetch", "-q", "--no-tags", "origin", "+refs/heads/%s:refs/remotes/%s" % (branch, base))
     for number in numbers:
+        answer(config, number, branch, base)
+    return 0
+
+
+def answer(config, number, branch, base):
+    """Write the answer, then look again until the answer is still the one written. Runs for one commit may overlap: whichever writes last
+    looks after its own write, so an older green cannot stay over a label or a reading that came while it ran."""
+    written = None
+    for _ in range(5):
         pull = read_pull(config, number)
         if pull["state"] != "open" or pull["base"]["ref"] != branch:
             print("#%d does not land on %s" % (number, branch))
-            continue
+            return
         head = pull["head"]["sha"]
         git("fetch", "-q", "--no-tags", "origin", "refs/pull/%d/head" % number)
         state, words = decide(config, pull, base, lambda sha: pages("commits/%s/statuses" % sha))
+        if (head, state) == written:
+            return
         if state == "success" and config["hold_label"] in [label["name"] for label in read_pull(config, number)["labels"]]:
             state, words = "failure", "on hold: label %s, set while this ran" % config["hold_label"]
         api("statuses/" + head, {
@@ -253,7 +264,7 @@ def main():
             "target_url": "%s/%s/actions/runs/%s" % (os.environ["GITHUB_SERVER_URL"], REPOSITORY,
                                                      os.environ["GITHUB_RUN_ID"])})
         print("#%d: %s, %s" % (number, state, words))
-    return 0
+        written = head, state
 
 
 if __name__ == "__main__":
