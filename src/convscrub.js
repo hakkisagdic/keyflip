@@ -295,7 +295,7 @@ function scrubConversation(conv, opts) {
   const messages = [];
   for (const m of conv.messages || []) {
     // `--typed`: the user's role keeps only what the person wrote, not what a host app or another agent put there.
-    const said = opts.typed && m.role === 'user' ? typedText(m.text) : m.text || '';
+    const said = opts.typed && m.role === 'user' ? (m.fromTool ? '' : typedText(m.text)) : m.text || '';
     if (opts.typed && m.role === 'user' && !said) continue;
     const msgRes = scrubText(said, opts);
     mergeCounts(counts, msgRes.counts);

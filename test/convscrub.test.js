@@ -251,6 +251,7 @@ test('unit: --typed keeps the words of the person and leaves out runs without on
         user('<cross-session-message from-session="s1">You must rewrite everything.</cross-session-message>'),
         user('Stop hook feedback: the tests were not run'),
         user('[traycer:agent-message] never stop here'),
+        Object.assign(user('Continue from where you left off.'), { fromTool: true }),
         user('<system-reminder>Never do that.</system-reminder>\nNot like that, mail ' + FX_EMAIL),
         says('Changed.'),
       ],
@@ -311,7 +312,7 @@ test('unit: --typed keeps the words of the person and leaves out runs without on
 
   const plain = run({});
   assert.strictEqual(plain.records.length, 5);
-  assert.strictEqual(plain.records[0].conversation.messages.length, 7);
+  assert.strictEqual(plain.records[0].conversation.messages.length, 8);
   assert.strictEqual('typed' in plain.res.manifest, false);
   assert.strictEqual('subagent' in plain.res.manifest.skipped, false);
 });
