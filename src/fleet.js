@@ -256,6 +256,15 @@ function reconcileKeys(ctx, statuses, opts) {
   if (changed) saveKnown(ctx, known);
   return { keys: known, conflicts: conflicts, firstSeen: firstSeen, pending: pending };
 }
+// Take a machine's pin out: its commands are ignored from then on. -> was it pinned? Throws when it still is.
+function untrustKey(ctx, machineId) {
+  const known = knownKeys(ctx);
+  if (!known[machineId]) return false;
+  delete known[machineId];
+  saveKnown(ctx, known);
+  if (isPinned(ctx, machineId)) throw new Error('could not write ' + knownPath(ctx) + ': the machine is still trusted');
+  return true;
+}
 // Is this machine's published key already pinned here? Used to distinguish "a peer I trust" from
 // "a stranger publishing into the folder" without pinning the stranger.
 function isPinned(ctx, machineId) {
@@ -1100,6 +1109,7 @@ export {
   isPinned,
   checkOrigin,
   trustKey,
+  untrustKey,
   fingerprint,
   keyReport,
   queue,

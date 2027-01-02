@@ -20,6 +20,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'fs';
 import path from 'path';
+import { defaultConfigDir } from './context.js';
 import { readJsonForWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
 import * as _log from './log.js';
@@ -118,10 +119,12 @@ function stateIn(dir) {
 
 // The config folder and every folder around it. A backup lies in the config folder and has no such settings, yet it
 // names the same accounts in the same Keychain: with KEYFLIP_CONFIG_DIR on it, what the real folder says counts.
+// A caller that names no folder is asked about as the default one says: no name is not "off".
 function foldersOf(ctx) {
-  const starts = [path.resolve(ctx.configDir)];
+  const own = ctx.configDir || defaultConfigDir(ctx);
+  const starts = [path.resolve(own)];
   try {
-    starts.push(fs.realpathSync(ctx.configDir));
+    starts.push(fs.realpathSync(own));
   } catch {
     /* not there yet */
   }

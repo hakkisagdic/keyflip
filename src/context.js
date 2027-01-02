@@ -48,6 +48,20 @@ import { createStore } from './stores/index.js';
  */
 
 /**
+ * Where keyflip keeps its files when nobody names a folder.
+ * @param {{ home?: string, platform?: string }} [opts]
+ * @returns {string}
+ */
+function defaultConfigDir(opts) {
+  opts = opts || {};
+  if (process.env.KEYFLIP_CONFIG_DIR) return process.env.KEYFLIP_CONFIG_DIR;
+  const home = opts.home || os.homedir();
+  if ((opts.platform || process.platform) === 'win32')
+    return path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'keyflip');
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'keyflip');
+}
+
+/**
  * Create the application context object bundling all environment-dependent paths,
  * platform info, credential store, and clock for use by core logic and tests.
  * @param {CreateContextOptions} [opts] - Optional overrides for testing.
@@ -58,16 +72,7 @@ function createContext(opts) {
   const home = opts.home || os.homedir();
   const platform = opts.platform || process.platform;
 
-  let configDir = opts.configDir || process.env.KEYFLIP_CONFIG_DIR;
-  if (!configDir) {
-    if (platform === 'win32') {
-      const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-      configDir = path.join(appData, 'keyflip');
-    } else {
-      const xdg = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
-      configDir = path.join(xdg, 'keyflip');
-    }
-  }
+  const configDir = opts.configDir || defaultConfigDir({ home: home, platform: platform });
 
   // Where Claude Code keeps its own config/credentials. Resolution order:
   //   explicit opts (tests) -> CLAUDE_CONFIG_DIR (Claude's own override) -> default.
@@ -150,4 +155,4 @@ function createContext(opts) {
   };
 }
 
-export { createContext };
+export { createContext, defaultConfigDir };

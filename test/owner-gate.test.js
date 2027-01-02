@@ -1081,6 +1081,62 @@ test('a backup used as the config folder asks as the real folder does', async fu
   }
 });
 
+test('fleet untrust takes a machine out again, asks nothing, and undo does not bring it back', async function (t) {
+  if (!withHistory(t)) return t.skip('git not installed');
+  const ctx = machine();
+  shared(t, ctx);
+  ctx.answer = 'refused';
+  const far = makeCtx();
+  const b = fleet.bus(ctx, { passphrase: 'FAKE-passphrase' });
+  const out = (who) => kf(ctx, 'fleet', 'untrust', who, '--passphrase-file', ctx.pass);
+  await kf(ctx, 'list'); // the first command in a folder leaves a file of its own
+  for (const who of ['there', ctx.peer, 'not-in-the-folder']) {
+    const id = who === 'there' ? ctx.peer : who;
+    fs.writeFileSync(
+      path.join(ctx.configDir, 'fleet-known.json'),
+      JSON.stringify({ [id]: fleet.publicKey(far), other: fleet.publicKey(far) }),
+    );
+    config.set(ctx, 'autoswitch.threshold', who === 'there' ? '80' : '70');
+    vcs.autoCommit(ctx, 'the change before');
+    const r = await out(who);
+    assert.ok(r.ok, r.text);
+    assert.match(r.text, /no longer trusted/);
+    assert.deepStrictEqual([fleet.isPinned(ctx, id), fleet.isPinned(ctx, 'other')], [false, true]);
+    assert.match((await kf(ctx, 'undo')).text, /left nothing that undo can take back/);
+    assert.strictEqual(fleet.isPinned(ctx, id), false);
+    assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), who === 'there' ? 80 : 70);
+  }
+  assert.deepStrictEqual(
+    fleet.reconcileKeys(ctx, fleet.readFleet(ctx, b)).pending.map((p) => p.machineId),
+    [ctx.peer],
+    'it is seen, and not trusted',
+  );
+  assert.match((await out('there')).text, /was not trusted/);
+  assert.strictEqual((await out('nobody')).ok, false);
+  assert.deepStrictEqual(ctx.asked, []);
+});
+
+test('a caller that names no config folder gets the answer of the default one', async function (t) {
+  const env = { KEYFLIP_CONFIG_DIR: undefined, XDG_CONFIG_HOME: undefined };
+  for (const k of Object.keys(env)) {
+    env[k] = process.env[k];
+    delete process.env[k];
+  }
+  t.after(() => Object.keys(env).forEach((k) => env[k] !== undefined && (process.env[k] = env[k])));
+  const real = machine({ on: false });
+  const home = tmpdir();
+  const ctx = { home: home, platform: 'darwin', env: {}, run: real.run };
+  const serve = () => lan.serveReceive(ctx, { port: 0, host: '127.0.0.1', discovery: false, ttlMs: 60000 });
+  serve().close();
+  assert.deepStrictEqual(real.asked, [], 'off there: as before');
+  config.set({ ...ctx, configDir: path.join(home, '.config', 'keyflip') }, KEY, 'true');
+  real.answer = 'refused';
+  assert.throws(serve, /not done: security\.touchId is on/);
+  assert.strictEqual(real.asked.length, 1);
+  real.answer = 'yes';
+  serve().close();
+});
+
 async function lockLeft(ctx) {
   fs.mkdirSync(ctx.configDir, { recursive: true });
   const l = await lock.acquire(ctx.configDir, { timeoutMs: 1000 });

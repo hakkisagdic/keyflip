@@ -279,6 +279,7 @@ keyflip fleet switch <machine> <account>   # switch a REMOTE machine's account (
 keyflip fleet send-account <acct> --to <machine> [--from <machine>]   # distribute an account (e.g. C's account to B, from A)
 keyflip fleet collect         # gather every account published across the fleet onto this machine
 keyflip fleet keys            # audit every machine's signing-key fingerprint (ok / CHANGED / unpinned)
+keyflip fleet untrust <machine> # take a paired or trusted machine out again: its commands are ignored
 keyflip fleet trust <machine> # re-pin a machine's signing key AFTER a legitimate re-key (see "Fleet — origin authentication" below)
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # union every account's + clone's chat index so each shows ALL conversations
                                                  #   --dry-run prints the plan only (works while the app is open)
@@ -331,6 +332,8 @@ is pinned. Two ways to pin:
   inviter's next `fleet push --accept-join <host-id> --code-file <f>` pins the joiner. Both ends pin
   only a key proven by the code — a leaked passphrase alone can't add a machine.
 - **`keyflip fleet trust <machine>`** — after comparing the fingerprints by hand (`fleet keys`).
+
+`keyflip fleet untrust <machine>` takes a machine out again, however it was pinned.
 
 A pinned key that later **CHANGES** is a conflict (possible key-substitution) and is never
 overwritten silently.
@@ -2417,8 +2420,8 @@ It is a question to you, not a wall: a program that may write your files can als
 
 With the setting on or off, the machines you let in (`fleet trust`, `swarm trust`: `fleet-known.json` and `swarm.json`)
 are in no history and no backup. `undo`, `restore` and `backup restore` leave them as they are, so a machine you took out
-does not come back, and `undo` right after `swarm trust` takes nothing back: use `swarm untrust`. On a new machine you
-let them in again.
+does not come back, and `undo` takes back neither a pairing nor a trust: use `fleet untrust` and `swarm untrust`. On a new machine you let
+them in again.
 
 ### Security notes
 

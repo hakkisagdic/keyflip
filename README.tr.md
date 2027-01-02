@@ -262,6 +262,7 @@ keyflip fleet switch <makine> <hesap>   # UZAK makinenin hesabını değiştir (
 keyflip fleet send-account <hesap> --to <makine> [--from <makine>]   # hesabı dağıt (örn. C'nin hesabını B'ye, A'dan)
 keyflip fleet collect         # filoda yayınlanmış tüm hesapları bu makineye topla
 keyflip fleet keys            # her makinenin imza-anahtarı parmak izini denetle (ok / CHANGED / unpinned)
+keyflip fleet untrust <makine>  # eşleşmiş ya da güvenilen makineyi çıkar: komutları yok sayılır
 keyflip fleet trust <makine>  # meşru bir yeniden-anahtarlama SONRASI makinenin imza anahtarını yeniden sabitle (aşağıdaki "Filo — origin authentication")
 keyflip consolidate [--dry-run] [--watch] [--no-instances]  # her hesabın + kopyanın sohbet dizinini birleştir; her biri TÜM sohbetleri görsün
                                                  #   --dry-run yalnızca planı gösterir (uygulama açıkken de çalışır)
@@ -304,6 +305,8 @@ Sabitlemenin iki yolu:
   edenin bir sonraki `fleet push --accept-join <host-id> --code-file <f>`'i katılanı sabitler. İki taraf
   da yalnızca kodla kanıtlanmış anahtarı sabitler — parola tek başına bir makine ekleyemez.
 - **`keyflip fleet trust <makine>`** — parmak izlerini elle karşılaştırdıktan sonra (`fleet keys`).
+
+`keyflip fleet untrust <makine>`, nasıl sabitlenmiş olursa olsun bir makineyi yeniden çıkarır.
 
 Sonradan **DEĞİŞEN** sabitli anahtar bir çakışmadır (olası anahtar-değiştirme) ve sessizce üzerine
 yazılmaz.
@@ -2289,8 +2292,8 @@ Bu size sorulan bir sorudur, duvar değildir: dosyalarınıza yazabilen bir prog
 
 Ayar açık da olsa kapalı da olsa, izin verdiğiniz makineler (`fleet trust`, `swarm trust`: `fleet-known.json` ve
 `swarm.json`) geçmişte ve yedeklerde tutulmaz. `undo`, `restore` ve `backup restore` onlara dokunmaz; iznini geri
-aldığınız makine bu yolla geri gelmez. `swarm trust`'ın hemen ardından `undo` da bir şeyi geri almaz: `swarm untrust`
-kullanın. Yeni bir makinede izinleri yeniden verirsiniz.
+aldığınız makine bu yolla geri gelmez. `undo` bir eşleşmeyi ya da güveni de geri almaz: `fleet untrust` ve
+`swarm untrust` kullanın. Yeni bir makinede izinleri yeniden verirsiniz.
 
 ### Güvenlik notları
 

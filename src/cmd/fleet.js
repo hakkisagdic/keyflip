@@ -669,6 +669,37 @@ export function makeCmdFleet(deps) {
       return;
     }
 
+    // The way back from a pairing or a trust: neither is in the history, so `undo` does not take it back.
+    if (sub === 'untrust') {
+      const machineArg = positionals(rest.slice(1), ['--passphrase-file'])[0];
+      if (!machineArg) return fail('usage: keyflip fleet untrust <machine> --passphrase-file <f>');
+      // The id does for a machine that is no longer in the folder.
+      const m = fleet.isPinned(ctx, machineArg)
+        ? { machineId: machineArg, name: machineArg }
+        : resolveMachine(fleet.readFleet(ctx, b), machineArg);
+      if (m === 'ambiguous') return fail("'" + machineArg + "' matches more than one machine");
+      if (!m)
+        return fail("no fleet machine named '" + machineArg + "' (`keyflip fleet keys` lists them; its id works too)");
+      let had;
+      try {
+        had = await withLock(ctx, function () {
+          const was = fleet.untrustKey(ctx, m.machineId);
+          if (was) saveHistory(ctx); // an entry of its own, so that `undo` does not take back the change before it
+          return was;
+        });
+      } catch (e) {
+        return fail(e.message);
+      }
+      if (JSON_MODE) jsonOut({ untrusted: { machine: m.name, machineId: m.machineId, changed: had } });
+      else
+        print(
+          had
+            ? style.ok('✅') + ' ' + m.name + ' is no longer trusted: its commands are ignored here.'
+            : m.name + ' was not trusted here.',
+        );
+      return;
+    }
+
     if (sub === 'collect') {
       const statuses = fleet.readFleet(ctx, b);
 

@@ -377,6 +377,7 @@ const VCS_SUBCOMMANDS = {
     'send-account',
     'keys',
     'trust',
+    'untrust',
     'collect',
     'panel',
   ]),
@@ -897,7 +898,7 @@ function usage() {
   );
   print("  keyflip agents                 list other agents' memory + config keyflip can carry (Cursor/Gemini/Codex)");
   print(
-    '  keyflip fleet init --dir <shared-folder> | discover | invite | join | announce on|off | push | status | switch <machine> <acct> | send-account <acct> --to <machine> [--from <machine>] | collect | keys | trust <machine> | panel',
+    '  keyflip fleet init --dir <shared-folder> | discover | invite | join | announce on|off | push | status | switch <machine> <acct> | send-account <acct> --to <machine> [--from <machine>] | collect | keys | trust <machine> | untrust <machine> | panel',
   );
   print('                                 discover = find machines on this LAN (announce ON by default)');
   print('                                 invite/join = pair a new machine with a one-time code (no silent trust)');
