@@ -21,7 +21,7 @@ permissions:
 jobs:
   reading:
     if: ${{ github.event_name != 'status' || startsWith(github.event.context, 'okuma/') }}
-    # Runs for one commit wait for each other, so an older answer never overwrites a newer one.
+    # Runs started the same way wait for each other. A reading and a started run may overlap: reading.py looks again after it writes.
     concurrency:
       group: inis-okuma-${{ github.event.sha || github.event.inputs.pr }}
     runs-on: ubuntu-latest
@@ -37,10 +37,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INIS_OKUMA: ${{ vars.INIS_OKUMA }}
       # No answer could be written: say so, rather than leave the pull request waiting in silence.
-      - if: ${{ failure() && github.event.sha }}
+      - if: ${{ failure() }}
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.sha }}
-        run: >-
-          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=failure -f context=inis-okuma
-          -f description="the check could not run; start this run again"
+          PR: ${{ github.event.inputs.pr }}
+        run: |
+          [ -n "$SHA" ] || SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=failure -f context=inis-okuma \
+            -f description="the check could not run; start this run again"
