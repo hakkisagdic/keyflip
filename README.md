@@ -1100,6 +1100,12 @@ keyflip conv file ./notes.md --at 2026-12-01T10:00:00Z --out notes.md   # rebuil
   hit can never push a BM25 hit off the page, with Qwen3-VL-Embedding the vectors lead (`--json` shows the
   `weights` used) — and when no vectors exist, the result is labelled `lexical` with a note, never
   silently "hybrid". `search` builds the index once on first use so the very first query just works.
+- **Deep search is an option (`conv search --rerank`).** A local model reads your question with each of the best 15
+  hits (`conv.rerankCandidates`) and the page is ordered by both opinions, the search's and the model's. It is off until
+  `conv.rerankUrl` names a server of this machine; `conv.rerankModel` is the model name passed to it. Any server fits
+  that takes `{ model, query, documents }` and answers `{ results: [{ index, relevance_score }] }`, a reranker or a
+  classifier that says how likely a piece answers the question. No server, or a late one, gives the normal page with a
+  line that says why.
 - **What the search is actually worth, measured.** A frozen set of 84 developer-style queries (written by
   a local model from a random _message_, never from a chunk, so no chunk boundary is favoured) over this
   machine's 1,869-conversation / 117,503-chunk index: BM25 reaches **hit@1 0.49 · hit@5 0.83 · MRR 0.63**,

@@ -68,18 +68,19 @@ const prefer = (word) => (body) => ({
 const ids = (r) => r.hits.map((h) => h.id.replace(/^claude:local:chat-/, ''));
 const LEX = { mode: 'lexical', perConv: 1 };
 
-test('the reranker decides the order, and the page and its size stay what was asked for', async function (t) {
+test('the order is the fusion of both, and the page and its size stay what was asked for', async function (t) {
   const ctx = await built(12);
   const before = ids(await convindex.search(ctx, 'lantern', Object.assign({ limit: 12 }, LEX)));
   const last = before[11];
   const s = await stub(t, prefer('part ' + last + '.'));
   config.set(ctx, 'conv.rerankUrl', s.url);
   const r = await convrerank.search(ctx, 'lantern', Object.assign({ limit: 3 }, LEX));
-  assert.deepStrictEqual(ids(r), [last, before[0], before[1]]);
+  // The last of twelve comes up to third place; what both orders put in front stays there.
+  assert.deepStrictEqual(ids(r), [before[0], before[1], last]);
   assert.strictEqual(r.rerank.used, true);
   assert.strictEqual(r.rerank.model, 'stub-reranker');
   assert.strictEqual(r.rerank.candidates, 12);
-  assert.strictEqual(r.hits[0].rerankScore, 1);
+  assert.strictEqual(r.hits[2].rerankScore, 1);
   assert.strictEqual(s.asked.length, 1);
   assert.strictEqual(s.asked[0].query, 'lantern');
   assert.strictEqual(s.asked[0].documents.length, 12);
@@ -96,6 +97,37 @@ test('conv.rerankCandidates bounds the request, conv.rerankModel is sent', async
   assert.strictEqual(s.asked[0].documents.length, 5);
   assert.strictEqual(s.asked[0].model, 'example/reranker');
   assert.strictEqual(r.rerank.model, 'example/reranker');
+  assert.strictEqual(r.rerank.candidates, 5);
+
+  // A page longer than what the reranker reads: the hits it did not read follow in the search order.
+  const plain = ids(await convindex.search(ctx, 'lantern', Object.assign({ limit: 12 }, LEX)));
+  const long = await convrerank.search(ctx, 'lantern', Object.assign({ limit: 12 }, LEX));
+  assert.strictEqual(s.asked[1].documents.length, 5);
+  assert.strictEqual(long.rerank.candidates, 5);
+  assert.deepStrictEqual(ids(long).slice(5), plain.slice(5));
+  assert.strictEqual(convrerank.settings(makeCtx()).candidates, 15);
+});
+
+test('another kind of model fits by its address alone: a classifier that answers with probabilities', async function (t) {
+  const ctx = await built(6);
+  const opts = Object.assign({ limit: 6 }, LEX);
+  const before = ids(await convindex.search(ctx, 'lantern', opts));
+  // The probability that the piece answers the question; it knows two that do.
+  const yes = { [before[4]]: 0.97, [before[0]]: 0.91 };
+  const classifier = await stub(t, (body) => ({
+    model: 'EXAMPLE-classifier',
+    results: body.documents.map((d, i) => {
+      const name = Object.keys(yes).find((w) => d.includes('part ' + w + '.'));
+      return { index: i, relevance_score: name ? yes[name] : 0.02 };
+    }),
+  }));
+  const ranker = await stub(t, prefer('nothing'));
+  config.set(ctx, 'conv.rerankUrl', ranker.url);
+  assert.deepStrictEqual(ids(await convrerank.search(ctx, 'lantern', opts)), before);
+  config.set(ctx, 'conv.rerankUrl', classifier.url);
+  const r = await convrerank.search(ctx, 'lantern', opts);
+  assert.deepStrictEqual(ids(r).slice(0, 2), [before[0], before[4]]);
+  assert.strictEqual(r.rerank.model, 'EXAMPLE-classifier');
 });
 
 test('without an address nothing is asked and nothing changes', async function () {
@@ -192,7 +224,7 @@ test('MCP: context reranks on its own, search only with rerank=true, images refu
   config.set(ctx, 'conv.rerankUrl', s.url);
   const pack = await tool('keyflip_conv_context').run(ctx, { query: 'lantern', mode: 'lexical' });
   assert.strictEqual(pack.rerank.used, true);
-  assert.match(pack.sources[0].id, new RegExp(before[11] + '$'));
+  assert.match(pack.sources[2].id, new RegExp(before[11] + '$'));
   assert.match(pack.context, /\nOrder: reranked by stub-reranker, best of 12 candidates\.\n/);
   const quiet = await tool('keyflip_conv_search').run(ctx, { query: 'lantern', mode: 'lexical', limit: 2 });
   assert.strictEqual('rerank' in quiet, false);
@@ -200,11 +232,11 @@ test('MCP: context reranks on its own, search only with rerank=true, images refu
   const asked = await tool('keyflip_conv_search').run(ctx, {
     query: 'lantern',
     mode: 'lexical',
-    limit: 2,
+    limit: 3,
     rerank: true,
   });
   assert.strictEqual(asked.rerank.used, true);
-  assert.match(asked.hits[0].id, new RegExp(before[11] + '$'));
+  assert.match(asked.hits[2].id, new RegExp(before[11] + '$'));
   await assert.rejects(tool('keyflip_conv_search').run(ctx, { query: 'x', images: true, rerank: true }), /rerank/);
 });
 
@@ -231,12 +263,12 @@ test('CLI: conv context and conv search --rerank name the order they used', asyn
   const text = await cli(ctx, ['conv', 'context', 'lantern', '--lexical']);
   assert.strictEqual(text.code, 0, text.err);
   assert.match(text.out, /\nOrder: reranked by stub-reranker, best of 8 candidates\.\n/);
-  assert.ok(text.out.indexOf('chat-' + before[7]) < text.out.indexOf('chat-' + before[0]));
-  const json = await cli(ctx, ['conv', 'search', 'lantern', '--lexical', '--rerank', '--limit', '2', '--json']);
+  assert.ok(text.out.indexOf('chat-' + before[7]) < text.out.indexOf('chat-' + before[2]));
+  const json = await cli(ctx, ['conv', 'search', 'lantern', '--lexical', '--rerank', '--limit', '3', '--json']);
   const o = JSON.parse(json.out.trim().split('\n').pop());
   assert.strictEqual(o.query, 'lantern');
   assert.strictEqual(o.rerank.used, true);
-  assert.match(o.hits[0].id, new RegExp(before[7] + '$'));
+  assert.match(o.hits[2].id, new RegExp(before[7] + '$'));
   const asked = s.asked.length;
   const plain = await cli(ctx, ['conv', 'search', 'lantern', '--lexical', '--json']);
   assert.strictEqual('rerank' in JSON.parse(plain.out.trim().split('\n').pop()), false);

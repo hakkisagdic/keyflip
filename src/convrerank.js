@@ -1,6 +1,9 @@
-// Reranking of conversation search hits (FAB-3635). A local cross-encoder (contrib/qwen3-vl/server.py serves
-// Qwen3-VL-Reranker-8B at /api/rerank) reads the query with each candidate chunk and orders them better than the
-// retrieval score does.
+// Reranking of conversation search hits (FAB-3635, FAB-3638). A local model reads the query with each of the best
+// candidates and scores them; the shown order is the fusion of the search order and the order of those scores.
+//
+// Which model does it is a setting, not code: conv.rerankUrl is any server of this machine that answers the contract
+// below, conv.rerankModel is passed on to it. contrib/qwen3-vl/server.py serves Qwen3-VL-Reranker-8B; a classifier that
+// returns the probability that a piece answers the question fits as well, since only the order of the scores counts.
 //
 //   POST conv.rerankUrl { model?, query, documents: [text] } -> { model, results: [{ index, relevance_score }] }
 //
@@ -31,7 +34,7 @@ function settings(ctx) {
   return {
     url: String(cfg(ctx, 'conv.rerankUrl') || '').trim(),
     model: String(cfg(ctx, 'conv.rerankModel') || '').trim(),
-    candidates: Number(cfg(ctx, 'conv.rerankCandidates')) || 50,
+    candidates: Number(cfg(ctx, 'conv.rerankCandidates')) || 15,
     timeoutMs: Number(cfg(ctx, 'conv.rerankTimeoutMs')) || 20000,
   };
 }
@@ -116,25 +119,34 @@ function scoresOf(reply, count) {
   return scores;
 }
 
-// -> { hits, model } : the hits that still have their text, best first; ties keep the search order.
+// Both orders count the same. Measured over the first 15 candidates (FAB-3638, 193 questions): hit@1 0.72 -> 0.82,
+// hit@5 0.92 -> 0.97. The reranker alone may bury a hit that the word and the vector search both put first.
+const fused = (place, rank) => 1 / (_convindex.RRF_K + place + 1) + 1 / (_convindex.RRF_K + rank + 1);
+
+// -> { hits, model, read } : the candidates that still have their text in the fused order, then the hits that nobody
+// read, as the search left them. Ties keep the search order.
 async function order(ctx, query, hits, set) {
   const kept = [];
   const documents = [];
-  for (const h of hits) {
+  for (const h of hits.slice(0, set.candidates)) {
     const ex = _convindex.expandHit(ctx, h, { expand: 0 });
     if (!ex || !ex.text.trim()) continue;
     kept.push(h);
     documents.push(wellFormed(ex.text.slice(0, DOC_CHARS)));
   }
-  if (!kept.length) return { hits: hits, model: set.model || null };
+  const rest = hits.slice(set.candidates);
+  if (!kept.length) return { hits: hits, model: set.model || null, read: 0 };
   const body = { query: wellFormed(_convmask.maskConvOutput(query).text), documents: documents };
   if (set.model) body.model = set.model;
   const reply = await post(set.url, body, set.timeoutMs);
   const scores = scoresOf(reply, documents.length);
   const ranked = kept.map((h, i) => ({ h: Object.assign({}, h, { rerankScore: scores[i] }), i: i, s: scores[i] }));
   ranked.sort((a, b) => b.s - a.s || a.i - b.i);
+  ranked.forEach((r, n) => (r.f = fused(r.i, n)));
+  ranked.sort((a, b) => b.f - a.f || a.i - b.i);
   return {
-    hits: ranked.map((r) => r.h),
+    hits: ranked.map((r) => r.h).concat(rest),
+    read: kept.length,
     model: set.model || (reply && typeof reply.model === 'string' ? reply.model.slice(0, 200) : null),
   };
 }
@@ -167,7 +179,7 @@ async function search(ctx, query, opts, asked) {
   return Object.assign({}, wide, {
     hits: hits,
     collapsed: hits.reduce((n, h) => n + (h.alsoIn ? h.alsoIn.length : 0), 0),
-    rerank: { used: true, model: got.model, candidates: wide.hits.length, ms: Date.now() - t0 },
+    rerank: { used: true, model: got.model, candidates: got.read, ms: Date.now() - t0 },
   });
 }
 
