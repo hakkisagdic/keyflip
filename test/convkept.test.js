@@ -257,6 +257,149 @@ test('a lost file of the raw layer: verify says so, and the next run writes it a
   assert.strictEqual(verify(ctx).ok, true);
 });
 
+for (const [how, damage] of [
+  ['gone', (f) => fs.rmSync(f)],
+  ['empty', (f) => fs.writeFileSync(f, '')],
+  ['an empty object', (f) => fs.writeFileSync(f, '{}')],
+]) {
+  test('meta.json is ' + how + ': a chat whose file is deleted stays, also after the next runs', async (t) => {
+    const ctx = start(t);
+    write(ctx, plain());
+    await index(ctx);
+    fs.rmSync(chatFile(ctx));
+    await index(ctx);
+    damage(path.join(convindex.dirOf(ctx), 'meta.json'));
+    for (let run = 0; run < 2; run++) {
+      await index(ctx);
+      assert.strictEqual((await hits(ctx, 'zebras')).length, 1);
+    }
+  });
+}
+
+test('meta.json of another keyflip version is made anew, not read from the older copy', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  await index(ctx);
+  fs.writeFileSync(path.join(convindex.dirOf(ctx), 'meta.json'), JSON.stringify({ schemaVersion: 99, sources: {} }));
+  assert.strictEqual(convindex.readMeta(ctx), null);
+});
+
+test('raw/meta.json and the end of a raw file are cut: the whole chat is written again, or what is left stays', async (t) => {
+  for (const gone of [false, true]) {
+    const ctx = start(t);
+    const rows = plain();
+    rows[2].message.content[0].content = 'the first panda ' + 'and so on '.repeat(800) + ' the last gibbon';
+    write(ctx, rows);
+    await index(ctx);
+    const dir = path.join(convindex.dirOf(ctx), 'raw');
+    const file = path.join(dir, 'chunks', fs.readdirSync(path.join(dir, 'chunks'))[0]);
+    const whole = fs.readFileSync(file);
+    fs.writeFileSync(file, whole.subarray(0, whole.length - 700));
+    fs.truncateSync(path.join(dir, 'meta.json'), 40);
+    if (gone) fs.rmSync(chatFile(ctx));
+    await index(ctx);
+    if (gone) assert.strictEqual((await hits(ctx, 'leopard', true)).length, 1);
+    else {
+      assert.strictEqual(fs.readFileSync(file, 'utf8').split('\n').length, whole.toString().split('\n').length);
+      for (const word of ['leopard', 'gibbon']) assert.strictEqual((await hits(ctx, word, true)).length, 1, word);
+      assert.strictEqual(verify(ctx).ok, true);
+    }
+  }
+});
+
+test('raw/meta.json is cut and a raw file ends early between two lines: the lost items are written again', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  const dir = path.join(convindex.dirOf(ctx), 'raw');
+  const file = path.join(dir, 'chunks', fs.readdirSync(path.join(dir, 'chunks'))[0]);
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.ok(lines.length > 1);
+  fs.writeFileSync(file, lines.slice(0, -1).join('\n') + '\n');
+  fs.truncateSync(path.join(dir, 'meta.json'), 40);
+  await index(ctx);
+  assert.strictEqual(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length, lines.length);
+  assert.strictEqual(verify(ctx).ok, true);
+});
+
+test('the raw layer of a chat that is gone from a database that is still there keeps what is left', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  // The chat's row as one of a store of many chats: the file exists, this chat is not in it any more.
+  const other = path.join(ctx.home, 'store.db');
+  fs.renameSync(chatFile(ctx), other);
+  await index(ctx);
+  const metaFile = path.join(convindex.dirOf(ctx), 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  Object.values(meta.sources).forEach((r) => Object.assign(r, { path: other, subId: 's1' }));
+  fs.writeFileSync(metaFile, JSON.stringify(meta));
+  const raw = path.join(convindex.dirOf(ctx), 'raw');
+  const file = path.join(raw, 'chunks', fs.readdirSync(path.join(raw, 'chunks'))[0]);
+  fs.truncateSync(file, fs.statSync(file).size - 5);
+  fs.truncateSync(path.join(raw, 'meta.json'), 40);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'leopard', true)).length, 1);
+});
+
+test('the raw file and the list of what it held are lost: the next run writes the items again', async (t) => {
+  const ctx = start(t);
+  write(ctx, plain());
+  await index(ctx);
+  for (const sub of ['chunks', 'refs']) {
+    const dir = path.join(convindex.dirOf(ctx), 'raw', sub);
+    fs.readdirSync(dir).forEach((f) => fs.rmSync(path.join(dir, f)));
+  }
+  assert.strictEqual(verify(ctx).ok, false);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'panda', true)).length, 1);
+  assert.strictEqual(verify(ctx).ok, true);
+});
+
+test("queued words of the app are not the person's, and every attached file leaves its text or a label", () => {
+  const raw = [];
+  const queued = (prompt, extra) => attached({ type: 'queued_command', prompt, commandMode: 'prompt', ...extra });
+  const { messages } = transcript.parse(
+    [
+      queued('from the person', { origin: { kind: 'human' } }),
+      queued('from the app', { isMeta: true }),
+      queued('from another agent', { origin: { kind: 'coordinator' } }),
+      attached({ type: 'pdf_reference', filename: '/work/long.pdf', pageCount: 40 }),
+      attached({
+        type: 'file',
+        filename: '/work/a.ipynb',
+        content: {
+          type: 'notebook',
+          file: {
+            cells: [
+              {
+                cellType: 'code',
+                source: 'a dugong cell',
+                outputs: [{ image: { image_data: 'aGk=', media_type: 'image/png' } }],
+              },
+            ],
+          },
+        },
+      }),
+      user([{ type: 'document', source: { type: 'content', content: [{ type: 'text', text: 'a tapir page' }] } }]),
+    ]
+      .map((r) => JSON.stringify(r))
+      .join('\n'),
+    { raw: (it) => raw.push(it) },
+  );
+  assert.deepStrictEqual(
+    messages.slice(0, 3).map((m) => m.fromTool === true),
+    [false, true, true],
+  );
+  assert.strictEqual(messages[3].text, '[file: application/pdf, long.pdf, not embedded]');
+  assert.match(messages[4].text, /a\.ipynb, not embedded\]$/);
+  const kept = raw.filter((it) => it.kind === 'attachment').map((it) => it.text);
+  assert.match(kept[0], /a dugong cell/);
+  assert.doesNotMatch(kept[0], /aGk=/);
+  assert.strictEqual(kept[1], 'a tapir page');
+});
+
 test('the copy of meta.json does not outlive a forgotten chat', async (t) => {
   const ctx = start(t);
   write(ctx, plain());

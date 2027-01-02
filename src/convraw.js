@@ -103,7 +103,7 @@ function flattenValue(v) {
 // Is this block an image (any vendor shape)? Its bytes stay out of the raw layer.
 function isImageBlock(b) {
   if (!b || typeof b !== 'object') return false;
-  if (b.type === 'image' || b.kind === 'image' || b.Image) return true;
+  if (b.type === 'image' || b.kind === 'image' || b.Image || typeof b.image_data === 'string') return true; // the last one: of a notebook
   const src = b.source;
   return !!(src && typeof src === 'object' && (src.type === 'base64' || Array.isArray(src.data)));
 }

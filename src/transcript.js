@@ -57,8 +57,8 @@ function feedRaw(state, role, c, ts, whole) {
   for (const b of c) {
     if (!b || typeof b !== 'object') continue;
     if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text);
-    else if (b.type === 'document' && b.source && b.source.type === 'text')
-      _raw.emit(sink, 'attachment', b.source.data, ts, b.title);
+    else if (b.type === 'document' && b.source && (b.source.type === 'text' || b.source.type === 'content'))
+      _raw.emit(sink, 'attachment', b.source.data || _raw.textOfBlocks(b.source.content), ts, b.title);
     else if (b.type === 'thinking' && typeof b.thinking === 'string') _raw.emit(sink, 'thinking', b.thinking, ts);
     else if (b.type === 'tool_use') {
       if (b.id && b.name) {
@@ -97,16 +97,24 @@ function attachedRow(j, state) {
     if (a.commandMode && a.commandMode !== 'prompt') return null;
     const text = typeof a.prompt === 'string' ? a.prompt : JSON.stringify(a.prompt || '');
     if (!a.prompt || state.lastUser === text) return null;
-    return Object.assign({}, j, { type: 'user', message: { role: 'user', content: a.prompt } });
+    // The app queues words of its own in the same way and marks them.
+    const byApp = a.isMeta === true || !!(a.origin && a.origin.kind && a.origin.kind !== 'human');
+    return Object.assign({}, j, {
+      type: 'user',
+      isMeta: j.isMeta === true || byApp,
+      message: { role: 'user', content: a.prompt },
+    });
   }
   const c = a.type === 'file' && a.content && typeof a.content === 'object' ? a.content : null;
-  const f = c && c.file && typeof c.file === 'object' ? c.file : null;
+  // A long PDF named with @ is only pointed to, with its number of pages.
+  const f = a.type === 'pdf_reference' ? a : c && c.file && typeof c.file === 'object' ? c.file : null;
   if (!f) return null;
   const title = String(a.displayPath || a.filename || f.filePath || '')
     .split(/[\\/]/)
     .pop();
   let block = null;
-  if (c.type === 'image' && typeof f.base64 === 'string') block = { type: 'image', file: f, title: title };
+  if (f === a) block = { type: 'document', title: title, source: { type: 'file', media_type: 'application/pdf' } };
+  else if (c.type === 'image' && typeof f.base64 === 'string') block = { type: 'image', file: f, title: title };
   else if (typeof f.base64 === 'string')
     block = {
       type: 'document',
@@ -115,8 +123,10 @@ function attachedRow(j, state) {
     };
   // A text file of the project is on the disk anyway and may hold secrets: the raw layer keeps its text, masked, and no
   // copy goes into the store.
-  else if (typeof f.content === 'string' && f.content)
-    block = { type: 'document', title: title, labelOnly: true, source: { type: 'text', data: f.content } };
+  else {
+    const text = f.cells ? _raw.flattenValue(f.cells) : typeof f.content === 'string' ? f.content : ''; // `cells`: a notebook
+    if (text) block = { type: 'document', title: title, labelOnly: true, source: { type: 'text', data: text } };
+  }
   if (!block) return null;
   // As the agent's side of the turn, like a screenshot that a tool made: a row of the user would cut the question from
   // its answer.
