@@ -28,6 +28,7 @@ import * as _log from './log.js';
 import * as backuprotate from './backuprotate.js';
 import { compareBackupNames, writeNewBackup } from './backupnames.js';
 import { isMissing, unreadable } from './readfault.js';
+import * as _ownergate from './ownergate.js';
 
 const SURFACE = 'codex';
 const TOKEN_URL = 'https://auth.openai.com/oauth/token';
@@ -1013,6 +1014,7 @@ function capture(ctx, opts) {
 function removeCapture(ctx, slug) {
   const dir = accountDir(ctx, slug);
   if (!fs.existsSync(dir)) throw err('no capture for ' + SURFACE + '/' + slug, 'CODEX_NOT_FOUND');
+  _ownergate.need(ctx, 'remove', 'chatgpt/' + slug, 'ChatGPT/Codex: ' + slug);
   fs.rmSync(dir, { recursive: true, force: true });
   return { removed: slug };
 }

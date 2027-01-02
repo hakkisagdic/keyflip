@@ -16,6 +16,7 @@ import * as _transcript from './transcript.js';
 import * as _transfer from './transfer.js';
 import * as _fsutil from './fsutil.js';
 import { causeOf, isMissing, unreadable } from './readfault.js';
+import * as _ownergate from './ownergate.js';
 
 function idPath(ctx) {
   return path.join(ctx.configDir, 'fleet.json');
@@ -304,6 +305,7 @@ function keyReport(ctx, statuses) {
 // explicit user consent (the CLI `fleet trust` command). This is the sole way a pinned key changes.
 function trustKey(ctx, machineId, pubB64) {
   if (!safeId(machineId) || !isPubB64(pubB64)) return false;
+  _ownergate.need(ctx, 'remote', 'fleet/' + machineId, 'commands of the fleet machine ' + machineId);
   const known = knownKeys(ctx);
   known[machineId] = pubB64;
   saveKnown(ctx, known);
@@ -480,9 +482,10 @@ function buildStatus(ctx, opts) {
     chats: chats,
   };
   if (opts.withSecrets) {
+    _ownergate.need(ctx, 'export', null, 'to the shared fleet folder'); // not inside safe(): it would swallow a no
     const creds = {};
     safe(function () {
-      _transfer.buildExport(ctx).envelope.accounts.forEach(function (a) {
+      _transfer.buildExport(ctx, { ungated: true }).envelope.accounts.forEach(function (a) {
         creds[a.name] = {
           email: a.email,
           oauthAccount: a.oauthAccount,
@@ -633,8 +636,13 @@ function readBox(b, name) {
     throw e;
   }
 }
+const nameOfSent = (command) =>
+  String((command.payload && command.payload.account && command.payload.account.name) || '?');
 function queue(ctx, b, targetMachineId, command) {
   if (!safeId(targetMachineId)) throw new Error('invalid target machine id');
+  // The account may also be one that another machine published, which buildExport never sees.
+  if (command && command.type === 'save-account')
+    _ownergate.need(ctx, 'export', null, nameOfSent(command) + ' to the fleet machine ' + targetMachineId);
   const cmd = Object.assign({ id: crypto.randomBytes(8).toString('hex'), from: b.machineId, at: ctx.now() }, command);
   cmd.to = targetMachineId; // bind the recipient INTO the signature (set after assign so it can't be overridden)
   signCommand(ctx, cmd); // sign with this machine's private key so the target can verify the origin

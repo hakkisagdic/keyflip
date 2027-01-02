@@ -22,6 +22,7 @@ import * as _backup from './backup.js';
 import * as backuprotate from './backuprotate.js';
 import * as _importbackup from './importbackup.js';
 import * as container from './migrate-container.js';
+import * as _ownergate from './ownergate.js';
 
 const atomicWrite = fsutil.atomicWrite;
 
@@ -415,10 +416,19 @@ function collectProviders(ctx) {
 // Assemble the portable bundle. Returns { bundle, skippedAccounts, counts }.
 function buildBundle(ctx, opts) {
   opts = opts || {};
-  const ex = transfer.buildExport(ctx);
+  const ex = transfer.buildExport(ctx, { ungated: true }); // asked about below, for all that is secret in the bundle
   const accounts = opts.noAccounts ? [] : ex.envelope.accounts; // E2: --only-* filters
-  const transcripts = opts.noSessions ? [] : collectTranscriptsFiltered(ctx, opts);
   const providers = opts.noProviders ? [] : collectProviders(ctx);
+  const keys = providers.filter((p) => p.key).length;
+  const agentSecrets = !!(opts.agentConfig && opts.agentConfigSecrets);
+  if (accounts.length || keys || agentSecrets)
+    _ownergate.need(
+      ctx,
+      'export',
+      null,
+      accounts.length + ' account(s), ' + keys + ' provider key(s)' + (agentSecrets ? ', keys of other agents' : ''),
+    );
+  const transcripts = opts.noSessions ? [] : collectTranscriptsFiltered(ctx, opts);
   const memory = opts.noMemory ? [] : collectMemory(ctx);
   const config = opts.noConfig ? {} : collectConfig(ctx);
   const agents = opts.agents ? _agents.collectAgentMemory(ctx, { only: opts.agentIds }) : []; // J1: opt-in

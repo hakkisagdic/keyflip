@@ -16,6 +16,7 @@ import KeychainStore, { SECURITY } from './stores/keychain.js';
 import { ensureHelper } from './kiro.js';
 import { active as guardActive } from './spawnguard.js';
 import * as _lock from './lock.js';
+import * as _ownergate from './ownergate.js';
 
 function keychainFile(deps) {
   const f = ((deps && deps.env) || process.env).KEYFLIP_KEYCHAIN_FILE || null;
@@ -286,6 +287,7 @@ function removeKey(ctx, account, opts, d) {
   checkName(account);
   const m = readMeta(ctx, account);
   if (!m) throw err("no such Kiro API key account: '" + account + "'", 'KIRO_APIKEY_NOT_FOUND');
+  _ownergate.need(ctx, 'remove', 'kiro-apikey/' + account, 'Kiro API key: ' + account);
   let deleted = false;
   if (opts && opts.deleteItem) {
     refuseHold(m.service);

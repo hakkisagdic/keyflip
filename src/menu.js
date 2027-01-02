@@ -11,6 +11,7 @@ import * as appauth from './appauth.js';
 import * as lock from './lock.js';
 import * as threads from './threads.js';
 import * as config from './config.js';
+import * as ownergate from './ownergate.js';
 import * as styleModule from './style.js';
 import * as switchgate from './switchgate.js';
 import * as desktophold from './desktophold.js';
@@ -381,7 +382,7 @@ async function menuRemove(ctx, rl, p) {
     say('  Cancelled.');
     return told;
   }
-  await withLock(ctx, say, async function () {
+  const remove = async function () {
     // The yes was for the account that was there then, with nothing running on it.
     if (!profiles.exists(ctx.configDir, name) || profiles.email(ctx.configDir, name) !== em) {
       say("  '" + name + "' was changed meanwhile, so nothing was removed. Choose [d] again to delete it.");
@@ -392,7 +393,13 @@ async function menuRemove(ctx, rl, p) {
     say('  🗑 removed: ' + name);
     if (gone.stays.length) say('  · still on this machine:');
     gone.stays.forEach((s) => say('    ' + s.path + '  (' + s.why + ')'));
-  });
+  };
+  try {
+    await ownergate.guarded(ctx, () => withLock(ctx, say, remove)); // Touch ID is asked for without the lock too
+  } catch (e) {
+    if (!(e instanceof ownergate.OwnerRefused)) throw e;
+    say('  ' + e.message);
+  }
   return told;
 }
 

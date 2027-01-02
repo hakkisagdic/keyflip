@@ -2390,6 +2390,27 @@ crypto features are macOS-first (see _Platform scope_ above).
 
 The backend is auto-detected: if a credentials **file** already exists it's used (any OS); otherwise macOS uses the Keychain. A switch copies the saved token into the live slot **and** patches the two fields in `~/.claude.json`. When switching _away_, keyflip first re-saves the current account's (possibly refreshed) token so nothing goes stale — including auto-saving a logged-in account you hadn't saved yet, so its token isn't lost.
 
+### Touch ID before what is hard to take back (macOS)
+
+```bash
+keyflip config set security.touchId true    # off by default; turning it off again is asked about too
+```
+
+With it on, macOS asks for Touch ID, or for the password of the Mac where there is none, before keyflip
+
+- lets a saved login leave this machine: `export`, `migrate export|push`, `sync push`, `transfer serve|push`,
+  `fleet push --with-secrets`, `fleet send-account`, `team publish`, `share <provider>` with its key;
+- deletes a saved account, provider or key: every `remove`, `reset`, `uninstall --purge`, `[d]` in the menu;
+- opens remote access: `mcp passwd`, `mcp token new`, `mcp --http`, `fleet join|trust` and `fleet push --accept-join`,
+  `swarm trust`, `transfer serve --receive`, a `transfer relay` that other machines can reach.
+
+The MCP tools for the same things are asked about as well. Switching accounts never is, so `autoswitch` and the other
+background work go on as before. macOS shows its own window, named after its helper `osascript`; keyflip never sees the
+password. Cancelled, not accepted or unanswered for 60 seconds means the thing is not done. So does a place where nobody
+can be asked: an SSH session, a background service (a `mcp --http` that launchd starts, too), a remote MCP client.
+
+It is a question to you, not a wall: a program that may write your files can also edit keyflip's settings.
+
 ### Security notes
 
 - **Config integrity:** writes to `~/.claude.json` are atomic and preserve the file's mode; if that file exists but is not valid JSON, keyflip refuses to touch it rather than risk clobbering your settings.

@@ -550,7 +550,8 @@ export function makeCmdFleet(deps) {
               "' with credentials (it must `keyflip fleet push --with-secrets`).",
           );
       } else {
-        const ex = transfer.buildExport(ctx).envelope.accounts.filter(function (a) {
+        // ungated: fleet.queue below asks the owner, for this account
+        const ex = transfer.buildExport(ctx, { ungated: true }).envelope.accounts.filter(function (a) {
           return a.name === account;
         })[0];
         if (!ex) return fail("no local account '" + account + "' (or its credentials are unreadable).");

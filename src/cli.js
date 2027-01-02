@@ -131,6 +131,7 @@ import * as _orchestrator from './orchestrator.js';
 import * as _teampool from './teampool.js';
 import * as _policy from './policy.js';
 import * as _vault from './vault.js';
+import * as _ownergate from './ownergate.js';
 import * as _integrations from './integrations.js';
 import * as _swarm from './swarm.js';
 import * as _fleet from './fleet.js';
@@ -572,10 +573,25 @@ class AskFirst extends Error {
 async function locked(ctx, fn, resource) {
   if (heldScope()) return await lockedOnce(ctx, fn, resource, null); // the outer one asks
   let yes = null;
+  // Touch ID (security.touchId) goes the same way. The run after it gets there with the same lines: they are not said twice.
+  const owner = _ownergate.scope({
+    onGranted: function () {
+      const scope = heldScope();
+      if (!scope || !scope.hidden) return;
+      scope.said = [];
+      scope.hidden = false;
+    },
+  });
   for (;;) {
+    const inputs = yes ? yes.inputs : new Map();
     try {
-      return await lockedOnce(ctx, fn, resource, yes);
+      return await owner.run(() => lockedOnce(ctx, fn, resource, yes, inputs));
     } catch (e) {
+      if (_ownergate.isAsk(e)) {
+        owner.grant(ctx, e); // throws when the answer is not a yes
+        yes = yes || { key: null, agreed: null, inputs: inputs };
+        continue;
+      }
       if (!(e instanceof AskFirst)) throw e;
       if (!(await askYes(e.question))) {
         print('Cancelled — nothing was changed.');
@@ -650,10 +666,9 @@ function keepHistory(ctx, label, opts) {
   }
 }
 
-async function lockedOnce(ctx, fn, resource, yes) {
+async function lockedOnce(ctx, fn, resource, yes, inputs) {
   const l = await lock.acquire(ctx.configDir, { resource: resource, onWait: sayLockWait });
   const outer = heldScope();
-  const inputs = yes ? yes.inputs : new Map();
   const scope = outer || { held: [], said: [], hidden: !!yes, yes: yes, agreed: null, inputs: inputs, over: false };
   scope.held.push(l);
   let ok = false;
@@ -5622,6 +5637,7 @@ function cmdConfig(ctx, rest) {
       try {
         val = config.set(ctx, key, args[1]);
       } catch (e) {
+        if (_ownergate.isAsk(e)) throw e; // asked without the lock (locked)
         return fail(e.message);
       }
       // A key-file PATH: say whether the file passes the checks (opened and stat'ed, never read).
@@ -5646,6 +5662,7 @@ function cmdConfig(ctx, rest) {
       try {
         had = config.unset(ctx, key);
       } catch (e) {
+        if (_ownergate.isAsk(e)) throw e; // asked without the lock (locked)
         return fail(e.message);
       }
       const def = config.get(ctx, key);
@@ -6892,6 +6909,7 @@ async function cmdApi(ctx, rest) {
     const cfg = A.readConfig(ctx);
     const acct = A.accountById(cfg, id);
     if (!acct) return fail("no api account '" + id + "' saved");
+    _ownergate.need(ctx, 'remove', 'api/' + id, 'API account: ' + id);
     try {
       A.defaultStore(ctx, id).delProfile(A.KEY_PROFILE);
     } catch (e) {
@@ -8172,6 +8190,7 @@ async function cmdTransfer(ctx, rest) {
     const authUser = flagVal(rest, '--auth-user');
     const auth = authUser ? { user: authUser, pass: readSecretArg(rest, '--auth-pass-file') || '' } : null;
     const allowOpen = rest.indexOf('--allow-open') !== -1;
+    if (!relayserver.isLoopbackHost(host)) _ownergate.need(ctx, 'remote', 'relay', 'a transfer relay on ' + host);
     let h;
     try {
       h = await relayserver.start({ dir: dir, host: host, port: port, auth: auth, allowUnauthenticated: allowOpen });
@@ -20770,6 +20789,7 @@ function cmdKiroApikey(ctx, args) {
     }
     return fail("unknown kiro apikey command: '" + sub + "' (add|list|test|exec|remove)");
   } catch (e) {
+    if (_ownergate.isAsk(e)) throw e; // asked without the lock (locked)
     return fail(e.message);
   }
 }
@@ -23218,10 +23238,16 @@ async function waitForOpen(ctx) {
   return true;
 }
 
+// Touch ID for that, when security.touchId is on. Before the command changes anything: the setting is deleted with the rest.
+function needWipe(ctx) {
+  _ownergate.need(ctx, 'remove', 'everything', 'all accounts and all data of keyflip');
+}
+
 // Delete ALL of keyflip's saved data: every profile secret from the credential
 // store, then the whole config dir. Shared by `reset` and `uninstall --purge`. What could not be deleted is said, and
 // the command ends with exit code 1. -> { accounts, left: [where] }
 function wipeKeyflipData(ctx) {
+  needWipe(ctx);
   const names = profiles.list(ctx.configDir);
   const kept = {}; // account name -> the store's names of what was not deleted
   names.forEach(function (n) {
@@ -23574,6 +23600,7 @@ async function cmdReset(ctx, rest) {
       return;
     }
   }
+  needWipe(ctx);
   // The sign-out closes Claude, and a no to cutting its agents is part of the data: read it before that is deleted.
   const kept = logout ? await _desktoprestart.keptOpen(ctx, null) : null;
   if (kept) return fail('nothing was reset: ' + kept + '.');

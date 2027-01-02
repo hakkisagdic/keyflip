@@ -31,6 +31,7 @@ import * as logmod from './log.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _config from './config.js';
 import { redactResponse, MAX_ANSWER } from './remotemask.js';
+import * as _ownergate from './ownergate.js';
 
 const MAX_BODY = 1024 * 1024;
 const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
@@ -382,6 +383,11 @@ function start(ctx, opts) {
     return Promise.reject(new Error('no login password is set for the remote MCP server — run: keyflip mcp passwd'));
   }
   if (!(opts.allowedTools instanceof Set)) return Promise.reject(new Error('mcphttp: allowedTools (Set) is required'));
+  try {
+    _ownergate.need(ctx, 'remote', 'mcp-http', 'the remote MCP server');
+  } catch (e) {
+    return Promise.reject(e);
+  }
   const now =
     typeof opts.now === 'function'
       ? opts.now

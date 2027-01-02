@@ -2262,6 +2262,27 @@ kopyalar **ve** `~/.claude.json`'daki iki alanı günceller. *Ayrılırken*
 keyflip önce mevcut hesabın (muhtemelen yenilenmiş) token'ını yeniden kaydeder
 — hiç kaydetmediğiniz girişli bir hesabı bile otomatik kaydeder, token'ı kaybolmaz.
 
+### Geri dönüşü zor işlerden önce Touch ID (macOS)
+
+```bash
+keyflip config set security.touchId true    # varsayılan kapalı; yeniden kapatmak da sorulur
+```
+
+Açıkken macOS, keyflip şunları yapmadan önce Touch ID ister; parmak izi yoksa Mac parolasını sorar:
+
+- kayıtlı bir girişi bu makineden çıkarmak: `export`, `migrate export|push`, `sync push`, `transfer serve|push`,
+  `fleet push --with-secrets`, `fleet send-account`, `team publish`, anahtarıyla birlikte `share <sağlayıcı>`;
+- kayıtlı bir hesabı, sağlayıcıyı ya da anahtarı silmek: bütün `remove` komutları, `reset`, `uninstall --purge`, menüde `[d]`;
+- uzaktan erişimi açmak: `mcp passwd`, `mcp token new`, `mcp --http`, `fleet join|trust` ve `fleet push --accept-join`,
+  `swarm trust`, `transfer serve --receive`, başka makinelerin erişebildiği bir `transfer relay`.
+
+Aynı işleri yapan MCP araçlarında da sorulur. Hesap değiştirmede hiç sorulmaz; `autoswitch` ve öteki arka plan işleri
+eskisi gibi sürer. Pencereyi macOS açar ve yardımcısı `osascript` adıyla gösterir; keyflip parolayı görmez. İptal, kabul
+edilmeyen yanıt ya da 60 saniye yanıtsız kalmak, işin yapılmaması demektir. Kimseye sorulamayan yerde de iş yapılmaz: SSH
+oturumu, arka plan servisi (launchd'nin başlattığı `mcp --http` dahil), uzak MCP istemcisi.
+
+Bu size sorulan bir sorudur, duvar değildir: dosyalarınıza yazabilen bir program keyflip'in ayarlarını da değiştirebilir.
+
 ### Güvenlik notları
 
 - **Yapılandırma bütünlüğü:** `~/.claude.json` yazımları atomiktir ve dosya

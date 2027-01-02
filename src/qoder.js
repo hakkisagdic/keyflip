@@ -16,6 +16,7 @@ import path from 'path';
 import { run as defaultRun } from './exec.js';
 import { atomicWrite, writeJsonStable } from './fsutil.js';
 import * as _config from './config.js';
+import * as _ownergate from './ownergate.js';
 
 const SURFACE = 'qoder';
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -194,6 +195,7 @@ function switchTo(ctx, slug, deps) {
 function removeCapture(ctx, slug) {
   const dir = dirOf(ctx, slug);
   if (!fs.existsSync(dir)) throw new Error('no capture for qoder/' + slug);
+  _ownergate.need(ctx, 'remove', 'qoder/' + slug, 'Qoder: ' + slug);
   fs.rmSync(dir, { recursive: true, force: true });
   return { removed: slug };
 }

@@ -20,6 +20,7 @@ import * as _sync from './sync.js';
 import * as _importbackup from './importbackup.js';
 import { claudeInstances } from './platform.js';
 import * as _dupcred from './dupcred.js';
+import * as _ownergate from './ownergate.js';
 
 /**
  * Get the email of the currently logged-in Claude account.
@@ -687,6 +688,7 @@ function savedLoginOf(ctx, name) {
  */
 function removeProfile(ctx, name) {
   const meta = profiles.read(ctx.configDir, name);
+  _ownergate.need(ctx, 'remove', 'claude/' + name, name);
   if (meta) {
     profiles.recordTombstone(ctx.configDir, meta, typeof ctx.now === 'function' ? ctx.now() : undefined);
   }

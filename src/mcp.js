@@ -146,6 +146,7 @@ import * as _switchgate from './switchgate.js';
 import * as _mcpexpose from './mcpexpose.js';
 import * as _mcpstale from './mcpstale.js';
 import * as _ledger from './ledger.js';
+import * as _ownergate from './ownergate.js';
 
 // Mutating tools all gate on confirm:true — the agent must ask the user first.
 function needConfirm(args) {
@@ -4022,7 +4023,8 @@ const TOOLS = [
         if (!acct)
           throw new Error("'" + args.from + "' has not published account '" + args.account + "' with credentials");
       } else {
-        acct = transfer.buildExport(ctx).envelope.accounts.filter(function (a) {
+        // ungated: fleet.queue below asks the owner, for this account
+        acct = transfer.buildExport(ctx, { ungated: true }).envelope.accounts.filter(function (a) {
           return a.name === String(args.account);
         })[0];
         if (!acct) throw new Error("no local account '" + args.account + "'");
@@ -8080,12 +8082,16 @@ async function executeTool(ctx, tool, args, deps) {
   const turn = await _agentswitch.takeTurn(ctx, tool.name, args, deps);
   const kcMark = _keychainwait.mark();
   _callcount.called(ctx, 'mcp', tool.name);
+  const call = async function () {
+    if (tool.name === 'keyflip_status') return await tool.run(ctx, args, deps);
+    if (deps && deps.remote) return await tool.run(ctx, args, { remote: true, toolContent: !!deps.toolContent });
+    if (deps && deps.agent) return await tool.run(ctx, args, { agent: deps.agent });
+    return await tool.run(ctx, args);
+  };
   let result;
   try {
-    if (tool.name === 'keyflip_status') result = await tool.run(ctx, args, deps);
-    else if (deps && deps.remote) result = await tool.run(ctx, args, { remote: true, toolContent: !!deps.toolContent });
-    else if (deps && deps.agent) result = await tool.run(ctx, args, { agent: deps.agent });
-    else result = await tool.run(ctx, args);
+    // Touch ID is asked for without the lock that the tool takes, and never for a client on another machine.
+    result = await _ownergate.guarded(ctx, call, { remote: !!(deps && deps.remote) });
   } catch (e) {
     if (turn) turn();
     _callcount.failed(ctx, 'mcp', tool.name);

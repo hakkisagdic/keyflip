@@ -26,6 +26,7 @@ import * as profiles from './profiles.js';
 import * as _log from './log.js';
 import * as backuprotate from './backuprotate.js';
 import { isMissing, unreadable } from './readfault.js';
+import * as _ownergate from './ownergate.js';
 
 const SURFACE = 'command-code';
 const ENV_KEY = 'COMMAND_CODE_API_KEY';
@@ -726,6 +727,7 @@ function removeAccount(ctx, arg, opts) {
       'COMMANDCODE_CONFIRM',
     );
   }
+  _ownergate.need(ctx, 'remove', 'commandcode/' + slug, 'Command Code: ' + slug);
   fs.rmSync(accountDir(ctx, slug), { recursive: true, force: true });
   return { removed: slug };
 }
