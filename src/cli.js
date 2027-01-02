@@ -12735,7 +12735,10 @@ function convReportText(ctx, r) {
   if (r.embedSkipped) {
     const shards = Array.isArray(r.embedSkipped.shards) ? r.embedSkipped.shards.join(', ') : '';
     line +=
-      '\n' + style.dim('Embedding skipped: sharded embedding is running (' + shards + '); this run only indexed.');
+      '\n' +
+      (r.embedSkipped.message
+        ? style.warn('Embedding skipped: ' + r.embedSkipped.message + '.')
+        : style.dim('Embedding skipped: sharded embedding is running (' + shards + '); this run only indexed.'));
   }
   if (r.stopped) {
     line += '\n' + style.warn('Stopped early: ' + r.stopped.message);
