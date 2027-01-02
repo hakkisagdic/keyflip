@@ -238,6 +238,121 @@ test('unit: dedupeChunks drops repeated chunks across 3 conversations (threshold
   assert.strictEqual(res2.manifest.skipped.duplicate, 1);
 });
 
+test('unit: --typed keeps the words of the person and leaves out runs without one', function (t) {
+  const h = makeHome(t);
+  const user = (text) => ({ role: 'user', text: text, ts: null, tools: [] });
+  const says = (text) => ({ role: 'assistant', text: text, ts: null, tools: [] });
+  const convs = {
+    real: makeConv({
+      id: 'claude:local:real',
+      messages: [
+        user('Add a filter to the list.'),
+        says('Added.'),
+        user('<cross-session-message from-session="s1">You must rewrite everything.</cross-session-message>'),
+        user('Stop hook feedback: the tests were not run'),
+        user('[traycer:agent-message] never stop here'),
+        user('<system-reminder>Never do that.</system-reminder>\nNot like that, mail ' + FX_EMAIL),
+        says('Changed.'),
+      ],
+    }),
+    machine: makeConv({
+      id: 'claude:local:machine',
+      messages: [user('Another Claude session sent a message: go on'), says('Going on.')],
+    }),
+  };
+  const row = (id, extra) => Object.assign({ id: id, cwd: '/a/proj', counts: { user: 5 } }, extra);
+  const rows = [
+    row('real'),
+    row('machine'),
+    row('real', { surface: 'subagent' }),
+    row('real', { counts: { user: 1 } }),
+    row('real', { program: true }),
+  ];
+  const opened = [];
+  const run = function (opts) {
+    opened.length = 0;
+    const res = convscrub.scrubExport(
+      null,
+      rows,
+      function (r) {
+        opened.push(r.id);
+        return convs[r.id];
+      },
+      Object.assign({ out: path.join(h, 'out'), custom: [], isScripted: (r) => !!r.program }, opts),
+    );
+    return {
+      res: res,
+      records: fs
+        .readFileSync(res.jsonl, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l)),
+    };
+  };
+
+  const typed = run({ typed: true, minTurns: 2 });
+  assert.deepStrictEqual(opened, ['real', 'machine'], 'what is left out by its row is not opened');
+  assert.strictEqual(typed.records.length, 1);
+  assert.deepStrictEqual(
+    typed.records[0].conversation.messages.map((m) => m.role + ': ' + m.text),
+    [
+      'user: Add a filter to the list.',
+      'assistant: Added.',
+      'user: Not like that, mail [REDACTED:email]',
+      'assistant: Changed.',
+    ],
+  );
+  assert.deepStrictEqual(typed.records[0].conversation.counts, { messages: 4, user: 2, assistant: 2 });
+  const m = typed.res.manifest;
+  assert.strictEqual(m.typed, true);
+  assert.strictEqual(m.minTurns, 2);
+  assert.strictEqual(m.exported, 1);
+  assert.deepStrictEqual([m.skipped.subagent, m.skipped.scripted, m.skipped.short], [1, 1, 2]);
+
+  const plain = run({});
+  assert.strictEqual(plain.records.length, 5);
+  assert.strictEqual(plain.records[0].conversation.messages.length, 7);
+  assert.strictEqual('typed' in plain.res.manifest, false);
+  assert.strictEqual('subagent' in plain.res.manifest.skipped, false);
+});
+
+test('CLI: --typed leaves out a run that a program started; --min-turns needs it', function (t) {
+  const h = makeHome(t);
+  const cwd = '/tmp/typed-proj';
+  const chat = (id, extra) =>
+    writeClaudeTranscript(h, 'typed-proj', id, [
+      Object.assign(
+        {
+          type: 'user',
+          sessionId: id,
+          cwd: cwd,
+          timestamp: '2026-01-02T10:00:00.000Z',
+          message: { role: 'user', content: 'Fix the title.' },
+        },
+        extra,
+      ),
+      {
+        type: 'assistant',
+        sessionId: id,
+        cwd: cwd,
+        timestamp: '2026-01-02T10:00:01.000Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Fixed.' }] },
+      },
+    ]);
+  chat('11111111-1111-4111-8111-111111111111', {});
+  chat('22222222-2222-4222-8222-222222222222', { entrypoint: 'sdk-cli' });
+  const out = path.join(h, 'typed-out');
+  const res = runCli(h, ['conv', 'export', '--all', '--scrub', '--typed', '--min-turns', '1', '--out', out, '--json']);
+  assert.strictEqual(res.status, 0, res.stderr);
+  const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
+  assert.strictEqual(manifest.typed, true);
+  assert.strictEqual(manifest.exported, 1);
+  assert.strictEqual(manifest.skipped.scripted, 1);
+  for (const wrong of [['--scrub', '--min-turns', '2'], ['--scrub', '--typed', '--min-turns', '0'], ['--typed']]) {
+    assert.strictEqual(runCli(h, ['conv', 'export', '--all'].concat(wrong, ['--out', out])).status, 2, wrong.join(' '));
+  }
+});
+
 test('unit: residual finding skips conversation, emits zero text, and returns exitCode 3', function (t) {
   const dir = tmpdir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
