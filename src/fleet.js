@@ -305,7 +305,7 @@ function keyReport(ctx, statuses) {
 // explicit user consent (the CLI `fleet trust` command). This is the sole way a pinned key changes.
 function trustKey(ctx, machineId, pubB64) {
   if (!safeId(machineId) || !isPubB64(pubB64)) return false;
-  _ownergate.need(ctx, 'remote', 'fleet/' + machineId, 'commands of the fleet machine ' + machineId);
+  needTrust(ctx, machineId);
   const known = knownKeys(ctx);
   known[machineId] = pubB64;
   saveKnown(ctx, known);
@@ -482,7 +482,7 @@ function buildStatus(ctx, opts) {
     chats: chats,
   };
   if (opts.withSecrets) {
-    _ownergate.need(ctx, 'export', null, 'to the shared fleet folder'); // not inside safe(): it would swallow a no
+    needPublish(ctx); // not inside safe(): it would swallow a no
     const creds = {};
     safe(function () {
       _transfer.buildExport(ctx, { ungated: true }).envelope.accounts.forEach(function (a) {
@@ -754,10 +754,11 @@ function join(ctx, b, opts) {
 // Step 3 (inviter, on the next push): open join files with the SAME code and pin the joiners.
 // `codes` maps hostId -> code (the caller still holds the code it minted). Anything that does not
 // open with a known code is left alone (a stranger cannot get pinned by writing a file).
-function acceptJoins(ctx, b, codes) {
+// -> { joins: [{ id, name, pub }], rejected }: who asks to join, nothing is pinned.
+function openJoins(ctx, b, codes) {
   codes = codes || {};
   const me = identity(ctx);
-  const pinned = [],
+  const joins = [],
     rejected = [];
   Object.keys(codes).forEach(function (hostId) {
     if (hostId !== me.machineId) return; // only MY invites
@@ -775,13 +776,31 @@ function acceptJoins(ctx, b, codes) {
       rejected.push({ hostId: hostId, reason: 'malformed join' });
       return;
     }
+    joins.push({ id: j.id, name: scrub(j.name, 80) || j.id, pub: j.pub });
+  });
+  return { joins: joins, rejected: rejected };
+}
+function acceptJoins(ctx, b, codes) {
+  const me = identity(ctx);
+  const open = openJoins(ctx, b, codes);
+  const pinned = open.joins.map(function (j) {
     trustKey(ctx, j.id, j.pub); // the code proves this joiner was invited
-    pinned.push({ machineId: j.id, name: scrub(j.name, 80) || j.id });
     b.remove(joinPath(b, me.machineId)); // consumed — one-time
     b.remove(invitePath(b, me.machineId));
+    return { machineId: j.id, name: j.name };
   });
-  return { pinned: pinned, rejected: rejected };
+  return { pinned: pinned, rejected: open.rejected };
 }
+// All that a push needs the owner's word for, before it writes the first thing: a no to one of the two leaves the folder
+// and the roster as they were.
+function confirmPush(ctx, b, opts) {
+  if (_ownergate.state(ctx) === 'off') return;
+  openJoins(ctx, b, opts.codes).joins.forEach((j) => needTrust(ctx, j.id));
+  if (opts.withSecrets) needPublish(ctx);
+}
+const needTrust = (ctx, machineId) =>
+  _ownergate.need(ctx, 'remote', 'fleet/' + machineId, 'commands of the fleet machine ' + machineId);
+const needPublish = (ctx) => _ownergate.need(ctx, 'export', null, 'to the shared fleet folder');
 
 // ---- replay protection ----
 // The rendezvous is only semi-trusted (shared passphrase + write access). Even though the inbox is
@@ -1090,6 +1109,7 @@ export {
   invite,
   join,
   acceptJoins,
+  confirmPush,
   invitePath,
   joinPath,
   applyCommand,

@@ -421,16 +421,24 @@ function buildBundle(ctx, opts) {
   const providers = opts.noProviders ? [] : collectProviders(ctx);
   const keys = providers.filter((p) => p.key).length;
   const agentSecrets = !!(opts.agentConfig && opts.agentConfigSecrets);
-  if (accounts.length || keys || agentSecrets)
+  // Raw copies: the settings.json of Claude Code holds the key of the provider in use, the MCP registry those of servers.
+  const config = opts.noConfig ? {} : collectConfig(ctx);
+  const configs = Object.keys(config).length;
+  if (accounts.length || keys || configs || agentSecrets)
     _ownergate.need(
       ctx,
       'export',
       null,
-      accounts.length + ' account(s), ' + keys + ' provider key(s)' + (agentSecrets ? ', keys of other agents' : ''),
+      accounts.length +
+        ' account(s), ' +
+        keys +
+        ' provider key(s), ' +
+        configs +
+        ' config file(s) that can hold keys' +
+        (agentSecrets ? ', keys of other agents' : ''),
     );
   const transcripts = opts.noSessions ? [] : collectTranscriptsFiltered(ctx, opts);
   const memory = opts.noMemory ? [] : collectMemory(ctx);
-  const config = opts.noConfig ? {} : collectConfig(ctx);
   const agents = opts.agents ? _agents.collectAgentMemory(ctx, { only: opts.agentIds }) : []; // J1: opt-in
   const agentConfig = opts.agentConfig
     ? _agents.collectAgentConfig(ctx, { only: opts.agentIds, redact: !opts.agentConfigSecrets })

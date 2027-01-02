@@ -38,6 +38,10 @@ const GITIGNORE = ['# keyflip: NEVER version secrets — they live in the OS cre
     'fleet-applied.json',
     // what the owner allows on this machine (src/config.js): an older answer must not come back
     '.config-owner.json',
+    // and the machines whose commands (src/fleet.js) and programs (src/swarm.js) it lets in: one that was taken out must
+    // not come back. Only at the top: a saved skill can have a file of that name.
+    '/fleet-known.json',
+    '/swarm.json',
     '.failover-state.json',
     '.failover-txn.json',
     '.failover-env.json',

@@ -18,6 +18,7 @@
 // This is a question to the person, not a wall: a program that may write in keyflip's folder can also take the setting
 // out of its file.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import fs from 'fs';
 import path from 'path';
 import { readJsonForWrite } from './fsutil.js';
 import { run as execRun } from './exec.js';
@@ -102,17 +103,41 @@ class OwnerAsk extends Error {
 }
 const isAsk = (e) => e instanceof OwnerAsk;
 
-// 'off', 'on', or 'broken': the file is there and does not say. Broken never counts as off.
-function state(ctx) {
+// What the settings file of one folder says: 'off', 'on', or 'broken' when it is there and does not say.
+function stateIn(dir) {
   let all;
   try {
-    all = readJsonForWrite(path.join(ctx.configDir, SETTINGS_FILE));
+    all = readJsonForWrite(path.join(dir, SETTINGS_FILE));
   } catch {
     return 'broken';
   }
   if (!all || typeof all !== 'object' || Array.isArray(all)) return 'broken';
   if (!Object.prototype.hasOwnProperty.call(all, SETTING) || all[SETTING] === false) return 'off';
   return all[SETTING] === true ? 'on' : 'broken';
+}
+
+// The config folder and every folder around it. A backup lies in the config folder and has no such settings, yet it
+// names the same accounts in the same Keychain: with KEYFLIP_CONFIG_DIR on it, what the real folder says counts.
+function foldersOf(ctx) {
+  const starts = [path.resolve(ctx.configDir)];
+  try {
+    starts.push(fs.realpathSync(ctx.configDir));
+  } catch {
+    /* not there yet */
+  }
+  const out = new Set();
+  starts.forEach(function (dir) {
+    for (let d = dir; !out.has(d); d = path.dirname(d)) out.add(d);
+  });
+  return [...out];
+}
+
+// The strictest answer of them. Broken never counts as off; a folder further up that has no such file says nothing.
+function state(ctx) {
+  const all = foldersOf(ctx)
+    .filter((dir, i) => !i || fs.existsSync(path.join(dir, SETTINGS_FILE)))
+    .map(stateIn);
+  return all.includes('broken') ? 'broken' : all.includes('on') ? 'on' : 'off';
 }
 
 // Why macOS cannot ask the person who gave this command, or null when it can.
@@ -215,7 +240,10 @@ function beforeSetting(ctx, key, value) {
       throw new Error(SETTING + ' works on macOS only: it asks for Touch ID or the password of the Mac');
     return;
   }
-  if (now === 'on') need(ctx, 'off');
+  if (now === 'off') return;
+  if (stateIn(ctx.configDir) !== 'on')
+    throw new Error(SETTING + ' is on in the config folder that ' + ctx.configDir + ' lies in; turn it off there');
+  need(ctx, 'off');
 }
 
 export { SETTING, ANSWER_SECONDS, need, scope, guarded, isAsk, beforeSetting, state, OwnerRefused, OwnerAsk };

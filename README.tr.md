@@ -2271,7 +2271,9 @@ keyflip config set security.touchId true    # varsayılan kapalı; yeniden kapat
 Açıkken macOS, keyflip şunları yapmadan önce Touch ID ister; parmak izi yoksa Mac parolasını sorar:
 
 - kayıtlı bir girişi bu makineden çıkarmak: `export`, `migrate export|push`, `sync push`, `transfer serve|push`,
-  `fleet push --with-secrets`, `fleet send-account`, `team publish`, anahtarıyla birlikte `share <sağlayıcı>`;
+  `fleet push --with-secrets`, `fleet send-account`, `team publish`, anahtarıyla birlikte `share <sağlayıcı>`. Yalnız
+  ayar dosyalarını taşıyan paket de (`--only-config`) buna girer: dosyalar olduğu gibi kopyalanır ve `settings.json`
+  kullanılan sağlayıcının anahtarını tutar;
 - kayıtlı bir hesabı, sağlayıcıyı ya da anahtarı silmek: bütün `remove` komutları, `reset`, `uninstall --purge`, menüde `[d]`;
 - uzaktan erişimi açmak: `mcp passwd`, `mcp token new`, `mcp --http`, `fleet join|trust` ve `fleet push --accept-join`,
   `swarm trust`, `transfer serve --receive`, başka makinelerin erişebildiği bir `transfer relay`.
@@ -2282,6 +2284,13 @@ edilmeyen yanıt ya da 60 saniye yanıtsız kalmak, işin yapılmaması demektir
 oturumu, arka plan servisi (launchd'nin başlattığı `mcp --http` dahil), uzak MCP istemcisi.
 
 Bu size sorulan bir sorudur, duvar değildir: dosyalarınıza yazabilen bir program keyflip'in ayarlarını da değiştirebilir.
+`./uninstall.sh --purge` da hiç sormaz: betik keyflip olmadan çalışır ve kayıtlı hesapları kendisi siler
+(`keyflip uninstall --purge` sorar).
+
+Ayar açık da olsa kapalı da olsa, izin verdiğiniz makineler (`fleet trust`, `swarm trust`: `fleet-known.json` ve
+`swarm.json`) geçmişte ve yedeklerde tutulmaz. `undo`, `restore` ve `backup restore` onlara dokunmaz; iznini geri
+aldığınız makine bu yolla geri gelmez. `swarm trust`'ın hemen ardından `undo` da bir şeyi geri almaz: `swarm untrust`
+kullanın. Yeni bir makinede izinleri yeniden verirsiniz.
 
 ### Güvenlik notları
 

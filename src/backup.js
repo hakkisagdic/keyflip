@@ -36,6 +36,9 @@ const ARCHIVE_COPY = secretpaths.copyOf('archive'); // a person's own copy of it
 // nor what the owner allows on this machine (config.js).
 const VOLATILE_FILE =
   /^\.lock|\.json\.lock$|^\.usage-cache\.json$|^\.usage-throttle\.json$|^\.identity-cache\.json$|^\.update-check\.json$|^\.desktop-restart\.json$|^\.failover-state\.json$|^\.failover-txn\.json$|^\.failover-env\.json$|^\.keyflip-gateway\.json$|^\.live-since\.json$|^\.live-account-\w+\.json$|^desktop-manual\.json$|^\.config-owner\.json$|^desktop-resume\.json$|^\.autoswitch-state\.json$|^refresh-state\.json$|^codexbar-usage\.json$|^usage-panel\.json$/i;
+// The machines that are let in (fleet.js, swarm.js): a restore must not let one in again that was taken out. At the top
+// only: a saved skill can have a file of that name.
+const TRUST_AT_TOP = /^(?:fleet-known|swarm)\.json$/i;
 function skipFile(name) {
   return VOLATILE_FILE.test(name) || secretpaths.isSecretFile(name);
 }
@@ -87,6 +90,7 @@ function copyInto(srcDir, destDir, skip, top) {
       if (!top && secretpaths.isSecretDir(ent.name)) return;
       n += copyInto(path.join(srcDir, ent.name), path.join(destDir, ent.name), [], top || ent.name);
     } else if (ent.isFile()) {
+      if (!top && TRUST_AT_TOP.test(ent.name)) return;
       if (skipFile(ent.name) || secretpaths.isLoginNote(top, ent.name)) return;
       fs.mkdirSync(destDir, { recursive: true });
       copyOver(path.join(srcDir, ent.name), path.join(destDir, ent.name));

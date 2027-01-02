@@ -290,13 +290,14 @@ export function makeCmdFleet(deps) {
     if (sub === 'push') {
       const withSecrets = rest.indexOf('--with-secrets') !== -1;
       const autoYes = rest.indexOf('-y') !== -1 || rest.indexOf('--yes') !== -1;
+      const ai = rest.indexOf('--accept-join');
+      const code = ai !== -1 && rest[ai + 1] ? readSecretArg(rest, '--code-file') : null;
+      fleet.confirmPush(ctx, b, { withSecrets: withSecrets, codes: code ? { [rest[ai + 1]]: code } : {} });
       const status = fleet.publish(ctx, b, { withSecrets: withSecrets });
       // Accept any pending JOIN that was made with a code THIS machine minted (si = <hostId>:<code> or
       // --code-file). Only a matching code opens the join file, so a stranger cannot get pinned here.
       const joinCodes = {};
-      const ai = rest.indexOf('--accept-join');
       if (ai !== -1 && rest[ai + 1]) {
-        const code = readSecretArg(rest, '--code-file');
         if (!code) return fail('--accept-join needs the invite code: add --code-file <f> (or re-run `fleet invite`).');
         joinCodes[rest[ai + 1]] = code;
       }

@@ -3,6 +3,7 @@
 // real osascript besides.
 import test from 'node:test';
 import assert from 'node:assert';
+import cp from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { PassThrough } from 'stream';
@@ -26,6 +27,7 @@ import * as share from '../src/share.js';
 import * as swarm from '../src/swarm.js';
 import * as sync from '../src/sync.js';
 import * as transfer from '../src/transfer.js';
+import * as vcs from '../src/vcs.js';
 
 const KEY = 'security.touchId';
 const LOGIN = (n) => JSON.stringify({ claudeAiOauth: { accessToken: 'FAKE-' + n, refreshToken: 'FAKE-r-' + n } });
@@ -57,6 +59,7 @@ function machine(o) {
     assert.deepStrictEqual(held, [], 'the owner is asked while the lock is held');
     ctx.asked.push(args[args.length - 2]);
     if (ctx.answer instanceof Error) throw ctx.answer;
+    if (Array.isArray(ctx.answer)) return ANSWERS[ctx.answer.shift()];
     return typeof ctx.answer === 'string' ? ANSWERS[ctx.answer] : ctx.answer;
   };
   ['work', 'home'].forEach(function (n) {
@@ -155,6 +158,62 @@ function team(t, ctx) {
   ctx.pool = tmpdir();
   ctx.there = () => fs.readdirSync(ctx.pool).length > 0;
 }
+// The provider in use: its key is in the settings.json of Claude Code, which a bundle takes as it is.
+const inUse = (t, ctx) => provider.use(ctx, 'relay');
+const RAW = ['--no-accounts', '--no-providers'];
+async function receiver(t, c) {
+  const other = makeCtx();
+  const h = lan.serveReceive(other, {
+    port: 0,
+    host: '127.0.0.1',
+    discovery: false,
+    ttlMs: 60000,
+    onBundle: function (b) {
+      c.arrived = b;
+      return {};
+    },
+  });
+  t.after(() => h.close());
+  await new Promise((r) => setTimeout(r, 50));
+  c.to = ['127.0.0.1:' + (h.port || h.server.address().port), h.code];
+}
+function relayDir(t, c) {
+  c.relay = tmpdir();
+  c.there = () => fs.readdirSync(c.relay).length > 0;
+  // Somebody fetches it at once, so that the command does not wait for its time.
+  const timer = setInterval(function () {
+    if (c.there()) fs.readdirSync(c.relay).forEach((f) => fs.rmSync(path.join(c.relay, f), { recursive: true }));
+  }, 100);
+  t.after(() => clearInterval(timer));
+}
+// A third machine asks to join with the code that this one gave it.
+function joining(t, c) {
+  shared(t, c);
+  const mine = fleet.invite(c, fleet.bus(c, { passphrase: 'FAKE-passphrase' }), { code: 'ABCDEFGH' }).hostId;
+  const other = makeCtx();
+  fleet.setConfig(other, { dir: fleet.identity(c).dir, name: 'third' });
+  const b = fleet.bus(other, { passphrase: 'FAKE-passphrase', dir: fleet.identity(c).dir });
+  fleet.join(other, b, { hostId: mine, code: 'ABCDEFGH' });
+  fs.writeFileSync(path.join(c.home, 'code'), 'ABCDEFGH');
+  c.accept = ['--accept-join', mine, '--code-file', path.join(c.home, 'code'), '--passphrase-file', c.pass];
+  c.trusted = () => fleet.isPinned(c, b.machineId);
+  c.seen = () => fleet.readFleet(other, b).some((s) => s.name === 'here');
+}
+// keyflip with `text` in a pipe: whoever reads it second gets nothing.
+async function piped(t, text, fn) {
+  const real = fs.readFileSync;
+  const m = t.mock.method(fs, 'readFileSync', function (what, ...more) {
+    if (what !== 0) return real.call(fs, what, ...more);
+    const now = text;
+    text = '';
+    return now;
+  });
+  try {
+    return await fn();
+  } finally {
+    m.mock.restore();
+  }
+}
 const written = (ctx) => fs.existsSync(ctx.out);
 function surface(ctx, root, name, files) {
   const dir = path.join(ctx.configDir, 'surfaces', root, name);
@@ -217,39 +276,16 @@ const WAYS = [
   [
     'export',
     'keyflip transfer serve --relay',
-    function (t, c) {
-      c.relay = tmpdir();
-      c.there = () => fs.readdirSync(c.relay).length > 0;
-      // Somebody fetches it at once, so that the command does not wait for its time.
-      const timer = setInterval(function () {
-        if (c.there()) fs.readdirSync(c.relay).forEach((f) => fs.rmSync(path.join(c.relay, f), { recursive: true }));
-      }, 100);
-      t.after(() => clearInterval(timer));
-    },
+    relayDir,
     (c) => kf(c, 'transfer', 'serve', '--relay', c.relay, '--ttl', '15'),
     (c, r) => /uploaded an encrypted bundle/.test(r.text),
   ],
   [
     'export',
     'keyflip transfer push',
-    async function (t, c) {
-      const other = makeCtx();
-      const h = lan.serveReceive(other, {
-        port: 0,
-        host: '127.0.0.1',
-        discovery: false,
-        ttlMs: 60000,
-        onBundle: function (b) {
-          c.arrived = b.accounts.length;
-          return {};
-        },
-      });
-      t.after(() => h.close());
-      await new Promise((r) => setTimeout(r, 50));
-      c.to = ['127.0.0.1:' + (h.port || h.server.address().port), h.code];
-    },
+    receiver,
     (c) => kf(c, 'transfer', 'push', c.to[0], '--code', c.to[1]),
-    (c) => c.arrived === 2,
+    (c) => !!c.arrived && c.arrived.accounts.length === 2,
   ],
   [
     'export',
@@ -307,6 +343,73 @@ const WAYS = [
     null,
     (c) => tool(c, 'keyflip_share', { resource: 'provider', name: 'relay' }),
     (c, r) => /keyflip:\/\/v1/.test(r.text),
+  ],
+  // the config files alone: they are raw copies
+  [
+    'export',
+    'keyflip migrate export --only-config',
+    inUse,
+    (c) => kf(c, 'migrate', 'export', c.out, '--only-config'),
+    (c) => written(c) && /FAKE-provider-key/.test(fs.readFileSync(c.out, 'utf8')),
+  ],
+  [
+    'export',
+    'keyflip migrate export --no-accounts --no-providers',
+    inUse,
+    (c) => kf(c, 'migrate', 'export', c.out, ...RAW),
+    written,
+  ],
+  [
+    'export',
+    'keyflip migrate push --only-config',
+    async function (t, c) {
+      inUse(t, c);
+      await dav(t, c);
+    },
+    (c) => kf(c, 'migrate', 'push', '--url', c.url, '--passphrase-file', c.pass, '--only-config'),
+    (c) => c.there(),
+  ],
+  [
+    'export',
+    'keyflip transfer serve --only-config',
+    inUse,
+    (c) =>
+      call(() =>
+        lan.serve(c, {
+          ...{ port: 0, host: '127.0.0.1', discovery: false, ttlMs: 60000 },
+          ...{ noAccounts: true, noProviders: true, noSessions: true, noMemory: true },
+        }),
+      ),
+    (c, r) => r.ok,
+    (r) => r.value.close(),
+  ],
+  [
+    'export',
+    'keyflip transfer serve --relay --only-config',
+    function (t, c) {
+      inUse(t, c);
+      relayDir(t, c);
+    },
+    (c) => kf(c, 'transfer', 'serve', '--relay', c.relay, '--ttl', '15', '--only-config'),
+    (c, r) => /uploaded an encrypted bundle/.test(r.text),
+  ],
+  [
+    'export',
+    'keyflip transfer push --only-config',
+    async function (t, c) {
+      inUse(t, c);
+      await receiver(t, c);
+    },
+    (c) => kf(c, 'transfer', 'push', c.to[0], '--code', c.to[1], '--only-config'),
+    (c) => !!c.arrived && /FAKE-provider-key/.test(c.arrived.config.claudeSettings),
+  ],
+  // the passphrase in a pipe, which gives it only once
+  [
+    'export',
+    'keyflip fleet push --with-secrets --passphrase-file -',
+    shared,
+    (c, t) => piped(t, 'FAKE-passphrase\n', () => kf(c, 'fleet', 'push', '--with-secrets', '--passphrase-file', '-')),
+    (c) => c.published(),
   ],
 
   // ---- a saved account is deleted ----
@@ -468,29 +571,8 @@ const WAYS = [
   [
     'remote',
     'keyflip fleet push --accept-join',
-    function (t, c) {
-      shared(t, c);
-      const mine = fleet.invite(c, fleet.bus(c, { passphrase: 'FAKE-passphrase' }), { code: 'ABCDEFGH' }).hostId;
-      const other = makeCtx();
-      fleet.setConfig(other, { dir: fleet.identity(c).dir, name: 'third' });
-      const b = fleet.bus(other, { passphrase: 'FAKE-passphrase', dir: fleet.identity(c).dir });
-      fleet.join(other, b, { hostId: mine, code: 'ABCDEFGH' });
-      fs.writeFileSync(path.join(c.home, 'code'), 'ABCDEFGH');
-      c.mine = mine;
-      c.trusted = () => fleet.isPinned(c, b.machineId);
-    },
-    (c) =>
-      kf(
-        c,
-        'fleet',
-        'push',
-        '--accept-join',
-        c.mine,
-        '--code-file',
-        path.join(c.home, 'code'),
-        '--passphrase-file',
-        c.pass,
-      ),
+    joining,
+    (c) => kf(c, 'fleet', 'push', ...c.accept),
     (c) => c.trusted(),
   ],
   [
@@ -498,6 +580,13 @@ const WAYS = [
     'keyflip swarm trust',
     shared,
     (c) => kf(c, 'swarm', 'trust', 'there', '--passphrase-file', c.pass),
+    (c) => swarm.isExecTrusted(c, c.peer),
+  ],
+  [
+    'remote',
+    'keyflip swarm trust --passphrase-file -',
+    shared,
+    (c, t) => piped(t, 'FAKE-passphrase\n', () => kf(c, 'swarm', 'trust', 'there', '--passphrase-file', '-')),
     (c) => swarm.isExecTrusted(c, c.peer),
   ],
   [
@@ -559,7 +648,7 @@ for (const [deed, name, setup, act, done, close] of WAYS) {
     ctx.asked.length = 0;
     ctx.programs.length = 0;
     ctx.answer = answer;
-    const r = await act(ctx);
+    const r = await act(ctx, t);
     const did = done(ctx, r);
     if (did && r.ok && close) await close(r);
     return { ctx: ctx, r: r, did: did };
@@ -813,6 +902,182 @@ test('the question on the terminal and the one of macOS both count, each asked o
     assert.strictEqual(has(ctx, 'work'), left, typed + ' ' + answer + ' ' + r.text);
     assert.strictEqual(r.text.split('Delete account').length, 2, r.text);
     assert.strictEqual(ctx.asked.length, typed === 'y' ? 1 : 0);
+  }
+});
+
+test('the window counts the config files, and the note of a bundle with them alone promises nothing', async function (t) {
+  const ctx = machine();
+  inUse(t, ctx);
+  const r = await kf(ctx, 'migrate', 'export', ctx.out, '--only-config');
+  assert.match(ctx.asked[0], /0 account\(s\), 0 provider key\(s\), 1 config file\(s\) that can hold keys/);
+  assert.match(r.text, /MAY CONTAIN SECRETS/);
+  assert.doesNotMatch(r.text, /No account\/provider secrets/);
+});
+
+test('fleet push --with-secrets --accept-join: both questions come before anything is written', async function (t) {
+  for (const [answers, asked] of [
+    [['yes', 'refused'], 2],
+    [['refused'], 1],
+    [['yes', 'yes'], 2],
+  ]) {
+    const ctx = machine();
+    joining(t, ctx);
+    const all = answers.every((a) => a === 'yes');
+    ctx.answer = answers.slice();
+    const r = await kf(ctx, 'fleet', 'push', '--with-secrets', ...ctx.accept);
+    assert.strictEqual(r.ok, all, r.text);
+    assert.strictEqual(ctx.asked.length, asked, JSON.stringify(ctx.asked));
+    assert.deepStrictEqual([ctx.seen(), ctx.trusted()], [all, all], answers.join());
+  }
+});
+
+// ---- what was taken back stays so, whatever is brought back ----
+const TRUST = ['swarm.json', 'fleet-known.json'];
+function withHistory(t) {
+  const was = process.env.KEYFLIP_VCS;
+  delete process.env.KEYFLIP_VCS;
+  t.after(() => (was === undefined ? delete process.env.KEYFLIP_VCS : (process.env.KEYFLIP_VCS = was)));
+  return vcs.gitAvailable();
+}
+// Two entries: in the first one a machine is let in, in the second one no more. older: made by a keyflip that had both
+// files in its history and its backups.
+function takenBack(t, older) {
+  const ctx = machine({ on: false });
+  shared(t, ctx);
+  const at = (f) => path.join(ctx.configDir, f);
+  const git = (...args) => assert.strictEqual(vcsGit(ctx, args).status, 0, args.join(' '));
+  const entry = function (label) {
+    if (!older) return vcs.autoCommit(ctx, label);
+    fs.writeFileSync(at('.gitignore'), 'creds/\n.config-owner.json\n');
+    git('add', '-A');
+    git('commit', '-q', '-m', label);
+  };
+  vcs.ensureRepo(ctx);
+  fs.mkdirSync(at('skills/mine'), { recursive: true });
+  TRUST.forEach((f) => fs.writeFileSync(at('skills/mine/' + f), 'ONE'));
+  config.set(ctx, 'autoswitch.threshold', '80');
+  swarm.trustExec(ctx, ctx.peer);
+  fleet.trustKey(ctx, ctx.peer, fleet.publicKey(ctx));
+  const open = TRUST.map((f) => fs.readFileSync(at(f), 'utf8'));
+  entry('let in');
+  ctx.ref = vcs.log(ctx, 1)[0].ref;
+  const snap = backup.create(ctx, { keep: Infinity });
+  if (older) TRUST.forEach((f, i) => fs.writeFileSync(path.join(snap.path, f), open[i]));
+  ctx.snap = snap;
+  config.set(ctx, 'autoswitch.threshold', '70');
+  TRUST.forEach((f) => fs.writeFileSync(at('skills/mine/' + f), 'TWO'));
+  swarm.untrustExec(ctx, ctx.peer);
+  fs.writeFileSync(at('fleet-known.json'), '{}');
+  entry('taken back');
+  turnOn(ctx);
+  ctx.answer = 'refused';
+  ctx.open = () => [swarm.isExecTrusted(ctx, ctx.peer), ctx.trusted()];
+  assert.deepStrictEqual(ctx.open(), [false, false]);
+  return ctx;
+}
+const vcsGit = (ctx, args) =>
+  cp.spawnSync(
+    'git',
+    ['-C', ctx.configDir, '-c', 'user.name=x', '-c', 'user.email=x@example.com', '-c', 'commit.gpgsign=false'].concat(
+      args,
+    ),
+  );
+for (const [name, act] of [
+  ['keyflip undo', (c) => kf(c, 'undo')],
+  ['keyflip_undo', (c) => tool(c, 'keyflip_undo', {})],
+  ['keyflip restore', (c) => kf(c, 'restore', c.ref)],
+  ['keyflip_restore', (c) => tool(c, 'keyflip_restore', { ref: c.ref })],
+  ['keyflip backup restore', (c) => kf(c, 'backup', 'restore', c.snap.name)],
+  ['keyflip_backup_restore', (c) => tool(c, 'keyflip_backup_restore', { which: c.snap.name })],
+])
+  for (const older of [false, true])
+    test(
+      name + (older ? ', made by an older keyflip' : '') + ': lets no machine in again, all else goes back',
+      async function (t) {
+        if (!withHistory(t)) return t.skip('git not installed');
+        const ctx = takenBack(t, older);
+        const r = await act(ctx);
+        assert.ok(r.ok, r.text);
+        assert.deepStrictEqual(ctx.open(), [false, false]);
+        assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), 80);
+        for (const f of TRUST)
+          assert.strictEqual(fs.readFileSync(path.join(ctx.configDir, 'skills/mine', f), 'utf8'), 'ONE', f);
+        assert.strictEqual(config.get(ctx, KEY), true);
+      },
+    );
+
+test('a machine that is let in now stays so when older things are brought back', async function (t) {
+  if (!withHistory(t)) return t.skip('git not installed');
+  for (const act of [(c) => kf(c, 'restore', c.ref), (c) => kf(c, 'backup', 'restore', c.snap.name)]) {
+    const ctx = machine({ on: false });
+    shared(t, ctx);
+    swarm.trustExec(ctx, 'an-older-one');
+    fleet.trustKey(ctx, 'an-older-one', fleet.publicKey(ctx));
+    vcs.autoCommit(ctx, 'one');
+    ctx.ref = vcs.log(ctx, 1)[0].ref;
+    ctx.snap = backup.create(ctx, { keep: Infinity });
+    swarm.trustExec(ctx, ctx.peer);
+    fleet.trustKey(ctx, ctx.peer, fleet.publicKey(ctx));
+    config.set(ctx, 'autoswitch.threshold', '70');
+    vcs.autoCommit(ctx, 'two');
+    const r = await act(ctx);
+    assert.ok(r.ok, r.text);
+    assert.deepStrictEqual([swarm.isExecTrusted(ctx, ctx.peer), ctx.trusted()], [true, true]);
+  }
+});
+
+test('undo after swarm trust or untrust does not take back the change before it', async function (t) {
+  if (!withHistory(t)) return t.skip('git not installed');
+  const ctx = machine({ on: false });
+  shared(t, ctx);
+  vcs.autoCommit(ctx, 'start');
+  for (const [sub, threshold] of [
+    ['trust', '80'],
+    ['untrust', '70'],
+  ]) {
+    assert.ok((await kf(ctx, 'config', 'set', 'autoswitch.threshold', threshold)).ok);
+    assert.ok((await kf(ctx, 'swarm', sub, 'there', '--passphrase-file', ctx.pass)).ok);
+    const r = await kf(ctx, 'undo');
+    assert.strictEqual(r.ok, false);
+    assert.match(r.text, /left nothing that undo can take back/);
+    assert.strictEqual(config.get(ctx, 'autoswitch.threshold'), Number(threshold));
+    assert.strictEqual(swarm.isExecTrusted(ctx, ctx.peer), sub === 'trust');
+  }
+});
+
+test('a backup used as the config folder asks as the real folder does', async function () {
+  const ctx = machine();
+  const snap = backup.create(ctx, { keep: Infinity });
+  const link = path.join(tmpdir(), 'link');
+  fs.symlinkSync(snap.path, link);
+  for (const dir of [snap.path, link, path.join(snap.path, '..', snap.name) + path.sep]) {
+    const there = { ...ctx, configDir: dir };
+    ctx.asked.length = 0;
+    ctx.answer = 'refused';
+    for (const argv of [
+      ['remove', 'work', '--force'],
+      ['export', ctx.out],
+      ['mcp', 'token', 'new'],
+    ]) {
+      const r = await kf(there, ...argv);
+      assert.ok(!r.ok, argv[0] + ' ' + dir);
+      assert.match(r.text, /not done: security\.touchId is on/);
+    }
+    assert.strictEqual(ctx.asked.length, 3);
+    assert.ok(has(ctx, 'work') && !written(ctx));
+    // It is turned off where it is on, and a yes here would not do that.
+    const off = await kf(there, 'config', 'set', KEY, 'false');
+    assert.ok(!off.ok);
+    assert.match(off.text, /turn it off there/);
+    assert.strictEqual(ctx.asked.length, 3);
+    // An answer nobody can read counts there too.
+    const file = path.join(ctx.configDir, '.config-owner.json');
+    const was = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(file, '{');
+    assert.strictEqual(ownergate.state(there), 'broken');
+    fs.rmSync(file);
+    assert.strictEqual(ownergate.state(there), 'off');
+    fs.writeFileSync(file, was);
   }
 });
 

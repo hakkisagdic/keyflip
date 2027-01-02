@@ -2399,7 +2399,9 @@ keyflip config set security.touchId true    # off by default; turning it off aga
 With it on, macOS asks for Touch ID, or for the password of the Mac where there is none, before keyflip
 
 - lets a saved login leave this machine: `export`, `migrate export|push`, `sync push`, `transfer serve|push`,
-  `fleet push --with-secrets`, `fleet send-account`, `team publish`, `share <provider>` with its key;
+  `fleet push --with-secrets`, `fleet send-account`, `team publish`, `share <provider>` with its key. A bundle with only
+  the config files (`--only-config`) counts too: they are raw copies, and `settings.json` holds the key of the provider
+  in use;
 - deletes a saved account, provider or key: every `remove`, `reset`, `uninstall --purge`, `[d]` in the menu;
 - opens remote access: `mcp passwd`, `mcp token new`, `mcp --http`, `fleet join|trust` and `fleet push --accept-join`,
   `swarm trust`, `transfer serve --receive`, a `transfer relay` that other machines can reach.
@@ -2409,7 +2411,14 @@ background work go on as before. macOS shows its own window, named after its hel
 password. Cancelled, not accepted or unanswered for 60 seconds means the thing is not done. So does a place where nobody
 can be asked: an SSH session, a background service (a `mcp --http` that launchd starts, too), a remote MCP client.
 
-It is a question to you, not a wall: a program that may write your files can also edit keyflip's settings.
+It is a question to you, not a wall: a program that may write your files can also edit keyflip's settings. And
+`./uninstall.sh --purge` never asks: the script works without keyflip and deletes the saved accounts by itself
+(`keyflip uninstall --purge` does ask).
+
+With the setting on or off, the machines you let in (`fleet trust`, `swarm trust`: `fleet-known.json` and `swarm.json`)
+are in no history and no backup. `undo`, `restore` and `backup restore` leave them as they are, so a machine you took out
+does not come back, and `undo` right after `swarm trust` takes nothing back: use `swarm untrust`. On a new machine you
+let them in again.
 
 ### Security notes
 

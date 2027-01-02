@@ -2695,7 +2695,7 @@ async function cmdImport(ctx, rest) {
   }
   let raw;
   try {
-    raw = target === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(target, 'utf8');
+    raw = readInput(target);
   } catch (e) {
     return fail('cannot read ' + target + ': ' + e.message);
   }
@@ -5418,6 +5418,7 @@ async function cmdSwarm(ctx, rest) {
     if (!m) return fail("no fleet machine named '" + machineArg + "' (run `keyflip fleet status`)");
     if (sub === 'untrust') {
       const had = swarm.untrustExec(ctx, m.machineId);
+      if (had) keepHistory(ctx, ctx._vcsLabel || 'update', { always: true }); // as below
       print(had ? '🗑  ' + m.name + ' is no longer trusted for exec here' : m.name + ' was not exec-trusted');
       return;
     }
@@ -5429,6 +5430,8 @@ async function cmdSwarm(ctx, rest) {
           style.dim('  — verify this is really YOUR machine before trusting it to run commands here.'),
       );
     swarm.trustExec(ctx, m.machineId);
+    // No history holds the trust itself. An entry all the same: without it, `undo` would take back the change before.
+    keepHistory(ctx, ctx._vcsLabel || 'update', { always: true });
     print(
       style.ok('✅') +
         ' now trusting ' +
@@ -6220,7 +6223,7 @@ async function cmdProviderAdd(ctx, rest) {
       return fail('give either --key-file (store a key) or --key-file-ref (point at a key file), not both');
   } else if (kfi !== -1 && rest[kfi + 1]) {
     try {
-      key = (rest[kfi + 1] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[kfi + 1], 'utf8')).trim();
+      key = readInput(rest[kfi + 1]).trim();
     } catch (e) {
       return fail('could not read --key-file: ' + e.message);
     }
@@ -6936,7 +6939,7 @@ function readSecretArg(rest, flag) {
   const i = rest.indexOf(flag);
   if (i === -1 || !rest[i + 1]) return null;
   try {
-    return (rest[i + 1] === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(rest[i + 1], 'utf8')).trim();
+    return readInput(rest[i + 1]).trim(); // a pipe gives it once, and a command can run again after a question (locked)
   } catch (e) {
     return null;
   }
@@ -7676,6 +7679,11 @@ async function cmdMigrate(ctx, rest) {
         style.warn(
           '⚠️  This bundle CONTAINS SECRETS' + (agentSecretsCarried ? ' (incl. agent API keys)' : ' (login tokens)'),
         ) + ' — encrypt it (--passphrase-file <f>) or pipe through gpg, and delete it after importing.',
+      );
+    else if (built.counts.config)
+      note(
+        style.warn('⚠️  This bundle MAY CONTAIN SECRETS (its config files are raw copies and can hold API keys)') +
+          ' — encrypt it (--passphrase-file <f>) or pipe through gpg, and delete it after importing.',
       );
     else
       note(
@@ -20746,7 +20754,7 @@ function cmdKiroApikey(ctx, args) {
       let r;
       if (o.keyFile !== null) {
         if (o.keyFile !== '-') return fail('--key-file only accepts "-" (the key is read from stdin)');
-        r = _kiroapikey.addByValue(ctx, acct, fs.readFileSync(0, 'utf8'), { length: o.length });
+        r = _kiroapikey.addByValue(ctx, acct, readInput('-'), { length: o.length });
       } else {
         r = _kiroapikey.addByService(ctx, acct, o.keychainService, { length: o.length, notify: noticeLine });
       }
