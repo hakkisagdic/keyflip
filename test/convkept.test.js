@@ -323,6 +323,22 @@ test('raw/meta.json is cut and a raw file ends early between two lines: the lost
   assert.strictEqual(verify(ctx).ok, true);
 });
 
+test('raw/meta.json is cut and a raw file ends inside a long item: its last part is written again', async (t) => {
+  const ctx = start(t);
+  const words = Array.from({ length: 3000 }, (_, i) => 'k' + i).join(' ');
+  const long = [{ type: 'tool_result', tool_use_id: 't2', content: words + ' aardvark' }];
+  write(ctx, plain().concat(user(long)));
+  await index(ctx);
+  const dir = path.join(convindex.dirOf(ctx), 'raw');
+  const file = path.join(dir, 'chunks', fs.readdirSync(path.join(dir, 'chunks'))[0]);
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  assert.strictEqual(JSON.parse(lines.at(-1)).ih, JSON.parse(lines.at(-2)).ih);
+  fs.writeFileSync(file, lines.slice(0, -1).join('\n') + '\n');
+  fs.truncateSync(path.join(dir, 'meta.json'), 40);
+  await index(ctx);
+  assert.strictEqual((await hits(ctx, 'aardvark', true)).length, 1);
+});
+
 test('the raw layer of a chat that is gone from a database that is still there keeps what is left', async (t) => {
   const ctx = start(t);
   write(ctx, plain());
